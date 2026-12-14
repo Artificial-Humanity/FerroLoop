@@ -13,6 +13,9 @@ ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
 ferrohost-adapter-local = { path = "../../submodules/FerroHost/adapters/local" }
 ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
 ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
+ferrohost-codex-permission-syntax = { path = "../../submodules/FerroHost/adapters/codex/permission-syntax" }
+ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
+ferrohost-muse-permission-syntax = { path = "../../submodules/FerroHost/adapters/muse/permission-syntax" }
 fl-core = { path = "../core" }
 serde_json.workspace = true
 

@@ -31,7 +31,7 @@
 /// `$tests` names the generated test module — a module and a type share one
 /// namespace, so it cannot simply reuse the enum's name.
 macro_rules! wire_names {
-    ($name:ident as $tests:ident { $( $variant:ident => $wire:literal ),+ $(,)? }) => {
+    ($name:ident as $tests:ident { $( $variant:ident => $wire:expr ),+ $(,)? }) => {
         impl $name {
             /// Every variant, in declaration order. Generated, so it cannot
             /// fall behind the enum.

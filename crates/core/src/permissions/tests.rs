@@ -3064,6 +3064,111 @@ fn muse_external_restrictions_need_a_proven_confining_profile() {
 }
 
 #[test]
+fn muse_filesystem_rules_preserve_proof_and_profile_precedence() {
+    use Capability::{
+        FsReadExternal, FsReadWorkspace, FsWriteExternal, FsWriteProtected, FsWriteWorkspace,
+    };
+    use Effect::{Allow, Ask, Deny};
+
+    let on = pol(
+        Posture::Ask,
+        &[
+            r(FsReadWorkspace, Allow, pg("src/**")),
+            r(FsReadExternal, Deny, None),
+            r(FsReadExternal, Allow, ag("/data/reference/**")),
+            r(FsWriteWorkspace, Deny, None),
+            r(FsWriteWorkspace, Allow, pg("src/**")),
+            r(FsWriteExternal, Deny, ag("/data/reference/**")),
+            r(FsWriteProtected, Ask, class(PathClass::Git)),
+        ],
+    );
+    let proofs = facts(Vendor::Muse)
+        .with(ProvenFact::RuntimeProven(Surface::FsRule))
+        .with(ProvenFact::ProfileConfinesExternal)
+        .with(ProvenFact::HardDeny(FsReadExternal))
+        .with(ProvenFact::HardDeny(FsWriteWorkspace));
+    let compile_fixture =
+        |facts: &VendorFacts, policy: &PermissionPolicy| compile(Vendor::Muse, facts, policy);
+    let plan = compile_fixture(&proofs, &on).unwrap();
+    let scoped = line_for(&plan, "allow fs_read_workspace");
+    assert_eq!(scoped.class, ReceiptClass::Unsupported);
+    assert_ne!(
+        scoped.evidence,
+        line_for(&plan, "deny fs_read_external").evidence
+    );
+    assert!(scoped.native.is_empty());
+    assert!(!scoped.note.contains("not granted"));
+
+    let external = line_for(&plan, "deny fs_read_external");
+    assert_eq!(external.class, ReceiptClass::Exact);
+    assert!(external.native.is_empty());
+    assert!(external.note.contains("HardDeny"));
+    let workspace = line_for(&plan, "deny fs_write_workspace");
+    assert_eq!(workspace.class, ReceiptClass::Exact);
+    assert!(workspace.native.is_empty());
+    assert!(workspace.note.contains("read-only profile"));
+    let external_scoped = line_for(&plan, "deny fs_write_external");
+    assert_eq!(external_scoped.class, ReceiptClass::StricterDowngrade);
+    assert_eq!(external_scoped.native, ["--permission-profile ro"]);
+    let protected = line_for(&plan, "ask fs_write_protected");
+    assert_eq!(protected.class, ReceiptClass::StricterDowngrade);
+    assert!(protected.native.is_empty());
+    for requested in ["allow fs_read_external", "allow fs_write_workspace"] {
+        let withdrawn = line_for(&plan, requested);
+        assert_eq!(withdrawn.class, ReceiptClass::StricterDowngrade);
+        assert!(withdrawn.native.is_empty());
+        assert!(withdrawn.note.starts_with("withdrawn:"));
+    }
+
+    let mut off = on.clone();
+    off.sandbox = SandboxChoice::Off;
+    assert!(matches!(
+        compile_fixture(&proofs, &off),
+        Err(CompileRefusal::UnenforceableDeny { rule, reason, .. })
+            if rule.starts_with("deny fs_write_external")
+                && reason == "sandbox off leaves no boundary outside the workspace"
+    ));
+    let external_hard = proofs.clone().with(ProvenFact::HardDeny(FsWriteExternal));
+    assert!(matches!(
+        compile_fixture(&external_hard, &off),
+        Err(CompileRefusal::UnenforceableAsk { rule, reason, .. })
+            if rule.starts_with("ask fs_write_protected") && reason.contains("so the write would run")
+    ));
+    off.rules.retain(|rule| rule.capability != FsWriteProtected);
+    let off_with_hard = compile_fixture(&external_hard, &off).unwrap();
+    for requested in ["deny fs_write_workspace", "deny fs_write_external"] {
+        let line = line_for(&off_with_hard, requested);
+        assert_eq!(line.class, ReceiptClass::Exact);
+        assert!(line.native.is_empty());
+        assert!(line.note.contains("HardDeny"));
+    }
+    off.rules = vec![r(FsWriteExternal, Ask, None)];
+    assert!(matches!(
+        compile_fixture(&external_hard, &off),
+        Err(CompileRefusal::UnenforceableAsk { rule, reason, .. })
+            if rule.starts_with("ask fs_write_external")
+                && reason == "sandbox off leaves no boundary outside the workspace"
+    ));
+    off.rules = vec![r(FsWriteWorkspace, Allow, None)];
+    let workspace_only = compile_fixture(&proofs, &off).unwrap();
+    assert_eq!(
+        line_for(&workspace_only, "allow fs_write_workspace").class,
+        ReceiptClass::Exact
+    );
+
+    let mut no_selected = proofs;
+    no_selected
+        .muse_profiles
+        .retain(|profile| profile.ceiling == ProfileCeiling::Workspace);
+    assert!(matches!(
+        compile_fixture(&no_selected, &on),
+        Err(CompileRefusal::UnenforceableDeny { rule, reason, .. })
+            if rule.starts_with("deny fs_write_external")
+                && reason == "no selected verified profile is proven to confine access to the workspace"
+    ));
+}
+
+#[test]
 fn pathological_shell_globs_finish_at_once() {
     let started = std::time::Instant::now();
     let glob = "*a*a*a*a*a*a*a*b";

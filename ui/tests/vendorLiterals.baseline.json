@@ -1,5 +1,5 @@
 [
-  ["App.tsx","vendor","codex",2],
+  ["App.tsx","vendor","codex",1],
   ["components/AgentSettingsModal.tsx","home","~/.codex/config.toml",1],
   ["components/AgentSettingsModal.tsx","home","~/.gemini/settings.json",1],
   ["components/AgentSettingsModal.tsx","home","~/.grok/settings.json",1],

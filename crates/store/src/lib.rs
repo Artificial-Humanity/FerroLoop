@@ -45,6 +45,12 @@ pub mod private;
 pub mod recovery;
 pub mod registry_authority;
 pub mod rollup;
+#[cfg(all(target_os = "linux", any(test, feature = "wire-test-isolation")))]
+#[doc(hidden)]
+pub mod scheduler_client;
+#[cfg(all(target_os = "linux", any(test, feature = "wire-test-isolation")))]
+#[doc(hidden)]
+pub mod scheduler_process_fixture;
 pub mod state;
 mod wire_delivery;
 #[cfg(target_os = "linux")]
@@ -57,8 +63,9 @@ mod manifest_conformance;
 pub use any::{
     AnyStats, AnyStore, BACKEND_ENV, BackendKind, COMPACT_FERRO_ONLY, DEFAULT_BACKEND,
     MigrationLock, StoreOptions, Unmigrated, choose_backend, ferro_stats_at, forget_fallback,
-    is_redb_busy, migrate_locked, open_redb, open_store, open_store_file, open_store_for_scan,
-    open_store_with, physical_path, store_exists, store_identity,
+    is_redb_busy, migrate_locked, open_redb, open_store, open_store_file,
+    open_store_for_repository_binding, open_store_for_scan, open_store_with, physical_path,
+    store_exists, store_identity,
 };
 pub use code_knowledge::{
     CodeSession, CodeSidecar, CodeSidecarCache, DEFAULT_CODE_SYNC_BUDGET, RankedCode, search_code,
@@ -193,10 +200,14 @@ pub const FORMAT_WITH_AREA_DELETE: u64 = 9;
 /// registry event with the new field.
 pub const FORMAT_WITH_AREA_PARENT: u64 = 10;
 
+/// First durable guard against repeating an uncertain native Wire queue submission.
+/// Older builds refuse the Store so they cannot deliver a guarded receipt.
+pub const FORMAT_WITH_WIRE_QUEUE_GUARD: u64 = 11;
+
 /// Every schema version this build opens, oldest first. Both `RedbStore` and
 /// `FerroStore` use this one ladder, so `format_version()` means the same on
 /// both; a new schema step adds a constant here and an upgrade for both.
-pub(crate) const FORMAT_LADDER: [u64; 9] = [
+pub(crate) const FORMAT_LADDER: [u64; 10] = [
     FORMAT_VERSION,
     FORMAT_WITH_IMPORTS,
     FORMAT_WITH_LEDGER_ROOT,
@@ -206,6 +217,7 @@ pub(crate) const FORMAT_LADDER: [u64; 9] = [
     FORMAT_WITH_WORKFLOW,
     FORMAT_WITH_AREA_DELETE,
     FORMAT_WITH_AREA_PARENT,
+    FORMAT_WITH_WIRE_QUEUE_GUARD,
 ];
 
 /// `FormatVersion` unless `found` is on [`FORMAT_LADDER`].
@@ -215,7 +227,7 @@ pub(crate) fn check_format(found: Option<u64>) -> Result<(), StoreError> {
         _ => Err(StoreError::FormatVersion {
             found,
             oldest: FORMAT_VERSION,
-            newest: FORMAT_WITH_AREA_PARENT,
+            newest: FORMAT_WITH_WIRE_QUEUE_GUARD,
         }),
     }
 }
@@ -670,6 +682,13 @@ impl RedbSharedLock {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RedbOpenMode {
+    Create,
+    Existing,
+    Initialised,
+}
+
 impl RedbStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Self::open_with_retries(path, 200)
@@ -679,17 +698,28 @@ impl RedbStore {
     /// it retries an "already open" file `retries` times, 15 ms apart, then fails. `open` is
     /// this with 200 retries (about 3 s).
     pub fn open_with_retries(path: &Path, retries: u32) -> Result<Self, StoreError> {
-        Self::open_write(path, retries, true)
+        Self::open_write(path, retries, RedbOpenMode::Create)
     }
 
     pub(crate) fn open_existing_with_retries(
         path: &Path,
         retries: u32,
     ) -> Result<Self, StoreError> {
-        Self::open_write(path, retries, false)
+        Self::open_write(path, retries, RedbOpenMode::Existing)
     }
 
-    fn open_write(path: &Path, retries: u32, create: bool) -> Result<Self, StoreError> {
+    pub(crate) fn open_initialised_with_retries(
+        path: &Path,
+        retries: u32,
+    ) -> Result<Self, StoreError> {
+        // A writable redb open can rewrite internal pages. Check the schema
+        // read-only first so refusing a bare database leaves it untouched.
+        drop(Self::open_read_only(path, retries)?);
+        Self::open_write(path, retries, RedbOpenMode::Initialised)
+    }
+
+    fn open_write(path: &Path, retries: u32, mode: RedbOpenMode) -> Result<Self, StoreError> {
+        let create = matches!(mode, RedbOpenMode::Create);
         let label = path.display().to_string();
         // A new store file is private from its first byte: create it empty with mode 0600 so
         // `Database::create` finds a file it already accepts as a new database. An existing file
@@ -739,6 +769,10 @@ impl RedbStore {
             }
         };
         match found {
+            // Check again under the writer lock in case the file changed after preflight.
+            None if matches!(mode, RedbOpenMode::Initialised) => {
+                return Err(backend(format!("{label} is not an initialised store")));
+            }
             // No META table at all: a brand-new file.
             None => Self::create_tables(&db)?,
             Some(v) => check_format(v)?,
@@ -2361,7 +2395,7 @@ mod tests {
                 StoreError::FormatVersion {
                     found: Some(1),
                     oldest: 2,
-                    newest: FORMAT_WITH_AREA_PARENT
+                    newest: FORMAT_WITH_WIRE_QUEUE_GUARD
                 }
             ),
             "{err:?}"
@@ -3176,7 +3210,7 @@ mod tests {
             let tx = db.begin_write().unwrap();
             tx.open_table(META)
                 .unwrap()
-                .insert(FORMAT_KEY, FORMAT_WITH_AREA_PARENT + 1)
+                .insert(FORMAT_KEY, FORMAT_WITH_WIRE_QUEUE_GUARD + 1)
                 .unwrap();
             tx.commit().unwrap();
         }
@@ -3558,6 +3592,216 @@ mod tests {
     #[test]
     fn redb_store_meets_the_message_store_contract() {
         fl_core::conformance::message_store(fresh);
+        fl_core::conformance::wire_queue_guard_store(fresh);
+        fl_core::conformance::wire_queue_retention_store(fresh);
+    }
+
+    #[test]
+    fn wire_queue_dependent_claim_refuses_replaced_persistent_envelope() {
+        use fl_core::at::At;
+        use fl_core::ferrowire::{
+            DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+            WireDeliveryClaim, WireDeliveryRuntime, WireQueueGuardArm,
+        };
+        use fl_core::ids::{MessageId, RevisionId, seq_iri};
+        use fl_core::store::MessageStore;
+        use fl_core::wire_queue_retention::{
+            WireQueueRetentionOp, WireQueueRetentionResult, WireQueueTailAdmission,
+            WireQueueTailClaim,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["redb", "fls"] {
+            let path = dir.path().join(format!("dependent-envelope.{ext}"));
+            let open = || match ext {
+                "redb" => AnyStore::from(RedbStore::open(&path).unwrap()),
+                _ => AnyStore::from(crate::ferrostore::FerroStore::open(&path).unwrap()),
+            };
+            let store = open();
+            let args = |id, body: &str| SendWireArgs {
+                id: Some(MessageId(seq_iri(id))),
+                sender_id: None,
+                sender_name: "jarvis".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("ferris".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "Exact dependency".into(),
+                body: body.into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(10),
+            };
+            let (_, mut receipts) = store.send_wire(args(110, "Prior head")).unwrap();
+            let head = receipts.remove(0);
+            assert_eq!(
+                store.arm_wire_queue_guard(&head, true).unwrap(),
+                WireQueueGuardArm::Armed
+            );
+            let term = RevisionId(seq_iri(55));
+            let WireQueueRetentionResult::StartupHeads(mut heads) = store
+                .wire_queue_retention(&WireQueueRetentionOp::BeginWithHeads {
+                    previous: None,
+                    term: term.clone(),
+                })
+                .unwrap()
+            else {
+                panic!("startup did not reserve {ext} head");
+            };
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &head.message_id,
+                    &head.recipient_id,
+                    DeliveryStatus::Acked,
+                    false,
+                    At::from_unix_millis(11),
+                )
+                .unwrap()
+                .unwrap();
+
+            let (original, mut receipts) = store
+                .send_wire_awaiting_daemon(args(120, "Admitted body"))
+                .unwrap();
+            let tail = receipts.remove(0);
+            let sequence = store.wire_messages_after(0).unwrap().remove(1).0;
+            let admissions = store.list_wire_delivery_admissions().unwrap();
+            let proof = WireQueueTailAdmission::new(term, heads.remove(0).pin, sequence, &original)
+                .unwrap();
+
+            let (replacement, receipts) = store
+                .send_wire_awaiting_daemon(args(120, "Replacement body"))
+                .unwrap();
+            let mut expected = original.clone();
+            expected.body = "Replacement body".into();
+            assert_eq!(replacement, expected, "{ext}");
+            assert_eq!(receipts.as_slice(), std::slice::from_ref(&tail), "{ext}");
+            drop(store);
+
+            let store = open();
+            assert_eq!(
+                store.wire_messages_after(0).unwrap().remove(1),
+                (sequence, replacement.clone()),
+                "{ext}"
+            );
+            assert_eq!(store.list_wire_delivery_admissions().unwrap(), admissions);
+            let journal = store.wire_receipt_snapshot_after(0).unwrap();
+            let runtime = WireDeliveryRuntime {
+                slug: "hosted-session-codex-ferris".into(),
+                head_revision: None,
+            };
+            for selected in [&replacement, &original] {
+                assert_eq!(
+                    store
+                        .claim_wire_delivery_after_ack(selected, &tail, &runtime, &proof)
+                        .unwrap(),
+                    WireQueueTailClaim::Held,
+                    "{ext}"
+                );
+                assert_eq!(store.list_wire_delivery_admissions().unwrap(), admissions);
+                assert_eq!(store.wire_receipt_snapshot_after(0).unwrap(), journal);
+            }
+            assert_eq!(
+                store
+                    .claim_wire_delivery_if_runtime(&tail, Some(&runtime))
+                    .unwrap(),
+                WireDeliveryClaim::Claimed,
+                "{ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_queue_guard_raises_format_only_on_arm_and_survives_reopen() {
+        use fl_core::at::At;
+        use fl_core::ferrowire::{
+            MessageKind, MessageUrgency, SendWireArgs, WireAddress, WireQueueGuardArm,
+        };
+        use fl_core::store::MessageStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["redb", "fls"] {
+            let path = dir.path().join(format!("queue-guard.{ext}"));
+            let original_format = match ext {
+                "redb" => FORMAT_WITH_WIRE,
+                _ => FORMAT_WITH_WORKFLOW,
+            };
+            let open = || match ext {
+                "redb" => AnyStore::from(RedbStore::open(&path).unwrap()),
+                _ => AnyStore::from(crate::ferrostore::FerroStore::open(&path).unwrap()),
+            };
+            let store = open();
+            let (_, mut receipts) = store
+                .send_wire(SendWireArgs {
+                    id: None,
+                    sender_id: None,
+                    sender_name: "jarvis".into(),
+                    sender_host: None,
+                    to: WireAddress::AgentName("ferris".into()),
+                    kind: MessageKind::Mail,
+                    urgency: MessageUrgency::Normal,
+                    durable: false,
+                    subject: "Exact guard".into(),
+                    body: "Exact pending receipt".into(),
+                    reply_to: None,
+                    thread_id: None,
+                    deadline_at: None,
+                    at: At::from_unix_millis(10),
+                })
+                .unwrap();
+            let pending = receipts.remove(0);
+            let mut stale = pending.clone();
+            stale.updated_at = At::from_unix_millis(9);
+            assert_eq!(store.format_version().unwrap(), Some(original_format));
+            assert_eq!(
+                store.arm_wire_queue_guard(&pending, false).unwrap(),
+                WireQueueGuardArm::Inactive
+            );
+            assert_eq!(
+                store.arm_wire_queue_guard(&stale, true).unwrap(),
+                WireQueueGuardArm::ReceiptChanged
+            );
+            assert_eq!(store.format_version().unwrap(), Some(original_format));
+            drop(store);
+
+            let store = open();
+            assert_eq!(store.format_version().unwrap(), Some(original_format));
+            assert!(!store.wire_queue_guarded(&pending).unwrap());
+            assert_eq!(
+                store.arm_wire_queue_guard(&pending, true).unwrap(),
+                WireQueueGuardArm::Armed
+            );
+            drop(store);
+
+            let store = open();
+            assert_eq!(
+                store.format_version().unwrap(),
+                Some(FORMAT_WITH_WIRE_QUEUE_GUARD)
+            );
+            assert!(store.wire_queue_guarded(&pending).unwrap());
+            assert_eq!(
+                store.arm_wire_queue_guard(&pending, false).unwrap(),
+                WireQueueGuardArm::AlreadyGuarded
+            );
+            assert!(
+                store
+                    .clear_wire_queue_guard_after_no_spawn(&pending)
+                    .unwrap()
+            );
+            drop(store);
+
+            let store = open();
+            assert_eq!(
+                store.format_version().unwrap(),
+                Some(FORMAT_WITH_WIRE_QUEUE_GUARD)
+            );
+            assert!(!store.wire_queue_guarded(&pending).unwrap());
+            assert_eq!(
+                store.arm_wire_queue_guard(&pending, false).unwrap(),
+                WireQueueGuardArm::Armed
+            );
+        }
     }
 
     #[test]

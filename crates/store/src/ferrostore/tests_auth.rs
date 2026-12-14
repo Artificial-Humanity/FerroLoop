@@ -1054,6 +1054,9 @@ fn every_method_the_server_dispatches_is_classified_once() {
     let end = body.find("\n        _ => ").expect("the dispatch fallback");
     let mut dispatched = BTreeSet::new();
     for line in body[..end].lines() {
+        if line == "        auth::UPDATE_WIRE_RECEIPT => {" {
+            assert!(dispatched.insert(auth::UPDATE_WIRE_RECEIPT));
+        }
         if let Some(rest) = line.strip_prefix("        \"")
             && let Some((name, tail)) = rest.split_once('"')
             && tail.starts_with(" =>")
@@ -1086,6 +1089,9 @@ fn every_method_the_server_dispatches_is_classified_once() {
     assert_eq!(scope("checkpoint"), Scope::Admin);
     assert_eq!(scope("compact"), Scope::Admin);
     assert_eq!(scope("apply_sync_batches"), Scope::Admin);
+    let receipt_update = auth::method_rule(auth::UPDATE_WIRE_RECEIPT).unwrap();
+    assert_eq!(receipt_update.scope, Scope::Admin);
+    assert!(receipt_update.writes && receipt_update.local_owner_only);
     // Every method that keeps an exactly-once reply writes.
     for rule in auth::METHODS {
         assert!(!rule.writes || rule.scope >= Scope::Write, "{}", rule.name);
@@ -1581,6 +1587,174 @@ fn recovery_controls_require_local_owner_transport_in_addition_to_admin_scope() 
 }
 
 #[test]
+fn wire_queue_guard_controls_require_local_owner_administration() {
+    use fl_core::ferrowire::{DeliveryStatus, WireQueueGuardArm, WireQueueGuardQuery};
+    use fl_core::store::MessageStore;
+
+    for method in [
+        "arm_wire_queue_guard",
+        "clear_wire_queue_guard_after_no_spawn",
+        "prune_wire",
+    ] {
+        let rule = auth::authorize_transport(Scope::Admin, method, true).unwrap();
+        assert!(rule.writes);
+        for scope in [Scope::Read, Scope::Write, Scope::Admin] {
+            assert!(auth::authorize_transport(scope, method, false).is_err());
+        }
+        for scope in [Scope::Read, Scope::Write] {
+            assert!(auth::authorize_transport(scope, method, true).is_err());
+        }
+    }
+    let inventory = auth::WIRE_QUEUE_GUARD_EVIDENCE;
+    let rule = auth::authorize_transport(Scope::Admin, inventory, true).unwrap();
+    assert!(!rule.writes);
+    for scope in [Scope::Read, Scope::Write, Scope::Admin] {
+        assert!(auth::authorize_transport(scope, inventory, false).is_err());
+    }
+    for scope in [Scope::Read, Scope::Write] {
+        assert!(auth::authorize_transport(scope, inventory, true).is_err());
+    }
+    for net in NETS {
+        let server = net.serve(FerroStore::in_memory(), psk_auth());
+        let client = net.psk_client(server.local_addr());
+        let (message, receipts) = client
+            .send_wire(super::tests_wire::receipt_snapshot_args(1))
+            .unwrap();
+        let receipt = &receipts[0];
+        let initial_version = client.format_version().unwrap().unwrap();
+        assert!(initial_version < crate::FORMAT_WITH_WIRE_QUEUE_GUARD);
+        assert!(
+            client
+                .wire_queue_guard_evidence(&WireQueueGuardQuery::Pending)
+                .unwrap()
+                .is_empty()
+        );
+        let error = remote(&client)
+            .call(inventory, json!({"query": WireQueueGuardQuery::Pending}))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("local owner administrative principal")
+        );
+        assert_eq!(
+            client.arm_wire_queue_guard(receipt, false).unwrap(),
+            WireQueueGuardArm::Inactive
+        );
+        for error in [
+            client.arm_wire_queue_guard(receipt, true).unwrap_err(),
+            client
+                .clear_wire_queue_guard_after_no_spawn(receipt)
+                .unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("local owner administrative principal"),
+                "{error}"
+            );
+        }
+        assert_eq!(client.format_version().unwrap(), Some(initial_version));
+        assert!(!client.wire_queue_guarded(receipt).unwrap());
+        client
+            .update_wire_receipt(
+                &message.id,
+                &receipt.recipient_name,
+                DeliveryStatus::Acked,
+                false,
+                fl_core::at::At::from_unix_millis(2),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client
+                .prune_wire(fl_core::at::At::from_unix_millis(3))
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn native_wire_receipt_updates_require_a_local_owner_and_keep_tcp_compatibility() {
+    use fl_core::at::At;
+    use fl_core::ferrowire::{DeliveryStatus, WireQueueGuardArm};
+    use fl_core::store::MessageStore;
+
+    let method = "update_wire_receipt";
+    assert!(
+        auth::authorize_transport(Scope::Admin, method, true)
+            .unwrap()
+            .writes
+    );
+    for scope in [Scope::Read, Scope::Write] {
+        assert!(auth::authorize_transport(scope, method, true).is_err());
+    }
+    for net in NETS {
+        let server = net.serve(FerroStore::in_memory(), psk_auth());
+        let client = net.psk_client(server.local_addr());
+        let local = server.store();
+        let (message, receipts) = local
+            .send_wire(super::tests_wire::receipt_snapshot_args(1))
+            .unwrap();
+        let receipt = &receipts[0];
+        let at = At::from_unix_millis(2);
+        let params = json!({
+            "update": {
+                "message_id": message.id,
+                "recipient": {"legacy_name": receipt.recipient_name},
+                "status": "acked",
+                "increment_attempts": true,
+                "at": at
+            }
+        });
+        assert!(
+            remote(&client)
+                .call_req(method, params)
+                .unwrap_err()
+                .to_string()
+                .contains("local owner administrative principal")
+        );
+        assert!(local.wire_receipts_after(1).unwrap().is_empty());
+        let delivered = receipt.with_status_update(DeliveryStatus::Delivered, true, at.clone());
+        assert_eq!(
+            client
+                .update_wire_receipt_for_recipient_id(
+                    &message.id,
+                    &receipt.recipient_id,
+                    DeliveryStatus::Delivered,
+                    true,
+                    at,
+                )
+                .unwrap(),
+            Some(delivered.clone())
+        );
+        let (_, pending) = local
+            .send_wire(super::tests_wire::receipt_snapshot_args(3))
+            .unwrap();
+        assert_eq!(
+            local.arm_wire_queue_guard(&pending[0], true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+        let at = At::from_unix_millis(4);
+        let acked = delivered.with_status_update(DeliveryStatus::Acked, false, at.clone());
+        assert_eq!(
+            client
+                .update_wire_receipt(
+                    &message.id,
+                    &receipt.recipient_name,
+                    DeliveryStatus::Acked,
+                    false,
+                    at,
+                )
+                .unwrap(),
+            Some(acked.clone())
+        );
+        assert_eq!(local.wire_receipts_after(3).unwrap(), [(4, acked)]);
+    }
+}
+
+#[test]
 fn registry_file_binding_cannot_escape_its_local_owner_connection() {
     let method = auth::REGISTRY_STORE_PATH_METHOD;
     assert!(auth::authorize_transport(Scope::Admin, method, true).is_ok());
@@ -1604,4 +1778,118 @@ fn registry_file_binding_cannot_escape_its_local_owner_connection() {
         drop(client);
         server.shutdown().unwrap();
     }
+}
+
+#[test]
+fn wire_queue_retention_authority_is_private_over_network_reads() {
+    use super::{doc, tests_wire};
+    use fl_core::ids::{RevisionId, seq_iri};
+    use fl_core::store::MessageStore;
+    use fl_core::wire_queue_retention::WireQueueRetentionOp;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = three_tokens(dir.path());
+    let store = FerroStore::in_memory();
+    tests_wire::pin_fixture_receipt(&store);
+    let local = store
+        .get_doc(doc::WIRE_QUEUE_RETENTION, doc::WIRE_QUEUE_RETENTION_STATE)
+        .unwrap()
+        .unwrap();
+    store
+        .put_doc("ordinary", "visible", &json!({"status": "public"}))
+        .unwrap();
+
+    let server = serve_tcp(store, ServerAuth::new().with_token_file(&tokens).unwrap());
+    let reader = token_client(server.local_addr(), READ_TOKEN).unwrap();
+    let writer = token_client(server.local_addr(), WRITE_TOKEN).unwrap();
+    let denied = writer
+        .wire_queue_retention(&WireQueueRetentionOp::Begin {
+            previous: None,
+            term: RevisionId(seq_iri(17)),
+        })
+        .unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("require the local owner Store connection")
+    );
+    assert_eq!(
+        reader
+            .get_doc(doc::WIRE_QUEUE_RETENTION, doc::WIRE_QUEUE_RETENTION_STATE)
+            .unwrap(),
+        None
+    );
+    assert!(
+        reader
+            .query_by_field(
+                doc::WIRE_QUEUE_RETENTION,
+                "term",
+                local["term"].as_str().unwrap()
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader.get_doc("ordinary", "visible").unwrap(),
+        Some(json!({"status": "public"}))
+    );
+    assert_eq!(
+        reader
+            .query_by_field("ordinary", "status", "public")
+            .unwrap(),
+        ["visible"]
+    );
+    assert!(
+        reader
+            .search_bm25(doc::WIRE_QUEUE_RETENTION, "recipient", 5)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader.search_bm25("ordinary", "public", 5).unwrap()[0].0,
+        "visible"
+    );
+
+    let remote = remote(&reader);
+    let read = |key: Value, session: Option<u64>| {
+        remote
+            .call("txn_read", json!({"read": key, "session": session}))
+            .unwrap()
+    };
+    let private_get = read(
+        json!({"p": "get", "collection": doc::WIRE_QUEUE_RETENTION, "id": doc::WIRE_QUEUE_RETENTION_STATE}),
+        None,
+    );
+    assert!(private_get["result"].is_null());
+    let session = private_get["session"].as_u64().unwrap();
+    assert_eq!(
+        read(
+            json!({"p": "scan", "collection": doc::WIRE_QUEUE_RETENTION}),
+            Some(session)
+        )["result"],
+        json!([])
+    );
+    assert_eq!(
+        read(
+            json!({"p": "scan", "collection": "ordinary"}),
+            Some(session)
+        )["result"],
+        json!([["visible", {"status": "public"}]])
+    );
+    assert_eq!(
+        read(
+            json!({
+                "p": "query",
+                "collection": doc::WIRE_QUEUE_RETENTION,
+                "field": "term",
+                "value": local["term"],
+            }),
+            Some(session)
+        )["result"],
+        json!([])
+    );
+    let inventory = read(json!({"p": "inventory"}), Some(session));
+    let collections = inventory["result"]["collections"].as_array().unwrap();
+    assert!(collections.contains(&json!("ordinary")));
+    assert!(!collections.contains(&json!(doc::WIRE_QUEUE_RETENTION)));
 }

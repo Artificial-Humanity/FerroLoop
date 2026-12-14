@@ -24,13 +24,24 @@ pub use custom::{
     register_target, target_file_key,
 };
 pub(crate) use custom::{custom_name, custom_names, custom_vendor};
-pub use ferrohost_antigravity_mcp_target::DEFAULT_HOME_MCP_PATH as ANTIGRAVITY_DEFAULT_HOME_MCP_PATH;
-pub use ferrohost_claude_mcp_target::DEFAULT_HOME_MCP_PATH as CLAUDE_DEFAULT_HOME_MCP_PATH;
+pub use ferrohost_antigravity_mcp_target::{
+    DEFAULT_HOME_MCP_PATH as ANTIGRAVITY_DEFAULT_HOME_MCP_PATH,
+    PROJECT_MCP_TARGET as ANTIGRAVITY_PROJECT_MCP_TARGET,
+};
+pub use ferrohost_claude_mcp_target::{
+    DEFAULT_HOME_MCP_PATH as CLAUDE_DEFAULT_HOME_MCP_PATH,
+    PROJECT_MCP_TARGET as CLAUDE_PROJECT_MCP_TARGET,
+};
 pub use ferrohost_codex_config_syntax::{
     HOME_ENV as CODEX_HOME_ENV, config_path as codex_config_path,
     default_home_config_path as codex_default_home_config_path,
 };
-pub use ferrohost_muse_mcp_target::DEFAULT_HOME_MCP_PATH as MUSE_DEFAULT_HOME_MCP_PATH;
+pub use ferrohost_codex_mcp_target::PROJECT_MCP_TARGET as CODEX_PROJECT_MCP_TARGET;
+pub use ferrohost_muse_mcp_target::{
+    DEFAULT_HOME_MCP_PATH as MUSE_DEFAULT_HOME_MCP_PATH,
+    LEGACY_BOOTSTRAP_SERVERS_KEY as MUSE_LEGACY_BOOTSTRAP_SERVERS_KEY,
+    PROJECT_MCP_TARGET as MUSE_PROJECT_MCP_TARGET,
+};
 pub use grok::Grok;
 pub use muse::Muse;
 pub use native::{

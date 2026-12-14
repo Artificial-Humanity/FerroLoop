@@ -5,9 +5,11 @@ use crate::at::At;
 use crate::decision::{Decision, Flushed};
 use crate::escalation::EscalationFault;
 use crate::fault::LedgerFault;
+pub use crate::ferrowire::WireQueueGuardArm;
 use crate::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, SendWireArgs, ThreadId, WireFilter, WireImportReport,
-    WireInboxItem, WireMessage,
+    DeliveryReceipt, DeliveryStatus, SendWireArgs, ThreadId, WireDeliveryAdmission,
+    WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime, WireFilter, WireImportReport,
+    WireInboxItem, WireMessage, WireQueueGuardEvidence, WireQueueGuardQuery,
 };
 use crate::finding::Finding;
 use crate::ids::{
@@ -24,6 +26,16 @@ use crate::state::{
 };
 use crate::workflow::{WorkflowDef, WorkflowRun};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub fn check_wire_queue_guard_batch(len: usize) -> Result<(), StoreError> {
+    if len > crate::ferrowire::WIRE_QUEUE_GUARD_BATCH_LIMIT {
+        return Err(StoreError::InvalidState(format!(
+            "too many Wire queue guard keys (limit {})",
+            crate::ferrowire::WIRE_QUEUE_GUARD_BATCH_LIMIT,
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -514,6 +526,17 @@ where
     let transitions = store.list_transitions(id)?.len();
     let records = store.list_records(id)?.len();
     let routed = store.routes(id)?.is_some();
+    check_project_data_counts(id, gates, transitions, records, routed)
+}
+
+/// Refuse catalog removal when the store snapshot still holds project data.
+pub fn check_project_data_counts(
+    id: &ProjectId,
+    gates: usize,
+    transitions: usize,
+    records: usize,
+    routed: bool,
+) -> Result<(), StoreError> {
     if gates + transitions + records > 0 || routed {
         return Err(StoreError::InvalidState(format!(
             "project {} still holds {gates} gates, {transitions} transitions and {records} \
@@ -1118,6 +1141,45 @@ pub trait StateStore {
     fn set_sync_cursor(&self, cursor: StateSyncCursor) -> Result<(), StoreError>;
 }
 
+/// Retained receipt events in sequence order and the tree messages whose
+/// repeated receipt keys have different values within those events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WireReceiptSnapshot {
+    pub rows: Vec<(u64, DeliveryReceipt)>,
+    pub tree_messages: BTreeSet<MessageId>,
+}
+
+impl WireReceiptSnapshot {
+    /// Classify only messages that could need historical receipt projection,
+    /// at most once per message. The caller supplies the same read view as
+    /// the one used to collect the retained rows.
+    pub fn capture(
+        rows: Vec<(u64, DeliveryReceipt)>,
+        mut is_tree: impl FnMut(&MessageId) -> Result<bool, StoreError>,
+    ) -> Result<Self, StoreError> {
+        let mut last_by_key = BTreeMap::new();
+        let mut candidates = BTreeSet::new();
+        for (_, receipt) in rows.iter().rev() {
+            let last = last_by_key
+                .entry((&receipt.message_id, &receipt.recipient_id))
+                .or_insert(receipt);
+            if receipt != *last {
+                candidates.insert(&receipt.message_id);
+            }
+        }
+        let mut tree_messages = BTreeSet::new();
+        for id in candidates {
+            if is_tree(id)? {
+                tree_messages.insert(id.clone());
+            }
+        }
+        Ok(Self {
+            rows,
+            tree_messages,
+        })
+    }
+}
+
 /// Durable agent-to-agent and human-to-agent messaging store (FerroWire spec §1.4).
 pub trait MessageStore {
     /// Record a new message and create initial `Pending` receipts for all resolved recipients.
@@ -1125,6 +1187,20 @@ pub trait MessageStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+
+    /// Commit one genuinely new local daemon send under the active scheduler
+    /// term. Direct sends retain their hosted recovery admission and supplied
+    /// queue time. Ordinary group sends inherit no direct admission.
+    fn send_wire_enrolled(
+        &self,
+        _args: SendWireArgs,
+        _term: &RevisionId,
+        _queued_at: At,
+    ) -> Result<crate::wire_queue_retention::WireSendEnrollment, StoreError> {
+        Err(StoreError::InvalidState(
+            "local Wire send enrollment is unsupported".into(),
+        ))
+    }
 
     /// Atomically queue a message with a caller-supplied id and daemon marker, or
     /// return `None` without modifying existing receipts when that id is retained.
@@ -1168,6 +1244,21 @@ pub trait MessageStore {
         at: At,
     ) -> Result<Option<DeliveryReceipt>, StoreError>;
 
+    /// Record a transport result for the exact Inbox key that was sent.
+    /// This bypasses recipient aliases and name matching.
+    fn update_wire_receipt_for_recipient_id(
+        &self,
+        _message_id: &MessageId,
+        _recipient_id: &Iri,
+        _status: DeliveryStatus,
+        _increment_attempts: bool,
+        _at: At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        Err(StoreError::Backend(
+            "exact Wire receipt update is unsupported".into(),
+        ))
+    }
+
     /// Export messages after `after_seq` for peer catch-up and `fl/state` sync.
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
 
@@ -1177,13 +1268,28 @@ pub trait MessageStore {
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
 
+    /// Export the retained suffix and identify tree messages that need
+    /// historical receipt projection. Concurrent stores must override the
+    /// compatibility implementation to use a single read view.
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<WireReceiptSnapshot, StoreError> {
+        WireReceiptSnapshot::capture(self.wire_receipts_after(after_seq)?, |id| {
+            let message = self
+                .get_wire_message(id)?
+                .ok_or_else(|| StoreError::MessageNotFound(id.clone()))?;
+            Ok(message.to.is_tree())
+        })
+    }
+
     /// Import messages and receipts from a remote peer or `fl/state` branch, enforcing
     /// byte-for-byte immutability on `WireMessage` and monotonic convergence on `DeliveryReceipt`.
     ///
-    /// Every item is judged alone. A message that fails validation, differs from the copy already
+    /// A message that fails validation, differs from the copy already
     /// stored under its id, or collides with another kind of id is skipped and listed in the
-    /// returned [`WireImportReport`]; so is a receipt for a message this store does not hold. The
-    /// other items are still imported. A skipped item is never stored. `Err` is for a store
+    /// returned [`WireImportReport`]; so is a receipt for an unknown message or one accompanying
+    /// a rejected copy of a tree message. The other items are still imported. `Err` is for a store
     /// failure only. What an `Err` leaves behind depends on the store: the redb and FerroStore
     /// stores import the whole batch in one transaction, so nothing from the batch is kept;
     /// `MemStore` writes item by item, so an `Err` partway through can leave the earlier
@@ -1193,6 +1299,23 @@ pub trait MessageStore {
         messages: &[WireMessage],
         receipts: &[DeliveryReceipt],
     ) -> Result<WireImportReport, StoreError>;
+
+    /// Peer import with atomic disposition for newly accepted direct mail.
+    /// With a queue timestamp, imports without an accepted proof are inbox-only.
+    fn import_wire_batch_with_delivery(
+        &self,
+        messages: &[WireMessage],
+        receipts: &[DeliveryReceipt],
+        queued_at: Option<At>,
+        _proved: &BTreeSet<MessageId>,
+    ) -> Result<WireImportReport, StoreError> {
+        if queued_at.is_some() && messages.iter().any(|message| message.to.is_direct()) {
+            return Err(StoreError::Backend(
+                "atomic peer delivery admission is unsupported".into(),
+            ));
+        }
+        self.import_wire_batch(messages, receipts)
+    }
 
     /// Delete transient (`durable == false`) messages whose receipts are all `Acked` or
     /// `Expired` and whose `created_at < before`, as well as terminal `durable == true`
@@ -1208,11 +1331,195 @@ pub trait MessageStore {
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
 
-    /// Return `(message_id, queued_at)` markers for messages queued by a client while the
-    /// daemon socket was unreachable, ordered by `MessageId`.
+    /// Accept a direct message atomically with a marker for possible hosted recovery.
+    /// A live inline caller may claim the marker for an external recipient; restarted
+    /// daemons may consume it only while Store owns the recipient's hosted binding.
+    fn send_wire_recover_hosted(
+        &self,
+        _args: SendWireArgs,
+        _queued_at: At,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        Err(StoreError::Backend(
+            "atomic hosted delivery admission is unsupported".into(),
+        ))
+    }
+
+    /// Read unconditional and hosted-only admissions, including each marker's queue time.
+    fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
+        Ok(self
+            .list_wire_awaiting_daemon()?
+            .into_iter()
+            .map(|(message_id, queued_at)| WireDeliveryAdmission {
+                message_id,
+                queued_at,
+                hosted: None,
+            })
+            .collect())
+    }
+
+    /// Capture pending direct peer proofs in the Store snapshot that sees their
+    /// exact receipt and still-unclaimed guard.
+    fn wire_unattempted_delivery_proofs(
+        &self,
+        _messages: &[&MessageId],
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Find guarded messages in an inbox scan, including already claimed rows.
+    fn wire_guarded_delivery_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        Ok(self
+            .list_wire_delivery_admissions()?
+            .into_iter()
+            .filter(|row| row.hosted.is_some() && messages.contains(&&row.message_id))
+            .map(|row| row.message_id)
+            .collect())
+    }
+
+    /// Find direct peer imports that must remain in the inbox. A retained-fence
+    /// sweep cannot confer transport authority on a message accepted without proof.
+    fn wire_peer_inbox_only_messages(
+        &self,
+        _messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        Ok(BTreeSet::new())
+    }
+
+    /// Guard the current pending receipt before submitting to a native queue.
+    /// Both its exact Inbox key and its contents must still agree. The first arm
+    /// requires permission to raise the Store format. Once raised, the format
+    /// continues to require guarding after a reopen or configuration change.
+    fn arm_wire_queue_guard(
+        &self,
+        _receipt: &DeliveryReceipt,
+        _allow_format_raise: bool,
+    ) -> Result<WireQueueGuardArm, StoreError> {
+        Err(StoreError::Backend(
+            "durable Wire queue guard is unsupported".into(),
+        ))
+    }
+
+    /// Check the guard by exact Inbox key, even when the receipt has advanced.
+    /// Receipt updates leave this local transport evidence in place until prune.
+    fn wire_queue_guarded(&self, _receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        Err(StoreError::Backend(
+            "durable Wire queue guard is unsupported".into(),
+        ))
+    }
+
+    /// Find guard markers by raw Inbox keys for a bounded set of receipts.
+    fn wire_queue_guarded_receipts(
+        &self,
+        receipts: &[DeliveryReceipt],
+    ) -> Result<BTreeSet<(Iri, MessageId)>, StoreError> {
+        check_wire_queue_guard_batch(receipts.len())?;
+        let mut guarded = BTreeSet::new();
+        for receipt in receipts {
+            if self.wire_queue_guarded(receipt)? {
+                guarded.insert((receipt.recipient_id.clone(), receipt.message_id.clone()));
+            }
+        }
+        Ok(guarded)
+    }
+
+    /// Read guarded receipt state and local message incarnation atomically.
+    /// Pending inventory returns the first head per scheduler name and fails
+    /// instead of returning a partial set above the distinct-name limit.
+    /// Missing evidence is not a receipt status.
+    fn wire_queue_guard_evidence(
+        &self,
+        _query: &WireQueueGuardQuery,
+    ) -> Result<Vec<WireQueueGuardEvidence>, StoreError> {
+        Err(StoreError::Backend(
+            "durable Wire queue guard evidence is unsupported".into(),
+        ))
+    }
+
+    /// Retain exact receipt evidence across local prune for the live scheduler term.
+    /// A reservation does not confer delivery authority.
+    fn wire_queue_retention(
+        &self,
+        _op: &crate::wire_queue_retention::WireQueueRetentionOp,
+    ) -> Result<crate::wire_queue_retention::WireQueueRetentionResult, StoreError> {
+        Err(StoreError::Backend(
+            "durable Wire queue receipt retention is unsupported".into(),
+        ))
+    }
+
+    /// Clear a guard this caller just armed only after proving the subprocess
+    /// never spawned. The exact receipt must still be the same pending row.
+    fn clear_wire_queue_guard_after_no_spawn(
+        &self,
+        _receipt: &DeliveryReceipt,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Backend(
+            "durable Wire queue guard is unsupported".into(),
+        ))
+    }
+
+    /// Atomically take a direct marker if its exact receipt still has no attempt.
+    fn claim_wire_delivery(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        self.claim_wire_delivery_if_runtime(receipt, None)
+            .map(|claim| claim == WireDeliveryClaim::Claimed)
+    }
+
+    /// Take the delivery marker only if the runtime head still agrees with route admission.
+    fn claim_wire_delivery_if_runtime(
+        &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        self.claim_wire_delivery_with_guard(
+            receipt,
+            runtime,
+            WireDeliveryClaimGuard::AwaitingDaemon,
+        )
+    }
+
+    /// Atomically validate the receipt, provenance, and runtime head before transport.
+    fn claim_wire_delivery_with_guard(
+        &self,
+        _receipt: &DeliveryReceipt,
+        _runtime: Option<&WireDeliveryRuntime>,
+        _guard: WireDeliveryClaimGuard,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        Err(StoreError::Backend(
+            "atomic direct delivery claim is unsupported".into(),
+        ))
+    }
+
+    /// Claim a directly admitted tail while preserving its exact retained ACK
+    /// dependency. The selection is the actual envelope chosen for transport.
+    /// The caller must still hold its route and scheduler admission.
+    fn claim_wire_delivery_after_ack(
+        &self,
+        _selected: &WireMessage,
+        _receipt: &DeliveryReceipt,
+        _runtime: &WireDeliveryRuntime,
+        _admission: &crate::wire_queue_retention::WireQueueTailAdmission,
+    ) -> Result<crate::wire_queue_retention::WireQueueTailClaim, StoreError> {
+        Err(StoreError::Backend(
+            "atomic ACK-dependent Wire delivery claim is unsupported".into(),
+        ))
+    }
+
+    /// Queue an already-stored message for daemon delivery. The caller must know
+    /// that no delivery was attempted and serialize admission with its workers.
+    fn mark_wire_awaiting_daemon(
+        &self,
+        message_id: &MessageId,
+        queued_at: At,
+    ) -> Result<(), StoreError>;
+
+    /// Return `(message_id, queued_at)` markers for work awaiting daemon delivery,
+    /// ordered by `MessageId`.
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;
 
-    /// Clear the awaiting-daemon marker for `message_id` after the daemon has scheduled it.
+    /// Clear the awaiting-daemon marker for `message_id` once the daemon takes responsibility
+    /// for delivery.
     fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError>;
 }
 

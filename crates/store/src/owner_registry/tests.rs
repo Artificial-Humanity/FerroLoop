@@ -123,6 +123,58 @@ fn invalid_owner_tree_rolls_back_registry_and_format() {
 }
 
 #[test]
+fn owner_import_accepts_a_deep_tree_and_rolls_back_invalid_appends() {
+    for_each_engine(|store| {
+        let events = (0..=70)
+            .rev()
+            .map(|depth| {
+                let parent = (depth > 0).then(|| format!("level-{:02}", depth - 1));
+                area(71 - depth, &format!("level-{depth:02}"), parent.as_deref())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            store
+                .import_owner_git_registry(&import(&events, true))
+                .unwrap(),
+            events.len()
+        );
+        assert_eq!(
+            store
+                .get_area("level-70")
+                .unwrap()
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some("level-69")
+        );
+        let areas = store.list_areas().unwrap();
+        let format = store.format_version().unwrap();
+        let saved_events = store.registry_events_after(0).unwrap();
+        let saved_audits = audits(store);
+        for (parent, expected) in [
+            ("level-70", "registry import leaves an area parent cycle"),
+            (
+                "missing",
+                "registry import leaves an area with an unknown parent",
+            ),
+        ] {
+            let append = [
+                area(72, "extra", Some("level-70")),
+                area(73, "level-00", Some(parent)),
+            ];
+            assert!(matches!(
+                store.import_owner_git_registry(&import(&append, false)),
+                Err(StoreError::InvalidState(message)) if message == expected
+            ));
+            assert_eq!(store.list_areas().unwrap(), areas);
+            assert_eq!(store.format_version().unwrap(), format);
+            assert_eq!(store.registry_events_after(0).unwrap(), saved_events);
+            assert_eq!(audits(store), saved_audits);
+        }
+    });
+}
+
+#[test]
 fn owner_import_refuses_out_of_order_known_authority_changes() {
     for_each_engine(|store| {
         let origin = MemStore::default();

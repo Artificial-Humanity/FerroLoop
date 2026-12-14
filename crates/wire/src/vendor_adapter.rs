@@ -13,6 +13,7 @@ pub use fl_core::vendor_adapter::{
 // The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
 // paths.
 pub use ferrohost_antigravity_model_evidence::{agy_cli_model_id, split_agy_thinking_suffix};
+pub use ferrohost_antigravity_terminal::AGY_PROJECT_TRUST_PROMPT;
 pub use ferrohost_claude_terminal::{
     CLAUDE_AUTO_MODE_PROMPT, CLAUDE_AUTO_MODE_RULE, normalize_plain_model,
     plain_terminal_effort as plain_thinking_level, split_window_tag,
@@ -39,11 +40,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use ferrohost_antigravity_terminal::AntigravityTerminalAdapter;
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, ClaudeTerminalLaunch, build_terminal_args};
-use ferrohost_codex_terminal::CodexTerminalAdapter;
+use ferrohost_codex_terminal::{CodexTerminalAdapter, remote_app_server_args};
+use ferrohost_contracts::{ReadinessEvidence, TerminalPromptRoute};
+use ferrohost_grok_route_evidence::GrokTerminalPromptRoute;
 use ferrohost_grok_terminal::GrokTerminalAdapter;
 use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
-use ferrohost_muse_terminal::MuseTerminalAdapter;
+use ferrohost_muse_route_evidence::MuseTerminalPromptRoute;
+use ferrohost_muse_terminal::{AUTO_UPDATE_DISABLED_ENV, MuseTerminalAdapter};
 use ferrohost_ollama_terminal::OllamaTerminalAdapter;
 use fl_core::VendorAdapterError;
 use fl_core::permissions::{
@@ -133,15 +138,12 @@ pub fn launch_permissions_with_auto_approval(
     )
 }
 
-/// The facts a launch of `vendor` compiles with: a PTY transport, and for Codex whether the
-/// launch is a `codex --remote unix://` client of the shared app-server
-/// ([`VendorFacts::remote_app_server`]). Both Codex launch tiers add `--remote unix://` exactly
-/// when [`VendorLaunchOptions::remote_control`] is set ([`CodexCliAdapter`]'s
-/// `remote_control_args`, and the host adapter's `prepare_launch`), so `remote_control` is that
-/// option. For any other vendor it is ignored: their remote control is not a shared server.
+/// Compile each launch as a PTY. Only Codex can select the shared app-server client, whose
+/// native argument group is used by both Codex launch tiers.
 pub fn launch_facts(vendor: Vendor, remote_control: bool) -> VendorFacts {
-    VendorFacts::new(Transport::Pty)
-        .with_remote_app_server(vendor == Vendor::Codex && remote_control)
+    let remote_app_server =
+        vendor == Vendor::Codex && remote_app_server_args(remote_control).is_some();
+    VendorFacts::new(Transport::Pty).with_remote_app_server(remote_app_server)
 }
 
 /// Compile a launch permission for `vendor` into its per-session launch arguments and receipts
@@ -354,19 +356,10 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
     }
 }
 
-/// The text Antigravity CLI prints when launching in an untrusted workspace directory.
-pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this project?";
-
-static AGY_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
-    match_text: AGY_PROJECT_TRUST_PROMPT,
-    response_keys: "Enter",
-    warn_on_miss: false,
-}];
-
 /// `AGENT_PERSONA` (omitted for `codex`, which shares one `codex app-server` daemon across
-/// sessions), `MUSE_NO_AUTO_UPDATE=1` for `muse` (so the `~/.local/bin/muse` launcher never forks
-/// a background auto-update subshell that pins the session supervisor), plus a `PATH` that starts
-/// with `<home>/.local/bin` when that directory is not already a `PATH` entry.
+/// sessions), Muse's native updater opt-out (so its launcher does not fork a background subshell
+/// that pins the session supervisor), plus a `PATH` that starts with `<home>/.local/bin` when that
+/// directory is not already a `PATH` entry.
 pub fn launch_env_for_vendor(
     vendor: &str,
     persona: &str,
@@ -388,7 +381,8 @@ pub fn launch_env_for_vendor_with_generation(
         env.push(("AGENT_PERSONA".into(), persona.into()));
     }
     if vendor == "muse" {
-        env.push(("MUSE_NO_AUTO_UPDATE".into(), "1".into()));
+        let (key, value) = AUTO_UPDATE_DISABLED_ENV;
+        env.push((key.into(), value.into()));
     }
     if let Some(path) = path_with_local_bin(home) {
         env.push(("PATH".into(), path));
@@ -675,6 +669,10 @@ impl Screen for ClaudeCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         ClaudeTerminalAdapter.startup_prompt_rules()
     }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        ClaudeTerminalAdapter.readiness_evidence(normalized_screen)
+    }
 }
 
 /// Wire compatibility facade over the native FerroHost Codex terminal adapter.
@@ -747,6 +745,10 @@ impl Screen for CodexCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         CodexTerminalAdapter.startup_prompt_rules()
     }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        CodexTerminalAdapter.readiness_evidence(normalized_screen)
+    }
 }
 
 /// Compatibility adapter for library callers using Wire without executable composition.
@@ -756,57 +758,35 @@ pub struct AntigravityCliAdapter;
 
 impl Adapter for AntigravityCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "antigravity"
+        AntigravityTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for AntigravityCliAdapter {
     fn default_binary(&self) -> &str {
-        "agy"
+        AntigravityTerminalAdapter.default_binary()
     }
 
-    /// Antigravity takes its level only as the `-low|-medium|-high` suffix of the model id, so
-    /// the level needs a model and must be one of those three; `gpt-oss-120b` only runs at medium.
     fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
-        let level = level.trim().to_ascii_lowercase();
-        if !matches!(level.as_str(), "low" | "medium" | "high") {
-            return Err(format!(
-                "antigravity supports thinking_level low, medium or high, not `{level}`"
-            ));
-        }
-        let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
-            return Err(
-                "antigravity applies thinking_level only through the model id: pass a model too"
-                    .to_string(),
-            );
-        };
-        let (base, _) = split_agy_thinking_suffix(&model.to_ascii_lowercase());
-        if base == "gpt-oss-120b" && level != "medium" {
-            return Err(format!(
-                "model gpt-oss-120b only runs at thinking_level medium, not `{level}`"
-            ));
-        }
-        Ok(())
+        AntigravityTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
 impl VendorCliAdapter for AntigravityCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_AGY_BIN")
+        AntigravityTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        requested
-            .map(|m| agy_cli_model_id(m, None))
-            .filter(|id| is_plain_model_id(id))
+        AntigravityTerminalAdapter.normalize_model(requested)
     }
 
     fn supports_remote_control(&self) -> bool {
-        true
+        AntigravityTerminalAdapter.supports_remote_control()
     }
 
     fn remote_control_args(&self, _persona: &str) -> Vec<String> {
-        vec!["--remote-control".to_string()]
+        AntigravityTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
@@ -818,24 +798,17 @@ impl VendorCliAdapter for AntigravityCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms);
-        if options.remote_control {
-            argv.extend(self.remote_control_args(persona));
-        }
-        let cli_model = model
-            .map(|m| agy_cli_model_id(m, thinking_level))
-            .filter(|id| is_plain_model_id(id));
-        if let Some(m) = cli_model {
-            argv.extend(["--model".to_string(), m]);
-        }
-        argv.push("--prompt-interactive".to_string());
-        argv.push(muse_prompt_argument(prompt));
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = AntigravityTerminalAdapter.build_launch_spec(
+            self.resolve_binary(home),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
@@ -843,7 +816,7 @@ impl Session for AntigravityCliAdapter {}
 
 impl Screen for AntigravityCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        &AGY_STARTUP_RULES
+        AntigravityTerminalAdapter.startup_prompt_rules()
     }
 }
 
@@ -916,6 +889,10 @@ impl Session for GrokCliAdapter {}
 impl Screen for GrokCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         GrokTerminalAdapter.startup_prompt_rules()
+    }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        GrokTerminalAdapter.readiness_evidence(normalized_screen)
     }
 }
 
@@ -992,6 +969,10 @@ impl Session for MuseCliAdapter {}
 impl Screen for MuseCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         MuseTerminalAdapter.startup_prompt_rules()
+    }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        MuseTerminalAdapter.readiness_evidence(normalized_screen)
     }
 }
 
@@ -1140,6 +1121,10 @@ impl Screen for TerminalCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         self.terminal.startup_prompt_rules()
     }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        self.terminal.readiness_evidence(normalized_screen)
+    }
 }
 
 impl VendorCliAdapter for TerminalCliAdapter {
@@ -1221,6 +1206,7 @@ impl VendorCliAdapter for TerminalCliAdapter {
 #[derive(Debug)]
 pub struct HostVendorAdapterRegistry {
     adapters: BTreeMap<String, Arc<dyn VendorCliAdapter>>,
+    terminal_prompt_routes: BTreeMap<String, Arc<dyn TerminalPromptRoute>>,
 }
 
 static VENDOR_CLI_ADAPTERS: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
@@ -1240,7 +1226,17 @@ impl Default for HostVendorAdapterRegistry {
         for adapter in builtins {
             map.insert(adapter.vendor_id().to_string(), adapter);
         }
-        Self { adapters: map }
+        let terminal_prompt_routes: [Arc<dyn TerminalPromptRoute>; 2] = [
+            Arc::new(GrokTerminalPromptRoute),
+            Arc::new(MuseTerminalPromptRoute),
+        ];
+        Self {
+            adapters: map,
+            terminal_prompt_routes: terminal_prompt_routes
+                .into_iter()
+                .map(|adapter| (adapter.vendor_id().to_owned(), adapter))
+                .collect(),
+        }
     }
 }
 
@@ -1277,6 +1273,47 @@ impl HostVendorAdapterRegistry {
         registry
     }
 
+    /// Add adapter-owned prompt plans alongside the existing CLI terminal composition.
+    pub fn with_terminal_prompt_routes(
+        mut self,
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalPromptRoute>>,
+    ) -> Self {
+        for adapter in adapters {
+            let key = adapter.vendor_id().trim().to_ascii_lowercase();
+            self.terminal_prompt_routes.insert(key, adapter);
+        }
+        self
+    }
+
+    pub(crate) fn terminal_prompt_route(&self, vendor: &str) -> Option<&dyn TerminalPromptRoute> {
+        let key = vendor.trim().to_ascii_lowercase();
+        self.terminal_prompt_routes.get(&key).map(Arc::as_ref)
+    }
+
+    pub(crate) fn screen_readiness_evidence(
+        registry: Option<&Self>,
+        vendor: &str,
+        normalized_screen: &str,
+    ) -> Option<ReadinessEvidence> {
+        // A composed terminal can inherit Screen's default. Keep the original
+        // classifiers for these exact built-in IDs in that case.
+        const STOCK_SCREENS: [&dyn Screen; 4] = [
+            &ClaudeTerminalAdapter,
+            &CodexTerminalAdapter,
+            &GrokTerminalAdapter,
+            &MuseTerminalAdapter,
+        ];
+        registry
+            .and_then(|registry| registry.adapters.get(vendor))
+            .and_then(|adapter| adapter.readiness_evidence(normalized_screen))
+            .or_else(|| {
+                STOCK_SCREENS
+                    .into_iter()
+                    .find(|adapter| adapter.vendor_id() == vendor)?
+                    .readiness_evidence(normalized_screen)
+            })
+    }
+
     /// Use `registry` for global Wire and Hub CLI operations. Call before the first global
     /// lookup, list or binary probe. If there is already a global registry, return the proposed
     /// registry and keep using the original.
@@ -1286,6 +1323,11 @@ impl HostVendorAdapterRegistry {
 
     pub fn global() -> &'static Self {
         VENDOR_CLI_ADAPTERS.get_or_init(Self::default)
+    }
+
+    /// Read an existing registry without preventing later composition.
+    pub(crate) fn installed() -> Option<&'static Self> {
+        VENDOR_CLI_ADAPTERS.get()
     }
 
     pub fn lookup(&self, vendor: &str) -> Option<Arc<dyn VendorCliAdapter>> {
@@ -1759,6 +1801,38 @@ mod tests {
         assert!(!launch_facts(Vendor::Codex, false).remote_app_server);
         for vendor in Vendor::ALL.into_iter().filter(|v| *v != Vendor::Codex) {
             assert!(!launch_facts(vendor, true).remote_app_server, "{vendor}");
+        }
+    }
+
+    #[test]
+    fn codex_launch_facts_match_native_remote_argv() {
+        for (remote_control, expected) in [
+            (false, &["-a", "on-request", "Hi"][..]),
+            (true, &["-a", "on-request", "--remote", "unix://", "Hi"][..]),
+        ] {
+            let spec = CodexCliAdapter
+                .build_launch_spec_with_options(
+                    "ada",
+                    None,
+                    None,
+                    "Hi",
+                    None,
+                    VendorLaunchOptions {
+                        remote_control,
+                        permission_args: Some(vec!["-a".into(), "on-request".into()]),
+                        ..VendorLaunchOptions::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(&spec.argv[1..], expected);
+            let facts = launch_facts(Vendor::Codex, remote_control);
+            assert_eq!(facts.transport, Transport::Pty);
+            assert_eq!(
+                facts.remote_app_server,
+                spec.argv
+                    .windows(2)
+                    .any(|pair| pair == ["--remote", "unix://"])
+            );
         }
     }
 

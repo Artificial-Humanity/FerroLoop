@@ -6,12 +6,13 @@ use std::path::Path;
 use super::FerroStore;
 use super::doc::{
     self, AGENT_BY_NAME, AGENT_EVENT_IDS, AGENT_EVENTS, AGENTS, AREAS, NEXT_AGENT_EVENT,
-    NEXT_STATE_REV, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
+    NEXT_STATE_REV, PROJECTS, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
 use crate::director::{
-    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
-    ProjectAreaOperation, ProjectAreaResolution,
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
+    ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaResolution,
+    RepositoryBindingSnapshot, effective_area_events,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -19,6 +20,7 @@ use fl_core::agent::{
     RegistryEvent, RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
+use fl_core::authority::pr_target::{REPOSITORY_BINDINGS_SLUG, RepositoryBindings};
 use fl_core::authority::{
     AuthorityAudit, DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
     director_setting_from_entry,
@@ -43,6 +45,14 @@ fn append_registry_event(txn: &mut super::Txn, ev: &RegistryEvent) -> Result<u64
     Ok(seq)
 }
 
+fn area_events_in(
+    txn: &super::Txn,
+    areas: &[AreaRecord],
+) -> Result<BTreeMap<String, Iri>, StoreError> {
+    let events = doc::scan_u64::<RegistryEvent>(txn, AGENT_EVENTS)?;
+    effective_area_events(areas, events.into_iter().rev().map(|(_, event)| Ok(event)))
+}
+
 fn append_state_revision(txn: &mut super::Txn, rev: &StateRevision) -> Result<u64, StoreError> {
     let seq = doc::bump_meta(txn, NEXT_STATE_REV)?;
     doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), rev)?;
@@ -50,12 +60,16 @@ fn append_state_revision(txn: &mut super::Txn, rev: &StateRevision) -> Result<u6
     Ok(seq)
 }
 
-fn state_key(scope: &StateScope, concern: StateConcern, slug: &str) -> Result<String, StoreError> {
+pub(super) fn state_key(
+    scope: &StateScope,
+    concern: StateConcern,
+    slug: &str,
+) -> Result<String, StoreError> {
     let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
     Ok(doc::triple(&scope.as_wire(), concern.as_wire(), &slug))
 }
 
-fn state_by_key(
+pub(super) fn state_by_key(
     txn: &super::Txn,
     label: &str,
     key: &str,
@@ -356,7 +370,37 @@ fn delete_area_in(txn: &mut super::Txn, key: &str, at: At, by: &str) -> Result<b
     Ok(true)
 }
 
+fn repository_bindings_in(txn: &super::Txn, label: &str) -> Result<RepositoryBindings, StoreError> {
+    let key = state_key(
+        &StateScope::Workspace,
+        StateConcern::Runtime,
+        REPOSITORY_BINDINGS_SLUG,
+    )?;
+    RepositoryBindings::from_entry(state_by_key(txn, label, &key)?)
+}
+
 impl FerroStore {
+    /// Read staged claims from the existing store's published snapshot.
+    pub fn read_repository_bindings(path: &Path) -> Result<RepositoryBindings, StoreError> {
+        Self::read_existing_snapshot(path, repository_bindings_in)
+    }
+
+    /// Read staged bindings and their registry history from one published snapshot.
+    pub fn read_repository_binding_snapshot(
+        path: &std::path::Path,
+    ) -> Result<RepositoryBindingSnapshot, StoreError> {
+        Self::read_existing_snapshot(path, |txn, label| {
+            let bindings = repository_bindings_in(txn, label)?;
+            let areas = doc::scan_json(txn, AREAS)?;
+            let area_events = area_events_in(txn, &areas)?;
+            Ok(RepositoryBindingSnapshot {
+                bindings,
+                areas,
+                area_events,
+            })
+        })
+    }
+
     pub(crate) fn edit_director(
         &self,
         edit: &DirectorEdit,
@@ -365,16 +409,12 @@ impl FerroStore {
     ) -> Result<(DirectorChange, String), DirectorEditError> {
         self.with_write(|txn| {
             let plan = match edit.plan(
-                at,
-                by,
-                || {
-                    director_setting_from_entry(
-                        self.authority_state_in(txn, DIRECTOR_SETTING_SLUG)?,
-                    )
-                },
+                (at, by),
+                |slug| self.authority_state_in(txn, slug),
                 |key| doc::get_json(txn, AREAS, key),
                 || doc::scan_json(txn, AREAS),
                 || doc::schema_version(txn),
+                |area| Ok(area_events_in(txn, std::slice::from_ref(area))?.remove(&area.area_key)),
             ) {
                 Ok(plan) => plan,
                 // Domain validation rejected the edit before staging any writes.
@@ -382,27 +422,18 @@ impl FerroStore {
                 Err(error) => return Ok(Err(error)),
             };
 
-            let change = match plan.change {
-                DirectorChange::Setting(setting) => {
-                    self.upsert_state_in(
-                        txn,
-                        &authority_runtime_args(
-                            DIRECTOR_SETTING_SLUG.to_owned(),
-                            plan.audit.after.clone(),
-                            at.clone(),
-                            by,
-                        ),
-                        None,
-                    )?;
-                    DirectorChange::Setting(setting)
-                }
-                DirectorChange::Parent(area) => {
-                    upsert_area_in(txn, &area)?;
-                    DirectorChange::Parent(area)
-                }
-            };
+            if let Some((slug, value)) = plan.state_write {
+                self.upsert_state_in(
+                    txn,
+                    &authority_runtime_args(slug.to_owned(), value, at.clone(), by),
+                    None,
+                )?;
+            }
+            if let DirectorChange::Parent(area) = &plan.change {
+                upsert_area_in(txn, area)?;
+            }
             let slug = self.append_authority_audit_in(txn, &plan.audit, at.clone())?;
-            Ok(Ok((change, slug)))
+            Ok(Ok((plan.change, slug)))
         })?
     }
 
@@ -411,6 +442,7 @@ impl FerroStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
         self.with_write(|txn| {
             if let Some(operation) = operation
@@ -427,7 +459,10 @@ impl FerroStore {
                     )
                 },
                 || doc::schema_version(txn),
-                apply.then_some(|| doc::scan_json(txn, AGENTS)),
+                apply.then_some(|| {
+                    Ok((doc::scan_json(txn, AGENTS)?, doc::scan_json(txn, PROJECTS)?))
+                }),
+                bindings,
             ) {
                 Ok(plan) => plan,
                 Err(DirectorEditError::Store(error)) => return Err(error),
@@ -435,6 +470,9 @@ impl FerroStore {
             };
             if !apply {
                 return Ok(Ok(()));
+            }
+            for id in &plan.remove_projects {
+                super::traits_catalog::remove_project_in(txn, id)?;
             }
             for area in &plan.upserts {
                 upsert_area_in(txn, area)?;
@@ -844,7 +882,34 @@ impl FerroStore {
             FORMAT_CONSENT_REQUIRED, RegistryImportMode, RegistryReplayOrder,
         };
 
+        // Unix owner clients can bind the verified local file. Other remote clients
+        // take the fence on the server at the optimistic commit, without trusting a path
+        // on the client. A memory store can never back a file-fenced lifecycle.
+        let needs_guard = matches!(mode, RegistryImportMode::Ordinary)
+            && crate::registry_authority::imports_agent_assignment(events);
+        let mut guard_on_server = false;
+        let path = if needs_guard {
+            match &self.inner {
+                super::Inner::Remote(remote) if remote.local_owner_unix => {
+                    remote.optional_registry_path()?
+                }
+                super::Inner::Remote(_) => {
+                    guard_on_server = true;
+                    None
+                }
+                _ => self.bound_disk_path().map(Path::to_path_buf),
+            }
+        } else {
+            None
+        };
+        let _guard = crate::registry_authority::RegistryAuthorityGuard::for_import(
+            path,
+            crate::BackendKind::Ferro,
+        )?;
         self.with_write(|txn| {
+            if guard_on_server {
+                txn.commit_mode = super::CommitMode::RegistryImport;
+            }
             let allow_authority = mode.allows_authority();
             let owner = mode.owner();
             let legacy = matches!(mode, RegistryImportMode::Trusted);

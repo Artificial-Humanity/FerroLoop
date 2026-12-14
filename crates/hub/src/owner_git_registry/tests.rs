@@ -1,6 +1,8 @@
 use super::*;
+use fl_core::agent::AreaRecord;
 use fl_core::at::At;
 use fl_core::ids::{AgentId, seq_iri};
+use fl_core::store::AgentRegistry;
 use std::fs;
 use std::os::unix::fs::symlink;
 
@@ -121,6 +123,60 @@ fn exact_bootstrap_and_append_return_the_full_replay_batch() {
     let appended = fixture.read(BRANCH, &bootstrap, Some(&pending)).unwrap();
     assert_eq!(appended.tip_oid, next);
     assert_eq!(appended.events, [agent, second_agent, area]);
+}
+
+#[test]
+fn exact_bootstrap_can_replay_parent_links_beyond_64_levels() {
+    let fixture = Fixture::new();
+    let events = (0..=66)
+        .rev()
+        .map(|depth| {
+            let mut area = AreaRecord::new(
+                &format!("level-{depth:02}"),
+                None,
+                "test",
+                At::from_unix_millis(1),
+                "fixture",
+            )
+            .unwrap();
+            area.parent = (depth > 0).then(|| format!("level-{:02}", depth - 1));
+            RegistryEvent {
+                kind: RegistryEventKind::AreaUpsert(area),
+                ..retire_event(67 - depth)
+            }
+        })
+        .collect::<Vec<_>>();
+    fixture.event("areas.jsonl", &events.iter().collect::<Vec<_>>());
+    let bootstrap = fixture.commit("approved deep registry bootstrap");
+    let (tip_oid, events) = fixture.read(BRANCH, &bootstrap, None).unwrap().into_parts();
+    assert_eq!(tip_oid, bootstrap);
+
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("workspace.fls");
+    drop(fl_store::FerroStore::open(&path).unwrap());
+    let store = fl_store::open_store_file(&path, fl_store::BackendKind::Ferro).unwrap();
+    assert_eq!(
+        store
+            .import_owner_git_registry(&fl_store::OwnerRegistryImport {
+                events: &events,
+                source_id: "owner-fixture",
+                tip_oid: &tip_oid,
+                by: "owner",
+                at: At::from_unix_millis(2),
+                raise_format: true,
+            })
+            .unwrap(),
+        67
+    );
+    assert_eq!(
+        store
+            .get_area("level-66")
+            .unwrap()
+            .unwrap()
+            .parent
+            .as_deref(),
+        Some("level-65")
+    );
 }
 
 #[test]

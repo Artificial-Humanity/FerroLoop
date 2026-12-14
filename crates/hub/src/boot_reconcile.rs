@@ -62,8 +62,7 @@ use crate::HubState;
 use crate::lifecycle::{
     HostedSessionRecord, HydrationReceipt, MUSE_SESSION, STATUS_DECOMMISSIONED,
     STATUS_DECOMMISSIONING, STATUS_RUNNING, hydration_ack_slug, is_valid_hydration_generation,
-    list_hosted_sessions, remove_routes, route_table_paths, tmux_stdout, tmux_stdout_of,
-    undeliverable,
+    list_hosted_sessions, remove_routes, tmux_stdout, tmux_stdout_of, undeliverable,
 };
 
 /// Runtime state entry (workspace scope) that holds the boot the hub last reconciled.
@@ -803,11 +802,11 @@ fn route_names_pane(route: &VendorRoute, pane_id: &str, target: &str) -> bool {
 /// Drop every route that names the restored pane `pane` or its window, whatever persona the route
 /// is keyed to: a retired pane's registration can sit under another persona's key. Returns the
 /// count. Holds the hub's route-file lock like [`remove_routes`].
-fn remove_routes_of_pane(home: Option<&Path>, pane: &Pane) -> usize {
+fn remove_routes_of_pane(files: crate::discovery::RouteFiles<'_>, pane: &Pane) -> usize {
     let target = format!("{}:{}", pane.session, pane.window);
     crate::discovery::with_route_file_lock(|| {
         let mut removed = 0;
-        for path in route_table_paths(home) {
+        for path in files.cleanup_paths() {
             if !path.is_file() {
                 continue;
             }
@@ -904,7 +903,7 @@ pub(crate) fn reconcile_pass_with(
     let mut report = Report::default();
 
     // 1. Register the routes the restored sessions can prove from their own identity.
-    crate::discovery::scan_and_save_route_table(home);
+    crate::discovery::scan_and_save_route_table(state.route_files());
     crate::discovery::invalidate_route_discovery_cache();
 
     // 2. Restored panes whose persona is not an active agent get no route.
@@ -930,8 +929,8 @@ pub(crate) fn reconcile_pass_with(
             // them so the scan cannot bring it back.
             let is_retired = persona.as_deref().is_some_and(retired);
             if is_retired && let Some(persona) = &persona {
-                remove_routes(home, &[persona.as_str()], &[]);
-                remove_routes_of_pane(home, pane);
+                remove_routes(state.route_files(), &[persona.as_str()], &[]);
+                remove_routes_of_pane(state.route_files(), pane);
             }
             let reason = if is_retired { "retired" } else { "unknown" };
             let orphan = OrphanPane {
@@ -973,7 +972,7 @@ pub(crate) fn reconcile_pass_with(
         let boot_ms = host
             .uptime
             .map(|u| stamp::now().unix_millis().saturating_sub(millis(u)));
-        let routes = RouteTable::load(crate::discovery::route_table_path(home).as_deref());
+        let routes = state.route_files().load();
         for name in record.expected.clone() {
             if record.notified.contains(&name)
                 || memory.notified.contains(&name)

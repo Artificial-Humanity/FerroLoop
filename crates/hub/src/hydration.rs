@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use fl_core::agent::AreaRecord;
+use fl_core::authority::{MAX_AREA_DEPTH, complete_parent_chain};
 use fl_core::store::{AgentRegistry, Catalog};
 use fl_mcp::project_paths::{GitProjectLayout, resolve_git_project};
 
@@ -14,6 +15,8 @@ use crate::project_init::{
 const PROJECT_FILES: [&str; 3] = ["AGENTS.md", "WORKFLOW.md", "PERSONA.md"];
 // Leave space for the existing prompt and other launch arguments.
 const MAX_ANCESTOR_GUIDANCE_BYTES: usize = 8 * 1024;
+// Keep room for every diagnostic a chain at the legacy depth limit could produce.
+const MAX_ANCESTOR_WARNING_DETAILS: usize = MAX_AREA_DEPTH * PROJECT_FILES.len();
 const ANCESTOR_HEADING: &str =
     "Read inherited project guidance in this order, then read the current project guidance.\n";
 pub(crate) const ANCESTOR_BUDGET_WARNING: &str =
@@ -161,11 +164,11 @@ pub(crate) fn ancestor_areas(store: &impl AgentRegistry, name: &str) -> Ancestor
         .map(|area| (area.area_key.clone(), area))
         .collect();
     let start = areas.get(&area.area_key).ok_or(())?;
-    let chain = fl_core::authority::parent_chain(&areas, start).map_err(|_| ())?;
+    let chain = complete_parent_chain(&areas, start).map_err(|_| ())?;
     Ok(chain
         .into_iter()
         .rev()
-        .map(|key| areas[&key].clone())
+        .map(|key| areas[key].clone())
         .collect())
 }
 
@@ -428,9 +431,19 @@ impl Context {
             return;
         };
         let workspace = self.workspace.as_deref().filter(|_| trusted_workspace);
+        let mut details = 0;
+        let mut warn = |detail: std::fmt::Arguments<'_>| {
+            if details < MAX_ANCESTOR_WARNING_DETAILS {
+                self.warnings.push(detail.to_string());
+            } else if details == MAX_ANCESTOR_WARNING_DETAILS {
+                self.warnings
+                    .push("some ancestor guidance diagnostics were omitted".into());
+            }
+            details += 1;
+        };
         for area in areas {
             let Some(root) = trusted_ancestor_root(&area, bindings, projects, workspace) else {
-                self.warnings.push(format!(
+                warn(format_args!(
                     "ancestor guidance unavailable for {}: no trusted instruction root",
                     area.area_key
                 ));
@@ -443,7 +456,7 @@ impl Context {
                 let Some(path) = path.to_str().filter(|text| {
                     path.starts_with(&root) && !text.chars().any(|c| c.is_control() || c == '`')
                 }) else {
-                    self.warnings.push(format!(
+                    warn(format_args!(
                         "ancestor {file} unavailable for {}: unsafe instruction path",
                         area.area_key
                     ));
@@ -829,6 +842,76 @@ mod tests {
                 .contains(&format!("Read `{}`.", unlinked.display()))
         );
         assert!(!prompt.text.contains("private ancestor text"));
+    }
+
+    #[test]
+    fn deep_ancestor_guidance_is_ordered_trusted_and_bounded() {
+        let f = Fixture::new();
+        let root_guide = project_instructions(&f.workspace.join(".agents/projects/layer-000"));
+        let unbound = f.home.path().canonicalize().unwrap().join("layer-004");
+        let unbound_guide = project_instructions(&unbound);
+        let near = f.home.path().canonicalize().unwrap().join("near-leaf");
+        let near_guide = project_instructions(&near);
+        let config = f.home.path().join(".config/fl/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{text}[[project]]\nname='near-leaf'\nroot={near:?}\n"),
+        )
+        .unwrap();
+
+        // Seed linked rows directly to exercise the reader independently of write limits.
+        set_area(&f, "layer-000", None, None);
+        for layer in 1..=130 {
+            set_area(
+                &f,
+                &format!("layer-{layer:03}"),
+                (layer == 4).then_some(unbound.as_path()),
+                Some(&format!("layer-{:03}", layer - 1)),
+            );
+        }
+        set_area(&f, "near-leaf", Some(&near), Some("layer-130"));
+        set_area(&f, "logical-name", Some(&f.project), Some("near-leaf"));
+
+        let ancestors = ancestor_areas(&f.store, "logical-name").unwrap();
+        assert_eq!(ancestors.len(), 132);
+        assert_eq!(ancestors.first().unwrap().area_key, "layer-000");
+        assert_eq!(ancestors.last().unwrap().area_key, "near-leaf");
+
+        let render = || f.prompt(&f.project, "assistant", RoleGuidance::File);
+        let prompt = render();
+        let positions = [&root_guide, &near_guide, &f.project.join("AGENTS.md")].map(|file| {
+            prompt
+                .text
+                .find(&format!("Read `{}`.", file.display()))
+                .unwrap()
+        });
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!prompt.text.contains(unbound_guide.to_str().unwrap()));
+        assert!(!prompt.text.contains("private ancestor text"));
+        assert_eq!(prompt.warnings.len(), 97);
+        assert!(
+            prompt
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("layer-004"))
+        );
+        assert_eq!(
+            prompt.warnings.last().unwrap(),
+            "some ancestor guidance diagnostics were omitted"
+        );
+
+        for invalid_parent in ["missing", "layer-001"] {
+            set_area(&f, "layer-000", None, Some(invalid_parent));
+            assert!(ancestor_areas(&f.store, "logical-name").is_err());
+            let prompt = render();
+            assert!(!prompt.text.contains(root_guide.to_str().unwrap()));
+            assert!(!prompt.text.contains(near_guide.to_str().unwrap()));
+            assert_eq!(
+                prompt.warnings,
+                ["ancestor guidance unavailable: could not resolve project hierarchy"],
+            );
+        }
     }
 
     #[test]

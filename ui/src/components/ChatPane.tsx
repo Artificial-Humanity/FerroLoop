@@ -1,3 +1,4 @@
+import { QueueAge } from "./QueueAge";
 import React from "react";
 import { HubApiError, type HubApiClient } from "../api/client";
 import {
@@ -1020,6 +1021,8 @@ export const sessionSendErrors = new Map<string, string>();
 export const sessionDeliveryReceipts = new Map<string, {
   stage: PromptResponse["delivery_stage"];
   text: string;
+  promptId?: string;
+  diagnosticScope?: string;
 }>();
 /** A prompt held because the vendor composer holds non-wire input or a dialog (#496). Zero keys were sent, so it is known not to have landed and stays retryable. */
 export function isComposerHeldPrompt(item: QueuedOperatorPrompt): boolean {
@@ -1034,6 +1037,81 @@ export function composerHoldText(item: QueuedOperatorPrompt): string {
     ? `Held: ${reason}, so nothing was sent. Automatic retries have stopped. You can use Send Now or remove this item.`
     : `Held: ${reason}, so nothing was sent. It will retry automatically when the session is ready.`;
 }
+
+function codexThreadUnavailableMessage(reason: PromptResponse["codex_thread_unavailable"]): string {
+  switch (reason) {
+    case "archived":
+      return "The target Codex chat is archived.";
+    case "unloaded":
+      return "The target Codex chat is currently unloaded or unavailable.";
+    default:
+      return "";
+  }
+}
+
+function queuedPromptStatus(item: QueuedOperatorPrompt, hasUnconfirmedReceipt: boolean): string | null {
+  switch (item.delivery_state) {
+    case "sending":
+      return "Sending…";
+    case "refused": {
+      if (item.refusal_reason === "session_replaced") return "Delivery refused.";
+      const detail = codexThreadUnavailableMessage(item.codex_thread_unavailable);
+      return ["Delivery refused.", detail, "Remove this item before submitting a new prompt."]
+        .filter(Boolean).join(" ");
+    }
+    case "unconfirmed":
+      return hasUnconfirmedReceipt
+        ? "Unconfirmed."
+        : "Delivery unconfirmed. Check the session before removing this item.";
+    default:
+      if (isComposerHeldPrompt(item)) return composerHoldText(item);
+      if (item.hold_reason) return "Held by the Hub. Wait reason unavailable.";
+      if (item.delivery_error) return "Queued with a delivery issue.";
+      if (item.admission_wait_reason === "awaiting_confirmed_idle") {
+        return "Last observed admission: waiting for the Hub to confirm the session is idle.";
+      }
+      return null;
+  }
+}
+
+function PromptQueueDiagnostics({
+  item, epoch, observed, hasUnconfirmedReceipt,
+}: {
+  item: QueuedOperatorPrompt;
+  epoch?: string;
+  observed: boolean;
+  hasUnconfirmedReceipt: boolean;
+}) {
+  const status = observed ? queuedPromptStatus(item, hasUnconfirmedReceipt) : null;
+  const [last, setLast] = React.useState<{ epoch?: string; status: string } | null>(null);
+  const epochChanged = Boolean(last && epoch && epoch !== last.epoch);
+  React.useEffect(() => {
+    if (status) {
+      setLast((previous) => ({ epoch: epoch ?? previous?.epoch, status }));
+    } else if (epochChanged) {
+      setLast(null);
+    }
+  }, [epoch, epochChanged, status]);
+  const isHeld = observed && isComposerHeldPrompt(item);
+
+  return (
+    <div
+      data-testid={`queued-diagnostics-${item.id}`}
+      style={{ display: "flex", flexWrap: "wrap", columnGap: "8px", color: "var(--text-muted)", fontSize: "11px", paddingLeft: "34px" }}
+    >
+      <span style={{ overflowWrap: "anywhere" }}>Prompt queue ID <code>{item.id}</code></span>
+      <QueueAge createdAt={item.created_at} />
+      <span
+        role="status"
+        data-testid={isHeld ? `queued-hold-reason-${item.id}` : undefined}
+        style={isHeld ? { color: "#FBBF24" } : undefined}
+      >
+        {status ?? (last && !epochChanged ? `Last known: ${last.status}` : "Wait reason unavailable.")}
+      </span>
+    </div>
+  );
+}
+
 // A lost Send Now reply must also hold its queue item against another click.
 const unconfirmedQueuedPrompts = new Map<string, Set<string>>();
 const deliveryReceiptListeners = new Set<() => void>();
@@ -1052,9 +1130,14 @@ function isKnownPromptRefusal(error: unknown): boolean {
   return error instanceof HubApiError &&
     [400, 401, 403, 404, 409, 413, 415].includes(error.status);
 }
-function recordPromptDelivery(target: string, response?: PromptResponse) {
+function recordPromptDelivery(target: string, response?: PromptResponse, diagnosticScope?: string) {
   const text = promptDeliveryStatus(response);
-  if (text) sessionDeliveryReceipts.set(target, { stage: response?.delivery_stage, text });
+  const promptId = diagnosticScope && !response?.queued ? response?.prompt_id : undefined;
+  if (text || promptId) sessionDeliveryReceipts.set(target, {
+    stage: response?.delivery_stage,
+    text: text ?? "",
+    ...(promptId ? { promptId, diagnosticScope } : {}),
+  });
   else sessionDeliveryReceipts.delete(target);
   for (const listener of deliveryReceiptListeners) listener();
 }
@@ -1165,9 +1248,13 @@ export interface ChatPaneProps {
   /** Process liveness state (`alive`, `stale`, `dead`) passed on to the agent settings modal. */
   livenessState?: "alive" | "stale" | "dead" | null;
   isBusy?: boolean;
+  /** Active work observed by the transcript owner, independently of queue admission. */
+  isWorking?: boolean;
   inFlightUnconfirmed?: boolean;
   queue?: QueuedOperatorPrompt[];
   queueEpoch?: string;
+  queueObservationCurrent?: boolean;
+  queueDiagnosticScope?: string;
   transcriptRefreshState?: TranscriptRefreshState;
   onResetSession?: (targetId: string, mode: ClearSessionMode) => Promise<unknown>;
   loading?: boolean;
@@ -1260,9 +1347,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   quotaUsage = null,
   livenessState = null,
   isBusy,
+  isWorking,
   inFlightUnconfirmed,
   queue,
   queueEpoch,
+  queueObservationCurrent,
+  queueDiagnosticScope,
   transcriptRefreshState,
   onResetSession,
   loading = false,
@@ -1474,6 +1564,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const submitting = Boolean(targetSessionOrAgent && pendingPrompts.has(targetSessionOrAgent));
   const deliveryReceipt = sessionDeliveryReceipts.get(targetSessionOrAgent);
   const deliveryStatus = deliveryReceipt?.text;
+  const promptDiagnosticScope = JSON.stringify([queueDiagnosticScope ?? owner, apiClient?.getPrincipalKey?.()]);
+  const receiptPromptId = deliveryReceipt?.diagnosticScope === promptDiagnosticScope ? deliveryReceipt?.promptId : undefined;
   const [submitError, setSubmitError] = React.useState<string | null>(null);
   const [sendErrorsByTarget, setSendErrorsByTarget] = React.useState<Record<string, string>>(
     () => Object.fromEntries(sessionSendErrors),
@@ -1520,6 +1612,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const effectiveTurns = turns ?? [...observedTurns, ...optimisticTurns];
   const metadataMatches = sameTranscriptOwner(metadataOwner, owner);
   const effectiveIsBusy = isBusy ?? (metadataMatches ? internalIsBusy : false);
+  const effectiveInFlightUnconfirmed = inFlightUnconfirmed ?? (metadataMatches && internalInFlightUnconfirmed);
+  const isActivelyWorking = isWorking ?? (effectiveIsBusy && !effectiveInFlightUnconfirmed);
+  const activityLabel = isActivelyWorking ? "Busy · Working"
+    : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);
   const queueEpochEvidence = queueEpoch ?? (metadataMatches ? internalQueueEpoch : undefined);
   const effectiveQueue = observedQueue.filter((item) => !item.retained_as_draft).map((item) =>
@@ -1544,7 +1640,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       text: item.prompt, queuedText: item.prompt,
       files: (item.attachments ?? []).map(({ name, media_type, url }) => ({ name, media_type, url })),
       recovery: item.refusal_reason === "session_replaced" ? "session_replaced" : "refused",
-      retainedByHub: true, refusalDetail: item.delivery_error,
+      retainedByHub: true,
     }));
   const recoverableDrafts = [...retainedDrafts, ...parkedDrafts.filter((draft) => draft.recovery &&
     !retainedDrafts.some((item) => item.id === draft.id && item.epoch === draft.epoch))];
@@ -2966,9 +3062,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         void fetchTranscript();
       }
       if (deliveryFailed) {
-        throw new Error(promptDeliveryStatus(res) || res?.delivery_error || "Message delivery failed");
+        const message = promptDeliveryStatus(res) || res?.delivery_error || "Message delivery failed";
+        const detail = res?.delivery_stage === "refused" && res.failure_stage === "QueueSpawn"
+          ? codexThreadUnavailableMessage(res.codex_thread_unavailable)
+          : "";
+        throw new Error(detail ? `${message} ${detail}` : message);
       }
-      recordPromptDelivery(submittedTarget, backupParked ? undefined : res);
+      recordPromptDelivery(submittedTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined);
       if (mountedRef.current && currentTargetRef.current === submittedTarget && !wasQueued) {
         scrollToBottom("smooth");
         requestAnimationFrame(() => scrollToBottom("smooth"));
@@ -3118,11 +3218,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           />
           <span
             data-testid="session-busy-badge"
-            title={
-              effectiveIsBusy
-                ? "Agent session is actively working"
-                : "Agent session is idle"
-            }
+            title={activityLabel}
             style={{
               position: "absolute",
               width: "1px",
@@ -3135,7 +3231,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               border: 0,
             }}
           >
-            {effectiveIsBusy ? "Busy · Working" : "Idle"}
+            {activityLabel}
           </span>
           {showQuotaBadge && effectiveQuotaUsage && quotaExhausted && (
             <button
@@ -4168,7 +4264,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       key={`work-run-${item.groups[0].turn.index}-${item.groups[item.groups.length - 1].turn.index}`}
                       groups={item.groups}
                       agentDisplayName={agentDisplayName ?? agentName ?? undefined}
-                      isLastActive={effectiveIsBusy && isLastItem}
+                      isLastActive={isActivelyWorking && isLastItem}
                       onOpenArtifact={onOpenArtifact}
                     />
                   );
@@ -4181,7 +4277,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     attachedToolOutputs={group.attachedToolOutputs}
                     agentDisplayName={agentDisplayName ?? agentName ?? undefined}
                     isActive={
-                      effectiveIsBusy &&
+                      isActivelyWorking &&
                       isLastItem &&
                       group.attachedToolOutputs.length === 0
                     }
@@ -4210,7 +4306,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
 
-        {effectiveIsBusy &&
+        {isActivelyWorking &&
           !displayedTurns[displayedTurns.length - 1]?.thinking?.trim() && (
             <div data-testid="live-thinking-indicator">
               <ThinkingBlock
@@ -4271,10 +4367,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             }}
           />
         </div>
-        {deliveryStatus && <div role="status" className="fd-composer-delivery-receipt">{deliveryStatus}</div>}
+        {(deliveryStatus || receiptPromptId) && (
+          <div role="status" className="fd-composer-delivery-receipt">
+            {deliveryStatus}{receiptPromptId && <span> Prompt ID <code>{receiptPromptId}</code></span>}
+          </div>
+        )}
         {recoverableDrafts.map((draft) => (
           <div role="status" className="fd-composer-delivery-receipt" key={`${draft.epoch}.${draft.id}`}>
-            <div>{draft.refusalDetail || (draft.recovery === "hub_restarted"
+            <div>{draft.recovery === "hub_restarted"
               ? "The Hub restarted before FerroDeck could verify this queued prompt. Check the session before resending."
               : draft.recovery === "session_replaced"
                 ? "The original conversation changed. Its queued prompt is available as a draft."
@@ -4282,7 +4382,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   ? "The submitted prompt was refused. Its draft is available to restore."
                   : draft.recovery === "submission_unconfirmed"
                     ? "Delivery unconfirmed. Check the session and queue before resending."
-                    : "The original session refused this queued prompt. Its draft is available to restore.")}</div>
+                    : "The original session refused this queued prompt. Its draft is available to restore."}</div>
             <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={draft.text}>{draft.text || "Attached files"}</div>
             <button type="button" className="fd-btn" disabled={(!sessionId && draft.epoch !== "local") || recovering || Boolean(promptText || attachments.length) || submitting}
               onClick={() => void handleRecoverParkedPrompt(draft, true)}>
@@ -4306,7 +4406,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
 
-        {(inFlightUnconfirmed ?? (metadataMatches && internalInFlightUnconfirmed)) && (
+        {effectiveInFlightUnconfirmed && (
           <div role="status" className="fd-composer-unconfirmed-warning">Previous send could not be confirmed. Check the session before sending queued messages.{effectiveQueue.some((item) => !item.delivery_state || item.delivery_state === "pending") && (onSendQueuedNow || apiClient) && " Send Now sends that item immediately and may overlap the previous turn."}</div>
         )}
 
@@ -4333,10 +4433,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 color: "#FBBF24",
               }}
             >
-              <span>Queued Messages ({effectiveQueue.length})</span>
-              <span style={{ fontWeight: 400, color: "var(--text-muted)" }}>
-                Waiting for session to finish current turn
-              </span>
+              Queued Messages ({effectiveQueue.length})
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
               {effectiveQueue.map((item, idx) => {
@@ -4436,11 +4533,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             by {item.by}
                           </span>
                         )}
-                        {item.delivery_state === "refused" && item.refusal_reason !== "session_replaced" && <span role="status">Send now refused. Remove this item before submitting a new prompt.</span>}
-                        {!isHeld && item.delivery_state === "unconfirmed" && deliveryReceipt?.stage !== "unconfirmed" && (
-                          <span role="status">Delivery unconfirmed. Check the session before removing this item.</span>
-                        )}
-                        {!isHeld && item.delivery_error && <span role="status">{item.delivery_error}</span>}
                         {item.attachments && item.attachments.length > 0 && (
                           <span className="fd-badge" style={{ fontSize: "10px" }}>
                             {item.attachments.length} file{item.attachments.length === 1 ? "" : "s"}
@@ -4485,11 +4577,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       </>
                     )}
                   </div>
-                  {isHeld && (
-                    <div role="status" data-testid={`queued-hold-reason-${item.id}`} style={{ color: "#FBBF24", fontSize: "11px", paddingLeft: "34px" }}>
-                      {composerHoldText(item)}
-                    </div>
-                  )}
+                  <PromptQueueDiagnostics
+                    key={JSON.stringify([queueDiagnosticScope ?? owner, item.session_id, item.id])}
+                    item={item}
+                    epoch={queueEpochEvidence}
+                    observed={queueObservationCurrent ?? (queue !== undefined || effectiveRefreshState === "ready")}
+                    hasUnconfirmedReceipt={deliveryReceipt?.stage === "unconfirmed"}
+                  />
                   {effectiveQueue.some((q) => q.retries_exhausted) && idx === 0 && (
                     <div role="status" data-testid="queued-retries-exhausted" style={{ color: "#FBBF24", fontSize: "11px", paddingLeft: "34px" }}>
                       Automatic retries stopped for the first queued item; the rest of the queue is blocked behind it.

@@ -7,16 +7,18 @@
 //! `FL_HUB_CLAUDE_BIN` is set.
 
 use std::cell::Cell;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ferrohost_allowance_window_evidence::decode_allowance_window;
 use ferrohost_antigravity_model_evidence::quota as agy_quota;
-use ferrohost_antigravity_route_evidence::QuotaRpc;
+use ferrohost_antigravity_route_evidence::{CSRF_TOKEN_ENV, LS_ADDRESS_ENV, QuotaRpc};
+use ferrohost_antigravity_transcript_evidence as agy_transcript;
 use ferrohost_claude_quota_evidence::{self as claude_quota, OAuthEndpoint};
 use ferrohost_claude_transcript_evidence::{RateLimitObservation, decode_rate_limit};
 use ferrohost_muse_quota_evidence as muse_quota;
@@ -25,8 +27,7 @@ use fl_exec::child_env::{child_env, helper_env};
 use serde_json::Value;
 
 use crate::discovery::{
-    QuotaWindowUsage, SessionQuotaUsage, json_f64, parse_iso8601_unix_millis,
-    parse_timestamp_value_ms,
+    QuotaWindowUsage, SessionQuotaUsage, parse_iso8601_unix_millis, parse_timestamp_value_ms,
 };
 
 fn now_ms() -> u64 {
@@ -221,31 +222,34 @@ fn claude_quota_uncached(
         )?;
         parse_json_document(&raw)
     });
-    let auth_tier = auth.as_ref().and_then(subscription_type);
-    let creds = credentials_path(home_override).and_then(|path| read_claude_credentials(&path));
+    let auth_tier = auth.as_ref().and_then(claude_quota::subscription_type);
+    let credentials_doc = credentials_path(home_override)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let creds = credentials_doc.as_ref().and_then(claude_quota::credentials);
+    let allow_live = home_override.is_none();
     let mut quota = if let Some((doc, observed_at_ms)) = override_json {
-        usage_windows(&doc).map(|mut q| {
+        quota_from_claude_usage(claude_quota::usage(&doc)).map(|mut q| {
             q.observed_at_ms = observed_at_ms;
             q
         })
-    } else if let Some(creds) = creds.as_ref() {
-        if let Some(embedded) = creds.embedded.clone() {
-            Some(embedded)
-        } else if home_override.is_none() && creds.rate_limit_tier.is_some() {
-            creds
-                .token
-                .as_deref()
-                .and_then(fetch_claude_oauth_usage)
-                .and_then(|value| usage_windows(&value))
-                .map(|mut q| {
-                    q.observed_at_ms = Some(now_ms());
-                    q
-                })
-        } else {
-            None
-        }
     } else {
-        None
+        creds
+            .as_ref()
+            .and_then(|creds| {
+                creds.select_usage(
+                    allow_live,
+                    quota_from_claude_usage,
+                    fetch_claude_oauth_usage,
+                )
+            })
+            .map(|selected| match selected {
+                claude_quota::SelectedUsage::Embedded(quota) => quota,
+                claude_quota::SelectedUsage::Live(mut quota) => {
+                    quota.observed_at_ms = Some(now_ms());
+                    quota
+                }
+            })
     }
     .unwrap_or(SessionQuotaUsage {
         tier: None,
@@ -254,53 +258,19 @@ fn claude_quota_uncached(
         exhausted_reason: None,
         observed_at_ms: (auth.is_some() && creds.is_none()).then(now_ms),
     });
-    // `subscriptionType` is written once at `claude auth login`, so the
-    // credentials file and `claude auth status` stay on the old plan after an
-    // upgrade. `~/.claude.json` and the live profile track the account.
-    let fresh_tier = resolve_claude_tier(
+    quota.tier = claude_quota::resolve_tier(
         claude_json_plan(home_override),
-        home_override.is_none(),
-        || {
-            creds
-                .as_ref()
-                .and_then(|creds| creds.token.as_deref())
-                .and_then(fetch_claude_oauth_profile)
-                .and_then(|profile| plan_from_profile(&profile))
-        },
+        allow_live,
+        creds.as_ref(),
+        fetch_claude_oauth_profile,
         auth_tier,
+        quota.tier,
     );
-    if let Some(tier) = fresh_tier {
-        quota.tier = Some(tier);
-    } else if quota.tier.is_none()
-        && let Some(creds) = creds.as_ref()
-    {
-        quota.tier = creds.tier.clone();
-    }
     if quota.tier.is_none() && quota.primary_window.is_none() && quota.secondary_window.is_none() {
         None
     } else {
         Some(quota)
     }
-}
-
-/// Picks the Claude plan tier. `~/.claude.json` wins when it names a plan
-/// above `pro`; otherwise the live profile (fetched lazily, only when
-/// `query_profile` is set and the json plan is missing or `pro`) may upgrade
-/// it; `auth_tier` is the last resort.
-fn resolve_claude_tier(
-    json_plan: Option<String>,
-    query_profile: bool,
-    live_profile: impl FnOnce() -> Option<String>,
-    auth_tier: Option<String>,
-) -> Option<String> {
-    let mut fresh_tier = json_plan;
-    if query_profile
-        && matches!(fresh_tier.as_deref(), None | Some("pro"))
-        && let Some(live) = live_profile()
-    {
-        fresh_tier = Some(live);
-    }
-    fresh_tier.or(auth_tier)
 }
 
 /// Where to find the Antigravity language server for a quota read, and which model the
@@ -450,11 +420,11 @@ fn agy_live_endpoint(
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned)
     };
-    let csrf = clean(target.csrf).or_else(|| from_env("ANTIGRAVITY_CSRF_TOKEN"))?;
+    let csrf = clean(target.csrf).or_else(|| from_env(CSRF_TOKEN_ENV))?;
     if csrf.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    let addresses = [clean(target.address), from_env("ANTIGRAVITY_LS_ADDRESS")];
+    let addresses = [clean(target.address), from_env(LS_ADDRESS_ENV)];
     let port = addresses.into_iter().flatten().find_map(|addr| {
         let port = fl_wire::identity::agy_ls_port(&addr)?;
         // A cached answer (hit or miss) means the port was just tried; skip the connect probe.
@@ -464,70 +434,11 @@ fn agy_live_endpoint(
     Some((port, csrf))
 }
 
-/// One `RetrieveUserQuotaSummary` bucket.
-#[derive(Debug, Clone, PartialEq)]
-struct AgyBucket {
-    id: String,
-    window: String,
-    used_percent: f64,
-    resets_at_ms: Option<u64>,
-}
-
-/// One model's `quotaInfo` from `GetUserStatus`.
-#[derive(Debug, Clone, PartialEq)]
-struct AgyModelQuota {
-    model_id: String,
-    used_percent: f64,
-    resets_at_ms: Option<u64>,
-}
-
-/// The parsed answers of the two language-server calls.
+/// The parsed language-server answers and the time Hub observed them.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct AgyLive {
-    buckets: Vec<AgyBucket>,
-    models: Vec<AgyModelQuota>,
-    tier: Option<String>,
+    quota: agy_quota::LiveQuota,
     observed_at_ms: Option<u64>,
-}
-
-impl AgyLive {
-    fn from_responses(summary: Option<&str>, status: Option<&str>) -> Self {
-        let buckets = summary
-            .and_then(agy_quota::parse_summary)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|bucket| AgyBucket {
-                id: bucket.id,
-                window: bucket.window,
-                used_percent: bucket.used_percent,
-                resets_at_ms: bucket
-                    .reset_time
-                    .as_deref()
-                    .and_then(parse_iso8601_unix_millis),
-            })
-            .collect();
-        let status = status
-            .and_then(agy_quota::parse_user_status)
-            .unwrap_or_default();
-        let models = status
-            .models
-            .into_iter()
-            .map(|model| AgyModelQuota {
-                model_id: model.model_id,
-                used_percent: model.used_percent,
-                resets_at_ms: model
-                    .reset_time
-                    .as_deref()
-                    .and_then(parse_iso8601_unix_millis),
-            })
-            .collect();
-        Self {
-            buckets,
-            models,
-            tier: status.tier,
-            observed_at_ms: None,
-        }
-    }
 }
 
 const AGY_LIVE_NEGATIVE_TTL: Duration = Duration::from_secs(10);
@@ -581,69 +492,28 @@ fn fetch_agy_live(port: u16, csrf: &str) -> Option<AgyLive> {
     let summary = request(QuotaRpc::Summary);
     // A dead server costs one timeout, not two.
     let status = summary.as_ref().and_then(|_| request(QuotaRpc::UserStatus));
-    let mut live = AgyLive::from_responses(summary.as_deref(), status.as_deref());
-    if live.tier.is_some() || !live.buckets.is_empty() || !live.models.is_empty() {
-        live.observed_at_ms = Some(now_ms());
-        Some(live)
-    } else {
-        None
-    }
-}
-
-/// `claude-*` and `gpt-*` models draw on the shared third-party buckets (`3p-*`); every
-/// other model draws on the Gemini buckets.
-fn agy_bucket_prefix(model: Option<&str>) -> &'static str {
-    match model {
-        Some(m) if m.starts_with("claude-") || m.starts_with("gpt-") => "3p-",
-        _ => "gemini-",
-    }
-}
-
-/// The configured entry for `model`: an exact id, or the id with a thinking suffix.
-fn agy_model_quota<'a>(live: &'a AgyLive, model: &str) -> Option<&'a AgyModelQuota> {
-    live.models.iter().find(|entry| {
-        entry.model_id == model
-            || entry
-                .model_id
-                .strip_prefix(model)
-                .is_some_and(|rest| matches!(rest, "-low" | "-medium" | "-high"))
+    let quota = agy_quota::LiveQuota::from_responses(
+        summary.as_deref(),
+        status.as_deref(),
+        parse_iso8601_unix_millis,
+    );
+    (!quota.is_empty()).then(|| AgyLive {
+        quota,
+        observed_at_ms: Some(now_ms()),
     })
 }
 
 fn agy_live_usage(live: &AgyLive, model: Option<&str>) -> Option<SessionQuotaUsage> {
-    let now = now_ms();
-    let is_live = |reset: Option<u64>| reset.is_none_or(|r| r > now);
-    let prefix = agy_bucket_prefix(model);
-    let window = |name: &str, minutes: u64| {
-        live.buckets
-            .iter()
-            .find(|b| b.id.starts_with(prefix) && b.window == name && is_live(b.resets_at_ms))
-            .map(|b| QuotaWindowUsage {
-                used_percent: b.used_percent,
-                window_minutes: Some(minutes),
-                resets_at_ms: b.resets_at_ms,
-            })
+    let quota = live.quota.select(model, now_ms())?;
+    let window = |window: agy_quota::LiveQuotaWindow| QuotaWindowUsage {
+        used_percent: window.used_percent,
+        window_minutes: Some(window.window_minutes),
+        resets_at_ms: window.resets_at_ms,
     };
-    let mut primary_window = window("5h", 300);
-    let secondary_window = window("weekly", 10_080);
-    // The active model's own quota replaces the shared 5h bucket once it resets later.
-    if let Some(entry) = model.and_then(|m| agy_model_quota(live, m))
-        && is_live(entry.resets_at_ms)
-        && entry.resets_at_ms > primary_window.as_ref().and_then(|w| w.resets_at_ms)
-    {
-        primary_window = Some(QuotaWindowUsage {
-            used_percent: entry.used_percent,
-            window_minutes: Some(300),
-            resets_at_ms: entry.resets_at_ms,
-        });
-    }
-    if live.tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
-        return None;
-    }
     Some(SessionQuotaUsage {
-        tier: live.tier.clone(),
-        primary_window,
-        secondary_window,
+        tier: quota.tier.map(str::to_owned),
+        primary_window: quota.primary_window.map(window),
+        secondary_window: quota.secondary_window.map(window),
         exhausted_reason: None,
         observed_at_ms: live.observed_at_ms,
     })
@@ -687,29 +557,22 @@ pub(crate) fn antigravity_exhausted_entry(raw: &str) -> Option<(String, Option<u
     let mut latest = None;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || (!trimmed.contains("ERROR_MESSAGE") && !trimmed.contains("PLANNER_RESPONSE"))
-        {
+        if trimmed.is_empty() || !agy_transcript::has_rate_limit_row_marker(trimmed) {
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        match value.get("type").and_then(Value::as_str) {
+        match agy_transcript::decode_rate_limit(&value, is_rate_text) {
+            agy_transcript::RateLimitObservation::Unchanged => {}
             // A later planner turn means the earlier quota error is no longer current.
-            Some("PLANNER_RESPONSE") => latest = None,
-            Some("ERROR_MESSAGE") => {
-                let Some(error) = value.get("error").and_then(Value::as_str) else {
-                    continue;
-                };
-                if is_rate_text(error) {
-                    latest = Some((
-                        error.to_string(),
-                        value.get("created_at").and_then(parse_timestamp_value_ms),
-                    ));
-                }
+            agy_transcript::RateLimitObservation::Cleared => latest = None,
+            agy_transcript::RateLimitObservation::Reported { reason, timestamp } => {
+                latest = Some((
+                    reason.to_owned(),
+                    timestamp.and_then(parse_timestamp_value_ms),
+                ));
             }
-            _ => {}
         }
     }
     latest
@@ -918,172 +781,30 @@ fn quota_from_allowance(
     })
 }
 
-fn usage_windows(value: &Value) -> Option<SessionQuotaUsage> {
-    let root = value.get("rate_limits").unwrap_or(value);
-    let five = root.get("five_hour");
-    let seven = root.get("seven_day");
-    let primary_window = five.and_then(|window| window_from_usage(window, Some(300)));
-    let secondary_window = seven.and_then(|window| window_from_usage(window, Some(10_080)));
-    let tier = root
-        .get("tier")
-        .or_else(|| value.get("tier"))
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    if tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
-        return None;
-    }
-    Some(SessionQuotaUsage {
-        tier,
-        primary_window,
-        secondary_window,
-        exhausted_reason: None,
-        observed_at_ms: None,
-    })
+fn quota_from_claude_usage(usage: claude_quota::Usage<'_>) -> Option<SessionQuotaUsage> {
+    quota_from_allowance(usage.tier, usage.five_hour, usage.seven_day, Some(300))
 }
 
 fn window_from_usage(value: &Value, default_minutes: Option<u64>) -> Option<QuotaWindowUsage> {
-    let used_percent = json_f64(value.get("usedPercent"))
-        .or_else(|| json_f64(value.get("used_percent")))
-        .or_else(|| json_f64(value.get("utilization")))
-        .or_else(|| json_f64(value.get("used_percentage")))?;
-    let resets_at_ms = resets_ms(value);
-    if resets_at_ms.is_some_and(|reset| reset <= now_ms()) {
+    let window = decode_allowance_window(value, parse_iso8601_unix_millis)?;
+    if window.resets_at_ms.is_some_and(|reset| reset <= now_ms()) {
         return None;
     }
-    let window_minutes = value
-        .get("windowDurationMins")
-        .and_then(Value::as_u64)
-        .or_else(|| value.get("window_minutes").and_then(Value::as_u64))
-        .or(default_minutes);
     Some(QuotaWindowUsage {
-        used_percent,
-        window_minutes,
-        resets_at_ms,
+        used_percent: window.used_percent,
+        window_minutes: window.window_minutes().or(default_minutes),
+        resets_at_ms: window.resets_at_ms,
     })
 }
 
-fn resets_ms(value: &Value) -> Option<u64> {
-    if let Some(ms) =
-        json_u64(value.get("resetsAtMs")).or_else(|| json_u64(value.get("resets_at_ms")))
-    {
-        return Some(ms);
-    }
-    let raw = value.get("resets_at").or_else(|| value.get("resetsAt"))?;
-    if let Some(text) = raw.as_str() {
-        return parse_iso8601_unix_millis(text.trim().trim_end_matches('.'));
-    }
-    let n = json_u64(Some(raw))?;
-    if n == 0 {
-        return None;
-    }
-    if n < 1_000_000_000_000 {
-        Some(n.saturating_mul(1000))
-    } else {
-        Some(n)
-    }
-}
-
-fn json_u64(value: Option<&Value>) -> Option<u64> {
-    let value = value?;
-    value
-        .as_u64()
-        .or_else(|| value.as_i64().filter(|n| *n >= 0).map(|n| n as u64))
-        .or_else(|| {
-            value
-                .as_f64()
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .map(|n| n as u64)
-        })
-}
-
-fn subscription_type(value: &Value) -> Option<String> {
-    value
-        .get("subscriptionType")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-/// Plan name for an Anthropic `organization_type` such as `claude_max`.
-fn plan_from_org_type(text: &str) -> Option<String> {
-    let plan = text.trim().to_ascii_lowercase();
-    let plan = plan.strip_prefix("claude_").unwrap_or(&plan);
-    matches!(plan, "max" | "pro" | "team" | "enterprise").then(|| plan.to_owned())
-}
-
-/// Plan name for a rate-limit tier such as `default_claude_max_5x`. Only the
-/// paid consumer plans are named. Other tiers are not plan names.
-fn plan_from_rate_tier(text: &str) -> Option<String> {
-    let text = text.to_ascii_lowercase();
-    if text.contains("claude_max") {
-        Some("max".to_owned())
-    } else if text.contains("claude_pro") {
-        Some("pro".to_owned())
-    } else {
-        None
-    }
-}
-
-fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-}
-
-/// The plan from `<home>/.claude.json` `oauthAccount`. Claude Code refreshes it
-/// after an account change.
+/// Claude Code refreshes the local account document after an account change.
 fn claude_json_plan(home_override: Option<&Path>) -> Option<String> {
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
     let raw = fs::read_to_string(claude_quota::local_account_path(&home)).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
-    let account = value.get("oauthAccount")?;
-    string_field(account, "organizationType")
-        .and_then(plan_from_org_type)
-        .or_else(|| {
-            ["organizationRateLimitTier", "userRateLimitTier"]
-                .into_iter()
-                .filter_map(|key| string_field(account, key))
-                .find_map(plan_from_rate_tier)
-        })
-}
-
-/// The plan from the `/api/oauth/profile` response.
-fn plan_from_profile(profile: &Value) -> Option<String> {
-    let account = profile.get("account");
-    let organization = profile.get("organization");
-    if account
-        .and_then(|a| a.get("has_claude_max"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return Some("max".to_owned());
-    }
-    organization
-        .and_then(|o| string_field(o, "organization_type"))
-        .and_then(plan_from_org_type)
-        .or_else(|| {
-            organization
-                .and_then(|o| string_field(o, "rate_limit_tier"))
-                .and_then(plan_from_rate_tier)
-        })
-        .or_else(|| {
-            (account
-                .and_then(|a| a.get("has_claude_pro"))
-                .and_then(Value::as_bool)
-                == Some(true))
-            .then(|| "pro".to_owned())
-        })
-}
-
-struct ClaudeCredentials {
-    tier: Option<String>,
-    rate_limit_tier: Option<String>,
-    token: Option<String>,
-    embedded: Option<SessionQuotaUsage>,
+    claude_quota::local_account_plan(&value)
 }
 
 fn credentials_path(home_override: Option<&Path>) -> Option<PathBuf> {
@@ -1091,30 +812,6 @@ fn credentials_path(home_override: Option<&Path>) -> Option<PathBuf> {
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
     Some(claude_quota::credentials_path(&home))
-}
-
-fn read_claude_credentials(path: &Path) -> Option<ClaudeCredentials> {
-    let raw = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    let oauth = value.get("claudeAiOauth")?;
-    let tier = subscription_type(oauth);
-    let rate_limit_tier = oauth
-        .get("rateLimitTier")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let token = oauth
-        .get("accessToken")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let embedded = usage_windows(oauth).or_else(|| usage_windows(&value));
-    Some(ClaudeCredentials {
-        tier,
-        rate_limit_tier,
-        token,
-        embedded,
-    })
 }
 
 fn fetch_claude_oauth_usage(token: &str) -> Option<Value> {
@@ -1126,72 +823,10 @@ fn fetch_claude_oauth_profile(token: &str) -> Option<Value> {
 }
 
 fn fetch_claude_oauth_json(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
-    if token.is_empty()
-        || token
-            .chars()
-            .any(|ch| ch == '"' || ch == '\n' || ch == '\r' || ch == '\\')
-    {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        fetch_claude_oauth_unix(token, endpoint)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = endpoint;
-        None
-    }
-}
-
-#[cfg(unix)]
-fn fetch_claude_oauth_unix(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let name = format!(
-        "fl-hub-claude-usage-{}-{}.cfg",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let path = std::env::temp_dir().join(name);
-    let _cleanup = TempSecret(&path);
-    let curl_timeout = PROBE_TIMEOUT.as_secs().to_string();
-    let body = format!(
-        "silent\nmax-time = {curl_timeout}\n{}",
-        endpoint.curl_config_request(token)
-    );
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .ok()?;
-    file.write_all(body.as_bytes()).ok()?;
-    drop(file);
-    let raw = command_stdout(
-        Path::new("curl"),
-        &[
-            "--fail",
-            "--silent",
-            "--max-time",
-            &curl_timeout,
-            "--config",
-            &path.to_string_lossy(),
-        ],
-        None,
-        PROBE_TIMEOUT,
-    )?;
-    parse_json_document(&raw)
-}
-
-struct TempSecret<'a>(&'a Path);
-
-impl Drop for TempSecret<'_> {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.0);
-    }
+    claude_quota::probe_oauth(token, endpoint, PROBE_TIMEOUT, |bin, args, timeout| {
+        let raw = command_stdout(bin, args, None, timeout)?;
+        parse_json_document(&raw)
+    })
 }
 
 fn is_rate_text(text: &str) -> bool {
@@ -1226,56 +861,209 @@ fn is_rate_text(text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::discovery::read_session_quota_usage_locked;
+    use claude_quota::plan_from_profile;
     use fl_core::At;
     use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn resolve_claude_tier_prefers_json_and_fetches_profile_lazily() {
-        let s = |v: &str| Some(v.to_string());
-        let calls = Cell::new(0);
-        let live = |value: Option<String>| {
-            let calls = &calls;
-            move || {
-                calls.set(calls.get() + 1);
-                value
-            }
-        };
-        assert_eq!(
-            resolve_claude_tier(s("pro"), true, live(s("max")), None),
-            s("max")
-        );
-        assert_eq!(calls.get(), 1);
-        assert_eq!(
-            resolve_claude_tier(s("pro"), true, live(None), None),
-            s("pro")
-        );
-        assert_eq!(calls.get(), 2);
-        assert_eq!(
-            resolve_claude_tier(s("max"), true, live(s("pro")), s("pro")),
-            s("max")
-        );
-        assert_eq!(calls.get(), 2, "json max must not fetch the profile");
-        assert_eq!(
-            resolve_claude_tier(None, false, live(s("max")), s("pro")),
-            s("pro")
-        );
-        assert_eq!(calls.get(), 2, "query_profile=false must not fetch");
-        assert_eq!(
-            resolve_claude_tier(None, true, live(None), s("pro")),
-            s("pro")
-        );
-        assert_eq!(
-            resolve_claude_tier(None, true, live(s("max")), s("pro")),
-            s("max")
-        );
-        assert_eq!(calls.get(), 4);
-    }
 
     fn write_script(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn allowance_window_precedence_expiry_and_defaults() {
+        use serde_json::json;
+
+        let allowance = json!({
+            "usedPercent": "99",
+            "used_percent": -12.25,
+            "utilization": 10,
+            "windowDurationMins": 3.5,
+            "window_minutes": 20,
+            "resetsAtMs": -4,
+            "resets_at_ms": 4_102_444_800_000.5_f64,
+            "resets_at": "invalid",
+        });
+        let window = window_from_usage(&allowance, Some(300)).unwrap();
+        assert_eq!(window.used_percent, -12.25);
+        assert_eq!(window.window_minutes, Some(20));
+        assert_eq!(window.resets_at_ms, Some(4_102_444_800_000));
+
+        let now = now_ms();
+        for reset in [0, now.saturating_sub(1), now] {
+            assert!(
+                window_from_usage(
+                    &json!({"usedPercent": 10, "resetsAtMs": reset, "resetsAt": u64::MAX}),
+                    None,
+                )
+                .is_none()
+            );
+        }
+        for reset in [
+            json!(null),
+            json!("invalid"),
+            json!("  2100-01-01T00:00:00Z...  "),
+        ] {
+            let window = window_from_usage(
+                &json!({"used_percentage": 5, "resets_at": reset, "resetsAt": u64::MAX}),
+                Some(10_080),
+            )
+            .unwrap();
+            assert_eq!(window.used_percent, 5.0);
+            assert_eq!(window.window_minutes, Some(10_080));
+            assert_eq!(
+                window.resets_at_ms,
+                (reset == "  2100-01-01T00:00:00Z...  ").then_some(4_102_444_800_000)
+            );
+        }
+        assert!(
+            window_from_usage(&json!({"utilization": "10", "resetsAt": u64::MAX}), None).is_none()
+        );
+    }
+
+    #[test]
+    fn claude_quota_document_grammar_fixture() {
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let claude_dir = home.path().join(".claude");
+        fs::create_dir(&claude_dir).unwrap();
+        let credentials = claude_dir.join(".credentials.json");
+        let account = home.path().join(".claude.json");
+        let auth = home.path().join("claude");
+        write_script(
+            &auth,
+            "#!/bin/sh\nprintf '%s\\n' 'status banner' '{\"subscriptionType\":\"auth-plan\"}'\n",
+        );
+
+        for (label, creds, local, auth_bin, override_usage, expected) in [
+            (
+                "legacy nested quota, projected aliases, and organization plan",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","rate_limits":{"tier":"embedded","five_hour":{"usedPercent":"bad","utilization":2.5,"resets_at":4100000000},"seven_day":{"used_percentage":3,"windowDurationMins":"bad","window_minutes":0,"resetsAtMs":4100000000010}}},"five_hour":{"utilization":80}}"#,
+                r#"{"oauthAccount":{"organizationType":" CLAUDE_TEAM ","organizationRateLimitTier":"default_claude_max"}}"#,
+                Some(auth.as_path()),
+                None,
+                json!({"tier":"team","primary_window":{"used_percent":2.5,"window_minutes":300,"resets_at_ms":4100000000000u64},"secondary_window":{"used_percent":3.0,"window_minutes":0,"resets_at_ms":4100000000010u64}}),
+            ),
+            (
+                "expired nested quota permits outer fallback",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","five_hour":{"utilization":2,"resetsAtMs":1}},"tier":"outer","seven_day":{"utilization":4}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"outer","secondary_window":{"used_percent":4.0,"window_minutes":10080}}),
+            ),
+            (
+                "nested tier alone prevents outer fallback",
+                r#"{"claudeAiOauth":{"tier":"embedded","five_hour":{"utilization":2,"resetsAtMs":1}},"seven_day":{"utilization":4}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"embedded"}),
+            ),
+            (
+                "present null credentials root still permits outer fallback",
+                r#"{"claudeAiOauth":null,"tier":"legacy","five_hour":{"utilization":0}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"legacy","primary_window":{"used_percent":0.0,"window_minutes":300}}),
+            ),
+            (
+                "absent credentials root rejects outer quota",
+                r#"{"tier":"legacy","five_hour":{"utilization":3}}"#,
+                "{}",
+                None,
+                None,
+                Value::Null,
+            ),
+            (
+                "present nontext nested tier shadows outer tier",
+                r#"{"claudeAiOauth":{"subscriptionType":12,"rateLimitTier":"default_claude_max","rate_limits":{"tier":null,"five_hour":{"utilization":0}},"tier":"outer"}}"#,
+                r#"{"oauthAccount":{"organizationType":null,"organizationRateLimitTier":"unknown","userRateLimitTier":"DEFAULT_CLAUDE_PRO"}}"#,
+                None,
+                None,
+                json!({"tier":"pro","primary_window":{"used_percent":0.0,"window_minutes":300}}),
+            ),
+            (
+                "present null rate_limits shadows windows while allowing absent-tier fallback",
+                r#"{"claudeAiOauth":{"rate_limits":null,"tier":"outer","five_hour":{"utilization":5}}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"outer"}),
+            ),
+            (
+                "nontext rate_limits shadows legacy fields and empty subscription is ignored",
+                r#"{"claudeAiOauth":{"subscriptionType":"","rate_limits":[],"five_hour":{"utilization":5}}}"#,
+                "{}",
+                Some(auth.as_path()),
+                None,
+                json!({"tier":"auth-plan"}),
+            ),
+            (
+                "override preserves source time and auth plan precedence",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","seven_day":{"utilization":8}}}"#,
+                "{}",
+                Some(auth.as_path()),
+                Some((
+                    json!({"rate_limits":{"five_hour":{"used_percent":7,"resets_at":null,"resetsAt":1}}}),
+                    Some(123),
+                )),
+                json!({"tier":"auth-plan","primary_window":{"used_percent":7.0,"window_minutes":300},"observed_at_ms":123}),
+            ),
+            (
+                "unusable override suppresses usable embedded windows",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","seven_day":{"utilization":8}}}"#,
+                "{}",
+                None,
+                Some((json!({"five_hour":{"used_percent":"invalid"}}), Some(123))),
+                json!({"tier":"stale"}),
+            ),
+        ] {
+            fs::write(&credentials, creds).unwrap();
+            fs::write(&account, local).unwrap();
+            let actual = claude_quota_uncached(Some(home.path()), auth_bin, override_usage);
+            assert_eq!(serde_json::to_value(actual).unwrap(), expected, "{label}");
+        }
+
+        fs::remove_file(&credentials).unwrap();
+        let before = now_ms();
+        let mut auth_only = claude_quota_uncached(Some(home.path()), Some(&auth), None).unwrap();
+        let observed = auth_only.observed_at_ms.take().unwrap();
+        assert!((before..=now_ms()).contains(&observed));
+        assert_eq!(
+            serde_json::to_value(auth_only).unwrap(),
+            json!({"tier":"auth-plan"})
+        );
+        assert!(claude_quota_uncached(Some(home.path()), None, None).is_none());
+
+        for (profile, expected) in [
+            (
+                json!({"account":{"has_claude_max":true},"organization":{"organization_type":"pro"}}),
+                Some("max"),
+            ),
+            (
+                json!({"account":{"has_claude_max":"true","has_claude_pro":true},"organization":{"organization_type":" CLAUDE_ENTERPRISE ","rate_limit_tier":"default_claude_max"}}),
+                Some("enterprise"),
+            ),
+            (
+                json!({"account":{"has_claude_pro":true},"organization":{"organization_type":null,"rate_limit_tier":"DEFAULT_CLAUDE_MAX_5X"}}),
+                Some("max"),
+            ),
+            (
+                json!({"account":{"has_claude_pro":true},"organization":{"organization_type":"unknown","rate_limit_tier":"unknown"}}),
+                Some("pro"),
+            ),
+            (
+                json!({"account":{"has_claude_pro":"true"},"organization":null}),
+                None,
+            ),
+        ] {
+            assert_eq!(plan_from_profile(&profile).as_deref(), expected);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2018,8 +1806,11 @@ printf 'mock probe\n{"ok":true}\n'
         parse_iso8601_unix_millis(iso).unwrap()
     }
 
-    fn agy_fixture_live() -> AgyLive {
-        AgyLive::from_responses(Some(AGY_SUMMARY), Some(AGY_STATUS))
+    fn agy_fixture_live(summary: Option<&str>, status: Option<&str>) -> AgyLive {
+        AgyLive {
+            quota: agy_quota::LiveQuota::from_responses(summary, status, parse_iso8601_unix_millis),
+            observed_at_ms: None,
+        }
     }
 
     fn near(a: f64, b: f64) -> bool {
@@ -2028,9 +1819,7 @@ printf 'mock probe\n{"ok":true}\n'
 
     #[test]
     fn agy_live_picks_the_bucket_group_for_the_model() {
-        let live = agy_fixture_live();
-        assert_eq!(live.tier.as_deref(), Some("pro"));
-        assert_eq!(live.buckets.len(), 4);
+        let live = agy_fixture_live(Some(AGY_SUMMARY), Some(AGY_STATUS));
 
         // A Claude or GPT model reads the `3p-*` buckets.
         for model in ["claude-opus-5-5", "gpt-oss-120b"] {
@@ -2054,7 +1843,7 @@ printf 'mock probe\n{"ok":true}\n'
 
     #[test]
     fn agy_live_model_quota_replaces_the_5h_bucket_only_when_it_resets_later() {
-        let live = agy_fixture_live();
+        let live = agy_fixture_live(Some(AGY_SUMMARY), Some(AGY_STATUS));
         // The model resets 2099-11-02T17:46:15Z, after the 5h bucket's 2099-11-01T06:46:15Z.
         let q = agy_live_usage(&live, Some("gemini-4-argon")).unwrap();
         let five = q.primary_window.unwrap();
@@ -2071,8 +1860,8 @@ printf 'mock probe\n{"ok":true}\n'
         ));
 
         // An older model reset keeps the bucket.
-        let mut older = live.clone();
-        older.models[0].resets_at_ms = Some(ms("2099-11-01T06:00:00Z"));
+        let older_status = AGY_STATUS.replace("2099-11-02T17:46:15Z", "2099-11-01T06:00:00Z");
+        let older = agy_fixture_live(Some(AGY_SUMMARY), Some(&older_status));
         let five = agy_live_usage(&older, Some("gemini-4-argon"))
             .unwrap()
             .primary_window
@@ -2089,30 +1878,21 @@ printf 'mock probe\n{"ok":true}\n'
     #[test]
     fn agy_live_parsers_handle_odd_shapes() {
         // protobuf JSON omits a zero fraction: a bucket with a reset time and none is empty.
-        let doc = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2026-11-01T06:46:15Z"},
+        let doc = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2099-11-01T06:46:15Z"},
                 {"bucketId":"gemini-weekly"}, {"window":"5h","remainingFraction":0.5}]}]}"#;
-        let buckets = AgyLive::from_responses(Some(doc), None).buckets;
-        assert_eq!(
-            buckets.len(),
-            1,
-            "no id and no data are skipped: {buckets:?}"
-        );
-        assert_eq!(
-            buckets[0].window, "5h",
-            "window falls back to the id suffix"
-        );
-        assert!(near(buckets[0].used_percent, 100.0));
+        let quota = agy_live_usage(&agy_fixture_live(Some(doc), None), None).unwrap();
+        assert_eq!(quota.primary_window.unwrap().used_percent, 100.0);
+        assert_eq!(quota.secondary_window, None);
         // The fraction is clamped.
         let over = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1.5},
                 {"bucketId":"gemini-weekly","remainingFraction":-1}]}]}"#;
-        let used: Vec<f64> = AgyLive::from_responses(Some(over), None)
-            .buckets
-            .iter()
-            .map(|b| b.used_percent)
-            .collect();
-        assert_eq!(used, vec![0.0, 100.0]);
+        let quota = agy_live_usage(&agy_fixture_live(Some(over), None), None).unwrap();
+        assert_eq!(quota.primary_window.unwrap().used_percent, 0.0);
+        assert_eq!(quota.secondary_window.unwrap().used_percent, 100.0);
         // Tier: the plan name wins, the tier enum is the fallback, and neither is an error.
-        let tier = |s: &str| AgyLive::from_responses(None, Some(s)).tier;
+        let tier = |s: &str| {
+            agy_live_usage(&agy_fixture_live(None, Some(s)), None).and_then(|quota| quota.tier)
+        };
         assert_eq!(
             tier(r#"{"userStatus":{"planStatus":{"planInfo":{"planName":" Ultra "}}}}"#).as_deref(),
             Some("ultra")
@@ -2303,9 +2083,11 @@ printf 'mock probe\n{"ok":true}\n'
             assert_eq!(requests, expected);
             if expected_buckets || expected_tier.is_some() {
                 let live = result.expect("usable quota evidence");
-                assert_eq!(!live.buckets.is_empty(), expected_buckets);
-                assert_eq!(live.tier.as_deref(), expected_tier);
-                assert!(live.observed_at_ms.is_some());
+                let usage = agy_live_usage(&live, None).expect("reportable quota usage");
+                assert_eq!(usage.primary_window.is_some(), expected_buckets);
+                assert_eq!(usage.secondary_window.is_some(), expected_buckets);
+                assert_eq!(usage.tier.as_deref(), expected_tier);
+                assert!(usage.observed_at_ms.is_some());
             } else {
                 assert_eq!(result, None);
             }

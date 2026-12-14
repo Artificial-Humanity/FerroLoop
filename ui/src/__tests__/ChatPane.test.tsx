@@ -51,6 +51,112 @@ describe("ChatPane", () => {
     },
   ];
 
+  it("shows elapsed queue age and the delivery state alongside each original prompt", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-06T05:15:00Z"));
+    try {
+      const prompt = {
+        session_id: "queue-visibility", by: "owner", created_at: "2026-12-06T05:14:05Z",
+      };
+      const queue: QueuedOperatorPrompt[] = [
+        { ...prompt, id: "pending", prompt: "First: keep this text" },
+        { ...prompt, id: "later", prompt: "Second: wait here", created_at: "unknown",
+          admission_wait_reason: "awaiting_confirmed_idle" },
+        { ...prompt, id: "held", prompt: "Third: retained for retry", hold_reason: "composer_occupied",
+          admission_wait_reason: "awaiting_confirmed_idle" },
+        { ...prompt, id: "refused", prompt: "Fourth: rejected", delivery_state: "refused", delivery_error: "Route changed" },
+        { ...prompt, id: "unconfirmed", prompt: "Fifth: outcome unclear", delivery_state: "unconfirmed", created_at: "2026-12-06T03:00:00Z" },
+        { ...prompt, id: "sending", prompt: "Sixth: dispatching", delivery_state: "sending" },
+      ];
+      render(<ChatPane agentName="ferris" sessionId={prompt.session_id} turns={[]} queue={queue} />);
+      const row = (id: string) => within(screen.getByTestId(`queued-prompt-item-${id}`));
+
+      for (const item of queue) {
+        expect(row(item.id).getByText(item.prompt)).toHaveAttribute("title", item.prompt);
+      }
+      expect(row("pending").getByText("Queued for less than 1m")).toHaveAttribute("datetime", prompt.created_at);
+      expect(row("pending").getByRole("status")).toHaveTextContent("Wait reason unavailable.");
+      expect(row("later").getByText("Queue age unavailable")).toBeVisible();
+      expect(row("later").getByRole("status")).toHaveTextContent("Last observed admission: waiting for the Hub to confirm the session is idle.");
+      expect(row("held").getByRole("status")).toHaveTextContent(/Held: the session composer is occupied/);
+      expect(row("refused").getByText(/Delivery refused/)).toBeVisible();
+      expect(row("refused").queryByText("Route changed")).not.toBeInTheDocument();
+      const diagnostics = screen.getByTestId("queued-diagnostics-refused");
+      expect(diagnostics).toHaveTextContent("Prompt queue ID refused");
+      expect(diagnostics).not.toHaveTextContent("Fourth: rejected");
+      expect(row("unconfirmed").getByText("Queued for 2h 15m")).toBeVisible();
+      expect(row("unconfirmed").getByRole("status")).toHaveTextContent(/Delivery unconfirmed/);
+      expect(row("unconfirmed").getByRole("button", { name: "Send Now" })).toBeDisabled();
+      expect(row("sending").getByRole("status")).toHaveTextContent("Sending…");
+
+      act(() => vi.advanceTimersByTime(10_000));
+      expect(row("pending").getByText("Queued for 1m")).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a last known queue stage only for the same row, session and queue epoch", () => {
+    const item: QueuedOperatorPrompt = {
+      id: "opaque-queue-id", session_id: "diagnostics", prompt: "Private input", by: "owner",
+      created_at: "2026-12-06T03:00:00Z", delivery_state: "unconfirmed",
+    };
+    const view = (queue: QueuedOperatorPrompt[], queueEpoch: string | undefined, scope: string, current = true) =>
+      <ChatPane agentName="ferris" sessionId="diagnostics" turns={[]} queue={queue} queueEpoch={queueEpoch}
+        queueObservationCurrent={current} queueDiagnosticScope={scope} />;
+    const { rerender } = render(view([item], "epoch-a", "route-a"));
+    const diagnostics = () => screen.getByTestId("queued-diagnostics-opaque-queue-id");
+    expect(diagnostics()).toHaveTextContent("Delivery unconfirmed.");
+    rerender(view([item], undefined, "route-a", false));
+    expect(diagnostics()).toHaveTextContent("Last known: Delivery unconfirmed.");
+    rerender(view([{ ...item, prompt: "Edited private input", delivery_state: "pending" }], "epoch-a", "route-a"));
+    expect(diagnostics()).toHaveTextContent("Last known: Delivery unconfirmed.");
+    expect(diagnostics()).not.toHaveTextContent("private input");
+    rerender(view([{ ...item, delivery_state: "pending" }], "epoch-b", "route-a"));
+    expect(diagnostics()).toHaveTextContent("Wait reason unavailable.");
+    rerender(view([item], "epoch-b", "route-a"));
+    rerender(view([item], "epoch-b", "route-b", false));
+    expect(diagnostics()).not.toHaveTextContent("Delivery unconfirmed.");
+    rerender(view([], "epoch-b", "route-b"));
+    expect(screen.queryByTestId("queued-diagnostics-opaque-queue-id")).toBeNull();
+  });
+
+  it.each([
+    ["archived", "Delivery refused. The target Codex chat is archived. Remove this item before submitting a new prompt."],
+    ["unloaded", "Delivery refused. The target Codex chat is currently unloaded or unavailable. Remove this item before submitting a new prompt."],
+    [undefined, "Delivery refused. Remove this item before submitting a new prompt."],
+    ["private unknown status", "Delivery refused. Remove this item before submitting a new prompt."],
+  ])("renders safe refusal copy from a freshly loaded queue for %s", (reason, message) => {
+    const privateDetail = "Native error contained /private/codex/socket";
+    const queue: QueuedOperatorPrompt[] = JSON.parse(JSON.stringify([{
+      id: "refused-on-reload", session_id: "codex-queue-reload", prompt: "Queued prompt", by: "owner",
+      created_at: "2026-12-06T03:00:00Z", delivery_state: "refused",
+      codex_thread_unavailable: reason, delivery_error: privateDetail,
+    }]));
+    render(<ChatPane agentName="ferris" sessionId="codex-queue-reload" turns={[]} queue={queue} />);
+    const row = within(screen.getByTestId("queued-prompt-item-refused-on-reload"));
+    expect(row.getByRole("status")).toHaveTextContent(message);
+    expect(row.queryByText(privateDetail)).not.toBeInTheDocument();
+    expect(row.queryByText("private unknown status")).not.toBeInTheDocument();
+  });
+
+  it("shows the opaque prompt ID on its accepted receipt only in the same route scope", async () => {
+    const send = vi.fn().mockResolvedValue({
+      session_id: "prompt-id-route", delivered: true, delivery_stage: "transport_accepted", prompt_id: "opaque-submit-id",
+    });
+    const view = (scope: string) => (
+      <ChatPane agentName="ferris" sessionId="prompt-id-route" turns={[]} onSendPrompt={send} queueDiagnosticScope={scope} />
+    );
+    const { rerender } = render(view("route-first"));
+    fireEvent.change(screen.getByPlaceholderText(/Send a message/), { target: { value: "Private input" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    const receipt = await screen.findByText("opaque-submit-id");
+    expect(receipt.parentElement).toHaveTextContent("Prompt ID opaque-submit-id");
+    expect(receipt.parentElement).not.toHaveTextContent("Private input");
+    rerender(view("route-replacement"));
+    expect(screen.queryByText("opaque-submit-id")).not.toBeInTheDocument();
+  });
+
   it.each([
     ["fetch", false, false], ["body", false, false],
     ["fetch", false, true], ["body", false, true],
@@ -340,6 +446,28 @@ describe("ChatPane", () => {
     fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("safe draft"));
     expect(screen.getByText("input was refused")).toBeInTheDocument();
+    expect(onSendPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["QueueSpawn", "archived", "Codex queue could not start", "The target Codex chat is archived."],
+    ["QueueSpawn", "unloaded", "Codex queue could not start", "The target Codex chat is currently unloaded or unavailable."],
+    ["QueueSpawn", undefined, "Codex queue could not start", ""],
+    ["QueueSpawn", "unknown native status", "Codex queue could not start", ""],
+    ["ThreadRead", "unloaded", "The target Codex chat is currently unloaded or unavailable.", ""],
+  ])("shows direct refusal for %s and %s without losing its delivery error", async (failure_stage, codex_thread_unavailable, delivery_error, detail) => {
+    const sessionId = `direct-refusal-${failure_stage}-${codex_thread_unavailable}`;
+    const onSendPrompt = vi.fn().mockResolvedValue({
+      session_id: sessionId, queued: false, delivered: false, delivery_stage: "refused",
+      failure_stage, codex_thread_unavailable, delivery_error,
+    });
+    render(<ChatPane agentName="freya" adapter="codex" sessionId={sessionId} turns={[]} onSendPrompt={onSendPrompt} />);
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "safe draft" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(detail ? `${delivery_error} ${detail}` : delivery_error);
+    expect(screen.getByLabelText("Message")).toHaveValue("safe draft");
     expect(onSendPrompt).toHaveBeenCalledTimes(1);
   });
 

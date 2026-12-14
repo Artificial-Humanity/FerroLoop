@@ -322,6 +322,8 @@ fn publish_sibling(
     // This handle made the new name durable: its writes need no other sync.
     *write = Descriptor {
         name_durable: true,
+        #[cfg(target_os = "linux")]
+        scheduler_lease: write.scheduler_lease.take(),
         ..new_write
     };
     *lock_mutex(&disk.read) = new_read;

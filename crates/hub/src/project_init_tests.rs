@@ -1807,8 +1807,7 @@ fn a_virtual_group_and_a_project_with_no_store_keep_a_null_store_path() {
 
 #[test]
 fn the_agent_matcher_ignores_case_matches_the_area_name_and_skips_the_inactive() {
-    use crate::project_list::agent_in_project;
-    use fl_core::agent::{AgentRecord, AgentRole, AgentStatus};
+    use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, AreaRecord, ProjectAssignments};
     use fl_core::ids::AgentId;
     let agent = |project: &str, extra: &[&str], status| AgentRecord {
         id: AgentId(fl_core::ids::seq_iri(1)),
@@ -1822,37 +1821,36 @@ fn the_agent_matcher_ignores_case_matches_the_area_name_and_skips_the_inactive()
         updated_at: fl_core::at::At::from_unix_millis(1),
         by: "t".into(),
     };
+    let unbound = ProjectAssignments::new([]);
+    let project = unbound.for_project("ferroloop");
     for stored in ["ferroloop", "FerroLoop", "FERROLOOP", " ferroloop "] {
         assert!(
-            agent_in_project(&agent(stored, &[], AgentStatus::Active), "ferroloop", None),
+            project.includes(&agent(stored, &[], AgentStatus::Active)),
             "{stored:?}"
         );
     }
-    assert!(!agent_in_project(
-        &agent("sonora", &[], AgentStatus::Active),
-        "ferroloop",
-        None
-    ));
-    assert!(!agent_in_project(
-        &agent("ferroloop2", &[], AgentStatus::Active),
-        "ferroloop",
-        None
-    ));
+    assert!(!project.includes(&agent("sonora", &[], AgentStatus::Active)));
+    assert!(!project.includes(&agent("ferroloop2", &[], AgentStatus::Active)));
     // The area's name matches too, as spelt in the registry.
     let named = agent("Ferro-Loop", &[], AgentStatus::Active);
-    assert!(!agent_in_project(&named, "ferroloop", None));
-    assert!(agent_in_project(&named, "ferroloop", Some("ferro-LOOP")));
+    assert!(!project.includes(&named));
+    let mut area = AreaRecord::new(
+        "ferroloop",
+        None,
+        "test",
+        fl_core::At::from_unix_millis(1),
+        "t",
+    )
+    .unwrap();
+    area.name = "ferro-LOOP".into();
+    assert!(
+        ProjectAssignments::new([&area])
+            .for_project("ferroloop")
+            .includes(&named)
+    );
     // An extra area counts; a retired agent never does.
-    assert!(agent_in_project(
-        &agent("sonora", &["FerroLoop"], AgentStatus::Active),
-        "ferroloop",
-        None
-    ));
-    assert!(!agent_in_project(
-        &agent("ferroloop", &[], AgentStatus::Retired),
-        "ferroloop",
-        None
-    ));
+    assert!(project.includes(&agent("sonora", &["FerroLoop"], AgentStatus::Active)));
+    assert!(!project.includes(&agent("ferroloop", &[], AgentStatus::Retired)));
 }
 
 #[test]
@@ -1877,8 +1875,7 @@ fn the_active_agent_count_uses_the_matcher() {
             .unwrap();
         }
     }
-    // Registry rules keep agent projects lowercase, so the mixed case is written through the
-    // in-memory list the matcher reads: the count itself is `agent_in_project` over it.
+    // Registry rules keep new assignments lowercase. The matcher test covers legacy spellings.
     register(&sb, "ada", "ferroloop", &[], AgentRole::Lead);
     register(&sb, "bea", "other", &[], AgentRole::Lead);
     let listed = sb.list();
@@ -2503,6 +2500,231 @@ fn get_lists_both_kinds_in_the_canonical_shape_with_the_artifact_fields() {
         ] })
     );
     assert_eq!(hub.send("GET", "/api/v1/projects", None, None).status, 401);
+}
+
+#[test]
+fn explicit_parent_creates_project_and_virtual_group_with_compact_responses() {
+    let hub = Hub::new();
+    let seeded = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Division" }));
+    assert_eq!(seeded.status, 201, "{}", text_of(&seeded));
+    let mut frames = hub.state.subscribe();
+    let group = hub.post(
+        OWNER,
+        &json!({
+            "kind": "virtual", "name": "Lab", "parent": "division", "raise_format": true,
+        }),
+    );
+    assert_eq!(group.status, 201, "{}", text_of(&group));
+    let group = body_of(&group);
+    assert_eq!(group["name"], "Lab");
+    assert_eq!(group["slug"], "lab");
+    assert_eq!(group["parent"], "division");
+    assert!(group.get("ancestors").is_none());
+    assert_eq!(frames.try_recv().unwrap().data, group);
+
+    let root = hub.work("checkout");
+    let created = hub.post(
+        OWNER,
+        &json!({ "name": "Work Item", "parent": "lab", "path": root, "github": "acme/work" }),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let created = body_of(&created);
+    assert_eq!(created["name"], "Work Item");
+    assert_eq!(created["slug"], "work-item");
+    assert_eq!(created["parent"], "lab");
+    assert_eq!(created["tracker"]["repo"], "acme/work");
+    assert!(created.get("ancestors").is_none());
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "project.created");
+    assert_eq!(frame.data, created);
+    assert!(root.join(".fl/mcp.toml").is_file());
+    assert_eq!(
+        hub.entry("work-item")["ancestors"],
+        json!(["division", "lab"])
+    );
+    let store = created["store_path"].as_str().unwrap();
+    let store = fl_store::open_store(Path::new(store)).unwrap();
+    assert_eq!(
+        store.list_projects().unwrap()[0].root,
+        root.to_string_lossy()
+    );
+}
+
+#[test]
+fn explicit_parent_refuses_unusable_requests_before_project_setup() {
+    let hub = Hub::new();
+    let seeded = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Lab" }));
+    assert_eq!(seeded.status, 201, "{}", text_of(&seeded));
+    let workspace = hub.workspace();
+    let mut broken = workspace.get_area("lab").unwrap().unwrap();
+    broken.area_key = "broken".into();
+    broken.parent = Some("missing".into());
+    workspace.upsert_area(broken.clone()).unwrap();
+    broken.area_key = "cyclic".into();
+    broken.parent = Some("cycle-parent".into());
+    workspace.upsert_area(broken.clone()).unwrap();
+    broken.area_key = "cycle-parent".into();
+    broken.parent = Some("cyclic".into());
+    workspace.upsert_area(broken).unwrap();
+    drop(workspace);
+
+    let path = hub.work("refused");
+    let mut valid = json!({ "name": "Child", "parent": "lab", "path": path, "git_init": true });
+    assert_eq!(hub.post(PEER, &valid).status, 403);
+    for (change, expected, evidence) in [
+        (json!({ "parent": "  " }), 400, "parent"),
+        (json!({ "parent": null }), 400, "string"),
+        (json!({ "parent": 2 }), 400, "string"),
+        (json!({ "parent": "Lab/Other" }), 400, "parent"),
+        (json!({ "name": null }), 400, "name"),
+        (json!({ "name": "Lab/Child" }), 400, "name"),
+        (json!({ "name": "a".repeat(81) }), 400, "name"),
+        (json!({ "create_parent": true }), 400, "create_parent"),
+        (json!({ "parent": "missing" }), 400, "missing"),
+        (json!({ "parent": "broken" }), 409, "unknown parent"),
+        (json!({ "parent": "cyclic" }), 409, "cycle"),
+    ] {
+        let mut body = valid.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let response = hub.post(OWNER, &body);
+        assert_eq!(response.status, expected, "{body}: {}", text_of(&response));
+        assert!(
+            error_of(&response).contains(evidence),
+            "{body}: {}",
+            text_of(&response)
+        );
+    }
+    assert!(!path.exists());
+    assert!(!hub.base.join("home/.local/share/fl/child.fls").exists());
+    assert!(!hub.config().exists());
+    assert!(hub.workspace().get_area("child").unwrap().is_none());
+    drop(hub);
+
+    // The malformed chain fixtures wrote raw parent links before this request. Use a
+    // separate workspace to exercise the first-link format gate on its actual starting format.
+    let clean = Hub::new();
+    assert_eq!(
+        clean
+            .post(OWNER, &json!({ "kind": "virtual", "name": "Lab" }))
+            .status,
+        201
+    );
+    let path = clean.work("unconsented");
+    valid["path"] = json!(path);
+    let unconsented = clean.post(OWNER, &valid);
+    assert_eq!(unconsented.status, 409, "{}", text_of(&unconsented));
+    assert_eq!(body_of(&unconsented)["needs_raise_format"], true);
+    assert!(!path.exists());
+    assert!(!clean.base.join("home/.local/share/fl/child.fls").exists());
+    assert!(!clean.config().exists());
+    assert!(clean.workspace().get_area("child").unwrap().is_none());
+}
+
+#[test]
+fn explicit_parent_retries_legacy_leaf_but_never_reattaches_existing_projects() {
+    let hub = Hub::new();
+    let path = hub.work("child");
+    let legacy = hub.post(
+        OWNER,
+        &json!({
+            "name": "Lab/Café", "path": path, "create_parent": true, "raise_format": true,
+            "purpose": "original", "github": "acme/child",
+        }),
+    );
+    assert_eq!(legacy.status, 201, "{}", text_of(&legacy));
+    for name in ["Other", "Flat"] {
+        assert_eq!(
+            hub.post(OWNER, &json!({ "kind": "virtual", "name": name }))
+                .status,
+            201
+        );
+    }
+    let legacy_group = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Lab/Society" }));
+    assert_eq!(legacy_group.status, 201, "{}", text_of(&legacy_group));
+
+    let config = fs::read(hub.config()).unwrap();
+    let areas = hub.workspace().list_areas().unwrap();
+    let repeated = hub.post(
+        OWNER,
+        &json!({
+            "name": "Cafe\u{301}", "path": path, "parent": "lab", "git_init": true,
+            "purpose": "replacement", "github": "acme/replacement",
+        }),
+    );
+    assert_eq!(repeated.status, 200, "{}", text_of(&repeated));
+    let mut original = body_of(&legacy);
+    original.as_object_mut().unwrap().remove("ancestors");
+    assert_eq!(body_of(&repeated), original);
+    let repeated = hub.post(
+        OWNER,
+        &json!({
+            "kind": "virtual", "name": "Society", "slug": "lab-society", "parent": "lab",
+        }),
+    );
+    assert_eq!(repeated.status, 200, "{}", text_of(&repeated));
+    assert_eq!(body_of(&repeated)["name"], "Lab/Society");
+
+    let wrong_root = hub.work("another");
+    for body in [
+        json!({ "name": "Café", "path": path, "parent": "other" }),
+        json!({ "name": "Different", "path": path, "parent": "lab" }),
+        json!({ "name": "Café", "slug": "lab-cafe", "path": wrong_root, "parent": "lab" }),
+        json!({ "kind": "virtual", "name": "Flat", "parent": "lab" }),
+        json!({ "kind": "virtual", "name": "Society", "slug": "lab-society", "parent": "other" }),
+    ] {
+        let response = hub.post(OWNER, &body);
+        assert_eq!(response.status, 409, "{body}: {}", text_of(&response));
+    }
+    assert!(!wrong_root.exists());
+    assert!(!has_git(&path));
+    assert_eq!(fs::read(hub.config()).unwrap(), config);
+    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
+}
+
+#[test]
+fn explicit_parent_creates_below_registry_chains_longer_than_display_paths() {
+    let hub = Hub::new();
+    let workspace = hub.workspace();
+    let parent_depth = 67;
+    for depth in 0..=parent_depth {
+        workspace
+            .upsert_area(fl_core::agent::AreaRecord {
+                area_key: format!("level-{depth}"),
+                name: format!("Level {depth}"),
+                path: None,
+                parent: (depth > 0).then(|| format!("level-{}", depth - 1)),
+                purpose: "Depth fixture".into(),
+                updated_at: fl_exec::stamp::now(),
+                by: "tester".into(),
+            })
+            .unwrap();
+    }
+    drop(workspace);
+
+    let parent = format!("level-{parent_depth}");
+    let response = hub.post(
+        OWNER,
+        &json!({ "kind": "virtual", "name": "Child", "parent": parent }),
+    );
+    assert_eq!(response.status, 201, "{}", text_of(&response));
+    assert_eq!(body_of(&response)["parent"], parent);
+    assert!(body_of(&response).get("ancestors").is_none());
+    let stored = hub.workspace().get_area("child").unwrap().unwrap();
+    assert_eq!(stored.name, "Child");
+    assert_eq!(stored.parent.as_deref(), Some(parent.as_str()));
+    assert!(hub.entry("child")["parent"].is_null());
+    let compact = hub.get("/api/v1/projects?include_ancestors=0");
+    assert_eq!(compact.status, 200);
+    let compact = body_of(&compact);
+    let row = compact["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "child")
+        .unwrap();
+    assert_eq!(row["parent"], parent);
 }
 
 #[test]
@@ -3763,6 +3985,375 @@ fn delete_can_reassign_or_decommission_the_agents_but_not_both() {
 }
 
 #[test]
+fn deleting_a_nested_project_uses_assigned_slugs_even_when_leaf_labels_match() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+
+    let hub = Hub::new();
+    for name in ["Alpha", "Beta", "Elsewhere"] {
+        let resp = hub.post(OWNER, &json!({ "kind": "virtual", "name": name }));
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+    }
+    for (slug, parent) in [("notes", "alpha"), ("beta-notes", "beta")] {
+        let resp = hub.post(
+            OWNER,
+            &json!({
+                "name": "Notes", "slug": slug, "parent": parent,
+                "path": hub.work(slug), "raise_format": true,
+            }),
+        );
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+        assert_eq!(body_of(&resp)["name"], "Notes");
+    }
+    hub.agent("Ada", "notes", AgentRole::Assistant);
+    hub.workspace()
+        .register_agent(RegisterAgentArgs {
+            display_name: "Bo".into(),
+            email: None,
+            project: "notes".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec!["beta-notes".into()],
+            create_area: false,
+            replace: false,
+            at: fl_core::At::from_unix_millis(5),
+            by: "tester".into(),
+        })
+        .unwrap();
+    assert_eq!(hub.entry("notes")["active_agent_count"], 2);
+    assert_eq!(hub.entry("beta-notes")["active_agent_count"], 1);
+
+    let moved = hub.delete(
+        OWNER,
+        "beta-notes",
+        Some(&json!({ "reassign_to": "elsewhere" })),
+    );
+    assert_eq!(moved.status, 200, "{}", text_of(&moved));
+    assert_eq!(body_of(&moved)["reassigned_agents"], 1);
+    let store = hub.workspace();
+    let ada = store.agent_by_name("ada").unwrap().unwrap();
+    assert_eq!(ada.project, "notes");
+    assert!(ada.extra_areas.is_empty());
+    let bo = store.agent_by_name("bo").unwrap().unwrap();
+    assert_eq!(bo.project, "notes");
+    assert_eq!(bo.extra_areas, ["elsewhere"]);
+    assert!(store.get_area("beta-notes").unwrap().is_none());
+}
+
+#[test]
+fn deletion_requires_exact_membership_for_effects_and_counts_unique_legacy_aliases() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs, RegistryEvent, RegistryEventKind};
+
+    let hub = Hub::new();
+    for (slug, name) in [
+        ("alpha-notes", "Team Notes"),
+        ("beta-notes", "team notes"),
+        ("journal", "Team Journal"),
+        ("elsewhere", "Elsewhere"),
+    ] {
+        let resp = hub.post(
+            OWNER,
+            &json!({ "kind": "virtual", "name": name, "slug": slug }),
+        );
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+    }
+    hub.agent("Ada", "elsewhere", AgentRole::Assistant);
+    hub.agent("Bo", "elsewhere", AgentRole::Assistant);
+    {
+        let store = hub.workspace();
+        let mut ada = store.agent_by_name("ada").unwrap().unwrap();
+        let mut bo = store.agent_by_name("bo").unwrap().unwrap();
+        ada.extra_areas = vec![" TEAM Notes ".into()];
+        bo.project = " TEAM Journal ".into();
+        store
+            .import_registry_events(&[ada, bo].map(|agent| RegistryEvent {
+                event_id: fl_core::ids::seq_iri(if agent.name_key == "ada" { 1 } else { 2 }),
+                at: fl_core::At::from_unix_millis(6),
+                by: "legacy-fixture".into(),
+                kind: RegistryEventKind::AgentUpsert(agent),
+            }))
+            .unwrap();
+    }
+    assert_eq!(hub.entry("alpha-notes")["active_agent_count"], 0);
+    assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0);
+    assert_eq!(hub.entry("journal")["active_agent_count"], 1);
+
+    let reassignment = json!({ "reassign_to": "elsewhere" });
+    let decommission = json!({ "decommission_agents": true });
+    for (slug, body) in [
+        ("alpha-notes", &reassignment),
+        ("beta-notes", &decommission),
+    ] {
+        let resp = hub.delete(OWNER, slug, Some(body));
+        assert_eq!(resp.status, 409, "{}", text_of(&resp));
+        let message = error_of(&resp);
+        assert!(
+            message.contains("ambiguous legacy area assignment"),
+            "{message}"
+        );
+        assert!(hub.workspace().get_area(slug).unwrap().is_some());
+    }
+    let resp = hub.delete(OWNER, "journal", None);
+    assert_eq!(resp.status, 409, "{}", text_of(&resp));
+    assert_eq!(body_of(&resp)["active_agents"], json!(["Bo"]));
+    for body in [&reassignment, &decommission] {
+        let resp = hub.delete(OWNER, "journal", Some(body));
+        assert_eq!(resp.status, 409, "{}", text_of(&resp));
+        assert!(error_of(&resp).contains("Reassign it to an exact area slug"));
+        let bo = hub.workspace().agent_by_name("bo").unwrap().unwrap();
+        assert_eq!(bo.project, " TEAM Journal ");
+        assert_eq!(bo.status, fl_core::agent::AgentStatus::Active);
+    }
+    hub.workspace()
+        .register_agent(RegisterAgentArgs {
+            display_name: "Bo".into(),
+            email: None,
+            project: "journal".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: false,
+            replace: true,
+            at: fl_core::At::from_unix_millis(10),
+            by: "tester".into(),
+        })
+        .unwrap();
+    let resp = hub.delete(OWNER, "journal", Some(&reassignment));
+    assert_eq!(resp.status, 200, "{}", text_of(&resp));
+    assert_eq!(body_of(&resp)["reassigned_agents"], 1);
+    let store = hub.workspace();
+    let ada = store.agent_by_name("ada").unwrap().unwrap();
+    assert_eq!(ada.project, "elsewhere");
+    assert_eq!(ada.extra_areas, [" TEAM Notes "]);
+    assert_eq!(ada.status, fl_core::agent::AgentStatus::Active);
+    assert_eq!(
+        store.agent_by_name("bo").unwrap().unwrap().project,
+        "elsewhere"
+    );
+}
+
+#[test]
+fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
+    use fl_core::agent::{AgentRole, AgentStatus, RegistryEvent, RegistryEventKind};
+
+    for (source, listing_slug, deletion, changed) in [
+        ("config", "notes", None, false),
+        ("config", "notes", None, true),
+        ("legacy-store", "notes", None, false),
+        ("store", "notes", None, true),
+        (
+            "store",
+            "notes",
+            Some(json!({ "decommission_agents": true })),
+            false,
+        ),
+        (
+            "store",
+            "Notes",
+            Some(json!({ "decommission_agents": true })),
+            false,
+        ),
+        (
+            "catalog",
+            "notes",
+            Some(json!({ "reassign_to": "beta" })),
+            false,
+        ),
+        ("catalog", "notes", None, true),
+    ] {
+        let hub = Hub::new();
+        let resp = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Beta" }));
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+        let resp = hub.post(
+            OWNER,
+            &json!({
+                "name": "Notes", "slug": "beta-notes", "parent": "beta",
+                "path": hub.work("beta-notes"), "raise_format": true,
+            }),
+        );
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+        match source {
+            "config" => {
+                use std::io::Write;
+                let original = fs::read(hub.config()).unwrap();
+                if changed {
+                    let config = hub.config();
+                    crate::project_delete::hooks::before_unregister(move || {
+                        fs::write(config, original).unwrap()
+                    });
+                }
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(hub.config())
+                    .unwrap();
+                writeln!(
+                    file,
+                    "\n[[project]]\nname = \"notes\"\nroot = {:?}",
+                    hub.work("notes")
+                )
+                .unwrap();
+            }
+            "store" | "legacy-store" => {
+                let ext = if source == "store" { "fls" } else { "redb" };
+                let path = hub.data_file(&format!("{listing_slug}.{ext}"));
+                fs::File::create(&path).unwrap();
+                if changed {
+                    crate::project_delete::hooks::before_unregister(move || {
+                        fs::remove_file(path).unwrap()
+                    });
+                }
+            }
+            "catalog" => {
+                let project = hub
+                    .workspace()
+                    .add_project(hub.work("notes").to_str().unwrap())
+                    .unwrap();
+                if changed {
+                    let physical = hub.state.config.store_path.with_extension("fls");
+                    let renamed = hub.work("renamed");
+                    crate::project_delete::hooks::before_unregister(move || {
+                        fl_store::open_store(&physical)
+                            .unwrap()
+                            .set_project_root(&project, renamed.to_str().unwrap())
+                            .unwrap();
+                    });
+                }
+            }
+            _ => unreachable!(),
+        }
+        hub.agent("Ada", "beta", AgentRole::Assistant);
+        {
+            let store = hub.workspace();
+            assert!(store.get_area("notes").unwrap().is_none(), "{source}");
+            let mut ada = store.agent_by_name("ada").unwrap().unwrap();
+            ada.project = "notes".into();
+            store
+                .import_registry_events(&[RegistryEvent {
+                    event_id: fl_core::ids::seq_iri(1),
+                    at: fl_core::At::from_unix_millis(6),
+                    by: "legacy-fixture".into(),
+                    kind: RegistryEventKind::AgentUpsert(ada),
+                }])
+                .unwrap();
+        }
+        if listing_slug == "Notes" {
+            // The CLI scanner accepts mixed-case names. Hub's HTTP discovery requires
+            // canonical filenames, so exercise the shared listing with the actual CLI hints.
+            let file = hub.data_file("Notes.fls");
+            let hints = crate::project_list::scan_store_dir(file.parent().unwrap(), "fls");
+            let store = hub.workspace();
+            let held = store.list_projects().unwrap();
+            let projects =
+                crate::project_list::list_projects(&hub.config(), &hints, &held, &*store).unwrap();
+            let mixed_case = projects
+                .iter()
+                .find(|project| project.slug == "Notes")
+                .unwrap();
+            assert_eq!(mixed_case.store_path.as_deref(), file.to_str());
+            assert_eq!(mixed_case.active_agent_count, 1);
+            let nested = projects
+                .iter()
+                .find(|project| project.slug == "beta-notes")
+                .unwrap();
+            assert_eq!(nested.active_agent_count, 0);
+        }
+        if listing_slug == "Notes" || source == "legacy-store" {
+            assert!(hub.entry(listing_slug).is_null(), "{source}");
+        } else {
+            assert_eq!(hub.entry(listing_slug)["active_agent_count"], 1, "{source}");
+        }
+        assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0, "{source}");
+
+        let original = fs::read(hub.config()).unwrap();
+        let resp = hub.delete(OWNER, "beta-notes", deletion.as_ref());
+        if changed {
+            assert_eq!(resp.status, 409, "{source}: {}", text_of(&resp));
+            if source == "catalog" {
+                assert_eq!(body_of(&resp)["active_agents"], json!(["Ada"]));
+            } else {
+                assert!(
+                    error_of(&resp).contains("bindings"),
+                    "{source}: {}",
+                    text_of(&resp)
+                );
+            }
+            if source != "config" {
+                assert_eq!(fs::read(hub.config()).unwrap(), original);
+            }
+            assert!(
+                fs::read_to_string(hub.config())
+                    .unwrap()
+                    .contains("beta-notes")
+            );
+            assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+        } else {
+            assert_eq!(resp.status, 200, "{source}: {}", text_of(&resp));
+            assert_eq!(body_of(&resp)["reassigned_agents"], 0, "{source}");
+            assert_eq!(body_of(&resp)["decommissioned_agents"], 0, "{source}");
+        }
+        let store = hub.workspace();
+        let ada = store.agent_by_name("ada").unwrap().unwrap();
+        assert_eq!(ada.project, "notes", "{source}");
+        assert_eq!(ada.status, AgentStatus::Active, "{source}");
+        assert_eq!(
+            store.get_area("beta-notes").unwrap().is_some(),
+            changed,
+            "{source}"
+        );
+        assert!(store.get_area("notes").unwrap().is_none(), "{source}");
+    }
+}
+
+#[test]
+fn a_project_omitted_from_the_store_scan_still_owns_its_legacy_assignment() {
+    use fl_core::agent::{AgentRole, RegistryEvent, RegistryEventKind};
+    let hub = Hub::new();
+    assert_eq!(
+        hub.post(OWNER, &json!({"kind":"virtual", "name":"Beta"}))
+            .status,
+        201
+    );
+    assert_eq!(hub.post(OWNER, &json!({"kind":"virtual", "parent":"beta", "slug":"beta-notes", "name":"Notes","raise_format":true})).status, 201);
+    hub.agent("Ada", "beta", AgentRole::Assistant);
+    fs::create_dir_all(hub.data_file("unused").parent().unwrap()).unwrap();
+    for i in 0..225 {
+        fs::File::create(hub.data_file(&format!("legacy-{i}.fls"))).unwrap();
+    }
+    // read_dir ordering varies by filesystem. Select an actual omitted slug.
+    let listed = hub.get("/api/v1/projects").json_value().unwrap();
+    let listed = listed["projects"].as_array().unwrap();
+    let omitted = (0..225)
+        .map(|i| format!("legacy-{i}"))
+        .find(|slug| !listed.iter().any(|p| p["slug"] == *slug))
+        .unwrap();
+    {
+        let store = hub.workspace();
+        let mut nested = store.get_area("beta-notes").unwrap().unwrap();
+        nested.name = omitted.clone();
+        store.upsert_area(nested).unwrap();
+        let mut agent = store.agent_by_name("ada").unwrap().unwrap();
+        agent.project = omitted.clone();
+        store
+            .import_registry_events(&[RegistryEvent {
+                event_id: fl_core::ids::seq_iri(1),
+                at: fl_core::At::from_unix_millis(12),
+                by: "legacy".into(),
+                kind: RegistryEventKind::AgentUpsert(agent),
+            }])
+            .unwrap();
+    }
+    assert!(hub.entry(&omitted).is_null());
+    assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0);
+    let resp = hub.delete(OWNER, "beta-notes", None);
+    assert_eq!(resp.status, 200, "{}", text_of(&resp));
+    assert_eq!(
+        hub.workspace()
+            .agent_by_name("ada")
+            .unwrap()
+            .unwrap()
+            .project,
+        omitted
+    );
+}
+
+#[test]
 fn delete_dir_removes_only_the_registered_directory_inside_the_hubs_home() {
     let hub = Hub::new();
     let root = hub.work("scrap");
@@ -3852,53 +4443,79 @@ fn delete_refuses_an_unknown_field_and_a_bad_slug() {
 }
 
 #[test]
-fn nested_project_routes_agree_and_protect_parent_links() {
+fn deep_nested_project_routes_agree_and_protect_parent_links() {
     let hub = Hub::new();
     let root = hub.work("real-project");
     let directory = hub.post(OWNER, &json!({"name": "Kaggle", "path": root}));
     assert_eq!(directory.status, 201, "{}", error_of(&directory));
 
     let request = json!({
-        "name": "Kaggle / Pokémon / Audit / 結果",
+        "name": "Kaggle / Poke\u{301}mon / Audit / Review / 結果",
         "slug": "audit-results",
         "kind": "virtual",
         "create_parent": true
     });
-    assert_eq!(hub.post(PEER, &request).status, 403);
-    assert!(
-        hub.workspace()
-            .get_area("kaggle-pokemon")
-            .unwrap()
-            .is_none()
-    );
+    let config = fs::read(hub.config()).unwrap();
+    let areas = hub.workspace().list_areas().unwrap();
     let format = hub.workspace().format_version().unwrap();
+    assert_eq!(hub.post(PEER, &request).status, 403);
+    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
+    assert_eq!(fs::read(hub.config()).unwrap(), config);
     let refused = hub.post(OWNER, &request);
     assert_eq!(refused.status, 409, "{}", text_of(&refused));
     assert_eq!(body_of(&refused)["needs_raise_format"], true);
     assert_eq!(hub.workspace().format_version().unwrap(), format);
-    assert!(
-        hub.workspace()
-            .get_area("kaggle-pokemon")
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
+    assert_eq!(fs::read(hub.config()).unwrap(), config);
 
     let mut approved = request.clone();
     approved["raise_format"] = json!(true);
     let resp = hub.post(OWNER, &approved);
     assert_eq!(resp.status, 201, "{}", error_of(&resp));
-    assert_eq!(body_of(&resp)["name"], "Kaggle/Pokémon/Audit/結果");
-    assert_eq!(body_of(&resp)["parent"], "kaggle-pokemon-audit");
-    let expected = json!(["kaggle", "kaggle-pokemon", "kaggle-pokemon-audit"]);
-    assert_eq!(hub.entry("audit-results")["ancestors"], expected);
+    assert_eq!(body_of(&resp)["name"], "Kaggle/Pokémon/Audit/Review/結果");
+    let expected = json!([
+        "kaggle",
+        "kaggle-pokemon",
+        "kaggle-pokemon-audit",
+        "kaggle-pokemon-audit-review"
+    ]);
+    assert_eq!(body_of(&resp)["ancestors"], expected);
+
+    let bench = hub.work("bench");
+    let directory = hub.post(
+        OWNER,
+        &json!({
+            "name": "Kaggle/Pokémon/Audit/Review/結果/Bench",
+            "slug": "audit-bench",
+            "path": bench
+        }),
+    );
+    assert_eq!(directory.status, 201, "{}", error_of(&directory));
+    let bench_ancestors = json!([
+        "kaggle",
+        "kaggle-pokemon",
+        "kaggle-pokemon-audit",
+        "kaggle-pokemon-audit-review",
+        "audit-results"
+    ]);
+    assert_eq!(body_of(&directory)["ancestors"], bench_ancestors);
+    assert!(bench.join(".fl/mcp.toml").is_file());
+    assert!(hub.data_file("audit-bench.fls").is_file());
+    assert!(!hub.data_file("audit-results.fls").exists());
+
     let roster = body_of(&hub.get("/api/v1/agents"));
     let areas = roster["areas"].as_array().unwrap();
-    let child = areas
-        .iter()
-        .find(|a| a["area_key"] == "audit-results")
-        .unwrap();
-    assert_eq!(child["ancestors"], expected);
-    assert_eq!(child["parent"], "kaggle-pokemon-audit");
+    for (slug, parent, ancestors) in [
+        ("audit-results", "kaggle-pokemon-audit-review", &expected),
+        ("audit-bench", "audit-results", &bench_ancestors),
+    ] {
+        let entry = hub.entry(slug);
+        assert_eq!(entry["parent"], parent);
+        assert_eq!(&entry["ancestors"], ancestors);
+        let child = areas.iter().find(|a| a["area_key"] == slug).unwrap();
+        assert_eq!(child["parent"], parent);
+        assert_eq!(&child["ancestors"], ancestors);
+    }
     assert_eq!(hub.post(OWNER, &request).status, 200);
     assert_eq!(
         hub.patch(OWNER, "audit-results", &json!({"name": "Detached"}))
@@ -3925,6 +4542,57 @@ fn nested_project_routes_agree_and_protect_parent_links() {
     assert!(root.is_dir());
     assert!(hub.data_file("kaggle.fls").is_file());
     assert_eq!(hub.entry("audit-results")["ancestors"], expected);
+}
+
+#[test]
+fn nested_project_creation_stores_links_beyond_the_legacy_view_limit() {
+    use fl_core::authority::MAX_AREA_DEPTH;
+
+    let hub = Hub::new();
+    let prefix = ["A"; MAX_AREA_DEPTH].join("/");
+    let name = format!("{prefix}/Edge");
+    let accepted = hub.post(
+        OWNER,
+        &json!({
+            "name": name, "slug": "depth-edge", "kind": "virtual",
+            "create_parent": true, "raise_format": true,
+        }),
+    );
+    assert_eq!(accepted.status, 201, "{}", error_of(&accepted));
+    let row = body_of(&accepted);
+    assert_eq!(row["ancestors"].as_array().unwrap().len(), MAX_AREA_DEPTH);
+    assert_eq!(row["name"], name);
+
+    let root = hub.work("overflow");
+    let created = hub.post(
+        OWNER,
+        &json!({
+            "name": format!("{name}/Overflow"), "slug": "depth-overflow", "path": root,
+            "git_init": true,
+        }),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    assert_eq!(body_of(&created)["ancestors"], json!([]));
+    assert_eq!(
+        hub.workspace()
+            .get_area("depth-overflow")
+            .unwrap()
+            .unwrap()
+            .parent
+            .as_deref(),
+        Some("depth-edge")
+    );
+    let compact = body_of(&hub.get("/api/v1/projects?include_ancestors=0"));
+    let row = compact["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "depth-overflow")
+        .unwrap();
+    assert_eq!(row["parent"], "depth-edge");
+    assert!(hub.config().exists());
+    assert!(root.join(".git").is_dir());
+    assert!(hub.data_file("depth-overflow.fls").is_file());
 }
 
 #[test]
@@ -4277,8 +4945,8 @@ fn a_durable_nested_create_keeps_its_config_when_sync_delivery_fails() {
         &request,
         &sb.paths,
         crate::project_init::InitPolicy {
-            create_only: false,
             owner_raise_format: Some(true),
+            ..crate::project_init::InitPolicy::default()
         },
         || Ok(Box::new(store.into())),
         |resolved| Sandbox::open_project(&resolved.store),
@@ -4305,7 +4973,7 @@ fn a_durable_nested_create_keeps_its_config_when_sync_delivery_fails() {
 fn nested_project_creation_preflights_names_and_slug_collisions() {
     let hub = Hub::new();
     let root = hub.work("must-not-exist");
-    for display in ["/Child", "Parent//Child", "A/B/C/D/E", "München/結果"] {
+    for display in ["/Child", "Parent//Child", "Parent/ /Child", "München/結果"] {
         let rejected = hub.post(
             OWNER,
             &json!({
@@ -4409,7 +5077,109 @@ fn nested_readers_keep_legacy_and_malformed_areas_visible_as_roots() {
 }
 
 #[test]
-fn legacy_project_retry_preserves_bound_flat_names_outside_the_hierarchy_grammar() {
+fn compact_project_and_roster_reads_project_verified_parents_at_any_depth() {
+    let hub = Hub::new();
+    // Sort the deepest area first so verification walks the whole chain before it can reuse
+    // a result from another row.
+    const MAX_FIXTURE_DEPTH: usize = 66;
+    let key = |depth| format!("tier-{:02}", MAX_FIXTURE_DEPTH - depth);
+    let created = hub.post(
+        OWNER,
+        &json!({"slug": key(MAX_FIXTURE_DEPTH), "name": "Directory child", "path": hub.work("checkout")}),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let ws = hub.workspace();
+    for i in 0..=MAX_FIXTURE_DEPTH {
+        let area_key = key(i);
+        let mut area =
+            ws.get_area(&area_key)
+                .unwrap()
+                .unwrap_or_else(|| fl_core::agent::AreaRecord {
+                    area_key: area_key.clone(),
+                    name: format!("Tier {i}"),
+                    path: None,
+                    parent: None,
+                    purpose: format!("Depth fixture {i}"),
+                    updated_at: fl_exec::stamp::now(),
+                    by: "tester".into(),
+                });
+        area.parent = (i > 0).then(|| key(i - 1));
+        ws.upsert_area(area).unwrap();
+    }
+    let invalid_links = [
+        ("broken", "missing"),
+        ("broken-child", "broken"),
+        ("cycle-one", "cycle-two"),
+        ("cycle-two", "cycle-one"),
+        ("cycle-child", "cycle-one"),
+    ];
+    for (slug, parent) in invalid_links {
+        ws.upsert_area(fl_core::agent::AreaRecord {
+            area_key: slug.into(),
+            name: slug.into(),
+            path: None,
+            parent: Some(parent.into()),
+            purpose: "Invalid chain fixture".into(),
+            updated_at: fl_exec::stamp::now(),
+            by: "tester".into(),
+        })
+        .unwrap();
+    }
+    drop(ws);
+
+    for (path, rows, slug_field) in [
+        ("/api/v1/projects", "projects", "slug"),
+        ("/api/v1/agents", "areas", "area_key"),
+    ] {
+        let read = |path: &str| {
+            let response = hub.get(path);
+            assert_eq!(response.status, 200, "{}", text_of(&response));
+            body_of(&response)
+        };
+        let mut expected = read(path);
+        let explicit_legacy = read(&format!("{path}?include_ancestors=1"));
+        assert_eq!(explicit_legacy, expected);
+        let legacy_rows = expected[rows].as_array_mut().unwrap();
+        for slug in (0..=MAX_FIXTURE_DEPTH)
+            .map(key)
+            .chain(invalid_links.map(|(slug, _)| slug.to_owned()))
+        {
+            assert!(
+                legacy_rows.iter().any(|row| row[slug_field] == slug),
+                "{path}: {slug}"
+            );
+        }
+        for row in legacy_rows {
+            let slug = row[slug_field].as_str().unwrap();
+            let depth = slug
+                .strip_prefix("tier-")
+                .map(|value| MAX_FIXTURE_DEPTH - value.parse::<usize>().unwrap());
+            let legacy_depth = depth.filter(|&i| i <= 32).unwrap_or(0);
+            assert_eq!(
+                row["ancestors"],
+                json!((0..legacy_depth).map(key).collect::<Vec<_>>())
+            );
+            assert_eq!(
+                row["parent"],
+                json!((legacy_depth > 0).then(|| key(legacy_depth - 1)))
+            );
+
+            row["parent"] = json!(depth.filter(|&i| i > 0).map(|i| key(i - 1)));
+            assert!(row.as_object_mut().unwrap().remove("ancestors").is_some());
+        }
+        let compact = read(&format!("{path}?include_ancestors=0"));
+        assert!(
+            compact[rows].as_array().unwrap()[0]
+                .get("ancestors")
+                .is_none(),
+            "{path}"
+        );
+        assert_eq!(compact, expected, "{path}");
+    }
+}
+
+#[test]
+fn legacy_project_retry_preserves_bound_flat_names_with_slashes() {
     let sb = Sandbox::new();
     for (slug, name) in [("old-empty", "Legacy//Child"), ("old-deep", "A/B/C/D/E")] {
         let root = sb.dir(slug);
@@ -4481,8 +5251,8 @@ fn legacy_project_retry_preserves_an_unbound_old_slug_and_its_existing_store() {
         &request,
         &sb.paths,
         crate::project_init::InitPolicy {
-            create_only: false,
             owner_raise_format: Some(true),
+            ..crate::project_init::InitPolicy::default()
         },
         || sb.open_ws(),
         |resolved| Sandbox::open_project(&resolved.store),

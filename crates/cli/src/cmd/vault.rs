@@ -18,7 +18,7 @@ use fl_gate::{
     handle_mcp_jsonrpc_request_with_governor_and_secret_provider, import_openapi_to_connector,
     load_or_init_master_key, resolve_master_key_path, resolve_vault_path,
 };
-use fl_mcp::{catalog::VendorName, vendor};
+use fl_mcp::vendor;
 use serde_json::{Value, json};
 
 #[derive(Subcommand)]
@@ -698,55 +698,56 @@ pub(crate) fn run_mcp_install(
 
     let mut updated_files = Vec::new();
 
-    if user_level {
-        let home = std::env::var_os("HOME")
+    let root = if user_level {
+        std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or_else(|| (1, "$HOME is not set".to_string()))?;
-
-        for rel in [
-            vendor::CLAUDE_DEFAULT_HOME_MCP_PATH,
-            vendor::ANTIGRAVITY_DEFAULT_HOME_MCP_PATH,
-            vendor::MUSE_DEFAULT_HOME_MCP_PATH,
-        ] {
-            let path = home.join(rel);
-            upsert_json_mcp_server(&path, &fl_bin, server_name, args)?;
-            updated_files.push(path.display().to_string());
-        }
-        let codex_path = vendor::codex_default_home_config_path(&home);
-        upsert_toml_mcp_server(
-            &codex_path,
-            "mcp_servers",
-            &fl_bin,
-            false,
-            server_name,
-            args,
-        )?;
-        updated_files.push(codex_path.display().to_string());
+            .ok_or_else(|| (1, "$HOME is not set".to_string()))?
     } else {
         let fl_mcp_path = cwd.join(".fl/mcp.toml");
         upsert_toml_mcp_server(&fl_mcp_path, "server", &fl_bin, true, server_name, args)?;
         updated_files.push(fl_mcp_path.display().to_string());
+        cwd.to_path_buf()
+    };
 
-        for target in [
-            VendorName::Claude,
-            VendorName::Antigravity,
-            VendorName::Muse,
-        ] {
-            let path = cwd.join(vendor::vendor(target).target());
-            upsert_json_mcp_server(&path, &fl_bin, server_name, args)?;
-            updated_files.push(path.display().to_string());
-        }
-        let codex_path = cwd.join(vendor::vendor(VendorName::Codex).target());
-        upsert_toml_mcp_server(
-            &codex_path,
-            "mcp_servers",
-            &fl_bin,
-            false,
-            server_name,
-            args,
-        )?;
-        updated_files.push(codex_path.display().to_string());
+    let claude = vendor::CLAUDE_PROJECT_MCP_TARGET;
+    let antigravity = vendor::ANTIGRAVITY_PROJECT_MCP_TARGET;
+    for (project_path, home_path, servers_key) in [
+        (
+            claude.path,
+            vendor::CLAUDE_DEFAULT_HOME_MCP_PATH,
+            claude.layout.servers_key(),
+        ),
+        (
+            antigravity.path,
+            vendor::ANTIGRAVITY_DEFAULT_HOME_MCP_PATH,
+            antigravity.layout.servers_key(),
+        ),
+        (
+            vendor::MUSE_PROJECT_MCP_TARGET.path,
+            vendor::MUSE_DEFAULT_HOME_MCP_PATH,
+            vendor::MUSE_LEGACY_BOOTSTRAP_SERVERS_KEY,
+        ),
+    ] {
+        let path = root.join(if user_level { home_path } else { project_path });
+        upsert_json_mcp_server(&path, servers_key, &fl_bin, server_name, args)?;
+        updated_files.push(path.display().to_string());
     }
+
+    let codex = vendor::CODEX_PROJECT_MCP_TARGET;
+    let codex_path = if user_level {
+        vendor::codex_default_home_config_path(&root)
+    } else {
+        root.join(codex.path)
+    };
+    upsert_toml_mcp_server(
+        &codex_path,
+        codex.layout.servers_key(),
+        &fl_bin,
+        false,
+        server_name,
+        args,
+    )?;
+    updated_files.push(codex_path.display().to_string());
 
     if as_json {
         println!(
@@ -771,6 +772,7 @@ pub(crate) fn run_mcp_install(
 
 fn upsert_json_mcp_server(
     path: &Path,
+    servers_key: &str,
     fl_bin: &str,
     server_name: &str,
     args: &[&str],
@@ -787,7 +789,7 @@ fn upsert_json_mcp_server(
         root_obj = json!({});
     }
     let map = root_obj.as_object_mut().expect("object");
-    let servers = map.entry("mcpServers").or_insert_with(|| json!({}));
+    let servers = map.entry(servers_key).or_insert_with(|| json!({}));
     if !servers.is_object() {
         *servers = json!({});
     }
@@ -880,6 +882,36 @@ fn upsert_toml_mcp_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_keeps_empty_args_and_existing_muse_catalog_entries() {
+        let project = tempfile::tempdir().unwrap();
+        let muse = project.path().join(".muse/settings.json");
+        fs::create_dir(muse.parent().unwrap()).unwrap();
+        fs::write(
+            &muse,
+            r#"{"mcp_servers":{"regular":{"command":"other"}},"schema_version":7}"#,
+        )
+        .unwrap();
+        run_mcp_install(project.path(), false, true, "test", &[], "test").unwrap();
+
+        let muse: Value = serde_json::from_slice(&fs::read(muse).unwrap()).unwrap();
+        assert_eq!(muse["schema_version"], 7);
+        assert_eq!(
+            muse["mcp_servers"],
+            json!({"regular": {"command": "other"}})
+        );
+        assert_eq!(muse["mcpServers"]["test"]["args"], json!([]));
+
+        let codex = fs::read_to_string(project.path().join(".codex/config.toml")).unwrap();
+        let codex: toml::Value = toml::from_str(&codex).unwrap();
+        assert!(
+            codex["mcp_servers"]["test"]["args"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn signing_secret_rejects_value_before_opening_vault() {

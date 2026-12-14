@@ -61,6 +61,14 @@ fn encode_selector(out: &mut Vec<u8>, selector: &WireAddress) -> Result<(), Stor
         }
         WireAddress::Council => vec!["council"],
         WireAddress::Group(group) => vec!["group", group],
+        WireAddress::Tree { area, role: None } => vec!["tree", area],
+        WireAddress::Tree {
+            area,
+            role: Some(role),
+        } => {
+            role_wire = role.as_wire();
+            vec!["tree_role", area, &role_wire]
+        }
     };
     for part in parts {
         encode_lp(out, part.as_bytes())?;
@@ -249,6 +257,20 @@ mod tests {
             ),
             (WireAddress::Council, vec!["council"]),
             (WireAddress::Group("ops".into()), vec!["group", "ops"]),
+            (
+                WireAddress::Tree {
+                    area: "ops".into(),
+                    role: None,
+                },
+                vec!["tree", "ops"],
+            ),
+            (
+                WireAddress::Tree {
+                    area: "ops".into(),
+                    role: Some(AgentRole::Assistant),
+                },
+                vec!["tree_role", "ops", "assistant"],
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (selector, literal_parts) in cases {

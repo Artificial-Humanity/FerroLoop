@@ -1,12 +1,14 @@
 //! `RedbStore` persistence for [`StateStore`] and [`AgentRegistry`] (Format 6).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
     RegistryEvent, RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
+use fl_core::authority::pr_target::{REPOSITORY_BINDINGS_SLUG, RepositoryBindings};
 use fl_core::authority::{
     AuthorityAudit, DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
     director_setting_from_entry,
@@ -26,13 +28,14 @@ use fl_core::store::{
 use redb::{ReadableTable, TableDefinition};
 
 use crate::director::{
-    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
-    ProjectAreaOperation, ProjectAreaResolution,
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
+    ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaResolution,
+    RepositoryBindingSnapshot, effective_area_events,
 };
 use crate::{
     ALIASES, FORMAT_KEY, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE,
-    HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, json_at,
-    locate_in, mint, raise_format,
+    HANDLE_OF, HANDLES, IDS, META, PROJECTS, RedbStore, additive, backend, decode, index_new,
+    json_at, locate_in, mint, raise_format,
 };
 
 pub(crate) const STATE_ENTRIES: TableDefinition<&str, &str> = TableDefinition::new("state_entries");
@@ -569,7 +572,78 @@ impl RedbStore {
     }
 }
 
+fn area_events_in(
+    areas: &[AreaRecord],
+    events: &impl ReadableTable<u64, &'static str>,
+) -> Result<BTreeMap<String, Iri>, StoreError> {
+    effective_area_events(
+        areas,
+        events.iter().map_err(backend)?.rev().map(|row| {
+            let (_, raw) = row.map_err(backend)?;
+            serde_json::from_str(raw.value()).map_err(decode)
+        }),
+    )
+}
+
 impl RedbStore {
+    fn repository_bindings_in(
+        &self,
+        tx: &redb::ReadTransaction,
+    ) -> Result<RepositoryBindings, StoreError> {
+        RepositoryBindings::from_entry(self.state_by_key_in(
+            tx,
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            REPOSITORY_BINDINGS_SLUG,
+        )?)
+    }
+
+    /// Read staged claims from the existing store in a read-only transaction.
+    pub fn read_repository_bindings(
+        path: &Path,
+        retries: u32,
+    ) -> Result<RepositoryBindings, StoreError> {
+        let store = Self::open_read_only(path, retries)?;
+        let tx = store.db.begin_read().map_err(backend)?;
+        store.repository_bindings_in(&tx)
+    }
+
+    /// Read staged bindings and their registry history from one read-only transaction.
+    pub fn read_repository_binding_snapshot(
+        path: &Path,
+        retries: u32,
+    ) -> Result<RepositoryBindingSnapshot, StoreError> {
+        let store = Self::open_read_only(path, retries)?;
+        let tx = store.db.begin_read().map_err(backend)?;
+        let bindings = store.repository_bindings_in(&tx)?;
+        let areas = Self::read_areas_in(&tx)?;
+        let area_events = match tx.open_table(AGENT_EVENTS) {
+            Ok(events) => area_events_in(&areas, &events)?,
+            Err(redb::TableError::TableDoesNotExist(_)) => BTreeMap::new(),
+            Err(error) => return Err(backend(error)),
+        };
+        Ok(RepositoryBindingSnapshot {
+            bindings,
+            areas,
+            area_events,
+        })
+    }
+
+    fn read_areas_in(tx: &redb::ReadTransaction) -> Result<Vec<AreaRecord>, StoreError> {
+        let areas = match tx.open_table(AREAS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(backend(e)),
+        };
+        let mut out: Vec<AreaRecord> = Vec::new();
+        for row in areas.iter().map_err(backend)? {
+            let (_k, v) = row.map_err(backend)?;
+            out.push(serde_json::from_str(v.value()).map_err(decode)?);
+        }
+        out.sort_by(|a, b| a.area_key.cmp(&b.area_key));
+        Ok(out)
+    }
+
     fn upsert_area_in(
         &self,
         tx: &redb::WriteTransaction,
@@ -604,9 +678,8 @@ impl RedbStore {
     ) -> Result<(DirectorChange, String), DirectorEditError> {
         let tx = self.db.begin_write().map_err(backend)?;
         let plan = edit.plan(
-            at,
-            by,
-            || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
+            (at, by),
+            |slug| self.authority_state_in(&tx, slug),
             |key| {
                 let areas = tx.open_table(AREAS).map_err(backend)?;
                 let raw = areas.get(key).map_err(backend)?;
@@ -615,30 +688,25 @@ impl RedbStore {
             },
             || Self::list_areas_in(&tx),
             || Self::format_version_in(&tx),
+            |area| {
+                let events = tx.open_table(AGENT_EVENTS).map_err(backend)?;
+                Ok(area_events_in(std::slice::from_ref(area), &events)?.remove(&area.area_key))
+            },
         )?;
 
-        let change = match plan.change {
-            DirectorChange::Setting(setting) => {
-                self.upsert_state_in(
-                    &tx,
-                    authority_runtime_args(
-                        DIRECTOR_SETTING_SLUG.to_owned(),
-                        plan.audit.after.clone(),
-                        at.clone(),
-                        by,
-                    ),
-                    None,
-                )?;
-                DirectorChange::Setting(setting)
-            }
-            DirectorChange::Parent(area) => {
-                self.upsert_area_in(&tx, &area)?;
-                DirectorChange::Parent(area)
-            }
-        };
+        if let Some((slug, value)) = plan.state_write {
+            self.upsert_state_in(
+                &tx,
+                authority_runtime_args(slug.to_owned(), value, at.clone(), by),
+                None,
+            )?;
+        }
+        if let DirectorChange::Parent(area) = &plan.change {
+            self.upsert_area_in(&tx, area)?;
+        }
         let slug = self.append_authority_audit_in(&tx, &plan.audit, at.clone())?;
         tx.commit().map_err(backend)?;
-        Ok((change, slug))
+        Ok((plan.change, slug))
     }
 
     pub(crate) fn edit_project_areas(
@@ -646,6 +714,7 @@ impl RedbStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
         let tx = self.db.begin_write().map_err(backend)?;
         if let Some(operation) = operation
@@ -657,10 +726,32 @@ impl RedbStore {
             || Self::list_areas_in(&tx),
             || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
             || Self::format_version_in(&tx),
-            apply.then_some(|| Self::list_project_agents_in(&tx)),
+            apply.then_some(|| {
+                let projects = tx
+                    .open_table(PROJECTS)
+                    .map_err(backend)?
+                    .iter()
+                    .map_err(backend)?
+                    .map(|row| {
+                        let (_, raw) = row.map_err(backend)?;
+                        serde_json::from_str(raw.value()).map_err(decode)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((Self::list_project_agents_in(&tx)?, projects))
+            }),
+            bindings,
         )?;
         if !apply {
             return Ok(());
+        }
+        for id in &plan.remove_projects {
+            // The write transaction excludes competing writers, so the committed read
+            // views used by this check stay current through the catalog removal.
+            fl_core::store::check_project_removable(self, id)?;
+            tx.open_table(PROJECTS)
+                .map_err(backend)?
+                .remove(id.iri().as_str())
+                .map_err(backend)?;
         }
         for area in &plan.upserts {
             self.upsert_area_in(&tx, area)?;
@@ -778,7 +869,38 @@ impl RedbStore {
         Ok(true)
     }
 
-    fn authority_state_in(
+    fn state_by_key_in(
+        &self,
+        tx: &redb::ReadTransaction,
+        scope: &StateScope,
+        concern: StateConcern,
+        slug: &str,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let scope_wire = scope.as_wire();
+        let concern_wire = concern.as_wire();
+        let by_key = match tx.open_table(STATE_KEYS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(backend(e)),
+        };
+        let Some(id_guard) = by_key
+            .get((scope_wire.as_str(), concern_wire, slug))
+            .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        let id_iri = Iri::parse(id_guard.value()).map_err(decode)?;
+        let ids = tx.open_table(IDS).map_err(backend)?;
+        let (target, kind) = locate_in(&self.label, &id_iri, &ids, || {
+            tx.open_table(ALIASES).map_err(backend)
+        })?;
+        if kind != Kind::State {
+            return Ok(None);
+        }
+        additive(tx, STATE_ENTRIES, &target)
+    }
+
+    pub(crate) fn authority_state_in(
         &self,
         tx: &redb::WriteTransaction,
         slug: &str,
@@ -831,18 +953,7 @@ impl AgentRegistry for RedbStore {
 
     fn list_areas(&self) -> Result<Vec<AreaRecord>, StoreError> {
         let tx = self.db.begin_read().map_err(backend)?;
-        let areas = match tx.open_table(AREAS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(backend(e)),
-        };
-        let mut out: Vec<AreaRecord> = Vec::new();
-        for row in areas.iter().map_err(backend)? {
-            let (_k, v) = row.map_err(backend)?;
-            out.push(serde_json::from_str(v.value()).map_err(decode)?);
-        }
-        out.sort_by(|a, b| a.area_key.cmp(&b.area_key));
-        Ok(out)
+        Self::read_areas_in(&tx)
     }
 
     fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError> {
@@ -1182,6 +1293,14 @@ impl AgentRegistry for RedbStore {
         &self,
         events: &[RegistryEvent],
     ) -> Result<RegistryImportReport, StoreError> {
+        let _guard = if crate::registry_authority::imports_agent_assignment(events) {
+            crate::registry_authority::RegistryAuthorityGuard::for_import(
+                self.registry_path.clone(),
+                crate::BackendKind::Redb,
+            )?
+        } else {
+            None
+        };
         self.import_registry_events_in_transaction(
             events,
             crate::owner_registry::RegistryImportMode::Ordinary,
@@ -1838,30 +1957,8 @@ impl StateStore for RedbStore {
         slug: &str,
     ) -> Result<Option<StateEntry>, StoreError> {
         let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
-        let scope_wire = scope.as_wire();
-        let concern_wire = concern.as_wire();
         let tx = self.db.begin_read().map_err(backend)?;
-        let by_key = match tx.open_table(STATE_KEYS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(backend(e)),
-        };
-        let Some(id_guard) = by_key
-            .get((scope_wire.as_str(), concern_wire, slug.as_str()))
-            .map_err(backend)?
-        else {
-            return Ok(None);
-        };
-        let id_iri = Iri::parse(id_guard.value()).map_err(decode)?;
-        drop(id_guard);
-        drop(by_key);
-        drop(tx);
-        let (target, kind) = self.locate(&id_iri)?;
-        if kind != Kind::State {
-            return Ok(None);
-        }
-        let tx = self.db.begin_read().map_err(backend)?;
-        additive(&tx, STATE_ENTRIES, &target)
+        self.state_by_key_in(&tx, scope, concern, &slug)
     }
 
     fn delete_state_by_key(

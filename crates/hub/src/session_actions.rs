@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+pub use ferrohost_claude_terminal::{effort_command, model_command};
+pub use ferrohost_grok_terminal::context_window_command;
 use fl_wire::dispatcher::{plan_interrupt, run_interrupt};
 use fl_wire::identity::VendorRoute;
 
@@ -92,24 +94,6 @@ pub fn validate_model(raw: &str) -> Result<String, String> {
         return Err("model must be a single line with no control characters".to_string());
     }
     Ok(model.to_string())
-}
-
-/// The text pasted into a live CLI to switch its model: `/model <id>`. `model` has been through
-/// [`validate_model`], so it is one line; a bracket tag such as `opus[1m]` is part of the id and
-/// is sent as is.
-pub fn model_command(model: &str) -> String {
-    format!("/model {model}")
-}
-
-/// The text pasted into a live Claude CLI to set its effort level for the session.
-pub fn effort_command(effort: &str) -> String {
-    format!("/effort {effort}")
-}
-
-/// The text pasted into a live Grok CLI to set its context window for the session:
-/// `/context-window <tokens>`. Grok accepts the raw token count as well as the short label.
-pub fn context_window_command(tokens: u64) -> String {
-    format!("/context-window {tokens}")
 }
 
 /// `low`, `medium` or `high` in any case, normalized to lowercase.

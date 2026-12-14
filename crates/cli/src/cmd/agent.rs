@@ -621,7 +621,7 @@ fn discover_live_host_sessions_for_liveness() -> Vec<fl_host_proto::SessionSumma
     };
     client
         .list_sessions()
-        .map(crate::cmd::host::dedup_session_summaries)
+        .map(fl_host_proto::SessionSummary::preferred_per_session)
         .unwrap_or_default()
 }
 

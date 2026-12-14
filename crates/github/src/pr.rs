@@ -10,6 +10,7 @@ pub use fl_core::pr_policy::{PrCommitSummary, PrReviewSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 
 /// Pull request summary returned by GitHub's REST API.
@@ -273,6 +274,48 @@ pub fn create_pr(
 
 /// Fetch a pull request (`GET /repos/{owner}/{repo}/pulls/{number}`).
 pub fn get_pr(client: &Client, repo: &str, number: u64) -> Result<PullRequestView, StoreError> {
+    PullRequestView::from_github_json(&get_pr_json(client, repo, number)?)
+}
+
+/// Read the corroborated base-repository identity on the configured GitHub API.
+/// A fork's head repository has no bearing on the identity of the review target.
+pub fn get_pr_base_repository(
+    client: &Client,
+    repo: &str,
+    number: NonZeroU64,
+) -> Result<NonZeroU64, StoreError> {
+    if !crate::is_owner_repo(repo) {
+        return Err(StoreError::Backend(
+            "invalid GitHub repository locator".into(),
+        ));
+    }
+    let value = get_pr_json(client, repo, number.get())?;
+    pr_base_repository(&value, repo, number)
+}
+
+fn pr_base_repository(
+    value: &Value,
+    repo: &str,
+    number: NonZeroU64,
+) -> Result<NonZeroU64, StoreError> {
+    if value.get("number").and_then(Value::as_u64) != Some(number.get())
+        || !value
+            .pointer("/base/repo/full_name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+    {
+        return Err(StoreError::Backend(
+            "GitHub did not corroborate the requested pull request and base repository".into(),
+        ));
+    }
+    value
+        .pointer("/base/repo/id")
+        .and_then(Value::as_u64)
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| StoreError::Backend("GitHub did not send a valid base repository ID".into()))
+}
+
+fn get_pr_json(client: &Client, repo: &str, number: u64) -> Result<Value, StoreError> {
     let reply = client.send(Method::Get, &format!("/repos/{repo}/pulls/{number}"), None)?;
     if reply.status != 200 {
         return Err(StoreError::Backend(format!(
@@ -280,7 +323,7 @@ pub fn get_pr(client: &Client, repo: &str, number: u64) -> Result<PullRequestVie
             reply.status
         )));
     }
-    PullRequestView::from_github_json(&reply.body)
+    Ok(reply.body)
 }
 
 /// List all commits on a pull request (`GET /repos/{owner}/{repo}/pulls/{number}/commits`).
@@ -595,6 +638,44 @@ fn parse_check_run(v: &Value) -> Result<crate::feedback::PrCheckFact, StoreError
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn pull_request_base_repository_uses_only_corroborated_base_evidence() {
+        let number = 14.try_into().unwrap();
+        let fork_pr = json!({
+            "number": 14,
+            "head": {"repo": {"id": 902, "full_name": "someone/fork"}},
+            "base": {"repo": {"id": 101, "full_name": "Suite/Renamed"}},
+        });
+        let id = super::pr_base_repository(&fork_pr, "suite/RENAMED", number).unwrap();
+        assert_eq!(id.get(), 101);
+        assert!(super::pr_base_repository(&fork_pr, "someone/fork", number).is_err());
+        assert!(super::pr_base_repository(&fork_pr, "suite/old", number).is_err());
+        assert!(
+            super::pr_base_repository(&fork_pr, "suite/renamed", 15.try_into().unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn pull_request_base_repository_refuses_untyped_or_missing_identity() {
+        let number = 14.try_into().unwrap();
+        for invalid in [json!(null), json!("101"), json!(0), json!(-1), json!(101.5)] {
+            let evidence = json!({
+                "number": 14,
+                "head": {"repo": {"id": 902}},
+                "base": {"repo": {"id": invalid, "full_name": "suite/renamed"}},
+            });
+            assert!(super::pr_base_repository(&evidence, "suite/renamed", number).is_err());
+        }
+        assert!(
+            super::pr_base_repository(
+                &json!({"number": 14, "base": null}),
+                "suite/renamed",
+                number
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn a_check_run_keeps_its_conclusion_and_details_url() {

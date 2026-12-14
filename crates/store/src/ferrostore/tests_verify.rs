@@ -1,14 +1,14 @@
 //! The migration verifier and the verified cutover (cutover spec §3.4).
 
 use super::verify::{self, ParityReport};
-use super::{FerroStore, migrate_redb_to_ferrostore};
+use super::{FerroStore, doc, migrate_redb_to_ferrostore};
 use crate::RedbStore;
 use crate::migrate::{migrate_verified, verify_redb_vs_ferrostore};
 use fl_core::agent::{AgentRole, AreaRecord, RegisterAgentArgs};
 use fl_core::at::At;
 use fl_core::conformance::{entry_iri, sample_attempt, sample_record_run};
 use fl_core::escalation::{Escalations, Mark};
-use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
+use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, ThreadId, WireAddress};
 use fl_core::finding::Finding;
 use fl_core::ids::{GateId, ProjectId, RecordId, RevisionId, WorkflowId, WorkflowRunId, seq_iri};
 use fl_core::model::{
@@ -43,6 +43,8 @@ struct Populated {
     project: ProjectId,
     gate: GateId,
     record: RecordId,
+    reply_thread: ThreadId,
+    peer_thread: ThreadId,
     /// Marked for escalation.
     marked: RecordId,
     /// Marked, then tombstoned.
@@ -246,7 +248,9 @@ fn populate(redb: &RedbStore) -> Populated {
             at: At::from_unix_millis(10),
         })
         .unwrap();
-    redb.send_wire_awaiting_daemon(SendWireArgs {
+    redb.mark_wire_awaiting_daemon(&first.id, At::from_unix_millis(10))
+        .unwrap();
+    let reply = SendWireArgs {
         id: None,
         sender_id: None,
         sender_name: "bob".into(),
@@ -261,7 +265,34 @@ fn populate(redb: &RedbStore) -> Populated {
         thread_id: Some(first.thread_id.clone()),
         deadline_at: None,
         at: At::from_unix_millis(11),
-    })
+    };
+    redb.send_wire_awaiting_daemon(reply.clone()).unwrap();
+    let (_, claimed) = redb
+        .send_wire_awaiting_daemon(SendWireArgs {
+            subject: "claimed reply".into(),
+            at: At::from_unix_millis(12),
+            ..reply.clone()
+        })
+        .unwrap();
+    assert!(redb.claim_wire_delivery(&claimed[0]).unwrap());
+    let source = fl_core::mem::MemStore::default();
+    let (peer_mail, _) = source
+        .send_wire(SendWireArgs {
+            subject: "peer history".into(),
+            kind: MessageKind::Mail,
+            reply_to: None,
+            thread_id: None,
+            at: At::from_unix_millis(13),
+            ..reply
+        })
+        .unwrap();
+    let peer_thread = peer_mail.thread_id.clone();
+    redb.import_wire_batch_with_delivery(
+        &[peer_mail],
+        &[],
+        Some(At::from_unix_millis(13)),
+        &Default::default(),
+    )
     .unwrap();
 
     // A state conflict: a local edit and a remote revision off one base.
@@ -330,6 +361,8 @@ fn populate(redb: &RedbStore) -> Populated {
         project,
         gate,
         record,
+        reply_thread: first.thread_id,
+        peer_thread,
         marked,
         gone,
     }
@@ -452,6 +485,9 @@ fn parity_is_clean_on_a_migrated_populated_store() {
         "wire_threads",
         "wire_replies",
         "wire_awaiting_daemon",
+        "wire_awaiting_hosted",
+        "wire_claimed_hosted",
+        "wire_peer_inbox_only",
         "workflow_defs",
         "workflow_slugs",
         "workflow_runs",
@@ -465,6 +501,22 @@ fn parity_is_clean_on_a_migrated_populated_store() {
     assert!(
         !report.tables.iter().any(|t| t.table.starts_with("redb:")),
         "every redb table is on the copy list"
+    );
+    assert!(
+        view(
+            &report,
+            &format!("MessageStore::list_wire_thread({})", populated.reply_thread)
+        )
+        .redb_rows
+            >= 2
+    );
+    assert_eq!(
+        view(
+            &report,
+            &format!("MessageStore::list_wire_thread({})", populated.peer_thread)
+        )
+        .redb_rows,
+        1
     );
     for (prefix, at_least) in [
         ("Catalog::list_projects", 1),
@@ -486,7 +538,6 @@ fn parity_is_clean_on_a_migrated_populated_store() {
         ("MessageStore::list_wire_inbox", 2),
         ("MessageStore::wire_messages_after", 2),
         ("MessageStore::wire_receipts_after", 2),
-        ("MessageStore::list_wire_thread(", 2),
         ("MessageStore::list_wire_receipts(", 1),
         ("WorkflowStore::list_workflow_defs(all)", 1),
         ("WorkflowStore::list_workflow_runs(all)", 1),
@@ -644,6 +695,195 @@ fn data_outside_the_copy_list_is_a_mismatch_on_either_side() {
         .unwrap();
     let report = verify_redb_vs_ferrostore(&redb, &ferro).unwrap();
     assert_eq!(mismatch_names(&report), vec!["__meta".to_string()]);
+}
+
+#[test]
+fn parity_rejects_inbox_only_wire_with_an_admission_on_either_side() {
+    let (_dir, redb, ferro, _) = migrated();
+    let hosted = redb
+        .list_wire_delivery_admissions()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.hosted.is_some())
+        .unwrap()
+        .message_id;
+    assert_eq!(
+        redb.wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ferro
+            .wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    ferro
+        .put_doc(doc::WIRE_PEER_INBOX_ONLY, hosted.as_str(), &json!(null))
+        .unwrap();
+    assert!(
+        ferro
+            .wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .is_empty()
+    );
+    let error = verify_redb_vs_ferrostore(&redb, &ferro).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("FerroStore inbox-only Wire message")
+    );
+
+    let tx = redb.db.begin_write().unwrap();
+    tx.open_table(crate::ferrowire::WIRE_PEER_INBOX_ONLY)
+        .unwrap()
+        .insert(hosted.as_str(), ())
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(
+        redb.wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .is_empty()
+    );
+    let error = verify_redb_vs_ferrostore(&redb, &ferro).unwrap_err();
+    assert!(error.to_string().contains("redb inbox-only Wire message"));
+}
+
+#[test]
+fn wire_queue_guard_migration_preserves_exact_unit_and_schema() {
+    use fl_core::{ferrowire::DeliveryStatus, store::WireQueueGuardArm};
+
+    let dir = tempfile::tempdir().unwrap();
+    let redb = RedbStore::open(&dir.path().join("source.redb")).unwrap();
+    populate(&redb);
+    let hosted = redb
+        .list_wire_delivery_admissions()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.hosted.is_some())
+        .unwrap();
+    let receipt = redb
+        .list_wire_receipts(&hosted.message_id)
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        redb.arm_wire_queue_guard(&receipt, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    let advanced = redb
+        .update_wire_receipt(
+            &receipt.message_id,
+            &receipt.recipient_name,
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(15),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(advanced.status, DeliveryStatus::Acked);
+    redb.verify_wire_invariants().unwrap();
+
+    {
+        let socket = dir.path().join("target.sock");
+        let mut server =
+            super::FerroStoreServer::bind_unix(&socket, FerroStore::in_memory()).unwrap();
+        let remote = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
+        let before = remote.format_version().unwrap();
+        let error = migrate_redb_to_ferrostore(&redb, &remote).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires an offline embedded FerroStore"),
+            "{error}"
+        );
+        assert_eq!(remote.format_version().unwrap(), before);
+        assert!(
+            remote
+                .get_wire_message(&receipt.message_id)
+                .unwrap()
+                .is_none()
+        );
+        drop(remote);
+        server.shutdown().unwrap();
+    }
+
+    let path = dir.path().join("migrated.fls");
+    let ferro = FerroStore::open(&path).unwrap();
+    migrate_redb_to_ferrostore(&redb, &ferro).unwrap();
+    drop(ferro);
+    let ferro = FerroStore::open(&path).unwrap();
+    let report = verify_redb_vs_ferrostore(&redb, &ferro).unwrap();
+    assert!(report.is_clean(), "{:?}", mismatch_names(&report));
+    let guard = table(&report, "wire_queue_guard");
+    assert_eq!((guard.redb_rows, guard.ferro_rows), (1, 1));
+    let key = format!("{}\u{1f}{}", receipt.recipient_id, receipt.message_id);
+    let mut exact = Sha256::new();
+    exact.update((key.len() as u64).to_le_bytes());
+    exact.update(key.as_bytes());
+    exact.update(4_u64.to_le_bytes());
+    exact.update(b"null");
+    assert_eq!(guard.redb_hash, <[u8; 32]>::from(exact.finalize()));
+    assert_eq!(
+        ferro
+            .get_doc(doc::SCHEMA_COLLECTION, doc::SCHEMA_KEY)
+            .unwrap(),
+        Some(json!(11))
+    );
+    assert!(ferro.wire_queue_guarded(&advanced).unwrap());
+
+    ferro
+        .put_doc_unchecked(
+            doc::WIRE_QUEUE_GUARD,
+            &key,
+            &json!({"guarded": true}),
+            false,
+        )
+        .unwrap();
+    assert!(verify_redb_vs_ferrostore(&redb, &ferro).is_err());
+
+    ferro
+        .delete_doc_unchecked(doc::WIRE_QUEUE_GUARD, &key)
+        .unwrap();
+    let report = verify_redb_vs_ferrostore(&redb, &ferro).unwrap();
+    assert_eq!(mismatch_names(&report), vec![doc::WIRE_QUEUE_GUARD]);
+
+    let tx = redb.db.begin_write().unwrap();
+    tx.open_table(crate::META)
+        .unwrap()
+        .insert(crate::FORMAT_KEY, crate::FORMAT_WITH_AREA_PARENT)
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(redb.verify_wire_invariants().is_err());
+    let destination = FerroStore::in_memory();
+    assert!(migrate_redb_to_ferrostore(&redb, &destination).is_err());
+    assert!(
+        destination
+            .get_wire_message(&receipt.message_id)
+            .unwrap()
+            .is_none()
+    );
+
+    let tx = redb.db.begin_write().unwrap();
+    tx.open_table(crate::META)
+        .unwrap()
+        .insert(crate::FORMAT_KEY, crate::FORMAT_WITH_WIRE_QUEUE_GUARD)
+        .unwrap();
+    tx.open_table(crate::ferrowire::WIRE_INBOX)
+        .unwrap()
+        .remove((receipt.recipient_id.as_str(), receipt.message_id.as_str()))
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(redb.verify_wire_invariants().is_err());
+    assert!(migrate_redb_to_ferrostore(&redb, &destination).is_err());
+    assert!(
+        destination
+            .get_wire_message(&receipt.message_id)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -969,6 +1209,8 @@ fn the_redb_stays_locked_from_the_copy_until_after_the_chmod() {
     let tmp = tempfile::tempdir().unwrap();
     let redb_path = redb_file(tmp.path());
     let fls = tmp.path().join("fl.fls");
+    let bytes = std::fs::read(&redb_path).unwrap();
+    let modified = std::fs::metadata(&redb_path).unwrap().modified().unwrap();
     let mut after_copy = None;
     let mut before_chmod = None;
     let report = verify::migrate_verified_with_before_chmod(
@@ -976,6 +1218,7 @@ fn the_redb_stays_locked_from_the_copy_until_after_the_chmod() {
         &fls,
         |_| {
             after_copy = Some(open_failure(&redb_path));
+            assert!(RedbStore::open_read_only(&redb_path, 0).is_ok());
             Ok(())
         },
         || {
@@ -983,6 +1226,7 @@ fn the_redb_stays_locked_from_the_copy_until_after_the_chmod() {
             assert!(fls.is_file(), "the store is published before the chmod");
             assert_eq!(mode(&redb_path), 0o600, "the chmod has not run yet");
             before_chmod = Some(open_failure(&redb_path));
+            assert!(RedbStore::open_read_only(&redb_path, 0).is_ok());
         },
     )
     .unwrap();
@@ -990,6 +1234,11 @@ fn the_redb_stays_locked_from_the_copy_until_after_the_chmod() {
     assert_eq!(after_copy, Some(Some(LOCKED.to_string())));
     assert_eq!(before_chmod, Some(Some(LOCKED.to_string())));
     assert_eq!(mode(&redb_path), 0o400);
+    assert_eq!(std::fs::read(&redb_path).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(&redb_path).unwrap().modified().unwrap(),
+        modified
+    );
 
     // Once the call returns the lock is gone: what refuses an open now is the
     // mode, and with the mode put back the file opens at once.
@@ -1285,4 +1534,121 @@ fn a_frozen_redb_says_how_to_reach_the_store() {
     let held = RedbStore::open(&redb_path).unwrap();
     assert_eq!(open_failure(&redb_path), Some(LOCKED.to_string()));
     drop(held);
+}
+
+#[test]
+fn wire_queue_retention_migration_refuses_without_changing_the_source() {
+    use fl_core::ferrowire::WireQueueGuardEvidence;
+    use fl_core::wire_queue_retention::{WireQueueReceiptPin, WireQueueRetentionOp as Op};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.redb");
+    let source = RedbStore::open(&path).unwrap();
+    populate(&source);
+    let (sequence, message) = source.wire_messages_after(0).unwrap()[0].clone();
+    let receipt = source.list_wire_receipts(&message.id).unwrap().remove(0);
+    source.arm_wire_queue_guard(&receipt, true).unwrap();
+    let term = RevisionId(seq_iri(71));
+    let pin = WireQueueReceiptPin::from_evidence(
+        receipt.recipient_name.clone(),
+        &WireQueueGuardEvidence {
+            receipt: receipt.clone(),
+            message_seq: sequence,
+        },
+    );
+    source
+        .wire_queue_retention(&Op::Begin {
+            previous: None,
+            term: term.clone(),
+        })
+        .unwrap();
+    source
+        .wire_queue_retention(&Op::Pin {
+            term: term.clone(),
+            pin: pin.clone(),
+            expected: receipt,
+        })
+        .unwrap();
+    let destination = FerroStore::in_memory();
+    let err = migrate_redb_to_ferrostore(&source, &destination).unwrap_err();
+    assert!(err.to_string().contains("Wire queue receipt reservations"));
+    assert!(destination.list_projects().unwrap().is_empty());
+    drop(source);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let fls = dir.path().join("held.fls");
+    let error = migrate_verified(&path, &fls).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Wire queue receipt reservations")
+    );
+    assert_eq!(entries(dir.path()), vec!["held.redb".to_string()]);
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+
+    let opts = crate::StoreOptions {
+        backend: Some(crate::BackendKind::Ferro),
+        unmigrated: crate::Unmigrated::Migrate,
+        ..Default::default()
+    };
+    let error = crate::open_store_with(&path, &opts).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("Wire queue receipt reservations")
+    );
+    assert!(!fls.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+
+    let source = RedbStore::open(&path).unwrap();
+    source.verify_wire_invariants().unwrap();
+    let tx = source.db.begin_write().unwrap();
+    tx.open_table(crate::ferrowire::WIRE_MSG_LOG)
+        .unwrap()
+        .remove(sequence)
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(source.verify_wire_invariants().is_err());
+    assert!(
+        source
+            .wire_queue_retention(&Op::Observe {
+                term: term.clone(),
+                pin: pin.clone(),
+            })
+            .is_err()
+    );
+    assert!(source.prune_wire(At::from_unix_millis(50)).is_err());
+    let tx = source.db.begin_write().unwrap();
+    tx.open_table(crate::ferrowire::WIRE_MSG_LOG)
+        .unwrap()
+        .insert(sequence, message.id.as_str())
+        .unwrap();
+    tx.commit().unwrap();
+    source
+        .wire_queue_retention(&Op::Forget {
+            term: term.clone(),
+            pin,
+        })
+        .unwrap();
+    source.wire_queue_retention(&Op::Retire { term }).unwrap();
+    drop(source);
+    assert!(
+        migrate_verified(&path, &fls)
+            .unwrap_err()
+            .to_string()
+            .contains("Wire queue receipt reservations")
+    );
+
+    let clean = redb_file(dir.path());
+    assert!(migrate_verified(&clean, &fls).unwrap().is_clean());
 }

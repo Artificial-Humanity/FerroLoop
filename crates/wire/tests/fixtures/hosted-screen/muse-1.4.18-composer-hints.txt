@@ -1,0 +1,23 @@
+Type @ to search and insert workspace file paths
+Start a message with ! to run a shell command yourself
+Paste an image with Ctrl+V — file paths and URLs work too
+Press Alt+V to dictate instead of typing
+Tab queues or steers while a run is active
+Press ? on an empty composer to see keyboard shortcuts
+Press Ctrl+O to expand collapsed tool output
+/side asks a quick question without touching this thread
+/fork branches the conversation from the latest point
+/goal pins a session objective with a progress bar
+/resume reopens a past session (--last for the latest)
+Ask to 'use a workflow' to fan out parallel agents on big tasks
+Say 'use a workflow' to fan out agents on big tasks
+Ask to monitor a running build or log and get pinged on changes
+/agent opens the subagent command center
+/tasks shows workflows, subagents and terminals in one place
+/loop 10m <prompt> schedules a recurring prompt
+Ctrl+B sends the selected task to the background queue
+/skills browses ready-made skills for repeatable procedures
+/plugins marketplace installs new commands and skills
+/effort adjusts reasoning depth vs speed
+/usage shows this session's token usage
+/export saves the conversation to a text file

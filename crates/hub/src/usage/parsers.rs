@@ -1,5 +1,10 @@
+use ferrohost_antigravity_transcript_evidence::{
+    UsageKind, UsageReplayCursor, decode_usage as decode_antigravity_usage,
+};
 use ferrohost_claude_transcript_evidence::{AssistantUsage, decode_assistant_usage};
-use ferrohost_codex_usage_evidence::{UsageCounters, UsageEvidence, decode_usage};
+use ferrohost_codex_usage_evidence::{
+    SnapshotCursor, SnapshotReconciliation, UsageCounters, UsageEvidence, decode_usage,
+};
 use ferrohost_muse_transcript_evidence::{CompletedUsage, decode_completed_usage};
 use fl_watch::usage::{ParserState, TokenCounts, UsageBucket, UsageVendor};
 
@@ -13,34 +18,12 @@ pub enum ParseOutcome {
     Malformed,
 }
 
-fn identifier(v: Option<&serde_json::Value>) -> Option<String> {
-    identifier_text(v?.as_str()?)
-}
-
 fn identifier_text(s: &str) -> Option<String> {
     (s.len() <= 256
         && !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b)))
     .then(|| s.to_owned())
-}
-
-fn token(v: &serde_json::Value, key: &str) -> Option<u64> {
-    v.get(key).and_then(serde_json::Value::as_u64)
-}
-fn counts(
-    v: &serde_json::Value,
-    input: &str,
-    output: &str,
-    read: &str,
-    write: &str,
-) -> fl_watch::usage::TokenCounts {
-    fl_watch::usage::TokenCounts {
-        input: token(v, input),
-        output: token(v, output),
-        cache_read: token(v, read),
-        cache_write: token(v, write),
-    }
 }
 
 fn codex_counts(counters: UsageCounters) -> TokenCounts {
@@ -52,28 +35,34 @@ fn codex_counts(counters: UsageCounters) -> TokenCounts {
     }
 }
 
-fn difference(
-    now: &fl_watch::usage::TokenCounts,
-    prev: &fl_watch::usage::TokenCounts,
-) -> Option<fl_watch::usage::TokenCounts> {
-    fn delta(a: Option<u64>, b: Option<u64>) -> Option<Option<u64>> {
-        match (a, b) {
-            (Some(a), Some(b)) => a.checked_sub(b).map(Some),
-            (None, None) => Some(None),
-            _ => None,
-        }
-    }
-    Some(fl_watch::usage::TokenCounts {
-        input: delta(now.input, prev.input)?,
-        output: delta(now.output, prev.output)?,
-        cache_read: delta(now.cache_read, prev.cache_read)?,
-        cache_write: delta(now.cache_write, prev.cache_write)?,
-    })
-}
-fn empty(c: &fl_watch::usage::TokenCounts) -> bool {
-    [c.input, c.output, c.cache_read, c.cache_write]
-        .into_iter()
-        .all(|x| x.unwrap_or(0) == 0)
+fn reconcile_codex_snapshot(
+    state: &mut ParserState,
+    total: UsageCounters,
+    last: Option<UsageCounters>,
+    ordinal: Option<u64>,
+) -> SnapshotReconciliation {
+    let mut cursor = SnapshotCursor {
+        totals: state.codex_totals.as_ref().map(|counts| UsageCounters {
+            input: counts.input,
+            output: counts.output,
+            cache_read: counts.cache_read,
+            cache_write: counts.cache_write,
+        }),
+        legacy_unsafe: state.codex_unsafe,
+        baseline_only: state.codex_baseline_only,
+        fork_start_ordinal: state.codex_fork_start_ordinal,
+        fork_unbounded: state.codex_fork_unbounded,
+        fork_baseline_seen: state.codex_fork_baseline_seen,
+        model_changed: state.codex_model_changed,
+    };
+    let result = cursor.reconcile(total, last, ordinal);
+    state.codex_totals = cursor.totals.map(codex_counts);
+    state.codex_unsafe = cursor.legacy_unsafe;
+    state.codex_baseline_only = cursor.baseline_only;
+    state.codex_fork_unbounded = cursor.fork_unbounded;
+    state.codex_fork_baseline_seen = cursor.fork_baseline_seen;
+    state.codex_model_changed = cursor.model_changed;
+    result
 }
 
 fn bucket(
@@ -143,124 +132,70 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                 .and_then(crate::discovery::parse_timestamp_value_ms)
         });
     let hour = event_time.map(|t| t / 3_600_000 * 3_600_000);
-    let kind = v.get("type").and_then(Value::as_str);
     match vendor {
         UsageVendor::Antigravity => {
-            // An invoke_subagent tool result records its own creation timestamp and
-            // the newly created conversation ID. Retain only these fields; neither
-            // the result body nor its workspace paths belong in usage documents.
-            if kind == Some("GENERIC")
-                && let Some(content) = v.get("content").and_then(Value::as_str)
-                && let Some(created) = content
-                    .lines()
-                    .next()
-                    .and_then(|line| line.strip_prefix("Created At: "))
-                && let Some(launch_time_ms) =
-                    crate::discovery::parse_timestamp_value_ms(&Value::String(created.to_owned()))
-                && let Some((_, object)) = content.split_once("Created the following subagent:\n")
-                && let Some(Ok(result)) = serde_json::Deserializer::from_str(object.trim_start())
-                    .into_iter::<Value>()
-                    .next()
-                && let Some(id) = result
-                    .get("conversationId")
-                    .and_then(Value::as_str)
-                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            let evidence = decode_antigravity_usage(&v);
+            if let UsageKind::Other {
+                generic_result: Some(result),
+                ..
+            } = &evidence.kind
             {
-                let launch = fl_watch::usage::AntigravityLaunch {
-                    session_id: id.to_string(),
-                    launch_time_ms,
-                };
-                if !state.antigravity_launches.contains(&launch) {
-                    if state.antigravity_launches.len() >= 4096 {
-                        return ParseOutcome::Incomplete;
+                if let Some(created) = result.launch_created_at()
+                    && let Some(launch_time_ms) = crate::discovery::parse_timestamp_value_ms(
+                        &Value::String(created.to_owned()),
+                    )
+                    && let Some(id) = result
+                        .launch_conversation_id()
+                        .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+                {
+                    let launch = fl_watch::usage::AntigravityLaunch {
+                        session_id: id.to_string(),
+                        launch_time_ms,
+                    };
+                    if !state.antigravity_launches.contains(&launch) {
+                        if state.antigravity_launches.len() >= 4096 {
+                            return ParseOutcome::Incomplete;
+                        }
+                        state.antigravity_launches.push(launch);
                     }
-                    state.antigravity_launches.push(launch);
+                }
+                if let Some(id) = result
+                    .parent_conversation_id()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                {
+                    let id = id.to_string();
+                    if !state.antigravity_parents.contains(&id) {
+                        if state.antigravity_parents.len() >= 8 {
+                            return ParseOutcome::Incomplete;
+                        }
+                        state.antigravity_parents.push(id);
+                    }
                 }
             }
-            if kind == Some("GENERIC")
-                && let Some(id) = v
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .and_then(|content| {
-                        content
-                            .split_once("Message sent to \"")
-                            .map(|(_, suffix)| suffix)
-                    })
-                    .and_then(|suffix| suffix.split('\"').next())
-                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            {
-                let id = id.to_string();
-                if !state.antigravity_parents.contains(&id) {
-                    if state.antigravity_parents.len() >= 8 {
-                        return ParseOutcome::Incomplete;
-                    }
-                    state.antigravity_parents.push(id);
-                }
-            }
-            let step = v.get("step_index").and_then(Value::as_u64);
-            let newer_than_planner = match (event_time, state.antigravity_last_planner_ms) {
-                (Some(current), Some(previous)) if current > previous => true,
-                (Some(current), Some(previous)) if current == previous => matches!(
-                    (step, state.antigravity_last_planner_step),
-                    (Some(current), Some(previous)) if current > previous
-                ),
-                _ => false,
+            let step = evidence.step_index;
+            let mut cursor = UsageReplayCursor {
+                last_step: &mut state.antigravity_last_step,
+                last_planner_ms: &mut state.antigravity_last_planner_ms,
+                last_planner_step: &mut state.antigravity_last_planner_step,
+                unsafe_replay: &mut state.antigravity_unsafe,
             };
-            if kind == Some("PLANNER_RESPONSE")
-                && event_time.is_some()
-                && state.antigravity_last_planner_ms.is_some()
-                && !newer_than_planner
-            {
+            if !cursor.observe_step(&evidence, event_time) {
                 return ParseOutcome::Incomplete;
             }
-            if state.antigravity_unsafe && newer_than_planner {
-                state.antigravity_unsafe = false;
-            }
-            if state.antigravity_unsafe {
-                match (
-                    v.get("step_index").and_then(Value::as_u64),
-                    state.antigravity_last_step,
-                ) {
-                    (Some(step), Some(previous)) if step > previous => {
-                        state.antigravity_unsafe = false
-                    }
-                    _ => return ParseOutcome::Incomplete,
-                }
-            }
-            if let Some(step) = v.get("step_index").and_then(Value::as_u64) {
-                if let Some(prev) = state.antigravity_last_step
-                    && (step < prev
-                        || (step <= 1 && step <= prev)
-                        || (kind == Some("PLANNER_RESPONSE") && step == prev))
-                    && !newer_than_planner
-                {
-                    state.antigravity_unsafe = true;
-                    return ParseOutcome::Incomplete;
-                }
-                state.antigravity_last_step = Some(step);
-            }
-            if kind != Some("PLANNER_RESPONSE") {
-                return if [
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_write_tokens",
-                ]
-                .iter()
-                .any(|key| v.get(key).is_some())
-                {
-                    ParseOutcome::Incomplete
-                } else {
-                    ParseOutcome::Ignore
-                };
-            }
-            let c = counts(
-                &v,
-                "input_tokens",
-                "output_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-            );
+            let usage = match evidence.kind {
+                UsageKind::PlannerResponse(usage) => usage,
+                UsageKind::Other {
+                    has_token_fields: true,
+                    ..
+                } => return ParseOutcome::Incomplete,
+                UsageKind::Other { .. } => return ParseOutcome::Ignore,
+            };
+            let c = TokenCounts {
+                input: usage.input,
+                output: usage.output,
+                cache_read: usage.cache_read,
+                cache_write: usage.cache_write,
+            };
             if c.input.is_none()
                 && c.output.is_none()
                 && c.cache_read.is_none()
@@ -272,27 +207,26 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             // Suppress an indistinguishable replay and report that it may also be a
             // separate call; never hash or retain arbitrary transcript fields.
             use sha2::{Digest, Sha256};
+            let model = usage.model.and_then(identifier_text);
             let signature = format!(
                 "{:?}|{:?}|{:?}|{:?}|{:?}",
                 c,
-                v.get("step_index").and_then(Value::as_u64),
-                v.get("created_at")
+                step,
+                usage
+                    .created_at
                     .and_then(crate::discovery::parse_timestamp_value_ms),
-                identifier(v.get("model")),
+                model,
                 hour
             );
             let digest = Sha256::digest(signature.as_bytes());
             if seen_before(&mut state.antigravity_seen, &digest) {
                 return ParseOutcome::Incomplete;
             }
-            if let Some(event_time) = event_time {
-                state.antigravity_last_planner_ms = Some(event_time);
-                state.antigravity_last_planner_step = step;
-            }
-            ParseOutcome::Observation(bucket(identifier(v.get("model")), hour, c, 0))
+            cursor.confirm_planner(step, event_time);
+            ParseOutcome::Observation(bucket(model, hour, c, 0))
         }
         UsageVendor::Codex => {
-            let (c, last, ordinal) = match decode_usage(&v) {
+            let (total, last, ordinal) = match decode_usage(&v) {
                 UsageEvidence::SessionMeta {
                     parent_thread_id,
                     timestamp,
@@ -320,77 +254,24 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                     ordinal,
                     total: Some(total),
                     last,
-                } => (codex_counts(total), last.map(codex_counts), ordinal),
+                } => (total, last, ordinal),
                 UsageEvidence::Other | UsageEvidence::TokenCount { total: None, .. } => {
                     return ParseOutcome::Ignore;
                 }
             };
-            if state.codex_fork_unbounded {
-                state.codex_fork_unbounded = false;
-                if last.as_ref() != Some(&c)
-                    || [c.input, c.output, c.cache_read, c.cache_write]
-                        .iter()
-                        .all(Option::is_none)
-                {
-                    state.codex_totals = Some(c);
-                    return ParseOutcome::Incomplete;
+            match reconcile_codex_snapshot(state, total, last, ordinal) {
+                SnapshotReconciliation::Ignore => ParseOutcome::Ignore,
+                SnapshotReconciliation::Incomplete => ParseOutcome::Incomplete,
+                SnapshotReconciliation::Delta(delta) => ParseOutcome::Observation(bucket(
+                    state.model.clone(),
+                    hour,
+                    codex_counts(delta),
+                    0,
+                )),
+                SnapshotReconciliation::AmbiguousModelDelta(delta) => {
+                    ParseOutcome::IncompleteObservation(bucket(None, hour, codex_counts(delta), 0))
                 }
             }
-            if let Some(start) = state.codex_fork_start_ordinal {
-                match ordinal {
-                    Some(ordinal) if ordinal < start => {
-                        state.codex_totals = Some(c);
-                        state.codex_fork_baseline_seen = true;
-                        return ParseOutcome::Ignore;
-                    }
-                    Some(_) if !state.codex_fork_baseline_seen => {
-                        state.codex_totals = Some(c);
-                        state.codex_fork_baseline_seen = true;
-                        return ParseOutcome::Incomplete;
-                    }
-                    None => {
-                        state.codex_totals = Some(c);
-                        return ParseOutcome::Incomplete;
-                    }
-                    Some(_) => {}
-                }
-            }
-            if state.codex_baseline_only {
-                state.codex_totals = Some(c);
-                state.codex_baseline_only = false;
-                state.codex_unsafe = false;
-                return ParseOutcome::Incomplete;
-            }
-            if state.codex_unsafe {
-                // Older documents could be left unsafe indefinitely after a
-                // counter reset. Establish one conservative baseline and resume.
-                state.codex_totals = Some(c);
-                state.codex_unsafe = false;
-                return ParseOutcome::Incomplete;
-            }
-            let delta = if let Some(previous) = &state.codex_totals {
-                let Some(delta) = difference(&c, previous) else {
-                    state.codex_totals = Some(c);
-                    state.codex_unsafe = false;
-                    return ParseOutcome::Incomplete;
-                };
-                delta
-            } else {
-                c.clone()
-            };
-            state.codex_totals = Some(c);
-            if empty(&delta) {
-                return ParseOutcome::Ignore;
-            }
-            if state.codex_model_changed {
-                state.codex_model_changed = false;
-                // The last-response counters prove the entire delta belongs to
-                // the new model. Otherwise a late snapshot may straddle models.
-                if last.as_ref() != Some(&delta) {
-                    return ParseOutcome::IncompleteObservation(bucket(None, hour, delta, 0));
-                }
-            }
-            ParseOutcome::Observation(bucket(state.model.clone(), hour, delta, 0))
         }
         UsageVendor::Claude => {
             let AssistantUsage::Observed(observation) = decode_assistant_usage(&v) else {
@@ -661,6 +542,277 @@ mod tests {
         assert_eq!(b.hour_ms, Some(1794312000000));
     }
     #[test]
+    fn antigravity_replay_recovers_before_charge_but_confirms_only_accepted_planners() {
+        let mut state = ParserState {
+            antigravity_last_step: Some(2),
+            antigravity_unsafe: true,
+            ..ParserState::default()
+        };
+        let parse = |state: &mut ParserState, step, seconds, input: Option<u64>| {
+            let row = serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": step,
+                "timestamp": 1_794_312_000_u64 + seconds,
+                "input_tokens": input,
+            });
+            parse_line(
+                UsageVendor::Antigravity,
+                &serde_json::to_vec(&row).unwrap(),
+                state,
+            )
+        };
+        observation(parse(&mut state, 3, 20_u64, Some(1)));
+        assert!(!state.antigravity_unsafe);
+        assert_eq!(parse(&mut state, 9, 19, Some(1)), ParseOutcome::Incomplete);
+        assert_eq!(state.antigravity_last_step, Some(3));
+        assert_eq!(parse(&mut state, 4, 21, None), ParseOutcome::Ignore);
+        assert_eq!(state.antigravity_last_step, Some(4));
+        assert_eq!(state.antigravity_last_planner_step, Some(3));
+
+        // Same tokens, step and hour as the first charge. Its newer timestamp
+        // allows the step to rewind, but the duplicate charge cannot confirm it.
+        assert_eq!(parse(&mut state, 3, 22, Some(1)), ParseOutcome::Incomplete);
+        assert_eq!(state.antigravity_last_step, Some(3));
+        assert_eq!(state.antigravity_last_planner_ms, Some(1_794_312_020_000));
+        observation(parse(&mut state, 2, 21, Some(2)));
+    }
+
+    #[test]
+    fn antigravity_usage_parity_preserves_outcomes_and_serialized_state() {
+        use ParseOutcome::{Ignore, Incomplete, Malformed, Observation};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let mut saved = serde_json::to_value(ParserState {
+            parser_revision: Some(3),
+            observed_len: Some(83),
+            model: Some("saved-state".into()),
+            ..ParserState::default()
+        })
+        .unwrap();
+        saved["antigravity_seen"] = json!(vec![0u64; 128]);
+        let mut state: ParserState = serde_json::from_value(saved).unwrap();
+        let first = bucket(
+            Some("gemini:2/v1".into()),
+            Some(1794312000000),
+            counts(Some(0), Some(u64::MAX), Some(4), Some(8)),
+            0,
+        );
+        let partial = bucket(
+            None,
+            Some(1794312000000),
+            counts(None, None, None, Some(0)),
+            0,
+        );
+        let untimed = bucket(None, None, counts(Some(1), None, None, None), 0);
+        let timed = bucket(
+            None,
+            Some(1794315600000),
+            counts(Some(1), None, None, None),
+            0,
+        );
+        let cases: &[(&str, &str, ParseOutcome)] = &[
+            ("malformed", "{", Malformed),
+            ("non-object", "[]", Ignore),
+            (
+                "unknown kind",
+                r#"{"type":"planner_response","cache_write_tokens":null}"#,
+                Incomplete,
+            ),
+            (
+                "future fields",
+                r#"{"type":7,"step_index":2.0,"cached_input_tokens":3,"usage":{"input_tokens":5}}"#,
+                Ignore,
+            ),
+            (
+                "non-string content",
+                r#"{"type":"GENERIC","content":{"conversationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}"#,
+                Ignore,
+            ),
+            (
+                "links in other kinds",
+                r#"{"type":"USER_INPUT","content":"Message sent to \"ffffffff-ffff-4fff-8fff-ffffffffffff\""}"#,
+                Ignore,
+            ),
+            (
+                "both links",
+                r#"{"type":"GENERIC","step_index":2,"content":"Created At: 2026-11-10T12:30:00Z\r\nextra text\nCreated the following subagent:\n\u2003{\"conversationId\":\"\\u0041AAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA\",\"workspace\":\"private\"}Message sent to \"BBBBBBBBBBBB4BBB8BBBBBBBBBBBBBBB\". ignored"}"#,
+                Ignore,
+            ),
+            (
+                "malformed first JSON",
+                r#"{"type":"GENERIC","content":"Created At: 2026-11-10T12:30:00Z\nCreated the following subagent:\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\",}\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "first JSON only",
+                r#"{"type":"GENERIC","content":"Created At: 2026-11-10T12:30:00Z\nCreated the following subagent:\n{\"conversationId\":false}\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "CRLF marker",
+                r#"{"type":"GENERIC","content":"Created At: 2026-11-10T12:30:00Z\r\nCreated the following subagent:\r\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "exact first line",
+                r#"{"type":"GENERIC","content":" Created At: 2026-11-10T12:30:00Z\nCreated the following subagent:\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "timestamp priority",
+                r#"{"type":"PLANNER_RESPONSE","step_index":7,"timestamp":"2026-11-10T12:30:00Z","created_at":1794317400000,"recorded_at":1794321000000000,"model":"gemini:2/v1","input_tokens":0,"output_tokens":18446744073709551615,"cache_read_tokens":4,"cache_write_tokens":8}"#,
+                Observation(first),
+            ),
+            (
+                "same-time same step",
+                r#"{"type":"PLANNER_RESPONSE","step_index":7,"timestamp":"2026-11-10T12:30:00Z","input_tokens":5}"#,
+                Incomplete,
+            ),
+            (
+                "same-time later step",
+                r#"{"type":"PLANNER_RESPONSE","step_index":8,"timestamp":null,"created_at":" 1794313800 ","model":" padded ","input_tokens":-1,"output_tokens":1.25,"cache_read_tokens":"4","cache_write_tokens":0,"inputTokens":9}"#,
+                Observation(partial),
+            ),
+            (
+                "rewind",
+                r#"{"type":"USER_INPUT","step_index":1}"#,
+                Incomplete,
+            ),
+            (
+                "parent before unsafe check",
+                r#"{"type":"GENERIC","content":"Message sent to \"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}"#,
+                Incomplete,
+            ),
+            (
+                "recover with empty planner",
+                r#"{"type":"PLANNER_RESPONSE","step_index":9,"input_tokens":null,"output_tokens":[],"cache_read_tokens":-1,"cache_write_tokens":{}}"#,
+                Ignore,
+            ),
+            (
+                "same step without a time",
+                r#"{"type":"PLANNER_RESPONSE","step_index":9,"input_tokens":1}"#,
+                Incomplete,
+            ),
+            (
+                "recover with newer time",
+                r#"{"type":"FUTURE_STEP","step_index":1,"timestamp":0,"created_at":false,"recorded_at":1794313860000000}"#,
+                Ignore,
+            ),
+            (
+                "untimed charge",
+                r#"{"type":"PLANNER_RESPONSE","step_index":"1","created_at":[],"model":7,"input_tokens":1}"#,
+                Observation(untimed),
+            ),
+            (
+                "untimed replay",
+                r#"{"type":"PLANNER_RESPONSE","step_index":1.0,"created_at":{},"model":" invalid ","input_tokens":1,"future_id":"another call"}"#,
+                Incomplete,
+            ),
+            (
+                "timed charge",
+                r#"{"type":"PLANNER_RESPONSE","timestamp":"2026-11-10T13:21:00Z","created_at":"2026-11-10T12:01:00Z","input_tokens":1}"#,
+                Observation(timed.clone()),
+            ),
+            (
+                "timed replay",
+                r#"{"type":"PLANNER_RESPONSE","timestamp":"2026-11-10T13:22:00Z","created_at":1794312060000000,"input_tokens":1}"#,
+                Incomplete,
+            ),
+            (
+                "different created_at",
+                r#"{"type":"PLANNER_RESPONSE","timestamp":"2026-11-10T13:22:00Z","created_at":"2026-11-10T12:02:00Z","input_tokens":1}"#,
+                Observation(timed),
+            ),
+        ];
+        let mut trace = Vec::new();
+        for (name, line, expected) in cases {
+            let outcome = parse_line(UsageVendor::Antigravity, line.as_bytes(), &mut state);
+            assert_eq!(&outcome, expected, "{name}");
+            let outcome = match outcome {
+                Observation(bucket) => json!({"observation": bucket}),
+                Ignore | Incomplete | Malformed => json!(format!("{outcome:?}")),
+                unexpected => panic!("unexpected Antigravity outcome: {unexpected:?}"),
+            };
+            let serialized = serde_json::to_string(&state).unwrap();
+            state = serde_json::from_str(&serialized).unwrap();
+            trace.push(json!([name, outcome, serialized]));
+        }
+        assert_eq!(state.antigravity_launches.len(), 1);
+        assert_eq!(
+            state.antigravity_launches[0].session_id,
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        );
+        assert_eq!(state.antigravity_launches[0].launch_time_ms, 1794313800000);
+        assert_eq!(
+            state.antigravity_parents,
+            [
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+            ]
+        );
+
+        let trace = serde_json::to_string(&trace).unwrap();
+        println!("ANTIGRAVITY_USAGE_PARITY {trace}");
+        // Captured with the legacy parser before native decoding moved to FerroHost.
+        assert_eq!(
+            format!("{:x}", Sha256::digest(trace)),
+            "29280ab5d297a2d532293cbfcbeb861660838933b8e6638926a5ad9f2ce8f939"
+        );
+    }
+
+    #[test]
+    fn antigravity_usage_link_limits_preserve_update_order() {
+        let child = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let row = serde_json::json!({
+            "type": "GENERIC",
+            "step_index": 7,
+            "content": format!("Created At: 1794313800\nCreated the following subagent:\n{{\"conversationId\":\"{child}\"}}\nMessage sent to \"{parent}\".")
+        });
+        let row = row.to_string();
+        let parse =
+            |state: &mut ParserState| parse_line(UsageVendor::Antigravity, row.as_bytes(), state);
+        let launch = fl_watch::usage::AntigravityLaunch {
+            session_id: child.into(),
+            launch_time_ms: 1794313800000,
+        };
+        let mut state = ParserState {
+            antigravity_launches: vec![
+                fl_watch::usage::AntigravityLaunch {
+                    session_id: child.into(),
+                    launch_time_ms: 1,
+                };
+                4096
+            ],
+            ..ParserState::default()
+        };
+        let before = serde_json::to_string(&state).unwrap();
+        assert_eq!(parse(&mut state), ParseOutcome::Incomplete);
+        assert_eq!(serde_json::to_string(&state).unwrap(), before);
+
+        state.antigravity_launches.pop();
+        state.antigravity_parents = (1..=8)
+            .map(|i| uuid::Uuid::from_u128(i).to_string())
+            .collect();
+        let mut expected = state.clone();
+        expected.antigravity_launches.push(launch);
+        assert_eq!(parse(&mut state), ParseOutcome::Incomplete);
+        assert_eq!(
+            serde_json::to_string(&state).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+
+        state.antigravity_parents[7] = parent.into();
+        expected.antigravity_parents[7] = parent.into();
+        expected.antigravity_last_step = Some(7);
+        assert_eq!(parse(&mut state), ParseOutcome::Ignore);
+        assert_eq!(
+            serde_json::to_string(&state).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
+    #[test]
     fn codex_cumulative_snapshots_are_deltas_and_resets_are_incomplete() {
         let mut s = ParserState::default();
         let first = br#"{"timestamp":"2026-11-10T12:30:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3}}}}"#;
@@ -928,6 +1080,10 @@ mod tests {
             UsageVendor::Codex,
             br#"{"type":"turn_context","payload":{"model":"b"}}"#,
             &mut state,
+        );
+        assert_eq!(
+            parse_line(UsageVendor::Codex, event(20).as_bytes(), &mut state),
+            ParseOutcome::Ignore
         );
         let ParseOutcome::IncompleteObservation(bucket) =
             parse_line(UsageVendor::Codex, event(30).as_bytes(), &mut state)

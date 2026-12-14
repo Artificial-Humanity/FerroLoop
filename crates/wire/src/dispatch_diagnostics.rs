@@ -3,9 +3,15 @@
 
 use std::borrow::Cow;
 
-use fl_core::{at::At, ids::MessageId};
+use fl_core::{at::At, ferrowire::DeliveryReceipt, ids::MessageId, iri::Iri};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_muse_route_evidence as muse_route;
 
 use crate::identity::{RouteEntry, VendorRoute, normalize_persona};
 
@@ -231,6 +237,16 @@ pub enum DispatchCallOutcome {
     ReturnedError,
 }
 
+/// A typed observation of one native preflight refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchNativeRefusal {
+    /// Historical evidence from the control socket observed by this Wire process.
+    CodexThreadNotLoaded,
+    #[serde(other)]
+    Unsupported,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteAdapter {
@@ -258,11 +274,11 @@ impl RouteAdapter {
 
     pub fn from_vendor_str(vendor: &str) -> Self {
         match vendor.trim().to_ascii_lowercase().as_str() {
-            "claude" => Self::Claude,
-            "agy" | "antigravity" => Self::Agy,
-            "codex" => Self::Codex,
-            "muse" => Self::Muse,
-            "grok" => Self::Grok,
+            claude_route::VENDOR_ID => Self::Claude,
+            antigravity_route::LEGACY_ROUTE_ID | antigravity_route::VENDOR_ID => Self::Agy,
+            codex_route::VENDOR_ID => Self::Codex,
+            muse_route::VENDOR_ID => Self::Muse,
+            grok_route::VENDOR_ID => Self::Grok,
             "webhook" => Self::Webhook,
             _ => Self::HostCli,
         }
@@ -386,6 +402,9 @@ pub struct RouteDispatchObservation {
     pub route_updated_at: Option<At>,
     pub explicit: bool,
     pub outcome: DispatchCallOutcome,
+    /// This call only. A later call or an older attempt may have submitted input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_refusal: Option<DispatchNativeRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste_settle_ms: Option<u64>,
 }
@@ -434,10 +453,43 @@ pub struct FenceDiagnostic {
     pub recognised_composer_payload: Option<String>,
 }
 
-/// Only safe, bounded projections enter this report: never route clones,
-/// arbitrary errors, panic payloads or message contents.
+/// Private scheduler input. Only the separately projected observations may
+/// appear in diagnostic output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueGuardHold {
+    pub(crate) receipt: DeliveryReceipt,
+    pub(crate) attempted_route: Option<RouteEntry>,
+    /// This pass saw a native queue submit without a confirmed receipt.
+    pub(crate) uncertain_submission: bool,
+}
+
+impl QueueGuardHold {
+    pub(crate) fn new(receipt: &DeliveryReceipt, attempted_route: Option<&RouteEntry>) -> Self {
+        Self {
+            receipt: receipt.clone(),
+            attempted_route: attempted_route.cloned(),
+            uncertain_submission: false,
+        }
+    }
+}
+
+/// Only the bounded observations, excluding private admission inputs and
+/// the queue guard hold, are projected into diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DispatchReport {
+    #[cfg(test)]
+    pub(crate) allow_queue_guard_raise: Option<bool>,
+    pub(crate) required_receipt_id: Option<Iri>,
+    pub(crate) queue_guard_hold: Option<QueueGuardHold>,
+    pub(crate) queue_guard_deferred: Option<DeliveryReceipt>,
+    pub(crate) rechecking_queue_guard: bool,
+    pub(crate) waiting_for_hosted_registration: bool,
+    /// This pass was admitted as a first local direct delivery, without requiring a hosted route.
+    pub(crate) observe_external_codex_refusal: bool,
+    /// This is the first direct delivery of a live send accepted by this daemon.
+    pub(crate) first_local_direct_delivery: bool,
+    /// This first-claim pass was scheduled from an exact local Store delegation.
+    pub(crate) locally_delegated_receipt: Option<DeliveryReceipt>,
     pub(crate) failure_stages: Vec<FailureStage>,
     pub(crate) omitted_failure_stages: u64,
     pub(crate) omitted_failure_stages_saturated: bool,
@@ -449,6 +501,8 @@ pub(crate) struct DispatchReport {
     pub(crate) recognised_composer_payload: Option<&'static str>,
     /// A dispatch reported known session activity and sent no keys in that call.
     pub(crate) composer_busy: bool,
+    /// The receipt write succeeded after a composer hold with no possible key submission.
+    pub(crate) composer_held_without_keys: bool,
 }
 
 impl DispatchReport {
@@ -497,6 +551,7 @@ impl DispatchReport {
             route_updated_at: Some(entry.updated_at.clone()),
             explicit: entry.explicit,
             outcome: DispatchCallOutcome::Unknown,
+            native_refusal: None,
             paste_settle_ms: None,
         });
         Some(slot)
@@ -736,6 +791,23 @@ impl DiagnosticsState {
                 // Prefix marking has no dispatch report. The decisive worker's
                 // bounded report is appended on promotion, never a later ACK.
                 first.route_observations = row.route_observations;
+                let same_trigger = first
+                    .trigger_message_id
+                    .as_ref()
+                    .is_some_and(|id| row.trigger_message_id.as_ref() == Some(id))
+                    || first
+                        .trigger_message_id_digest
+                        .as_ref()
+                        .is_some_and(|digest| {
+                            row.trigger_message_id_digest.as_ref() == Some(digest)
+                        });
+                // The overflow trigger can differ from the decisive worker's message.
+                // Preserve the first trigger, and attach native refusals only to its own message.
+                if !same_trigger {
+                    for observation in &mut first.route_observations {
+                        observation.native_refusal = None;
+                    }
+                }
                 first.omitted_route_observations = row.omitted_route_observations;
                 first.omitted_route_observations_saturated =
                     row.omitted_route_observations_saturated;
@@ -807,6 +879,7 @@ mod tests {
             hosted_id: None,
             hydration_generation: None,
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: None,
         }
     }
@@ -1046,6 +1119,59 @@ mod tests {
             ]
         );
         assert_eq!(state.snapshot.records[0].omitted_failure_stages, 1);
+    }
+
+    #[test]
+    fn diagnostic_prefix_promotion_attributes_native_refusal_to_the_same_message_only() {
+        let first_id = MessageId(seq_iri(1));
+        let other_id = MessageId(seq_iri(2));
+        let oversized = MessageId(Iri::parse(&format!("x:{}", "a".repeat(257))).unwrap());
+        let other_oversized = MessageId(Iri::parse(&format!("x:{}", "b".repeat(257))).unwrap());
+        let refusal = DispatchNativeRefusal::CodexThreadNotLoaded;
+        let mut report = DispatchReport::default();
+        let slot = report.record_call_started(&codex()).unwrap();
+        report.route_observations[slot].native_refusal = Some(refusal);
+        report.record_call_finished(Some(slot), DispatchCallOutcome::ReturnedError);
+        report.record_failure(FailureStage::TransportError);
+
+        for (original_id, decisive_id, matches_trigger) in [
+            (Some(&first_id), Some(&first_id), true),
+            (Some(&first_id), Some(&other_id), false),
+            (Some(&first_id), None, false),
+            (None, None, false),
+            (Some(&oversized), Some(&oversized), true),
+            (Some(&oversized), Some(&other_oversized), false),
+        ] {
+            let mut state = DiagnosticsState::new(At::from_unix_millis(1), None);
+            let first = FenceDiagnostic::from_report(
+                "freya",
+                original_id,
+                At::from_unix_millis(2),
+                SuppressionPhase::PrefixDraining,
+                FenceReason::QueueOverflow,
+                &DispatchReport::default(),
+            );
+            let decisive = FenceDiagnostic::from_report(
+                "freya",
+                decisive_id,
+                At::from_unix_millis(3),
+                SuppressionPhase::RetainedFence,
+                FenceReason::TransportError,
+                &report,
+            );
+            assert!(state.retain(first.clone()).is_some());
+            assert!(state.retain(decisive).is_none());
+            let retained = &state.snapshot.records[0];
+            assert_eq!(retained.trigger_message_id, first.trigger_message_id);
+            assert_eq!(
+                retained.trigger_message_id_digest,
+                first.trigger_message_id_digest
+            );
+            assert_eq!(retained.route_dispatch_calls, 1);
+            let mut expected = report.route_observations[slot].clone();
+            expected.native_refusal = matches_trigger.then_some(refusal);
+            assert_eq!(retained.route_observations, vec![expected]);
+        }
     }
 
     #[test]

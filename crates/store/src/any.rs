@@ -24,12 +24,22 @@
 //!   initialise an empty file). It never migrates.
 
 use crate::director::{
-    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
-    ProjectAreaOperation, ProjectAreaReceipt, ProjectAreaResolution,
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
+    ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaReceipt,
+    ProjectAreaResolution,
 };
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
 use fl_core::agent::AgentRegistrationPolicy;
+use fl_core::ferrowire::{
+    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
+    WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardQuery,
+};
+use fl_core::store::WireReceiptSnapshot;
+use fl_core::wire_queue_retention::{
+    WireQueueRetentionOp, WireQueueRetentionResult, WireQueueTailAdmission, WireQueueTailClaim,
+    WireSendEnrollment,
+};
 use fl_core::{
     AgentId, AgentRecord, AgentRegistry, AreaRecord, At, Attempt, Bindings, CachedSegment, Catalog,
     Decision, DeliveryReceipt, DeliveryStatus, Escalations, Finding, FindingId, Flushed,
@@ -188,13 +198,22 @@ pub fn open_store_with(path: &Path, options: &StoreOptions) -> Result<AnyStore, 
 
 /// Open a bound store file directly, without auto-migration or a server lookup.
 pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, StoreError> {
-    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries)
+    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries, false)
+}
+
+/// Open the exact registry for a repository binding edit without initialising a bare redb file.
+pub fn open_store_for_repository_binding(
+    path: &Path,
+    kind: BackendKind,
+) -> Result<AnyStore, StoreError> {
+    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries, true)
 }
 
 fn open_store_file_with_redb_retries(
     path: &Path,
     kind: BackendKind,
     redb_retries: u32,
+    require_redb_schema: bool,
 ) -> Result<AnyStore, StoreError> {
     if !path.is_file() {
         return Err(backend("the bound store file is unavailable"));
@@ -203,7 +222,11 @@ fn open_store_file_with_redb_retries(
         .map_err(|error| backend(error.to_string()))?;
     match kind {
         BackendKind::Redb => Ok(AnyStore {
-            backend: Backend::Redb(RedbStore::open_existing_with_retries(path, redb_retries)?),
+            backend: Backend::Redb(if require_redb_schema {
+                RedbStore::open_initialised_with_retries(path, redb_retries)?
+            } else {
+                RedbStore::open_existing_with_retries(path, redb_retries)?
+            }),
             label: path.display().to_string(),
             file: Some(path.to_owned()),
         }),
@@ -769,10 +792,10 @@ fn open_ferro(
         return open_fls(physical);
     }
     refuse_if_served_without_file(physical)?;
-    // Ask once: a process still holding the redb must not wait out a
-    // migration's own 3 s of retries. (Dropped at once; the migration opens it
-    // again, with this lock still held.)
-    match RedbStore::open_with_retries(path, 0) {
+    // Ask once, read-only: a process still holding the redb must not wait
+    // out the migration's retries. The migration preflights the source before
+    // it opens the file for writing, with this lock still held.
+    match RedbStore::open_read_only(path, 0) {
         Ok(store) => drop(store),
         Err(err) if is_redb_busy(&err) => return busy(lock),
         Err(err) => {
@@ -1015,7 +1038,7 @@ impl AnyStore {
                 file: Some(path.to_owned()),
             });
         }
-        open_store_file_with_redb_retries(path, kind, redb_retries)
+        open_store_file_with_redb_retries(path, kind, redb_retries, false)
     }
 
     pub fn kind(&self) -> BackendKind {
@@ -1213,12 +1236,12 @@ impl AnyStore {
         &self,
         edit: &ProjectAreaEdit<'_>,
     ) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, false, None)
+        self.run_project_area_edit(edit, false, None, Default::default())
     }
 
     /// Validate and commit project registry events, format changes, and authority audits together.
     pub fn edit_project_areas(&self, edit: &ProjectAreaEdit<'_>) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, true, None)
+        self.run_project_area_edit(edit, true, None, Default::default())
     }
 
     /// Prepare a fenced operation for a config-bearing project edit.
@@ -1237,7 +1260,18 @@ impl AnyStore {
         edit: &ProjectAreaEdit<'_>,
         operation: &ProjectAreaOperation,
     ) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, true, Some(operation))
+        self.run_project_area_edit(edit, true, Some(operation), Default::default())
+    }
+
+    /// Commit a project edit with the caller's exact bindings outside the area registry.
+    /// These take precedence over legacy display names in the final membership check.
+    pub fn edit_project_areas_with_bindings(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        operation: Option<&ProjectAreaOperation>,
+        bindings: ProjectAreaBindings<'_>,
+    ) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, true, operation, bindings)
     }
 
     /// Return a previously committed outcome or durably cancel a write that may
@@ -1258,10 +1292,11 @@ impl AnyStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
         match &self.backend {
-            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation),
-            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation),
+            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation, bindings),
+            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation, bindings),
         }
     }
 
@@ -1443,6 +1478,7 @@ delegate! {
     }
     MessageStore {
         fn send_wire(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn send_wire_enrolled(&self, args: SendWireArgs, term: &RevisionId, queued_at: At) -> Result<WireSendEnrollment, StoreError>;
         fn send_wire_once_awaiting_daemon(&self, args: SendWireArgs) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError>;
         fn get_wire_message(&self, id: &MessageId) -> Result<Option<WireMessage>, StoreError>;
         fn list_wire_inbox(&self, filter: &WireFilter) -> Result<Vec<WireInboxItem>, StoreError>;
@@ -1450,11 +1486,28 @@ delegate! {
         fn list_wire_replies(&self, correlation_id: &MessageId) -> Result<Vec<WireMessage>, StoreError>;
         fn list_wire_receipts(&self, message_id: &MessageId) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn update_wire_receipt(&self, message_id: &MessageId, recipient: &str, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
+        fn update_wire_receipt_for_recipient_id(&self, message_id: &MessageId, recipient_id: &Iri, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
         fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
         fn wire_receipts_after(&self, after_seq: u64) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
+        fn wire_receipt_snapshot_after(&self, after_seq: u64) -> Result<WireReceiptSnapshot, StoreError>;
         fn import_wire_batch(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt]) -> Result<WireImportReport, StoreError>;
+        fn import_wire_batch_with_delivery(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt], queued_at: Option<At>, proved: &std::collections::BTreeSet<MessageId>) -> Result<WireImportReport, StoreError>;
+        fn send_wire_recover_hosted(&self, args: SendWireArgs, queued_at: At) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError>;
+        fn wire_unattempted_delivery_proofs(&self, messages: &[&MessageId]) -> Result<Vec<DeliveryReceipt>, StoreError>;
+        fn wire_guarded_delivery_messages(&self, messages: &[&MessageId]) -> Result<std::collections::BTreeSet<MessageId>, StoreError>;
+        fn wire_peer_inbox_only_messages(&self, messages: &[&MessageId]) -> Result<std::collections::BTreeSet<MessageId>, StoreError>;
+        fn arm_wire_queue_guard(&self, receipt: &DeliveryReceipt, allow_format_raise: bool) -> Result<WireQueueGuardArm, StoreError>;
+        fn wire_queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+        fn wire_queue_guarded_receipts(&self, receipts: &[DeliveryReceipt]) -> Result<std::collections::BTreeSet<(Iri, MessageId)>, StoreError>;
+        fn wire_queue_guard_evidence(&self, query: &WireQueueGuardQuery) -> Result<Vec<WireQueueGuardEvidence>, StoreError>;
+        fn wire_queue_retention(&self, op: &WireQueueRetentionOp) -> Result<WireQueueRetentionResult, StoreError>;
+        fn clear_wire_queue_guard_after_no_spawn(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+        fn claim_wire_delivery_with_guard(&self, receipt: &DeliveryReceipt, runtime: Option<&WireDeliveryRuntime>, guard: WireDeliveryClaimGuard) -> Result<WireDeliveryClaim, StoreError>;
+        fn claim_wire_delivery_after_ack(&self, selected: &WireMessage, receipt: &DeliveryReceipt, runtime: &WireDeliveryRuntime, admission: &WireQueueTailAdmission) -> Result<WireQueueTailClaim, StoreError>;
         fn prune_wire(&self, before: At) -> Result<usize, StoreError>;
         fn send_wire_awaiting_daemon(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn mark_wire_awaiting_daemon(&self, message_id: &MessageId, queued_at: At) -> Result<(), StoreError>;
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;
         fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError>;
     }
@@ -1773,6 +1826,8 @@ mod tests {
             fl_core::conformance::agent_registry(fresh);
             fl_core::conformance::state_store(fresh);
             fl_core::conformance::message_store(fresh);
+            fl_core::conformance::wire_queue_guard_store(fresh);
+            fl_core::conformance::wire_queue_retention_store(fresh);
             fl_core::conformance::workflow_store(fresh);
             fl_core::conformance::escalations(single);
         }

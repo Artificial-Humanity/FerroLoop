@@ -176,7 +176,8 @@ fn fake_transport_fixture() {
 
 use fl_core::agent::{AgentRecord, AreaRecord, RegisterAgentArgs, RegistryEvent};
 use fl_core::ferrowire::{
-    DeliveryReceipt, ThreadId, WireFilter, WireImportReport, WireInboxItem, WireMessage,
+    DeliveryReceipt, ThreadId, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryRuntime,
+    WireFilter, WireImportReport, WireInboxItem, WireMessage,
 };
 use fl_core::ids::{AgentId, MessageId};
 use fl_core::store::{AgentRegistry, StoreError};
@@ -289,6 +290,41 @@ impl fl_core::store::StateStore for FaultStore {
     }
 }
 impl MessageStore for FaultStore {
+    fn wire_queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        self.inner.wire_queue_guarded(receipt)
+    }
+
+    fn arm_wire_queue_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        allow_format_raise: bool,
+    ) -> Result<fl_core::ferrowire::WireQueueGuardArm, StoreError> {
+        self.inner.arm_wire_queue_guard(receipt, allow_format_raise)
+    }
+
+    fn clear_wire_queue_guard_after_no_spawn(
+        &self,
+        receipt: &DeliveryReceipt,
+    ) -> Result<bool, StoreError> {
+        self.inner.clear_wire_queue_guard_after_no_spawn(receipt)
+    }
+
+    fn update_wire_receipt_for_recipient_id(
+        &self,
+        message_id: &MessageId,
+        recipient_id: &fl_core::iri::Iri,
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        self.update_wire_receipt(
+            message_id,
+            recipient_id.as_str(),
+            status,
+            increment_attempts,
+            at,
+        )
+    }
     fn send_wire(
         &self,
         args: SendWireArgs,
@@ -303,6 +339,35 @@ impl MessageStore for FaultStore {
         lock(&self.calls).push("send");
         self.inner.send_wire_awaiting_daemon(args)
     }
+    fn send_wire_recover_hosted(
+        &self,
+        args: SendWireArgs,
+        queued_at: At,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        lock(&self.calls).push("send");
+        self.inner.send_wire_recover_hosted(args, queued_at)
+    }
+
+    fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
+        self.inner.list_wire_delivery_admissions()
+    }
+
+    fn claim_wire_delivery_if_runtime(
+        &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        self.inner.claim_wire_delivery_if_runtime(receipt, runtime)
+    }
+
+    fn mark_wire_awaiting_daemon(
+        &self,
+        _message_id: &MessageId,
+        _queued_at: At,
+    ) -> Result<(), StoreError> {
+        unreachable!("diagnostic receipt test never queues a message")
+    }
+
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
         self.inner.list_wire_awaiting_daemon()
     }

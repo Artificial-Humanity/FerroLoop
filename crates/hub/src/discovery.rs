@@ -39,24 +39,38 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
+use ferrohost_antigravity_connect_rpc::{ModelObservationRequest, language_server_procedure};
 use ferrohost_antigravity_model_evidence as agy_model;
-use ferrohost_antigravity_route_evidence::compact_transcript_path as agy_compact_transcript_path;
+use ferrohost_antigravity_route_evidence as agy_route;
+use ferrohost_antigravity_transcript_evidence::{self as agy_transcript, WrapperKind};
 use ferrohost_claude_model_evidence::{
     ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
-    settings_path as claude_settings_path,
+    resolve_model as resolve_claude_model, settings_path as claude_settings_path,
 };
-use ferrohost_codex_model_evidence::{
-    context_window_for_model as codex_context_window_for_model,
-    listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
+use ferrohost_claude_route_evidence as claude_route;
+use ferrohost_claude_terminal::CLAUDE_STOCK_MODELS;
+use ferrohost_claude_transcript_evidence::{self as claude_transcript, display as claude_display};
+use ferrohost_codex_config_syntax as codex_config;
+use ferrohost_codex_model_evidence as codex_models;
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_codex_transcript_evidence::{
+    RolloutRecord, parse_hook_prompt, rollout_message_role, rollout_record,
 };
-use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
+use ferrohost_codex_usage_evidence::{
+    QuotaWindowEvidence as CodexQuotaWindowEvidence,
+    latest_context_usage as codex_latest_context_usage, latest_rollout_quota, normalize_codex_plan,
+    read_account_plan, rollout_matches_account_home,
+};
 use ferrohost_grok_model_evidence as grok_model_evidence;
-use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
+use ferrohost_grok_quota_evidence::{billing_log_path, latest_billing_quota};
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_grok_transcript_evidence::{
+    UserText as GrokUserText, classify_user_text, reasoning_summary_parts,
+};
 use ferrohost_muse_model_evidence::session_catalog_context_limit as muse_catalog_context_limit;
-use ferrohost_muse_route_evidence::is_session_transcript as is_muse_session_transcript;
+use ferrohost_muse_route_evidence as muse_route;
 use ferrohost_muse_transcript_evidence::{
-    self as muse_transcript, DisplayEvent as MuseDisplayEvent, QuotaEvent as MuseQuotaEvent,
+    self as muse_transcript, DisplayEvent as MuseDisplayEvent,
     latest_model_id as muse_transcript_model_id,
 };
 use fl_core::arch::{
@@ -355,11 +369,64 @@ pub(crate) mod cost_counters {
     }
 }
 
-/// The route table file the hub reads: the override home's `routes.json`, else `None` (the
-/// default path merged with the legacy agent-bus file, see [`RouteTable::load`]).
+/// The launcher-selected route file and the home used for native session discovery.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RouteFiles<'a> {
+    pub(crate) home_override: Option<&'a Path>,
+    pub(crate) primary_override: Option<&'a Path>,
+    pub(crate) socket: Option<&'a Mutex<Option<PathBuf>>>,
+}
+
+impl<'a> RouteFiles<'a> {
+    pub(crate) fn for_home(home_override: Option<&'a Path>) -> Self {
+        Self {
+            home_override,
+            primary_override: None,
+            socket: None,
+        }
+    }
+
+    fn explicit_path(self) -> Option<PathBuf> {
+        self.primary_override.map(Path::to_path_buf).or_else(|| {
+            self.home_override
+                .map(|home| home.join(".cache/agent-bus/routes.json"))
+        })
+    }
+
+    pub(crate) fn primary(self) -> PathBuf {
+        fl_wire::identity::resolve_routes_path(
+            self.explicit_path().as_deref(),
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        )
+    }
+
+    pub(crate) fn durable_fallback(self, primary: &Path) -> Option<PathBuf> {
+        self.home_override
+            .is_none()
+            .then(|| RouteTable::durable_fallback_path(primary))
+            .flatten()
+    }
+
+    pub(crate) fn load(self) -> RouteTable {
+        RouteTable::load(Some(&self.primary()))
+    }
+
+    /// Include the legacy file for default-path teardown, even when the primary exists.
+    pub(crate) fn cleanup_paths(self) -> impl Iterator<Item = PathBuf> {
+        let primary = self.primary();
+        let legacy = (self.home_override.is_none()
+            && primary == fl_wire::identity::default_routes_path())
+        .then(fl_wire::identity::legacy_routes_path)
+        .flatten()
+        .filter(|path| path != &primary);
+        std::iter::once(primary).chain(legacy)
+    }
+}
+
 pub(crate) fn route_table_path(home_override: Option<&Path>) -> Option<PathBuf> {
-    home_override
-        .map(|h| h.join(".cache").join("agent-bus").join("routes.json"))
+    RouteFiles::for_home(home_override)
+        .explicit_path()
         .or_else(|| {
             std::env::var_os("FL_WIRE_ROUTES")
                 .map(PathBuf::from)
@@ -370,9 +437,9 @@ pub(crate) fn route_table_path(home_override: Option<&Path>) -> Option<PathBuf> 
 /// Load the route table and scan the host's vendor session files for live routes. This is the
 /// costly step (every vendor directory, transcript heads and `/proc`), so callers that only read
 /// go through [`discovered_route_table`].
-pub(crate) fn scan_route_table(home_override: Option<&Path>) -> RouteTable {
-    let mut routes = RouteTable::load(route_table_path(home_override).as_deref());
-    discover_routes_into(&mut routes, home_override);
+pub(crate) fn scan_route_table(files: RouteFiles<'_>) -> RouteTable {
+    let mut routes = files.load();
+    discover_routes_into(&mut routes, files.home_override);
     routes
 }
 
@@ -490,14 +557,11 @@ struct RouteScanKey {
 }
 
 impl RouteScanKey {
-    fn current() -> Self {
+    fn current(files: RouteFiles<'_>) -> Self {
+        let primary = files.primary();
         Self {
-            primary: fl_wire::identity::resolve_routes_path(
-                None,
-                std::env::var_os("FL_WIRE_ROUTES").as_deref(),
-                None,
-            ),
-            legacy: fl_wire::identity::legacy_routes_path(),
+            legacy: files.durable_fallback(&primary),
+            primary,
             host_discovery_disabled: std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref()
                 == Ok("1"),
         }
@@ -510,13 +574,13 @@ static ROUTE_DISCOVERY_CACHE: TtlCache<RouteScanKey, RouteTable> =
 /// The host's route table after discovery. With no home override the scan is shared for
 /// [`ROUTE_DISCOVERY_TTL`]; a `Some(home)` call (tests, hermetic runs) always scans fresh and
 /// never reads or fills the shared cache.
-pub(crate) fn discovered_route_table(home_override: Option<&Path>) -> RouteTable {
-    if home_override.is_some() {
-        return scan_route_table(home_override);
+pub(crate) fn discovered_route_table(files: RouteFiles<'_>) -> RouteTable {
+    if files.home_override.is_some() {
+        return scan_route_table(files);
     }
     let Ok(table) =
-        ROUTE_DISCOVERY_CACHE.get_or_load(RouteScanKey::current(), Instant::now, || {
-            Ok::<_, std::convert::Infallible>(scan_route_table(None))
+        ROUTE_DISCOVERY_CACHE.get_or_load(RouteScanKey::current(files), Instant::now, || {
+            Ok::<_, std::convert::Infallible>(scan_route_table(files))
         });
     table
 }
@@ -541,12 +605,12 @@ pub(crate) fn invalidate_route_discovery_cache() {
 /// is dropped only when the scan pruned it and nobody changed it meanwhile, and a route removed
 /// during the scan stays removed ([`merge_route_scan`]). Like the daemon, it writes only when
 /// the scan changed a route. Hub writers are serialized ([`with_route_file_lock`]).
-pub(crate) fn scan_and_save_route_table(home_override: Option<&Path>) -> RouteTable {
+pub(crate) fn scan_and_save_route_table(files: RouteFiles<'_>) -> RouteTable {
     let started = Instant::now();
-    let saved = RouteTable::load(route_table_path(home_override).as_deref());
+    let saved = files.load();
     let mut scanned = saved.clone();
-    discover_routes_into(&mut scanned, home_override);
-    save_route_scan(home_override, &saved, &scanned, started);
+    discover_routes_into(&mut scanned, files.home_override);
+    save_route_scan(files, &saved, &scanned, started);
     scanned
 }
 
@@ -562,27 +626,22 @@ pub(crate) fn discover_routes_into(routes: &mut RouteTable, home_override: Optio
 /// `started` is when the scan began: once the file holds the scan, saved routes count as fresh
 /// from then ([`saved_routes_fresh`]).
 pub(crate) fn save_route_scan(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     base: &RouteTable,
     scanned: &RouteTable,
     started: Instant,
 ) {
     if scanned.same_routes(base) {
         // The file already held what the scan found.
-        note_route_file_scan(home_override, started);
+        note_route_file_scan(files, started);
         return;
     }
-    let path = route_table_path(home_override);
+    let path = files.primary();
     let saved = with_route_file_lock(|| {
-        let write_path = fl_wire::identity::resolve_routes_path(
-            path.as_deref(),
-            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
-            None,
-        );
-        let Ok(_lock) = RouteTable::lock_registration_file(&write_path) else {
+        let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
             return false;
         };
-        let mut live = match RouteTable::load_for_write(path.as_deref()) {
+        let mut live = match RouteTable::load_for_write(Some(&path)) {
             Ok(table) => table,
             Err(error) => {
                 eprintln!("hub: cannot update route discovery: {error}");
@@ -590,43 +649,39 @@ pub(crate) fn save_route_scan(
             }
         };
         merge_route_scan(&mut live, base, scanned);
-        live.save(path.as_deref()).is_ok()
+        live.save(Some(&path)).is_ok()
     });
     if saved {
-        note_route_file_scan(home_override, started);
+        note_route_file_scan(files, started);
     }
     // The hub wrote the route table: the shared scan must not hide it.
     invalidate_route_discovery_cache();
 }
 
 /// When the hub last scanned the host and the route table file then held the scan, per file
-/// ([`route_table_path`]; `None` is the default file). Kept per file so a `Some(home)` test never
+/// Kept per file so a `Some(home)` test never
 /// sees another test's scan. Only scans saved to the file count: the shared discovery scan
 /// ([`discovered_route_table`]) is not saved, so it does not make saved routes fresh.
-static ROUTE_FILE_SCANS: Mutex<BTreeMap<Option<PathBuf>, Instant>> = Mutex::new(BTreeMap::new());
+static ROUTE_FILE_SCANS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
-/// Record that the route table file for `home_override` holds a host scan that began at `started`.
-pub(crate) fn note_route_file_scan(home_override: Option<&Path>, started: Instant) {
+/// Record that the route table file for `files` holds a host scan that began at `started`.
+pub(crate) fn note_route_file_scan(files: RouteFiles<'_>, started: Instant) {
     let mut scans = ROUTE_FILE_SCANS.lock().unwrap_or_else(|e| e.into_inner());
-    let last = scans
-        .entry(route_table_path(home_override))
-        .or_insert(started);
+    let last = scans.entry(files.primary()).or_insert(started);
     *last = (*last).max(started);
 }
 
-/// `true` when the route table file for `home_override` holds a host scan that began no more
+/// `true` when the route table file for `files` holds a host scan that began no more
 /// than fl-wire's [`ROUTE_REDISCOVERY_INTERVAL`] before `now`. A route read from a file that is
 /// not fresh may name a session the persona has since replaced, so the caller scans again.
 /// `false` until this process has saved a scan.
 ///
 /// [`ROUTE_REDISCOVERY_INTERVAL`]: fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
-pub(crate) fn saved_routes_fresh(home_override: Option<&Path>, now: Instant) -> bool {
+pub(crate) fn saved_routes_fresh(files: RouteFiles<'_>, now: Instant) -> bool {
     let scans = ROUTE_FILE_SCANS.lock().unwrap_or_else(|e| e.into_inner());
-    scans
-        .get(&route_table_path(home_override))
-        .is_some_and(|last| {
-            now.saturating_duration_since(*last) <= fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
-        })
+    scans.get(&files.primary()).is_some_and(|last| {
+        now.saturating_duration_since(*last) <= fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
+    })
 }
 
 /// Fold what a scan learned into `live`, the route table file as it is now. `scanned` started
@@ -734,11 +789,10 @@ fn decommissioned_session_ids(store: &AnyStore) -> BTreeSet<String> {
     let Ok(records) = crate::lifecycle::list_hosted_sessions(store) else {
         return BTreeSet::new();
     };
-    let mut ids = BTreeSet::new();
-    for record in records {
-        ids.extend(crate::lifecycle::record_native_ids(&record));
-    }
-    ids
+    records
+        .iter()
+        .flat_map(crate::lifecycle::record_native_ids)
+        .collect()
 }
 
 /// The route ordering needs agent names, but not attempt history.
@@ -749,6 +803,22 @@ pub(crate) fn snapshot_discovery_names(store: &AnyStore) -> DiscoveryStoreSnapsh
         retired_names,
         attempts: Vec::new(),
         decommissioned_session_ids: decommissioned_session_ids(store),
+    }
+}
+
+pub(crate) fn snapshot_discovery_names_with_records(
+    store: &AnyStore,
+    hosted: &[crate::lifecycle::HostedSessionRecord],
+) -> DiscoveryStoreSnapshot {
+    let (registered_names, retired_names) = snapshot_agent_name_sets(store);
+    DiscoveryStoreSnapshot {
+        registered_names,
+        retired_names,
+        attempts: Vec::new(),
+        decommissioned_session_ids: hosted
+            .iter()
+            .flat_map(crate::lifecycle::record_native_ids)
+            .collect(),
     }
 }
 
@@ -818,7 +888,7 @@ pub fn discover_sessions_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, true)
+    discover_sessions_impl(snap, RouteFiles::for_home(home_override), true)
 }
 
 /// Discover sessions like [`discover_sessions_from_snapshot`], but leave `quota_usage`,
@@ -829,7 +899,7 @@ pub fn discover_route_sessions_without_model_info(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, false)
+    discover_sessions_impl(snap, RouteFiles::for_home(home_override), false)
 }
 
 /// Saved reset targets, without discovery, transcript reads or terminal probes.
@@ -837,10 +907,11 @@ pub fn discover_route_sessions_without_model_info(
 /// Unsupported saved routes remain visible so reset preflight can return an actionable refusal.
 pub(crate) fn saved_reset_targets(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Vec<(String, String, VendorRoute)> {
-    let routes = RouteTable::load(route_table_path(home_override).as_deref());
-    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home_override);
+    let routes = files.load();
+    let file_decommissioned =
+        fl_wire::identity::load_decommissioned_session_ids(files.home_override);
     let mut ordered: Vec<_> = routes.entries.into_iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
@@ -870,17 +941,21 @@ pub(crate) fn saved_reset_targets(
 
 /// Retain all route claims for usage attribution, including conflicting personas.
 /// Unlike session discovery, this deliberately does not deduplicate native IDs.
+/// Entries with a native launch stamp are joined against their exact slot and generation
+/// by the collector. Older route entries can have hosted metadata without that stamp.
 pub(crate) fn usage_route_claims(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Vec<(String, String, String)> {
-    let routes = discovered_route_table(home_override);
-    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home_override);
+    let routes = discovered_route_table(files);
+    let file_decommissioned =
+        fl_wire::identity::load_decommissioned_session_ids(files.home_override);
     routes
         .entries
         .into_iter()
         .filter_map(|(persona, entry)| {
-            if (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
+            if entry.registered_hosted_native_id.is_some()
+                || (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
                 || route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
                 || route_was_decommissioned(&file_decommissioned, &entry.route)
             {
@@ -898,16 +973,16 @@ pub(crate) fn usage_route_claims(
 /// Shared body of [`discover_sessions_from_snapshot`]. `with_model_info` is false for
 /// callers that only look a session up by id, so they never read model files or transcripts
 /// for quota, run a quota probe, or wait on a language server.
-fn discover_sessions_impl(
+pub(crate) fn discover_sessions_impl(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     with_model_info: bool,
 ) -> Vec<DiscoveredSessionSummary> {
     discover_sessions_from_routes(
         snap,
-        home_override,
+        files.home_override,
         with_model_info,
-        discovered_route_table(home_override),
+        discovered_route_table(files),
         None,
     )
 }
@@ -958,10 +1033,10 @@ fn route_session_id(persona: &str, route: &VendorRoute) -> String {
 /// No transcript path is searched for an unrelated route.
 pub(crate) fn lookup_one_route_session(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     requested: &str,
 ) -> Option<DiscoveredSessionSummary> {
-    let routes = discovered_route_table(home_override);
+    let routes = discovered_route_table(files);
     let mut ordered: Vec<_> = routes.entries.iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
@@ -982,7 +1057,7 @@ pub(crate) fn lookup_one_route_session(
         (seen.insert(id.clone()) && (id == requested || persona == requested))
             .then(|| persona.clone())
     })?;
-    discover_sessions_from_routes(snap, home_override, false, routes, Some(&persona))
+    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(&persona))
         .into_iter()
         .next()
 }
@@ -1058,7 +1133,7 @@ fn discover_sessions_from_routes(
                     .as_deref()
                     .filter(|_| is_safe_path_component(conversation_id))
                     .and_then(|h| {
-                        let p = agy_compact_transcript_path(h, conversation_id);
+                        let p = agy_route::compact_transcript_path(h, conversation_id);
                         p.is_file().then(|| p.display().to_string())
                     });
                 ("antigravity", None, tpath)
@@ -1229,22 +1304,11 @@ fn discover_sessions_from_routes(
 // Live model discovery (per-adapter model, thinking level, and selectable models)
 // ---------------------------------------------------------------------------
 
-const CLAUDE_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
-const CODEX_DEFAULT_MODELS: [&str; 5] = [
-    "gpt-6.1-terra",
-    "gpt-6.1-sol",
-    "gpt-6-astra",
-    "gpt-6-sol",
-    "gpt-6-luna",
-];
-
 /// Connect and per-read timeout for each language-server call.
 const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 /// A trajectory grows with the conversation, so it gets a larger body cap than a reset call.
 const AGY_TRAJECTORY_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// Steps before the transcript's newest `step_index` that the tail-steps call still asks for.
-const AGY_STEPS_TAIL_MARGIN: u64 = 10;
-/// Newest bytes of an Antigravity transcript scanned for the last `step_index`.
+/// Newest bytes of an Antigravity transcript scanned for settings and step index evidence.
 const AGY_TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
 const AGY_CACHE_TTL: Duration = Duration::from_secs(5);
 /// A failed or empty lookup is cached briefly so a dead server costs one attempt, not one per poll.
@@ -1267,7 +1331,7 @@ fn owned_strings(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Whether `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` may supply a missing route
+/// Whether the Antigravity language-server environment may supply a missing route
 /// value. Never with a home override (tests, hermetic runs) or with host discovery disabled,
 /// so those runs cannot reach the host's language server.
 pub(crate) fn agy_env_fallback_allowed(home_override: Option<&Path>) -> bool {
@@ -1342,15 +1406,6 @@ fn read_toml_file(path: &Path) -> Option<toml::Table> {
     read_capped_string(path, MODEL_FILE_MAX_BYTES)?
         .parse::<toml::Table>()
         .ok()
-}
-
-fn toml_non_empty_str(table: &toml::Table, key: &str) -> Option<String> {
-    table
-        .get(key)
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 // --- Antigravity ------------------------------------------------------------
@@ -1434,7 +1489,7 @@ pub(crate) fn agy_rpc(
     body: &str,
     max_bytes: usize,
 ) -> Option<String> {
-    let procedure = format!("{LANGUAGE_SERVER_SERVICE}/{method}");
+    let procedure = language_server_procedure(method);
     let (code, _, resp) = fl_wire::dispatcher::post_agy_connect_rpc_limited(
         port,
         csrf,
@@ -1467,47 +1522,8 @@ fn agy_cached_model_config(port: u16, csrf: &str) -> Option<agy_model::ModelConf
     config
 }
 
-/// First step the tail-steps call asks for: [`AGY_STEPS_TAIL_MARGIN`] before the transcript's
-/// last `step_index`. 0 when the transcript is missing, unreadable or names no step, and
-/// for a conversation too short to need the tail call.
-fn agy_tail_step_offset(transcript_path: Option<&str>) -> u64 {
-    transcript_path
-        .and_then(|p| read_file_tail(Path::new(p), AGY_TRANSCRIPT_TAIL_BYTES))
-        .and_then(|tail| agy_model::last_step_index(&tail))
-        .map_or(0, |index| index.saturating_sub(AGY_STEPS_TAIL_MARGIN))
-}
-
-/// Latest model from `GetCascadeTrajectorySteps`, which returns only the newest steps.
-/// `None` when no tail offset is known, the call fails, or the steps name no model.
-fn agy_tail_generator_model(
-    port: u16,
-    csrf: &str,
-    session_id: &str,
-    transcript_path: Option<&str>,
-    tx_settings: Option<&(Option<u64>, String)>,
-) -> Option<String> {
-    let step_offset = agy_tail_step_offset(transcript_path);
-    if step_offset == 0 {
-        return None;
-    }
-    agy_model_rpc(
-        port,
-        csrf,
-        ModelObservationRequest::TrajectorySteps {
-            conversation_id: session_id,
-            step_offset,
-        },
-        AGY_TRAJECTORY_MAX_BYTES,
-    )
-    .and_then(|resp| {
-        agy_model::trajectory_model(
-            &resp,
-            step_offset,
-            tx_settings,
-            true,
-            &agy_built_in_model_ids,
-        )
-    })
+fn agy_transcript_tail(transcript_path: Option<&str>) -> Option<String> {
+    transcript_path.and_then(|p| read_file_tail(Path::new(p), AGY_TRANSCRIPT_TAIL_BYTES))
 }
 
 fn agy_cached_generator_model(
@@ -1520,38 +1536,24 @@ fn agy_cached_generator_model(
     if let Some(hit) = agy_cache_get(&AGY_PLACEHOLDER_CACHE, &key) {
         return hit;
     }
-    let tx_settings = transcript_path
-        .and_then(|p| read_file_tail(Path::new(p), AGY_TRANSCRIPT_TAIL_BYTES))
-        .and_then(|tail| agy_model::transcript_settings_model(&tail, &agy_built_in_model_ids));
-    // A long conversation's full trajectory can be tens of megabytes, so ask for the newest
-    // steps first. The full call runs only when that fast path finds no model.
-    let placeholder = agy_tail_generator_model(
-        port,
-        csrf,
-        session_id,
-        transcript_path,
-        tx_settings.as_ref(),
-    )
-    .or_else(|| {
-        agy_model_rpc(
-            port,
-            csrf,
-            ModelObservationRequest::Trajectory {
-                conversation_id: session_id,
-            },
-            AGY_TRAJECTORY_MAX_BYTES,
-        )
-        .and_then(|resp| {
-            agy_model::trajectory_model(
-                &resp,
-                0,
-                tx_settings.as_ref(),
-                false,
-                &agy_built_in_model_ids,
-            )
-        })
-    })
-    .or_else(|| tx_settings.map(|(_, model)| model));
+    let placeholder = agy_model::observe_generator_model(
+        || agy_transcript_tail(transcript_path),
+        |query| {
+            let request = match query {
+                agy_model::TrajectoryQuery::Tail { step_offset } => {
+                    ModelObservationRequest::TrajectorySteps {
+                        conversation_id: session_id,
+                        step_offset,
+                    }
+                }
+                agy_model::TrajectoryQuery::Full => ModelObservationRequest::Trajectory {
+                    conversation_id: session_id,
+                },
+            };
+            agy_model_rpc(port, csrf, request, AGY_TRAJECTORY_MAX_BYTES)
+        },
+        &agy_built_in_model_ids,
+    );
     agy_cache_put(&AGY_PLACEHOLDER_CACHE, key, placeholder.clone());
     placeholder
 }
@@ -1581,11 +1583,11 @@ fn agy_live_model_info_for_transcript(
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned)
     };
-    let addresses: Vec<String> = [clean(route_address), from_env("ANTIGRAVITY_LS_ADDRESS")]
+    let addresses: Vec<String> = [clean(route_address), from_env(agy_route::LS_ADDRESS_ENV)]
         .into_iter()
         .flatten()
         .collect();
-    let Some(csrf) = clean(route_csrf).or_else(|| from_env("ANTIGRAVITY_CSRF_TOKEN")) else {
+    let Some(csrf) = clean(route_csrf).or_else(|| from_env(agy_route::CSRF_TOKEN_ENV)) else {
         return offline_agy_model_info();
     };
     // The token goes into an HTTP header: refuse anything that is not one plain value.
@@ -1622,7 +1624,7 @@ fn agy_live_model_info(
 
 /// Largest transcript the hub reads whole. A bigger file is read from its tail, so the newest
 /// turns survive and one runaway log cannot exhaust memory.
-const TRANSCRIPT_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const TRANSCRIPT_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A JSONL line longer than this is skipped, not parsed.
 const TRANSCRIPT_LINE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Newest bytes of a vendor log (such as Grok's `unified.jsonl`) read for a quota poll.
@@ -1717,8 +1719,6 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
     let settings_path = home.map(claude_settings_path);
     let settings = settings_path.as_deref().and_then(read_json_file);
     let settings = settings.as_ref().map(ModelSettings::decode);
-    let settings_model = settings.as_ref().and_then(ModelSettings::model);
-    let settings_effort = |model: &str| settings.as_ref().and_then(|v| v.effort_for(model));
     let settings_newer = match (
         settings_path.as_deref().and_then(file_mtime),
         transcript.and_then(file_mtime),
@@ -1726,32 +1726,15 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
         (Some(settings), Some(transcript)) => settings > transcript,
         _ => false,
     };
-    let (model, thinking_level, model_is_default) = match from_transcript {
-        Some((signal, effort)) if settings_newer && settings_model.is_some() => {
-            let model = settings_model.unwrap_or_default().to_owned();
-            // The transcript's command effort still holds when settings.json names that model.
-            let effort = settings_effort(&model).or(effort.filter(|_| signal == model));
-            // It shows, but it is the global default and says nothing about this session
-            // (any session or write may have changed the file): never a live report.
-            (Some(model), effort, true)
-        }
-        Some((model, effort)) => {
-            let effort = effort.or_else(|| settings_effort(&model));
-            (Some(model), effort, false)
-        }
-        None => {
-            let effort = settings_model.and_then(settings_effort);
-            // No transcript signal: settings.json is the global default, not what this
-            // session runs, whether or not it is newer than the transcript.
-            let is_default = settings_model.is_some();
-            (settings_model.map(str::to_owned), effort, is_default)
-        }
-    };
+    let resolved = resolve_claude_model(from_transcript, settings.as_ref(), settings_newer);
     SessionModelInfo {
-        model,
-        thinking_level,
-        available_models: owned_strings(&CLAUDE_MODELS),
-        model_is_default,
+        model: resolved.model,
+        thinking_level: resolved.effort,
+        available_models: CLAUDE_STOCK_MODELS
+            .iter()
+            .map(|model| model.id.to_owned())
+            .collect(),
+        model_is_default: resolved.model_is_default,
     }
 }
 
@@ -1761,42 +1744,30 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
 /// the session runs; `~/.codex/config.toml` is only the default when the rollout does not
 /// carry a session model.
 fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> SessionModelInfo {
-    let (session_model, session_effort) = transcript_path
+    let session_settings = transcript_path
         .and_then(|p| read_file_tail(Path::new(p), CLAUDE_TRANSCRIPT_TAIL_BYTES))
-        .map(|tail| codex_rollout_settings(&tail))
+        .map(|tail| codex_models::rollout_settings(&tail))
         .unwrap_or_default();
-    let codex_dir = home.map(|h| h.join(".codex"));
+    let codex_dir = home.map(codex_config::default_config_home);
     let config = codex_dir
-        .as_ref()
-        .and_then(|d| read_toml_file(&d.join("config.toml")));
-    let mut available_models = codex_dir
-        .as_ref()
-        .and_then(|d| read_json_file(&d.join("models_cache.json")))
-        .map(|cache| codex_listed_models(&cache))
-        .unwrap_or_default();
-    if available_models.is_empty() {
-        available_models = owned_strings(&CODEX_DEFAULT_MODELS);
-    }
-    let config_model = config.as_ref().and_then(|c| toml_non_empty_str(c, "model"));
-    // The config default stands in when the rollout tail names no model; it is no live report.
-    // Only fall back to config's `model_reasoning_effort` when no session model was observed in
-    // the rollout, so a live rollout model without an effort is never paired with config's effort.
-    let has_session_model = session_model.is_some();
-    let model_is_default = !has_session_model && config_model.is_some();
-    let thinking_level = session_effort.or_else(|| {
-        (!has_session_model)
-            .then(|| {
-                config
-                    .as_ref()
-                    .and_then(|c| toml_non_empty_str(c, "model_reasoning_effort"))
-            })
-            .flatten()
-    });
+        .as_deref()
+        .and_then(|dir| read_toml_file(&codex_config::config_path(dir)));
+    let cache = codex_dir
+        .as_deref()
+        .and_then(|dir| read_json_file(&codex_models::model_cache_path(dir)));
+    let available_models = codex_models::available_model_slugs(cache.as_ref());
+    let resolved = codex_models::resolve_model(
+        session_settings,
+        config.as_ref().and_then(codex_config::configured_model),
+        config
+            .as_ref()
+            .and_then(codex_config::configured_reasoning_effort),
+    );
     SessionModelInfo {
-        model: session_model.or(config_model),
-        thinking_level,
+        model: resolved.model,
+        thinking_level: resolved.effort,
         available_models,
-        model_is_default,
+        model_is_default: resolved.model_is_default,
     }
 }
 
@@ -1818,17 +1789,12 @@ fn grok_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessio
     if available_models.is_empty() {
         available_models = crate::vendors_api::built_in_model_ids(AdapterKind::Grok.vendor_id());
     }
-    let defaults = config
-        .as_ref()
-        .map(grok_model_evidence::model_defaults)
-        .unwrap_or_default();
-    // The config default stands in when summary.json names no model; it is no live report.
-    let model_is_default = session_model.is_none() && defaults.model.is_some();
+    let resolved = grok_model_evidence::resolve_model(session_model, config.as_ref());
     SessionModelInfo {
-        model: session_model.or(defaults.model),
-        thinking_level: defaults.reasoning_effort,
+        model: resolved.model,
+        thinking_level: resolved.effort,
         available_models,
-        model_is_default,
+        model_is_default: resolved.model_is_default,
     }
 }
 
@@ -1849,47 +1815,25 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
     if !is_safe_path_component(session_id) {
         return None;
     }
-    let agy = agy_compact_transcript_path(home, session_id);
+    let agy = agy_route::compact_transcript_path(home, session_id);
     if agy.is_file() {
         return Some(agy.display().to_string());
     }
 
-    let muse = home
-        .join(".local")
-        .join("share")
-        .join("muse")
-        .join("sessions")
-        .join(session_id)
-        .join("session.jsonl");
+    let muse = muse_route::default_transcript_path(home, session_id);
     if muse.is_file() {
         return Some(muse.display().to_string());
     }
 
-    let grok_sessions = home.join(".grok").join("sessions");
-    if grok_sessions.is_dir() {
-        let direct_chat = grok_sessions.join(session_id).join("chat_history.jsonl");
-        if direct_chat.is_file() {
-            return Some(direct_chat.display().to_string());
-        }
-        let direct_jsonl = grok_sessions.join(format!("{session_id}.jsonl"));
-        if direct_jsonl.is_file() {
-            return Some(direct_jsonl.display().to_string());
-        }
-        if let Ok(entries) = fs::read_dir(&grok_sessions) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join(session_id).join("chat_history.jsonl");
-                if candidate.is_file() {
-                    return Some(candidate.display().to_string());
-                }
-            }
-        }
+    if let Some(grok) = grok_route::find_session_transcript(home, session_id) {
+        return Some(grok.display().to_string());
     }
 
     for sub in [
-        home.join(".claude"),
-        home.join(".codex"),
-        home.join(".local").join("share").join("muse"),
-        home.join(".grok"),
+        claude_route::default_data_dir(home),
+        codex_config::default_config_home(home),
+        muse_route::default_data_dir(home),
+        grok_model_evidence::default_data_dir(home),
     ] {
         if !sub.is_dir() {
             continue;
@@ -1926,14 +1870,11 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
             {
                 return Some(p.display().to_string());
             }
-            if matches!(
-                p.file_name().and_then(|s| s.to_str()),
-                Some("session.jsonl" | "chat_history.jsonl")
-            ) && p
-                .parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|s| s.to_str())
-                == Some(session_id)
+            if (muse_route::is_session_transcript(p) || grok_route::is_session_history(p))
+                && p.parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|s| s.to_str())
+                    == Some(session_id)
             {
                 return Some(p.display().to_string());
             }
@@ -1943,41 +1884,9 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
 }
 
 fn read_codex_configured_context_window(tpath: &Path) -> Option<u64> {
-    let codex_dir = tpath
-        .ancestors()
-        .find(|a| a.file_name().and_then(|s| s.to_str()) == Some(".codex"))?;
-    let raw = fs::read_to_string(codex_dir.join("config.toml")).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = trimmed.strip_prefix("model_context_window") {
-            let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
-                continue;
-            };
-            let cleaned: String = after_eq
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(val) = cleaned.parse::<u64>()
-                && val > 0
-            {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn json_f64(value: Option<&Value>) -> Option<f64> {
-    let value = value?;
-    value
-        .as_f64()
-        .or_else(|| value.as_i64().map(|n| n as f64))
-        .or_else(|| value.as_u64().map(|n| n as f64))
-}
-
-fn json_u64_token(value: Option<&Value>) -> u64 {
-    json_f64(value).map(|n| n.max(0.0) as u64).unwrap_or(0)
+    let codex_dir = codex_config::enclosing_config_home(tpath)?;
+    let raw = fs::read_to_string(codex_config::config_path(codex_dir)).ok()?;
+    codex_config::parse_configured_context_window(&raw)
 }
 
 /// Normalize an ISO-8601 timestamp to Unix milliseconds.
@@ -2059,10 +1968,6 @@ fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
     Some(sign * (hours * 60 + minutes))
 }
 
-fn parse_reset_instant_from_reason(reason: &str) -> Option<u64> {
-    muse_transcript::reset_token_from_reason(reason).and_then(parse_iso8601_unix_millis)
-}
-
 pub(crate) fn parse_timestamp_value_ms(raw: &Value) -> Option<u64> {
     if let Some(text) = raw.as_str() {
         let trimmed = text.trim();
@@ -2099,239 +2004,34 @@ fn normalize_epoch_number_ms(n: u64) -> Option<u64> {
     }
 }
 
-fn codex_auth_path(
+fn codex_account_environment(
     home_override: Option<&Path>,
-    codex_home: Option<&std::ffi::OsStr>,
-    home: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    if let Some(home) = home_override {
-        let base = fs::canonicalize(home).ok()?;
-        let dir = fs::canonicalize(base.join(".codex")).ok()?;
-        if !dir.starts_with(&base) {
-            return None;
-        }
-        Some(dir.join("auth.json"))
-    } else if let Some(configured) = codex_home.filter(|s| !s.is_empty()) {
-        let dir = PathBuf::from(configured);
-        if !dir.is_absolute() {
-            return None;
-        }
-        Some(dir.join("auth.json"))
-    } else {
-        let home = PathBuf::from(home?);
-        home.is_absolute().then(|| home.join(".codex/auth.json"))
+) -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
+    if home_override.is_some() {
+        return (None, None);
     }
+    (
+        std::env::var_os(codex_config::HOME_ENV),
+        std::env::var_os("HOME"),
+    )
 }
 
-#[cfg(all(test, unix))]
-thread_local! {
-    static BEFORE_CODEX_AUTH_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
-}
-
-/// Open the sandbox's Codex credentials without following a replaced path component.
-#[cfg(unix)]
-fn open_sandboxed_codex_auth(home: &Path) -> Option<fs::File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
-
-    let canonical_home = fs::canonicalize(home).ok()?;
-    let root_name = CString::new("/").ok()?;
-    // SAFETY: root_name is a valid C string; ownership of a successful fd is transferred to File.
-    let root_fd = unsafe {
-        libc::open(
-            root_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return None;
-    }
-    // SAFETY: root_fd is a fresh successful descriptor.
-    let mut dir = unsafe { fs::File::from_raw_fd(root_fd) };
-    for component in canonical_home.components() {
-        let name = match component {
-            Component::RootDir => continue,
-            Component::Normal(name) => CString::new(name.as_bytes()).ok()?,
-            _ => return None,
-        };
-        // SAFETY: dir owns a live directory fd and name is NUL terminated.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return None;
-        }
-        // SAFETY: fd is fresh and ownership is transferred once.
-        dir = unsafe { fs::File::from_raw_fd(fd) };
-    }
-    let codex = CString::new(".codex").ok()?;
-    // SAFETY: dir owns a live directory fd and codex is a valid C string.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            codex.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: fd is fresh and ownership is transferred once.
-    let codex_dir = unsafe { fs::File::from_raw_fd(fd) };
-    #[cfg(test)]
-    BEFORE_CODEX_AUTH_OPEN.with(|hook| {
-        if let Some(f) = hook.borrow_mut().take() {
-            f();
-        }
-    });
-    let auth = CString::new("auth.json").ok()?;
-    // SAFETY: codex_dir is a live directory fd and auth is a valid C string.
-    let fd = unsafe {
-        libc::openat(
-            codex_dir.as_raw_fd(),
-            auth.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: fd is fresh and ownership is transferred once.
-    Some(unsafe { fs::File::from_raw_fd(fd) })
-}
-
-#[cfg(not(unix))]
-fn open_sandboxed_codex_auth(_home: &Path) -> Option<fs::File> {
-    // Without descriptor-anchored traversal, an override cannot be safely confined.
-    None
-}
-
-/// Read only the plan claim from Codex's current account file. The token is never returned
-/// or included in an error. A home override is hermetic and ignores ambient CODEX_HOME.
 fn codex_auth_plan(home_override: Option<&Path>) -> Option<String> {
-    use base64::Engine as _;
-    use std::io::Read as _;
-
-    const MAX_AUTH_BYTES: u64 = 256 * 1024;
-    let file = if let Some(home) = home_override {
-        open_sandboxed_codex_auth(home)?
-    } else {
-        let path = codex_auth_path(
-            None,
-            std::env::var_os("CODEX_HOME").as_deref(),
-            std::env::var_os("HOME").as_deref(),
-        )?;
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        #[cfg(not(any(unix, windows)))]
-        if fs::symlink_metadata(&path).ok()?.file_type().is_symlink() {
-            return None;
-        }
-        options.open(path).ok()?
-    };
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_AUTH_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_AUTH_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_AUTH_BYTES {
-        return None;
-    }
-    let auth: Value = serde_json::from_slice(&bytes).ok()?;
-    let token = auth.pointer("/tokens/id_token")?.as_str()?;
-    let mut segments = token.split('.');
-    let _header = segments.next()?;
-    let payload = segments.next()?;
-    let _signature = segments.next()?;
-    if segments.next().is_some() || payload.is_empty() {
-        return None;
-    }
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&payload).ok()?;
-    let plan = claims
-        .get("https://api.openai.com/auth")?
-        .get("chatgpt_plan_type")?
-        .as_str()?
-        .trim();
-    if plan.is_empty()
-        || plan.len() > 64
-        || !plan
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return None;
-    }
-    Some(normalize_codex_plan(plan))
+    let (codex_home, home) = codex_account_environment(home_override);
+    read_account_plan(home_override, codex_home.as_deref(), home.as_deref())
 }
 
-/// Home binding prevents mixing different credential directories. It cannot prove that
-/// a rollout belongs to the current account after a same-tier account switch in place.
 pub(crate) fn codex_session_matches_account(
     session: &DiscoveredSessionSummary,
     home_override: Option<&Path>,
 ) -> bool {
-    let home = match home_override {
-        Some(home) => home.to_path_buf(),
-        None => match std::env::var_os("HOME") {
-            Some(home) => PathBuf::from(home),
-            None => return false,
-        },
-    };
-    if !home.is_absolute() {
-        return false;
-    }
-    let Ok(home) = fs::canonicalize(home) else {
-        return false;
-    };
-    let codex = home.join(".codex");
-    let sessions = codex.join("sessions");
-    if fs::symlink_metadata(&codex)
-        .ok()
-        .is_none_or(|m| m.file_type().is_symlink())
-        || fs::symlink_metadata(&sessions)
-            .ok()
-            .is_none_or(|m| m.file_type().is_symlink())
-    {
-        return false;
-    }
-    let Some(transcript) = session.transcript_path.as_deref() else {
-        return false;
-    };
-    let (Ok(root), Ok(path)) = (fs::canonicalize(&sessions), fs::canonicalize(transcript)) else {
-        return false;
-    };
-    if !root.starts_with(&home) || !path.starts_with(&root) {
-        return false;
-    }
-    let account_dir = match home_override {
-        Some(_) => codex.clone(),
-        None => std::env::var_os("CODEX_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| codex.clone()),
-    };
-    matches!((fs::canonicalize(codex), fs::canonicalize(account_dir)), (Ok(a), Ok(b)) if a == b)
+    let (codex_home, home) = codex_account_environment(home_override);
+    rollout_matches_account_home(
+        session.transcript_path.as_deref().map(Path::new),
+        home_override,
+        codex_home.as_deref(),
+        home.as_deref(),
+    )
 }
 
 /// An account-level probe is not attached to a session and uses the configured
@@ -2524,356 +2224,90 @@ pub(crate) fn propagate_codex_sibling_quota(
 
 fn codex_quota_from_rollout(raw: &str) -> Option<SessionQuotaUsage> {
     let now_ms = fl_exec::stamp::now().unix_millis();
-    let mut latest = None;
-    for record in quota_records(raw) {
-        let observed_at_ms = record.timestamp.as_ref().and_then(parse_timestamp_value_ms);
-        let tier = record.tier;
-        let mut exhausted_reason = record.exhausted_reason;
-        let mut raw_primary = record.primary.map(|window| QuotaWindowUsage {
-            used_percent: window.used_percent,
-            window_minutes: Some(window.window_minutes.unwrap_or(300)),
-            resets_at_ms: window.resets_at_ms,
-        });
-        let mut raw_secondary = record.secondary.map(|window| QuotaWindowUsage {
-            used_percent: window.used_percent,
-            window_minutes: Some(window.window_minutes.unwrap_or(10_080)),
-            resets_at_ms: window.resets_at_ms,
-        });
-        if raw_secondary.is_none()
-            && raw_primary
-                .as_ref()
-                .and_then(|window| window.window_minutes)
-                .is_some_and(|minutes| minutes >= 1440)
-        {
-            raw_secondary = raw_primary.take();
-        }
-        let had_window_with_reset = raw_primary.as_ref().and_then(|w| w.resets_at_ms).is_some()
-            || raw_secondary
-                .as_ref()
-                .and_then(|w| w.resets_at_ms)
-                .is_some();
-        let primary_expired = raw_primary
-            .as_ref()
-            .and_then(|w| w.resets_at_ms)
-            .is_some_and(|reset| reset <= now_ms);
-        let secondary_expired = raw_secondary
-            .as_ref()
-            .and_then(|w| w.resets_at_ms)
-            .is_some_and(|reset| reset <= now_ms);
-        let primary_window =
-            raw_primary.filter(|w| w.resets_at_ms.is_none_or(|reset| reset > now_ms));
-        let secondary_window =
-            raw_secondary.filter(|w| w.resets_at_ms.is_none_or(|reset| reset > now_ms));
-        if had_window_with_reset {
-            let any_active_exhausted = primary_window
-                .as_ref()
-                .is_some_and(|w| w.used_percent >= 100.0)
-                || secondary_window
-                    .as_ref()
-                    .is_some_and(|w| w.used_percent >= 100.0);
-            if (primary_window.is_none() && secondary_window.is_none())
-                || ((primary_expired || secondary_expired) && !any_active_exhausted)
-            {
-                exhausted_reason = None;
-            }
-        }
-        if tier.is_none()
-            && exhausted_reason.is_none()
-            && primary_window.is_none()
-            && secondary_window.is_none()
-        {
-            continue;
-        }
-        latest = Some(SessionQuotaUsage {
-            tier,
-            primary_window,
-            secondary_window,
-            exhausted_reason,
-            observed_at_ms,
-        });
-    }
-    latest
+    let quota = latest_rollout_quota(raw, now_ms, parse_timestamp_value_ms)?;
+    let window = |window: CodexQuotaWindowEvidence| QuotaWindowUsage {
+        used_percent: window.used_percent,
+        window_minutes: window.window_minutes,
+        resets_at_ms: window.resets_at_ms,
+    };
+    Some(SessionQuotaUsage {
+        tier: quota.tier,
+        primary_window: quota.primary.map(window),
+        secondary_window: quota.secondary.map(window),
+        exhausted_reason: quota.exhausted_reason,
+        observed_at_ms: quota.observed_at_ms,
+    })
 }
 
 fn grok_quota_from_home(home: &Path) -> Option<SessionQuotaUsage> {
     let now_ms = fl_exec::stamp::now().unix_millis();
     let raw = read_transcript_lossy(&billing_log_path(home), QUOTA_LOG_TAIL_BYTES).ok()?;
-    let mut latest: Option<SessionQuotaUsage> = None;
-    for record in billing_records(&raw) {
-        let line_observed_ms = record.observed_at().and_then(parse_timestamp_value_ms);
-        let tier = record.tier().map(str::to_string);
-        let used_percent = json_f64(record.credit_usage_percent());
-        let resets_at_ms = record.reset_at().and_then(parse_iso8601_unix_millis);
-        let had_usage_entry = used_percent.is_some();
-        let secondary_window = used_percent
-            .map(|used_percent| QuotaWindowUsage {
-                used_percent,
-                window_minutes: Some(10_080),
-                resets_at_ms,
-            })
-            .filter(|w| w.resets_at_ms.is_none_or(|reset| reset > now_ms));
-        if tier.is_none() && !had_usage_entry {
-            continue;
-        }
-        let quota = latest.get_or_insert(SessionQuotaUsage {
-            tier: None,
-            primary_window: None,
-            secondary_window: None,
-            exhausted_reason: None,
-            observed_at_ms: None,
-        });
-        if tier.is_some() {
-            quota.tier = tier;
-        }
-        if had_usage_entry {
-            quota.secondary_window = secondary_window;
-            quota.observed_at_ms = line_observed_ms;
-        } else if quota.observed_at_ms.is_none() && line_observed_ms.is_some() {
-            quota.observed_at_ms = line_observed_ms;
-        }
-    }
-    latest.filter(|q| {
-        q.tier.is_some()
-            || q.primary_window.is_some()
-            || q.secondary_window.is_some()
-            || q.exhausted_reason.is_some()
+    let quota = latest_billing_quota(
+        &raw,
+        now_ms,
+        parse_timestamp_value_ms,
+        parse_iso8601_unix_millis,
+    )?;
+    Some(SessionQuotaUsage {
+        tier: quota.tier,
+        primary_window: None,
+        secondary_window: quota.weekly_window.map(|window| QuotaWindowUsage {
+            used_percent: window.used_percent,
+            window_minutes: Some(window.window_minutes),
+            resets_at_ms: window.resets_at_ms,
+        }),
+        exhausted_reason: None,
+        observed_at_ms: quota.observed_at_ms,
     })
 }
 
 fn muse_quota_from_session(raw: &str) -> Option<SessionQuotaUsage> {
     let now_ms = fl_exec::stamp::now().unix_millis();
-    let mut exhausted_reason = None;
-    let mut resets_at_ms = None;
-    let mut observed_at_ms = None;
-    for event in muse_transcript::quota_events(raw) {
-        match event {
-            MuseQuotaEvent::ModelCompleted => {
-                exhausted_reason = None;
-                resets_at_ms = None;
-                observed_at_ms = None;
-            }
-            MuseQuotaEvent::Exhausted {
-                reason,
-                observed_at,
-            } => {
-                resets_at_ms = parse_reset_instant_from_reason(&reason);
-                exhausted_reason = Some(reason);
-                observed_at_ms = observed_at.as_ref().and_then(parse_timestamp_value_ms);
-            }
-        }
-    }
-    let exhausted_reason = exhausted_reason?;
-    if resets_at_ms.is_some_and(|reset| reset <= now_ms) {
-        return None;
-    }
+    let exhaustion = muse_transcript::latest_quota_exhaustion(
+        raw,
+        now_ms,
+        parse_timestamp_value_ms,
+        parse_iso8601_unix_millis,
+    )?;
     Some(SessionQuotaUsage {
         tier: None,
         primary_window: Some(QuotaWindowUsage {
             used_percent: 100.0,
             window_minutes: None,
-            resets_at_ms,
+            resets_at_ms: exhaustion.resets_at_ms,
         }),
         secondary_window: None,
-        exhausted_reason: Some(exhausted_reason),
-        observed_at_ms,
+        exhausted_reason: Some(exhaustion.reason),
+        observed_at_ms: exhaustion.observed_at_ms,
     })
 }
 
-fn is_antigravity_transcript(path: &Path) -> bool {
-    let lossy = path.to_string_lossy();
-    lossy.contains(".system_generated/logs/transcript.jsonl")
-        || lossy.contains(".system_generated\\logs\\transcript.jsonl")
-}
-
-/// Hydrate truncated `content` and `thinking` fields on Antigravity `transcript.jsonl` turns
-/// from the sibling `transcript_full.jsonl` when present, while keeping tool outputs (`GENERIC`,
-/// `TOOL_RESULT`, `CHECKPOINT`) and `tool_calls` compact.
 fn hydrate_agy_truncated_turns(path: &Path, compact_raw: &str) -> std::io::Result<Option<String>> {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufReader, Read};
 
-    if !is_antigravity_transcript(path) || !compact_raw.contains("\"truncated_fields\"") {
+    if !agy_route::is_compact_transcript(path)
+        || !agy_transcript::has_truncation_marker(compact_raw)
+    {
         return Ok(None);
     }
-    let full_path = path.with_file_name("transcript_full.jsonl");
+    let full_path = agy_route::full_transcript_path(path);
     if !fs::metadata(&full_path).is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
 
-    struct PendingHydration {
-        compact_idx: usize,
-        step_index: Option<u64>,
-        created_at: Option<String>,
-        line_type: Option<String>,
-        needs_content: bool,
-        needs_thinking: bool,
-        val: Value,
-        hydrated: bool,
-    }
-
-    let compact_lines: Vec<&str> = compact_raw.lines().collect();
-    let mut pending = Vec::new();
-    for (compact_idx, line) in compact_lines.iter().enumerate() {
-        if !line.contains("\"truncated_fields\"") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let line_type = val.get("type").and_then(Value::as_str).map(str::to_string);
-        if matches!(
-            line_type.as_deref(),
-            Some("GENERIC" | "TOOL_RESULT" | "tool_result" | "tool" | "CHECKPOINT")
-        ) {
-            continue;
-        }
-        let Some(trunc_arr) = val.get("truncated_fields").and_then(Value::as_array) else {
-            continue;
-        };
-        let needs_content = trunc_arr.iter().any(|v| v.as_str() == Some("content"));
-        let needs_thinking = trunc_arr.iter().any(|v| v.as_str() == Some("thinking"));
-        if !needs_content && !needs_thinking {
-            continue;
-        }
-        let step_index = val.get("step_index").and_then(Value::as_u64);
-        let created_at = val
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        pending.push(PendingHydration {
-            compact_idx,
-            step_index,
-            created_at,
-            line_type,
-            needs_content,
-            needs_thinking,
-            val,
-            hydrated: false,
-        });
-    }
-
-    if pending.is_empty() {
-        return Ok(None);
-    }
-
-    let file = fs::File::open(&full_path)?;
-    let mut reader = BufReader::new(file.take(TRANSCRIPT_READ_MAX_BYTES * 2));
-    let mut buf = Vec::new();
-    let mut full_idx = 0usize;
-    loop {
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            break;
-        }
-        let full_line = String::from_utf8_lossy(&buf);
-        let trimmed = full_line.trim();
-        if !trimmed.is_empty() {
-            let candidate = pending.iter().any(|p| {
-                !p.hydrated
-                    && (p.compact_idx == full_idx
-                        || p.created_at
-                            .as_deref()
-                            .is_some_and(|ca| trimmed.contains(ca))
-                        || (p.created_at.is_none() && p.step_index.is_some()))
-            });
-            if candidate && let Ok(full_val) = serde_json::from_str::<Value>(trimmed) {
-                let full_step = full_val.get("step_index").and_then(Value::as_u64);
-                let full_ca = full_val.get("created_at").and_then(Value::as_str);
-                let full_type = full_val.get("type").and_then(Value::as_str);
-                if let Some(p) = pending.iter_mut().find(|p| {
-                    !p.hydrated
-                        && p.step_index == full_step
-                        && p.created_at.as_deref() == full_ca
-                        && p.line_type.as_deref() == full_type
-                }) {
-                    if let Some(obj) = p.val.as_object_mut() {
-                        if p.needs_content
-                            && let Some(full_content) = full_val.get("content")
-                        {
-                            obj.insert("content".to_string(), full_content.clone());
-                        }
-                        if p.needs_thinking
-                            && let Some(full_thinking) = full_val.get("thinking")
-                        {
-                            obj.insert("thinking".to_string(), full_thinking.clone());
-                        }
-                        if let Some(trunc) = obj
-                            .get_mut("truncated_fields")
-                            .and_then(Value::as_array_mut)
-                        {
-                            trunc.retain(|v| !matches!(v.as_str(), Some("content" | "thinking")));
-                        }
-                    }
-                    p.hydrated = true;
-                    if pending.iter().all(|p| p.hydrated) {
-                        break;
-                    }
-                }
-            }
-        }
-        buf.clear();
-        full_idx += 1;
-    }
-
-    if !pending.iter().any(|p| p.hydrated) {
-        return Ok(None);
-    }
-
-    let mut out_lines: Vec<String> = compact_lines.iter().map(|&s| s.to_string()).collect();
-    for p in pending {
-        if p.hydrated
-            && let Ok(serialized) = serde_json::to_string(&p.val)
-        {
-            out_lines[p.compact_idx] = serialized;
-        }
-    }
-    Ok(Some(out_lines.join("\n")))
+    agy_transcript::hydrate_truncated_turns(compact_raw, || {
+        let file = fs::File::open(&full_path)?;
+        Ok(BufReader::new(file.take(TRANSCRIPT_READ_MAX_BYTES * 2)))
+    })
 }
 
 fn antigravity_context_from_transcript(raw: &str) -> Option<SessionContextUsage> {
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut last_step_index: Option<u64> = None;
-    let mut segment_start = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(step) = val.get("step_index").and_then(Value::as_u64)
-            && last_step_index.is_some_and(|prev| agy_step_is_rewind(step, prev))
-        {
-            segment_start = index;
-        }
-        if let Some(step) = val.get("step_index").and_then(Value::as_u64) {
-            last_step_index = Some(step);
-        }
-    }
-
-    let mut latest: Option<SessionContextUsage> = None;
-    for line in lines.iter().skip(segment_start) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("PLANNER_RESPONSE") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        let used_tokens = json_u64_token(val.get("input_tokens"))
-            .saturating_add(json_u64_token(val.get("cache_read_tokens")))
-            .saturating_add(json_u64_token(val.get("output_tokens")));
-        if used_tokens > 0 {
-            // No file on this machine names an Antigravity model's window: assumed.
-            latest = Some(SessionContextUsage::assumed(
-                used_tokens,
-                ASSUMED_LARGE_CONTEXT_WINDOW,
-            ));
-        }
-    }
-    latest
+    let used_tokens = agy_transcript::latest_planner_context_tokens(raw)?;
+    // No file on this machine names an Antigravity model's window: assumed.
+    Some(SessionContextUsage::assumed(
+        used_tokens,
+        ASSUMED_LARGE_CONTEXT_WINDOW,
+    ))
 }
 
 #[cfg(test)]
@@ -2930,8 +2364,8 @@ impl TranscriptReads {
         }
         let path = Path::new(path);
         let main = one(path).ok()?;
-        let agy_full = if is_antigravity_transcript(path) {
-            match one(&path.with_file_name("transcript_full.jsonl")) {
+        let agy_full = if agy_route::is_compact_transcript(path) {
+            match one(&agy_route::full_transcript_path(path)) {
                 Ok(stamp) => Some(stamp),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return None,
@@ -3030,36 +2464,43 @@ pub fn read_session_quota_usage_with_home(
     session_id: &str,
     home_override: Option<&Path>,
 ) -> Option<SessionQuotaUsage> {
-    crate::direct_quota::with_probe_lock(|| {
-        read_session_quota_usage_locked(session_id, home_override)
-    })
+    read_session_quota_usage_with_reads(
+        session_id,
+        RouteFiles::for_home(home_override),
+        &mut TranscriptReads::default(),
+    )
 }
 
-/// Same read as [`read_session_quota_usage_with_home`], for a caller that already holds
-/// the probe lock.
+/// Same read as [`read_session_quota_usage_with_home`], for a test that holds the probe lock.
+#[cfg(test)]
 pub(crate) fn read_session_quota_usage_locked(
     session_id: &str,
     home_override: Option<&Path>,
 ) -> Option<SessionQuotaUsage> {
-    quota_usage_with_reads_locked(session_id, home_override, &mut TranscriptReads::default())
+    quota_usage_with_reads_locked(
+        session_id,
+        RouteFiles::for_home(home_override),
+        &mut TranscriptReads::default(),
+    )
 }
 
 /// [`read_session_quota_usage_with_home`] that reads the transcript through `files`.
 pub(crate) fn read_session_quota_usage_with_reads(
     session_id: &str,
-    home_override: Option<&Path>,
+    routes: RouteFiles<'_>,
     files: &mut TranscriptReads,
 ) -> Option<SessionQuotaUsage> {
     crate::direct_quota::with_probe_lock(|| {
-        quota_usage_with_reads_locked(session_id, home_override, files)
+        quota_usage_with_reads_locked(session_id, routes, files)
     })
 }
 
 fn quota_usage_with_reads_locked(
     session_id: &str,
-    home_override: Option<&Path>,
+    routes: RouteFiles<'_>,
     files: &mut TranscriptReads,
 ) -> Option<SessionQuotaUsage> {
+    let home_override = routes.home_override;
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return None;
@@ -3073,7 +2514,7 @@ fn quota_usage_with_reads_locked(
     // address and token, so the route wins over what an earlier read stored. The model is not
     // known here, so the stored hint (or the `gemini-*` default) supplies it.
     let (address, csrf) = if adapter == "antigravity" {
-        agy_route_endpoint(home_override, trimmed)
+        agy_route_endpoint(routes, trimmed)
     } else {
         (None, None)
     };
@@ -3094,14 +2535,15 @@ fn quota_usage_with_reads_locked(
 /// The language-server address and token the saved route table names for Antigravity conversation
 /// `conversation_id`, or `(None, None)` when no route matches.
 fn agy_route_endpoint(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     conversation_id: &str,
 ) -> (Option<String>, Option<String>) {
     // The host's shared scan is cached; a home override has no cache, so read its saved table
     // (one file) rather than scan it again. The by-id endpoints budget one scan per request.
-    let routes = match route_table_path(home_override) {
-        Some(path) => RouteTable::load(Some(&path)),
-        None => discovered_route_table(None),
+    let routes = if route_table_path(files.home_override).is_some() {
+        files.load()
+    } else {
+        discovered_route_table(files)
     };
     routes
         .entries
@@ -3230,23 +2672,19 @@ fn quota_for_resolved_route_locked(
 
 fn adapter_for_transcript(path: &Path) -> Option<String> {
     let lossy = path.to_string_lossy();
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    if lossy.contains(".codex") && file_name.starts_with("rollout-") {
-        return Some("codex".to_string());
+    if codex_route::has_transcript_path_marker(&lossy) && codex_route::has_rollout_filename(path) {
+        return Some(codex_route::VENDOR_ID.to_string());
     }
-    if lossy.contains(".grok") {
-        return Some("grok".to_string());
+    if grok_route::has_transcript_path_marker(&lossy) {
+        return Some(grok_route::VENDOR_ID.to_string());
     }
-    if is_muse_session_transcript(path) && lossy.contains("muse") {
-        return Some("muse".to_string());
+    if muse_route::is_session_transcript(path) && muse_route::has_transcript_path_marker(&lossy) {
+        return Some(muse_route::VENDOR_ID.to_string());
     }
-    if lossy.contains(".claude") {
-        return Some("claude".to_string());
+    if claude_route::has_transcript_path_marker(&lossy) {
+        return Some(claude_route::VENDOR_ID.to_string());
     }
-    if is_antigravity_transcript(path) {
+    if agy_route::is_compact_transcript(path) {
         return Some("antigravity".to_string());
     }
     None
@@ -3280,9 +2718,7 @@ pub(crate) const ASSUMED_LARGE_CONTEXT_WINDOW: u64 = 1_000_000;
 /// the sizes the model offers (`context_windows`). `None` when the cache, the model or a
 /// positive window is missing.
 fn grok_catalog_windows(tpath: &Path, model_id: &str) -> Option<(Option<u64>, Vec<u64>)> {
-    let grok_dir = tpath
-        .ancestors()
-        .find(|a| a.file_name().and_then(|s| s.to_str()) == Some(".grok"))?;
+    let grok_dir = grok_model_evidence::nearest_data_dir(tpath)?;
     grok_catalog_windows_in(grok_dir, model_id)
 }
 
@@ -3310,17 +2746,15 @@ pub(crate) fn grok_catalog_windows_in(
 /// newest `payload.model`, else `config.toml`'s `model`), from the `.codex` directory above
 /// `tpath`.
 fn codex_catalog_window(tpath: &Path, raw: &str) -> Option<u64> {
-    let codex_dir = tpath
-        .ancestors()
-        .find(|a| a.file_name().and_then(|s| s.to_str()) == Some(".codex"))?;
-    let model = codex_rollout_settings(str_tail(raw, CLAUDE_TRANSCRIPT_TAIL_BYTES))
-        .0
-        .or_else(|| {
-            read_toml_file(&codex_dir.join("config.toml"))
-                .and_then(|c| toml_non_empty_str(&c, "model"))
-        })?;
-    let cache = read_json_file(&codex_dir.join("models_cache.json"))?;
-    codex_context_window_for_model(&cache, &model)
+    let codex_dir = codex_config::enclosing_config_home(tpath)?;
+    codex_models::catalog_window_for_rollout(
+        str_tail(raw, CLAUDE_TRANSCRIPT_TAIL_BYTES),
+        || {
+            let config = read_toml_file(&codex_config::config_path(codex_dir))?;
+            codex_config::configured_model(&config).map(str::to_owned)
+        },
+        || read_json_file(&codex_models::model_cache_path(codex_dir)),
+    )
 }
 
 /// Read server-measured context window token usage for `session_id` when vendor session
@@ -3350,7 +2784,7 @@ pub fn read_session_context_usage_from_snapshot(
     if trimmed.is_empty() {
         return None;
     }
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = discover_sessions_impl(snap, RouteFiles::for_home(home_override), false);
     context_usage_from_sessions(
         trimmed,
         &sessions,
@@ -3395,79 +2829,35 @@ fn context_usage_for_transcript(
     files: &mut TranscriptReads,
 ) -> Option<SessionContextUsage> {
     let tpath = PathBuf::from(tpath_str);
-    if let Some(paths) = grok_model_evidence::context_sidecar_paths(&tpath) {
-        let read_sidecar = |path: PathBuf| {
-            fs::read_to_string(path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    if let Some(observation) = grok_model_evidence::read_context_observation(&tpath) {
+        let (catalog_window, offered_windows) = observation
+            .model_id
+            .as_deref()
+            .and_then(|id| grok_catalog_windows(&tpath, id))
+            .unwrap_or_default();
+        let (max_tokens, source) = match (observation.reported_max, catalog_window) {
+            (Some(n), _) => (n, ContextWindowSource::Reported),
+            (None, Some(n)) => (n, ContextWindowSource::Catalog),
+            (None, None) => (
+                fallback_context_window("grok"),
+                ContextWindowSource::Assumed,
+            ),
         };
-        let signals = read_sidecar(paths.signals);
-        let summary = read_sidecar(paths.summary);
-        let usage = read_sidecar(paths.usage);
-        if let Some(observation) = grok_model_evidence::context_observation(
-            signals.as_ref(),
-            summary.as_ref(),
-            usage.as_ref(),
-        ) {
-            let (catalog_window, offered_windows) = observation
-                .model_id
-                .as_deref()
-                .and_then(|id| grok_catalog_windows(&tpath, id))
-                .unwrap_or_default();
-            let (max_tokens, source) = match (observation.reported_max, catalog_window) {
-                (Some(n), _) => (n, ContextWindowSource::Reported),
-                (None, Some(n)) => (n, ContextWindowSource::Catalog),
-                (None, None) => (
-                    fallback_context_window("grok"),
-                    ContextWindowSource::Assumed,
-                ),
-            };
 
-            return Some(SessionContextUsage::new(
-                observation.used_tokens,
-                max_tokens,
-                source,
-                offered_windows,
-            ));
-        }
+        return Some(SessionContextUsage::new(
+            observation.used_tokens,
+            max_tokens,
+            source,
+            offered_windows,
+        ));
     }
 
-    if tpath.to_string_lossy().contains(".codex")
+    if codex_route::has_transcript_path_marker(&tpath.to_string_lossy())
         && let Some(raw) = files.raw(tpath_str)
     {
         let configured_max = read_codex_configured_context_window(&tpath);
-        for line in raw.lines().rev() {
-            let trimmed_line = line.trim();
-            if trimmed_line.is_empty() || !trimmed_line.contains("\"token_count\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed_line) else {
-                continue;
-            };
-            if val.get("type").and_then(Value::as_str) != Some("event_msg")
-                || val.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
-            {
-                continue;
-            }
-            let used_tokens = val
-                .pointer("/payload/info/last_token_usage/total_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .or_else(|| {
-                    val.pointer("/payload/info/total_token_usage/total_tokens")
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0)
-                });
-            let Some(used_tokens) = used_tokens else {
-                continue;
-            };
-            let (max_tokens, source) = if let Some(n) = configured_max {
-                (n, ContextWindowSource::Reported)
-            } else if let Some(n) = val
-                .pointer("/payload/info/model_context_window")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-            {
+        if let Some(usage) = codex_latest_context_usage(raw) {
+            let (max_tokens, source) = if let Some(n) = configured_max.or(usage.reported_max) {
                 (n, ContextWindowSource::Reported)
             } else if let Some(n) = codex_catalog_window(&tpath, raw) {
                 (n, ContextWindowSource::Catalog)
@@ -3479,7 +2869,7 @@ fn context_usage_for_transcript(
             };
             // `max_context_window` in the cache is a cap, not a list of selectable sizes.
             return Some(SessionContextUsage::new(
-                used_tokens,
+                usage.used_tokens,
                 max_tokens,
                 source,
                 Vec::new(),
@@ -3495,7 +2885,7 @@ fn context_usage_for_transcript(
         }
     }
 
-    if is_muse_session_transcript(&tpath)
+    if muse_route::is_session_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
         && let Some(usage) = muse_transcript::latest_completed_context_usage(raw)
     {
@@ -3516,74 +2906,18 @@ fn context_usage_for_transcript(
         });
     }
 
-    if tpath.to_string_lossy().contains(".claude")
+    if claude_route::has_transcript_path_marker(&tpath.to_string_lossy())
         && let Some(raw) = files.raw(tpath_str)
+        && let Some(used_tokens) = claude_transcript::latest_context_used_tokens(raw)
     {
-        // The latest row wins: an assistant turn's `message.usage`, or a `compact_boundary`
-        // row's `compactMetadata.postTokens` (what the context holds after `/compact`).
-        for line in raw.lines().rev() {
-            let trimmed_line = line.trim();
-            if trimmed_line.is_empty()
-                || !(trimmed_line.contains("\"usage\"")
-                    || trimmed_line.contains("compact_boundary")
-                    || trimmed_line.contains("compactMetadata"))
-            {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed_line) else {
-                continue;
-            };
-            if val.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            if val.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
-                let post_tokens = val
-                    .pointer("/compactMetadata/postTokens")
-                    .and_then(Value::as_u64)
-                    .filter(|&n| n > 0);
-                if let Some(used_tokens) = post_tokens {
-                    return Some(SessionContextUsage::assumed(
-                        used_tokens,
-                        ASSUMED_LARGE_CONTEXT_WINDOW,
-                    ));
-                }
-                // A boundary without a post-compaction size says nothing: keep looking.
-                continue;
-            }
-            if let Some(usage) = val.pointer("/message/usage") {
-                let input = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_create = usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cache_read = usage
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let used_tokens = input
-                    .saturating_add(cache_create)
-                    .saturating_add(cache_read)
-                    .saturating_add(output);
-                if used_tokens > 0 {
-                    // No transcript or settings key on this machine records Claude's
-                    // effective window (200k or 1M): assumed.
-                    return Some(SessionContextUsage::assumed(
-                        used_tokens,
-                        ASSUMED_LARGE_CONTEXT_WINDOW,
-                    ));
-                }
-            }
-        }
+        // Claude does not report its effective context window in this transcript.
+        return Some(SessionContextUsage::assumed(
+            used_tokens,
+            ASSUMED_LARGE_CONTEXT_WINDOW,
+        ));
     }
 
-    if is_antigravity_transcript(&tpath)
+    if agy_route::is_compact_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
         && let Some(usage) = antigravity_context_from_transcript(raw)
     {
@@ -3615,16 +2949,24 @@ pub fn read_session_transcript_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<TranscriptTurn> {
+    read_transcript_from_route_files(session_id, snap, RouteFiles::for_home(home_override))
+}
+
+pub(crate) fn read_transcript_from_route_files(
+    session_id: &str,
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> Vec<TranscriptTurn> {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = lookup_sessions(snap, files);
     transcript_from_sessions(
         trimmed,
         &sessions,
         snap,
-        home_override,
+        files.home_override,
         &mut TranscriptReads::default(),
     )
 }
@@ -3633,9 +2975,39 @@ pub fn read_session_transcript_from_snapshot(
 /// session and reads its transcript, context window and quota from one route scan.
 pub(crate) fn lookup_sessions(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, false)
+    discover_sessions_impl(snap, files, false)
+}
+
+/// Completion evidence is scoped to the discovered native Codex thread, never its persona.
+pub(crate) fn codex_rollout_path<'a>(
+    session_id: &str,
+    sessions: &'a [DiscoveredSessionSummary],
+) -> Option<&'a str> {
+    sessions
+        .iter()
+        .find(|session| session.id == session_id && session.adapter == codex_route::VENDOR_ID)?
+        .transcript_path
+        .as_deref()
+        .filter(|path| is_codex_rollout(path))
+}
+
+/// Use the exact native UUID already bound by dispatch. The shared route discovery
+/// snapshot can predate the route that expanded this send's claim.
+pub(crate) fn codex_rollout_path_for_bound_thread(
+    home_override: Option<&Path>,
+    thread: &str,
+) -> Option<String> {
+    let home = home_override
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    find_transcript_file_in_home(&home, thread).filter(|path| is_codex_rollout(path))
+}
+
+fn is_codex_rollout(path: &str) -> bool {
+    codex_route::has_transcript_path_marker(path)
+        && codex_route::has_rollout_filename(Path::new(path))
 }
 
 /// The transcript read of [`read_session_transcript_from_snapshot`] over sessions the caller
@@ -3744,50 +3116,37 @@ pub(crate) fn observe_transcript_from_sessions(
 pub(crate) fn read_session_transcript_observation_from_snapshot(
     session_id: &str,
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Option<Vec<TranscriptTurn>> {
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = discover_sessions_impl(snap, files, false);
     transcript_observation_from_sessions(
         session_id,
         &sessions,
         snap,
-        home_override,
+        files.home_override,
         &mut TranscriptReads::default(),
     )
 }
 
-/// A lower step rewinds. Step 0 or 1 also rewinds when it repeats.
-/// A repeat above 1 is the same step, such as a command moving to the background.
-/// `step < prev || step <= 1` is wrong: it rewinds the normal `0 -> 1` transition.
-fn agy_step_is_rewind(step: u64, prev: u64) -> bool {
-    step < prev || (step <= 1 && step <= prev)
-}
-
-/// Apply [`agy_step_is_rewind`]. `step_index` 0 drops any saved step 0 turn before
-/// the clear. A displayable step 0 line is saved again after it is pushed. A later
-/// rewind keeps that turn.
+/// Apply native rewind evidence to the assembled turns. Keep the last displayed
+/// step-zero turn when rewinding to a later index.
 fn apply_agy_step_rewind(
-    step_index: Option<u64>,
-    last_step_index: &mut Option<u64>,
+    step: agy_transcript::StepObservation,
     step_zero_turn: &mut Option<TranscriptTurn>,
     turns: &mut Vec<TranscriptTurn>,
 ) {
-    let Some(step) = step_index else {
-        return;
-    };
-    if step == 0 {
+    if step.index == 0 {
         *step_zero_turn = None;
     }
-    if last_step_index.is_some_and(|prev| agy_step_is_rewind(step, prev)) {
+    if step.rewound {
         turns.clear();
-        if step > 0
+        if step.index > 0
             && let Some(mut zero) = step_zero_turn.clone()
         {
             zero.index = 0;
             turns.push(zero);
         }
     }
-    *last_step_index = Some(step);
 }
 
 fn remember_agy_step_zero(
@@ -3808,7 +3167,7 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::TRANSCRIPT_PARSES);
     let mut turns = Vec::new();
-    let mut last_step_index: Option<u64> = None;
+    let mut steps = agy_transcript::StepSequence::default();
     let mut step_zero_turn: Option<TranscriptTurn> = None;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -3821,13 +3180,11 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
         let Some(obj) = val.as_object() else {
             continue;
         };
-        let step_index = obj.get("step_index").and_then(Value::as_u64);
-        apply_agy_step_rewind(
-            step_index,
-            &mut last_step_index,
-            &mut step_zero_turn,
-            &mut turns,
-        );
+        let step = steps.observe(&val);
+        if let Some(step) = step {
+            apply_agy_step_rewind(step, &mut step_zero_turn, &mut turns);
+        }
+        let step_index = step.map(|step| step.index);
 
         let created_at = obj
             .get("created_at")
@@ -3864,36 +3221,21 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
             continue;
         }
 
-        if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        if claude_transcript::is_sidechain(&val) {
             continue;
         }
         // Claude records prompts delivered during an active turn as queued-command
         // attachments rather than ordinary user messages. Only known prompt origins
         // are eligible; task notifications and unknown origins are harness traffic.
-        let queued_prompt = fl_core::vendor_adapter::claude_queued_prompt(&val);
-        if let Some(t) = obj.get("type").and_then(Value::as_str)
-            && queued_prompt.is_none()
-            && (t.starts_with("api-request")
-                || matches!(
-                    t,
-                    "attachment"
-                        | "queue-operation"
-                        | "last-prompt"
-                        | "file-history-snapshot"
-                        | "mode"
-                        | "permission-mode"
-                        | "atis-latch"
-                        | "bridge-session"
-                        | "ai-title"
-                        | "tools-used"
-                ))
-        {
+        let queued_prompt = fl_core::vendor_adapter::claude_queued_prompt_evidence(&val);
+        if queued_prompt.is_none() && claude_display::is_harness_record(&val) {
             continue;
         }
 
-        // Determine role from Antigravity (`type` / `source`), Claude (`type` / `message.role`), or generic (`role`).
+        // Prefer a queued prompt or explicit role, then a known record type, then the source.
         let created_at = queued_prompt
-            .and_then(|attachment| attachment.get("timestamp").and_then(Value::as_str))
+            .as_ref()
+            .and_then(|queued| queued.timestamp)
             .map(ToOwned::to_owned)
             .or(created_at);
         let role = if queued_prompt.is_some() {
@@ -3902,22 +3244,18 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
             normalize_role(r)
         } else if let Some(r) = val.pointer("/message/role").and_then(Value::as_str) {
             normalize_role(r)
-        } else if let Some(t) = obj.get("type").and_then(Value::as_str) {
-            match t {
-                "USER_INPUT" | "user" | "human" => "user".to_string(),
-                "PLANNER_RESPONSE" | "assistant" | "model" | "result" | "reasoning" => {
-                    "assistant".to_string()
-                }
-                "GENERIC" | "TOOL_RESULT" | "tool_result" | "tool" => "tool".to_string(),
-                "SYSTEM" | "SYSTEM_MESSAGE" | "system" => "system".to_string(),
-                _ => {
-                    if let Some(src) = obj.get("source").and_then(Value::as_str) {
-                        normalize_role(src)
-                    } else {
-                        continue;
-                    }
-                }
-            }
+        } else if let Some(role) = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(|record_type| match record_type {
+                "user" | "human" => Some("user"),
+                "assistant" | "model" | "result" | "reasoning" => Some("assistant"),
+                "tool_result" | "tool" => Some("tool"),
+                "system" => Some("system"),
+                _ => agy_transcript::display_role_for_type(record_type),
+            })
+        {
+            role.to_string()
         } else if let Some(src) = obj.get("source").and_then(Value::as_str) {
             normalize_role(src)
         } else {
@@ -3928,9 +3266,9 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
         let mut thinking_parts = Vec::new();
         let mut tool_calls = Vec::new();
 
-        if let Some(prompt) = queued_prompt.and_then(|attachment| attachment.get("prompt")) {
+        if let Some(queued) = queued_prompt {
             extract_content_and_tools(
-                prompt,
+                queued.prompt,
                 &mut content_parts,
                 &mut thinking_parts,
                 &mut tool_calls,
@@ -3962,21 +3300,7 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
             thinking_parts.push(th.to_string());
         }
 
-        if obj.get("type").and_then(Value::as_str) == Some("reasoning")
-            && let Some(summary_arr) = obj.get("summary").and_then(Value::as_array)
-        {
-            for item in summary_arr {
-                if let Some(s) = item.as_str() {
-                    if !s.trim().is_empty() {
-                        thinking_parts.push(s.to_string());
-                    }
-                } else if let Some(t) = item.get("text").and_then(Value::as_str)
-                    && !t.trim().is_empty()
-                {
-                    thinking_parts.push(t.to_string());
-                }
-            }
-        }
+        thinking_parts.extend(reasoning_summary_parts(&val).map(str::to_owned));
 
         if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
             for tc in arr {
@@ -3990,17 +3314,17 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
         let mut effective_role = role;
         // Claude Code marks the summary it writes after a compaction boundary. Its text can
         // differ from the known opener, so the flag alone makes it a system notice.
-        let is_compact_summary = effective_role == "user"
-            && obj.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+        let is_compact_summary =
+            effective_role == "user" && claude_display::is_compact_summary(&val);
         if effective_role == "user" {
-            let trimmed_raw = raw_joined.trim();
-            if is_compact_summary
-                || obj.get("synthetic_reason").is_some()
-                || is_grok_scaffolding_turn(trimmed_raw)
-            {
+            if is_compact_summary || claude_display::has_synthetic_reason(&val) {
                 effective_role = "system".to_string();
             } else {
-                raw_joined = strip_grok_user_query_wrapper(&raw_joined);
+                match classify_user_text(&raw_joined) {
+                    GrokUserText::Scaffolding => effective_role = "system".to_string(),
+                    GrokUserText::WrappedQuery(query) => raw_joined = query.to_owned(),
+                    GrokUserText::Plain => {}
+                }
             }
         }
         let (mut role, mut content) = if is_compact_summary {
@@ -4010,7 +3334,7 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
             normalize_system_turn(&effective_role, &raw_joined)
         };
         if role == "user"
-            && let Some(command) = slash_command_text(&content)
+            && let Some(command) = claude_display::slash_command_text(&content)
         {
             content = command;
         }
@@ -4020,22 +3344,12 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
             Some(thinking_parts.join("\n"))
         };
 
-        if role == "user" {
-            let raw_content = obj
-                .get("content")
-                .or_else(|| val.pointer("/message/content"));
-            if let Some(arr) = raw_content.and_then(Value::as_array)
-                && !arr.is_empty()
-                && arr
-                    .iter()
-                    .all(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
-            {
-                role = "tool".to_string();
-            }
+        if role == "user" && claude_display::has_only_tool_results(&val) {
+            role = "tool".to_string();
         }
 
         if role == "assistant"
-            && content.trim_start().starts_with("Created At:")
+            && agy_transcript::starts_with_tool_output_header(&content)
             && thinking.is_none()
             && tool_calls.is_empty()
         {
@@ -4046,8 +3360,7 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
             continue;
         }
 
-        // Merge standalone reasoning turn (e.g. Grok `{"type":"reasoning","summary":[...]}`)
-        // into the immediately following assistant turn when that assistant turn has no thinking yet.
+        // Merge standalone reasoning into an immediately following assistant turn with no thinking.
         if role == "assistant"
             && thinking.is_none()
             && (!content.is_empty() || !tool_calls.is_empty())
@@ -4085,29 +3398,19 @@ fn handle_codex_rollout_line(
     created_at: Option<String>,
     turns: &mut Vec<TranscriptTurn>,
 ) -> bool {
-    let Some(top_type) = val.get("type").and_then(Value::as_str) else {
+    let Some(record) = rollout_record(val) else {
         return false;
     };
-    if matches!(top_type, "session_meta" | "turn_context" | "event_msg") {
-        return true;
-    }
-    if top_type != "response_item" {
-        return false;
-    }
-    let Some(payload) = val.get("payload") else {
-        return true;
-    };
-    let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
-    match ptype {
-        "message" => {
-            let raw_role = payload
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("assistant");
+    match record {
+        RolloutRecord::Ignored => {}
+        RolloutRecord::Message {
+            role: raw_role,
+            content,
+        } => {
             let mut content_parts = Vec::new();
             let mut thinking_parts = Vec::new();
             let mut tool_calls = Vec::new();
-            if let Some(c) = payload.get("content") {
+            if let Some(c) = content {
                 extract_content_and_tools(
                     c,
                     &mut content_parts,
@@ -4116,24 +3419,9 @@ fn handle_codex_rollout_line(
                 );
             }
             let raw_joined = content_parts.join("\n");
-            let initial_role = if raw_role == "developer" {
-                "system".to_string()
-            } else if raw_role == "user" {
-                let trimmed_raw = raw_joined.trim_start();
-                if trimmed_raw.starts_with("# AGENTS.md instructions for ")
-                    || trimmed_raw.starts_with("<environment_context>")
-                    || trimmed_raw.starts_with("<INSTRUCTIONS>")
-                    || trimmed_raw.starts_with("<permissions instructions>")
-                {
-                    "system".to_string()
-                } else if trimmed_raw.starts_with("<user_shell_command>") {
-                    "tool".to_string()
-                } else {
-                    "user".to_string()
-                }
-            } else {
-                normalize_role(raw_role)
-            };
+            let initial_role = rollout_message_role(raw_role, &raw_joined)
+                .map(str::to_owned)
+                .unwrap_or_else(|| normalize_role(raw_role));
             let (role, content) = normalize_system_turn(&initial_role, &raw_joined);
             let thinking = if thinking_parts.is_empty() {
                 None
@@ -4167,23 +3455,8 @@ fn handle_codex_rollout_line(
                 tool_calls,
                 created_at,
             });
-            true
         }
-        "reasoning" => {
-            let mut thinking_parts = Vec::new();
-            if let Some(summary_arr) = payload.get("summary").and_then(Value::as_array) {
-                for item in summary_arr {
-                    if let Some(s) = item.as_str() {
-                        if !s.trim().is_empty() {
-                            thinking_parts.push(s.to_string());
-                        }
-                    } else if let Some(t) = item.get("text").and_then(Value::as_str)
-                        && !t.trim().is_empty()
-                    {
-                        thinking_parts.push(t.to_string());
-                    }
-                }
-            }
+        RolloutRecord::Reasoning(thinking_parts) => {
             if !thinking_parts.is_empty() {
                 let index = turns.len();
                 turns.push(TranscriptTurn {
@@ -4195,41 +3468,29 @@ fn handle_codex_rollout_line(
                     created_at,
                 });
             }
-            true
         }
-        "custom_tool_call" | "function_call" => {
-            if let Some(tc) = parse_tool_call_item(payload) {
-                if let Some(prev) = turns.last_mut()
-                    && prev.role == "assistant"
-                    && prev.tool_calls.is_empty()
-                {
-                    prev.tool_calls.push(tc);
-                } else {
-                    let index = turns.len();
-                    turns.push(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: String::new(),
-                        thinking: None,
-                        tool_calls: vec![tc],
-                        created_at,
-                    });
-                }
+        RolloutRecord::ToolCall { name, arguments } => {
+            let call = transcript_tool_call(name, arguments);
+            if let Some(prev) = turns.last_mut()
+                && prev.role == "assistant"
+                && prev.tool_calls.is_empty()
+            {
+                prev.tool_calls.push(call);
+            } else {
+                let index = turns.len();
+                turns.push(TranscriptTurn {
+                    index,
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    thinking: None,
+                    tool_calls: vec![call],
+                    created_at,
+                });
             }
-            true
         }
-        "custom_tool_call_output" | "function_call_output" => {
+        RolloutRecord::ToolOutput(output) => {
             let mut content_parts = Vec::new();
-            let mut thinking_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-            if let Some(out) = payload.get("output") {
-                extract_content_and_tools(
-                    out,
-                    &mut content_parts,
-                    &mut thinking_parts,
-                    &mut tool_calls,
-                );
-            }
+            extract_content_and_tools(output, &mut content_parts, &mut Vec::new(), &mut Vec::new());
             let content = content_parts.join("\n");
             if !content.is_empty() {
                 let index = turns.len();
@@ -4242,174 +3503,9 @@ fn handle_codex_rollout_line(
                     created_at,
                 });
             }
-            true
-        }
-        _ => true,
-    }
-}
-
-/// Leading tags of the prompt scaffolding Grok writes as separate `user` rows: the
-/// `<user_info>` + `<rules>` preamble and `<system-reminder>` notices.
-const GROK_SCAFFOLDING_OPENERS: [&str; 4] =
-    ["<user_info>", "<rules>", "<user_rules", "<system-reminder>"];
-
-fn starts_with_grok_scaffolding(trimmed: &str) -> bool {
-    GROK_SCAFFOLDING_OPENERS
-        .iter()
-        .any(|tag| trimmed.starts_with(tag))
-}
-
-/// True for a Grok `user` row that is harness scaffolding, not an operator prompt: it opens
-/// with a scaffolding tag and carries no `<user_query>`. Only a leading tag counts, so a prompt
-/// that mentions `<rules>` mid-sentence is not scaffolding.
-fn is_grok_scaffolding_turn(trimmed: &str) -> bool {
-    !trimmed.contains("<user_query>") && starts_with_grok_scaffolding(trimmed)
-}
-
-fn strip_grok_user_query_wrapper(content: &str) -> String {
-    const OPEN: &str = "<user_query>";
-    const CLOSE: &str = "</user_query>";
-    let trimmed = content.trim();
-    let after_notice = trimmed
-        .strip_prefix("The user sent a message while you were working:\n")
-        .or_else(|| trimmed.strip_prefix("The user sent a message while you were working:\r\n"))
-        .unwrap_or(trimmed)
-        .trim_start();
-    // Scaffolding and the prompt can share one message. The prompt is then the last
-    // `<user_query>` block and everything around it is scaffolding.
-    let inner = if let Some(inner) = after_notice.strip_prefix(OPEN) {
-        inner
-    } else if starts_with_grok_scaffolding(after_notice)
-        && let Some(at) = after_notice.rfind(OPEN)
-    {
-        &after_notice[at + OPEN.len()..]
-    } else {
-        return content.to_string();
-    };
-    // A truncated block has no close tag and keeps the rest of the text.
-    let body = match inner.rfind(CLOSE) {
-        Some(at) => &inner[..at],
-        None => inner,
-    };
-    body.trim().to_string()
-}
-
-/// Wrapper tags Antigravity puts around operator and notice turns.
-const AGY_WRAPPER_TAGS: [&str; 5] = [
-    "user_request",
-    "additional_metadata",
-    "ephemeral_message",
-    "user_settings_change",
-    "context_summary",
-];
-
-/// Strip Antigravity `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<EPHEMERAL_MESSAGE>`,
-/// `<USER_SETTINGS_CHANGE>` and `<CONTEXT_SUMMARY>` wrappers from a user turn. Mirrors the UI's `stripAgyUserRequestWrapper`.
-///
-/// Content that does not start with one of these tags is returned unchanged, so a message
-/// that merely quotes a tag stays intact. Otherwise every `<ADDITIONAL_METADATA>`,
-/// `<USER_SETTINGS_CHANGE>` and `<CONTEXT_SUMMARY>` block is removed, every `<USER_REQUEST>` and `<EPHEMERAL_MESSAGE>` block is replaced by its trimmed
-/// inner text, runs of three or more newlines become two, and the result is trimmed.
-pub(crate) fn strip_agy_user_request_wrapper(content: &str) -> String {
-    if !starts_with_agy_wrapper_tag(content) {
-        return content.to_string();
-    }
-    let (without_metadata, _) =
-        replace_agy_blocks(content, "additional_metadata", |_| String::new());
-    // Settings notices and compaction summaries go before `<USER_REQUEST>` so a summary that
-    // quotes a request tag cannot be mistaken for one.
-    let (without_settings, _) =
-        replace_agy_blocks(&without_metadata, "user_settings_change", |_| String::new());
-    let (without_summary, _) =
-        replace_agy_blocks(&without_settings, "context_summary", |_| String::new());
-    let (without_request, _) = replace_agy_blocks(&without_summary, "user_request", |inner| {
-        inner.trim().to_string()
-    });
-    let (unwrapped, _) = replace_agy_blocks(&without_request, "ephemeral_message", |inner| {
-        inner.trim().to_string()
-    });
-    collapse_blank_runs(&unwrapped).trim().to_string()
-}
-
-/// True when `text` starts with `prefix`, ASCII case-insensitively. Only the leading bytes are
-/// compared: no copy of the text is made.
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-/// True when `text` holds `needle` anywhere, ASCII case-insensitively, without a lowercase copy.
-fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    !needle.is_empty()
-        && text
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-fn starts_with_agy_wrapper_tag(content: &str) -> bool {
-    let head = content.trim_start();
-    AGY_WRAPPER_TAGS.iter().any(|tag| {
-        let bytes = head.as_bytes();
-        // `<tag>`: the tag name sits between a `<` and a `>`.
-        bytes.len() >= tag.len() + 2
-            && bytes[0] == b'<'
-            && bytes[1..=tag.len()].eq_ignore_ascii_case(tag.as_bytes())
-            && bytes[tag.len() + 1] == b'>'
-    })
-}
-
-/// True when the turn starts with an Antigravity wrapper tag and holds a complete
-/// `<EPHEMERAL_MESSAGE>` block: a system notice, not an operator message.
-fn is_agy_ephemeral_message(content: &str) -> bool {
-    starts_with_agy_wrapper_tag(content)
-        && replace_agy_blocks(content, "ephemeral_message", |_| String::new()).1
-}
-
-/// Replace each complete `<tag>...</tag>` block (ASCII case-insensitive, non-greedy) with
-/// `replace(inner)`. An opening tag with no closing tag is left as it is.
-fn replace_agy_blocks(text: &str, tag: &str, replace: impl Fn(&str) -> String) -> (String, bool) {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    // ASCII lowercasing keeps byte offsets, so indexes into `lowered` are valid in `text`.
-    let lowered = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut found = false;
-    while let Some(rel_open) = lowered[cursor..].find(&open) {
-        let open_at = cursor + rel_open;
-        let inner_at = open_at + open.len();
-        let Some(rel_close) = lowered[inner_at..].find(&close) else {
-            break;
-        };
-        let close_at = inner_at + rel_close;
-        out.push_str(&text[cursor..open_at]);
-        out.push_str(&replace(&text[inner_at..close_at]));
-        cursor = close_at + close.len();
-        found = true;
-    }
-    out.push_str(&text[cursor..]);
-    (out, found)
-}
-
-/// Collapse every run of three or more newlines into exactly two.
-fn collapse_blank_runs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut run = 0;
-    for ch in text.chars() {
-        if ch == '\n' {
-            run += 1;
-            if run <= 2 {
-                out.push(ch);
-            }
-        } else {
-            run = 0;
-            out.push(ch);
         }
     }
-    out
+    true
 }
 
 /// Return `true` when the latest turn in `turns` indicates the agent session is actively working
@@ -4426,158 +3522,12 @@ pub fn is_transcript_busy(turns: &[TranscriptTurn]) -> bool {
 
 fn normalize_role(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "user" | "user_explicit" | "human" => "user".to_string(),
-        "assistant" | "model" | "planner_response" => "assistant".to_string(),
-        "system" | "system_message" => "system".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn clean_sender_token(raw: &str) -> String {
-    let mut s = raw.trim();
-    loop {
-        let before = s;
-        s = s.trim_matches(|c| c == '"' || c == '\'');
-        s = s.trim_end_matches([',', ';', ']', ')', '}']);
-        s = s.trim_matches(|c| c == '"' || c == '\'');
-        if s == before {
-            break;
-        }
-    }
-    s.to_string()
-}
-
-/// Openers of Claude Code transcript user turns that the harness, not the operator, wrote.
-/// A turn whose text starts with one is a system notice.
-const SYSTEM_NOTICE_OPENERS: [&str; 5] = [
-    "<task-notification>",
-    "<local-command-caveat>",
-    "<local-command-stdout>",
-    "[SYSTEM NOTIFICATION - NOT USER INPUT]",
-    // The summary Claude Code writes after a `/compact` boundary.
-    "This session is being continued from a previous conversation",
-];
-/// Spellings of the `<agent-message ...>` open tag: plain, and backslash-escaped.
-const AGENT_MESSAGE_OPEN_TAGS: [&str; 2] = ["<agent-message", "<\\agent-message"];
-/// Spellings of the `</agent-message>` close tag: plain, and the two backslash-escaped forms.
-const AGENT_MESSAGE_CLOSE_TAGS: [&str; 3] = [
-    "</agent-message>",
-    "<\\/agent-message>",
-    "</\\agent-message>",
-];
-/// Last line of the boilerplate header in front of a subagent hand-back report.
-const SUBAGENT_REPORT_HEADER_END: &str = "The report follows:";
-/// The boilerplate header is short; a later occurrence of its last line is report text.
-const SUBAGENT_REPORT_HEADER_MAX_BYTES: usize = 1024;
-
-fn starts_with_system_notice_opener(text: &str) -> bool {
-    let text = text.trim_start();
-    SYSTEM_NOTICE_OPENERS
-        .iter()
-        .any(|opener| text.starts_with(opener))
-}
-
-/// The text after an `<agent-message ...>` open tag (either spelling), when `text` starts
-/// with one. The tag name must end at whitespace or `>`, so `<agent-messages>` is no tag.
-fn strip_agent_message_open_tag(text: &str) -> Option<&str> {
-    let text = text.trim_start();
-    AGENT_MESSAGE_OPEN_TAGS.iter().find_map(|tag| {
-        let rest = text.strip_prefix(tag)?;
-        if !rest.starts_with(|c: char| c.is_whitespace() || c == '>') {
-            return None;
-        }
-        Some(&rest[rest.find('>')? + 1..])
-    })
-}
-
-/// Whether `text` opens a subagent hand-back. The marker must be at the START of the
-/// text (after the optional `Another Claude session sent a message:` wrapper, which the
-/// caller strips first): an `<agent-message` open tag or a `[Subagent ` bracket. A
-/// marker anywhere later is ordinary prose, such as an operator quoting a hand-back, and
-/// never reclassifies the turn.
-fn starts_subagent_handback(text: &str) -> bool {
-    let text = text.trim_start();
-    strip_agent_message_open_tag(text).is_some() || text.starts_with("[Subagent ")
-}
-
-/// The report body of a subagent hand-back: the `<agent-message ...>` open tag, the
-/// `</agent-message>` close tag and the `[Subagent hand-back] ... The report follows:`
-/// header are removed. A header without its `The report follows:` line is kept.
-fn clean_subagent_handback(text: &str) -> String {
-    let mut body = text.trim();
-    if let Some(after_tag) = strip_agent_message_open_tag(body) {
-        body = after_tag.trim();
-    }
-    for tag in AGENT_MESSAGE_CLOSE_TAGS {
-        if let Some(before_tag) = body.strip_suffix(tag) {
-            body = before_tag.trim_end();
-            break;
-        }
-    }
-    if body.starts_with("[Subagent ")
-        && let Some(at) = body.find(SUBAGENT_REPORT_HEADER_END)
-        && at < SUBAGENT_REPORT_HEADER_MAX_BYTES
-    {
-        body = body[at + SUBAGENT_REPORT_HEADER_END.len()..].trim();
-    }
-    body.to_string()
-}
-
-/// First words of the harness preamble in front of a `<SYSTEM_MESSAGE>` block.
-const SYSTEM_MESSAGE_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE>";
-
-/// How a tag's text is found in a string.
-enum TagText<'a> {
-    Absent,
-    /// An open tag with no close tag after it.
-    Unterminated,
-    Closed(&'a str),
-}
-
-/// The text between the first `<tag>` and the next `</tag>`. One forward search per tag.
-fn tag_text<'a>(text: &'a str, tag: &str) -> TagText<'a> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let Some(start) = text.find(&open) else {
-        return TagText::Absent;
-    };
-    let inner = &text[start + open.len()..];
-    match inner.find(&close) {
-        Some(end) => TagText::Closed(&inner[..end]),
-        None => TagText::Unterminated,
-    }
-}
-
-/// The command a Claude Code slash-command wrapper stands for, such as `/compact` or
-/// `/compact focus on auth`. Claude Code records `<command-name>/compact</command-name>
-/// <command-message>compact</command-message><command-args></command-args>` as a user
-/// turn. `None` when the text does not START with a `<command-name>` or `<command-message>`
-/// tag (so prose that only quotes the tag stays as written), or when a tag it needs is
-/// unterminated or empty.
-fn slash_command_text(text: &str) -> Option<String> {
-    let text = text.trim_start();
-    if !(text.starts_with("<command-name>") || text.starts_with("<command-message>")) {
-        return None;
-    }
-    let name = match tag_text(text, "command-name") {
-        TagText::Closed(name) if !name.trim().is_empty() => name.trim().to_string(),
-        TagText::Unterminated => return None,
-        _ => match tag_text(text, "command-message") {
-            TagText::Closed(message) if !message.trim().is_empty() => {
-                let message = message.trim();
-                if message.starts_with('/') {
-                    message.to_string()
-                } else {
-                    format!("/{message}")
-                }
-            }
-            _ => return None,
-        },
-    };
-    match tag_text(text, "command-args") {
-        TagText::Unterminated => None,
-        TagText::Closed(args) if !args.trim().is_empty() => Some(format!("{name} {}", args.trim())),
-        TagText::Closed(_) | TagText::Absent => Some(name),
+        "user" | "human" => "user".to_string(),
+        "assistant" | "model" => "assistant".to_string(),
+        "system" => "system".to_string(),
+        other => agy_transcript::display_role_alias(other)
+            .unwrap_or(other)
+            .to_string(),
     }
 }
 
@@ -4590,79 +3540,6 @@ enum HookWire<'a> {
     Quoted(&'a str),
 }
 
-/// Where the opening tag of a hook element ends: the byte index of its `>` in `rest`, the text
-/// after `<hook_prompt`. `None` unless what comes before the `>` is zero or more attributes,
-/// each after at least one ASCII whitespace character: a name (`[A-Za-z_:][A-Za-z0-9_:.-]*`)
-/// that stands alone or has `=` (ASCII whitespace around it allowed) and a double-quoted,
-/// single-quoted or unquoted value. A quoted value may hold any character (so `>` in it does
-/// not end the tag) and must be followed by ASCII whitespace or the `>`. An unquoted value is
-/// not empty and has no whitespace, quote, `=`, `<`, `>` or backtick. `<hook_prompt/>`,
-/// `<hook_prompt_x>` and non-ASCII whitespace as a separator are not tags of this element.
-fn hook_prompt_open_tag_end(rest: &str) -> Option<usize> {
-    fn skip_ws(b: &[u8], mut i: usize) -> usize {
-        while b
-            .get(i)
-            .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
-        {
-            i += 1;
-        }
-        i
-    }
-    let b = rest.as_bytes();
-    let mut i = 0;
-    loop {
-        let after_ws = skip_ws(b, i);
-        if b.get(after_ws) == Some(&b'>') {
-            return Some(after_ws);
-        }
-        // An attribute needs a separator before it.
-        if after_ws == i {
-            return None;
-        }
-        i = after_ws;
-        if !b
-            .get(i)
-            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b':'))
-        {
-            return None;
-        }
-        while b
-            .get(i)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'-'))
-        {
-            i += 1;
-        }
-        let eq = skip_ws(b, i);
-        if b.get(eq) != Some(&b'=') {
-            // A boolean attribute; the next round wants a separator or the `>`.
-            continue;
-        }
-        let value = skip_ws(b, eq + 1);
-        match b.get(value) {
-            Some(&q @ (b'"' | b'\'')) => {
-                // Quote bytes are ASCII, so these indices are char boundaries.
-                let close = rest[value + 1..].find(q as char)?;
-                i = value + 1 + close + 1;
-                if !b.get(i).is_some_and(|c| *c == b'>' || skip_ws(b, i) > i) {
-                    return None;
-                }
-            }
-            _ => {
-                let len = rest[value..]
-                    .find(|c: char| c == '>' || c.is_ascii_whitespace())
-                    .unwrap_or(rest.len() - value);
-                let unquoted = &rest[value..value + len];
-                if unquoted.is_empty()
-                    || unquoted.contains(|c: char| c.is_whitespace() || "\"'=<`".contains(c))
-                {
-                    return None;
-                }
-                i = value + len;
-            }
-        }
-    }
-}
-
 /// The mail text of a Codex hook turn: the whole turn is one `<hook_prompt ...>` element
 /// holding the `fl wire hook` text, `Incoming FerroWire message(s) for '<persona>':`, a blank
 /// line and then `[fl-wire ...]` mails joined by `\n\n---\n\n`. `None` unless the opening tag
@@ -4671,30 +3548,17 @@ fn hook_prompt_open_tag_end(rest: &str) -> Option<usize> {
 /// after the exact join, so a body line cannot start one. A literal wrapper tag inside the
 /// mail text is not split on; it comes back as [`HookWire::Quoted`].
 fn hook_prompt_wire_mails(text: &str) -> Option<HookWire<'_>> {
-    const OPEN: &str = "<hook_prompt";
-    const CLOSE: &str = "</hook_prompt>";
     const PREAMBLE: &str = "Incoming FerroWire message(s) for '";
     const MAIL: &str = "[fl-wire ";
     const JOIN: &str = "\n\n---\n\n";
-    let rest = text.trim().strip_prefix(OPEN)?;
-    let tag_end = hook_prompt_open_tag_end(rest)?;
-    let inner = rest[tag_end + 1..].trim().strip_suffix(CLOSE)?.trim();
-    let quoted = inner.contains(OPEN) || inner.contains(CLOSE);
-    // Two elements side by side are not one hook turn.
-    if quoted
-        && inner
-            .match_indices(CLOSE)
-            .any(|(at, _)| inner[at + CLOSE.len()..].trim_start().starts_with(OPEN))
-    {
-        return None;
-    }
-    let after_preamble = inner.strip_prefix(PREAMBLE)?;
+    let prompt = parse_hook_prompt(text)?;
+    let after_preamble = prompt.body.strip_prefix(PREAMBLE)?;
     let persona_end = after_preamble.find("':\n\n[fl-wire ")?;
     if persona_end == 0 || after_preamble[..persona_end].contains('\n') {
         return None;
     }
     let mails = &after_preamble[persona_end + "':\n\n".len()..];
-    if quoted {
+    if prompt.contains_literal_tag {
         return Some(HookWire::Quoted(mails));
     }
     let split = format!("{JOIN}{MAIL}");
@@ -4748,44 +3612,6 @@ fn normalize_hook_prompt_wire_turn(role: &str, text: &str) -> Option<(String, St
     Some((role, mails.join("\n\n---\n\n")))
 }
 
-/// Unwrap a single outer `<pasted_content id="X">...</pasted_content id="X">` wrapper when the
-/// entire string (ignoring outer whitespace) is enclosed by matching open and close tags with the
-/// same non-empty `id` and no sibling block with the same `id` appears inside.
-pub(crate) fn strip_outer_pasted_content_wrapper(content: &str) -> Option<String> {
-    const OPEN_PREFIX: &str = "<pasted_content id=\"";
-    let trimmed = content.trim();
-    let after_prefix = trimmed.strip_prefix(OPEN_PREFIX)?;
-    let id_end = after_prefix.find('"')?;
-    let id = &after_prefix[..id_end];
-    if id.is_empty()
-        || id.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
-    {
-        return None;
-    }
-    let after_open = after_prefix[id_end..].strip_prefix("\">")?;
-    let close_tag = format!("</pasted_content id=\"{id}\">");
-    let raw_inner = after_open.strip_suffix(&close_tag)?;
-    let open_tag = format!("<pasted_content id=\"{id}\">");
-    // Reject sibling blocks with the same id (`<pasted_content id="X">...</pasted_content id="X"> ... <pasted_content id="X">...</pasted_content id="X">`).
-    // Genuine nested paste tags inside a wrapper are backslash-escaped by Claude Code.
-    if raw_inner.contains(&close_tag) || raw_inner.contains(&open_tag) {
-        return None;
-    }
-    let inner = raw_inner.trim_matches(['\r', '\n']);
-    let unescaped = if inner.contains("pasted_content") {
-        inner
-            .replace("<\\pasted_content ", "<pasted_content ")
-            .replace("<\\pasted_content>", "<pasted_content>")
-            .replace("<\\/pasted_content ", "</pasted_content ")
-            .replace("<\\/pasted_content>", "</pasted_content>")
-            .replace("</\\pasted_content ", "</pasted_content ")
-            .replace("</\\pasted_content>", "</pasted_content>")
-    } else {
-        inner.to_string()
-    };
-    Some(unescaped)
-}
-
 /// Strip a leading `[Operator Prompt via FerroDeck ...]` line when there is no sender or the
 /// sender is the owner (`owner` / `lmcfarlin`), while preserving the header line for non-owner
 /// senders so the transcript still shows who sent the operator prompt.
@@ -4836,42 +3662,33 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
     if let Some(turn) = normalize_hook_prompt_wire_turn(role, content) {
         return turn;
     }
-    let from_ephemeral = is_agy_ephemeral_message(content);
-    let unwrapped = strip_agy_user_request_wrapper(content);
-    // An Antigravity turn that is only metadata, a settings notice or a compaction summary
-    // holds no operator text. A summary may quote `<USER_REQUEST>`, so a leading
-    // `<CONTEXT_SUMMARY>` decides on its own unless the turn also has a closed request.
-    if starts_with_agy_wrapper_tag(content) {
-        let is_summary_only =
-            starts_with_ignore_ascii_case(content.trim_start(), "<context_summary>")
-                && !contains_ignore_ascii_case(content, "<user_request>");
-        if unwrapped.trim().is_empty() || is_summary_only {
-            return ("system".to_string(), unwrapped);
+    let (unwrapped, from_ephemeral) = match agy_transcript::inspect_wrapper(content) {
+        Some(wrapper) if wrapper.kind == WrapperKind::NoOperatorText => {
+            return ("system".to_string(), wrapper.content);
         }
-    }
-    let mut pasted_unwrapped = false;
-    let unwrapped = if let Some(inner_paste) = strip_outer_pasted_content_wrapper(&unwrapped) {
-        pasted_unwrapped = true;
-        inner_paste
-    } else {
-        unwrapped
+        Some(wrapper) => (wrapper.content, wrapper.kind == WrapperKind::Ephemeral),
+        None => (content.to_string(), false),
     };
+    let mut pasted_unwrapped = false;
+    let unwrapped =
+        if let Some(inner_paste) = claude_display::strip_outer_pasted_content_wrapper(&unwrapped) {
+            pasted_unwrapped = true;
+            inner_paste
+        } else {
+            unwrapped
+        };
     let content = unwrapped.as_str();
     let trimmed_content = content.trim();
-    let is_notice = trimmed_content.starts_with("[Notice] ");
-    // A block in the middle of the text counts only after the harness's own preamble (or in a
-    // `system` turn). An operator message that merely quotes the tag keeps its own text.
-    let has_system_msg_block = trimmed_content.starts_with("<SYSTEM_MESSAGE>")
-        || ((role == "system" || trimmed_content.starts_with(SYSTEM_MESSAGE_PREAMBLE))
-            && content.contains("\n<SYSTEM_MESSAGE>"));
-    let has_claude_peer_wrapper =
-        trimmed_content.starts_with("Another Claude session sent a message:");
+    let is_notice = agy_transcript::is_notice(trimmed_content);
+    let block = agy_transcript::system_message_block(content, role == "system");
+    let has_system_msg_block = block != agy_transcript::SystemMessageBlock::Absent;
+    let has_claude_peer_wrapper = claude_display::starts_peer_message(trimmed_content);
     let has_wire_or_operator_prefix = trimmed_content.starts_with("[Operator Prompt via FerroDeck")
         || trimmed_content.starts_with("[Incoming NATS Message")
         || trimmed_content.starts_with("[fl-wire ");
     // Harness-written turns that Claude Code records with the `user` role.
-    let has_harness_opener = starts_with_system_notice_opener(trimmed_content)
-        || starts_subagent_handback(trimmed_content);
+    let has_harness_opener = claude_display::starts_with_system_notice_opener(trimmed_content)
+        || claude_display::starts_subagent_handback(trimmed_content);
     if role != "system"
         && !has_system_msg_block
         && !from_ephemeral
@@ -4882,28 +3699,14 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
         return (role.to_string(), content.to_string());
     }
 
-    let mut inner = trimmed_content;
-    if let Some(rest) = inner.strip_prefix("Another Claude session sent a message:") {
-        inner = rest.trim();
-        if let Some(footer_idx) = inner.rfind("\n\nThis came from another Claude session") {
-            inner = inner[..footer_idx].trim();
-        }
-    }
-    if has_system_msg_block {
-        let before_close = match content.rfind("</SYSTEM_MESSAGE>") {
-            Some(close_idx) => &content[..close_idx],
-            None => content,
-        };
-        if let Some(rest) = before_close.trim_start().strip_prefix("<SYSTEM_MESSAGE>") {
-            inner = rest.trim();
-        } else if let Some(idx) = before_close.find("\n<SYSTEM_MESSAGE>") {
-            inner = before_close[idx + "\n<SYSTEM_MESSAGE>".len()..].trim();
-        }
-    }
+    let mut inner = match block {
+        agy_transcript::SystemMessageBlock::Body(body) => body,
+        _ => claude_display::peer_message_body(trimmed_content).unwrap_or(trimmed_content),
+    };
 
     let inner_owned_pre = if !pasted_unwrapped && (has_claude_peer_wrapper || has_system_msg_block)
     {
-        strip_outer_pasted_content_wrapper(inner)
+        claude_display::strip_outer_pasted_content_wrapper(inner)
     } else {
         None
     };
@@ -4912,33 +3715,16 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
         inner = s.as_str();
     }
 
-    let mut msg_sender = String::new();
-    if inner.starts_with("[Message]") {
-        let first_line_end = inner.find('\n').unwrap_or(inner.len());
-        let first_line = &inner[..first_line_end];
-        let header_end = first_line.find(" content=").unwrap_or(first_line.len());
-        let header = &first_line[..header_end];
-        if let Some(pos) = header.match_indices("sender=").map(|(p, _)| p).find(|&p| {
-            p == 0
-                || header[..p]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_whitespace())
-        }) {
-            let after = &header[pos + "sender=".len()..];
-            let raw_token = after
-                .split(|c: char| c.is_whitespace())
-                .next()
-                .unwrap_or("");
-            msg_sender = clean_sender_token(raw_token);
-        }
-        if let Some(pos) = inner[..first_line_end].find(" content=") {
-            inner = inner[pos + " content=".len()..].trim();
-        }
+    let envelope = agy_transcript::message_envelope(inner);
+    let msg_sender = envelope
+        .and_then(|envelope| envelope.sender)
+        .unwrap_or_default();
+    if let Some(envelope) = envelope {
+        inner = envelope.content;
     }
 
     let inner_owned_post = if !pasted_unwrapped && has_system_msg_block {
-        strip_outer_pasted_content_wrapper(inner)
+        claude_display::strip_outer_pasted_content_wrapper(inner)
     } else {
         None
     };
@@ -5028,19 +3814,22 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
     }
 
     // A Claude Code notice the harness wrote is a system turn, not an operator turn.
-    if starts_with_system_notice_opener(inner) {
+    if claude_display::starts_with_system_notice_opener(inner) {
         return ("system".to_string(), inner.to_string());
     }
 
     // An async subagent hand-back is a wire turn from the subagent. Only `inner`, the
     // text after the peer wrapper, is tested, and only at its start.
-    if starts_subagent_handback(inner) {
-        return ("wire:subagent".to_string(), clean_subagent_handback(inner));
+    if claude_display::starts_subagent_handback(inner) {
+        return (
+            "wire:subagent".to_string(),
+            claude_display::subagent_handback_body(inner).to_string(),
+        );
     }
 
     // An Antigravity `[Notice]` or `<EPHEMERAL_MESSAGE>` is a system notice, never an
     // operator message, even though the transcript labels it as a user turn.
-    if from_ephemeral || inner.starts_with("[Notice] ") {
+    if from_ephemeral || agy_transcript::is_notice(inner) {
         return ("system".to_string(), inner.to_string());
     }
 
@@ -5144,20 +3933,27 @@ fn parse_tool_call_item(v: &Value) -> Option<TranscriptToolCall> {
         .get("name")
         .or_else(|| obj.get("tool_name"))
         .or_else(|| v.pointer("/function/name"))
-        .and_then(Value::as_str)?
-        .to_string();
-    let raw_args = obj
+        .and_then(Value::as_str)?;
+    let arguments = obj
         .get("arguments")
         .or_else(|| obj.get("input"))
         .or_else(|| obj.get("args"))
-        .or_else(|| v.pointer("/function/arguments"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let arguments = match raw_args {
-        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or(raw_args),
-        other => other,
+        .or_else(|| v.pointer("/function/arguments"));
+    Some(transcript_tool_call(name, arguments))
+}
+
+fn transcript_tool_call(name: &str, arguments: Option<&Value>) -> TranscriptToolCall {
+    let arguments = match arguments {
+        Some(Value::String(json)) => {
+            serde_json::from_str(json).unwrap_or_else(|_| Value::String(json.clone()))
+        }
+        Some(value) => value.clone(),
+        None => Value::Null,
     };
-    Some(TranscriptToolCall { name, arguments })
+    TranscriptToolCall {
+        name: name.to_string(),
+        arguments,
+    }
 }
 
 fn format_unix_micros_iso8601(micros: i64) -> Option<String> {
@@ -5521,14 +4317,20 @@ fn scan_workspace_for_arch_inner(
         let uses_empty_dependency_marker = fl_core::install::ROUTE_EVIDENCE_PACKAGES
             .contains(&pkg_name.trim())
             || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
+            || fl_core::install::HTTP_COMPLETION_PACKAGES.contains(&pkg_name.trim())
             || matches!(
                 pkg_name,
                 fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::ANTIGRAVITY_TERMINAL_PACKAGE
+                    | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
+                    | fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                     | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
                     | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
             );
         let strict_leaf = uses_empty_dependency_marker
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
@@ -5572,11 +4374,18 @@ fn scan_workspace_for_arch_inner(
                 };
                 if in_model
                     || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg)
+                    || fl_core::install::HTTP_COMPLETION_PACKAGES.contains(&target_pkg)
                     || matches!(
                         target_pkg,
-                        fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
+                        fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                            | fl_core::install::ANTIGRAVITY_TERMINAL_PACKAGE
+                            | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
+                            | fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
+                            | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                             | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                             | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                            | fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
+                            | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
                     )
                 {
                     package_deps.push(dep);
@@ -5799,6 +4608,7 @@ pub fn scan_cargo_architecture_conformance(
 mod tests {
     use super::*;
     use crate::vendors_api::TestCatalogRegistry;
+    use codex_models::BUILT_IN_MODEL_IDS as CODEX_DEFAULT_MODELS;
     use fl_core::arch::ArchViolation;
     use tempfile::TempDir;
 
@@ -6550,27 +5360,37 @@ mod tests {
 
     #[test]
     fn permission_syntax_leaves_reject_disallowed_manifest_and_model_edges() {
+        use fl_core::install::{CONTRACTS_PACKAGE, TOOL_PERMISSION_SYNTAX_PACKAGE};
+
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut model: ArchitectureModel =
             toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
                 .unwrap();
         let tmp = TempDir::new().unwrap();
-        for leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
+        for &leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
             let dir = tmp.path().join(leaf);
             fs::create_dir(&dir).unwrap();
             let manifest = dir.join("Cargo.toml");
-            let manifest_start = format!(
-                "[package]\nname = {leaf:?}\n\n[dependencies]\nshared = {{ package = \"ferrohost-contracts\", path = \"../contracts\" }}\n"
-            );
-            let permits_json = matches!(
-                *leaf,
+            let mut start = format!("[package]\nname = {leaf:?}\n\n[dependencies]\n");
+            if leaf != TOOL_PERMISSION_SYNTAX_PACKAGE {
+                start.push_str(&format!(
+                    "shared = {{ package = {CONTRACTS_PACKAGE:?}, path = \"../contracts\" }}\n"
+                ));
+            }
+            if matches!(
+                leaf,
                 "ferrohost-claude-settings-syntax" | "ferrohost-antigravity-permission-syntax"
-            );
-            let start = if permits_json {
-                format!("{manifest_start}serde_json = \"1\"\n")
-            } else {
-                manifest_start
-            };
+            ) {
+                start.push_str("serde_json = \"1\"\n");
+            }
+            if matches!(
+                leaf,
+                "ferrohost-claude-settings-syntax" | "ferrohost-grok-permission-syntax"
+            ) {
+                start.push_str(&format!(
+                    "grammar = {{ package = {TOOL_PERMISSION_SYNTAX_PACKAGE:?}, path = \"../tool-permission-syntax\" }}\n"
+                ));
+            }
             fs::write(&manifest, &start).unwrap();
         }
         let forbidden = |model: &ArchitectureModel| {
@@ -6609,6 +5429,36 @@ mod tests {
                     "package `{leaf}` must not depend on `{dependency}` (in `{leaf}/Cargo.toml`)"
                 ));
             }
+        }
+        for (leaf, dependency) in [
+            (TOOL_PERMISSION_SYNTAX_PACKAGE, CONTRACTS_PACKAGE),
+            (
+                "ferrohost-muse-permission-syntax",
+                TOOL_PERMISSION_SYNTAX_PACKAGE,
+            ),
+            (
+                "ferrohost-claude-settings-syntax",
+                "ferrohost-grok-permission-syntax",
+            ),
+        ] {
+            let manifest = tmp.path().join(leaf).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                format!("{text}extra = {{ package = {dependency:?}, path = \"../extra\" }}\n"),
+            )
+            .unwrap();
+            let from = leaf.replace('-', "_");
+            let to = dependency.replace('-', "_");
+            model.edges.push(fl_core::ArchEdge {
+                from: from.clone(),
+                to: to.clone(),
+                label: "invalid model edge".into(),
+            });
+            expected.insert(format!("component `{from}` must not depend on `{to}`"));
+            expected.insert(format!(
+                "package `{leaf}` must not depend on `{dependency}` (in `{leaf}/Cargo.toml`)"
+            ));
         }
         assert_eq!(forbidden(&model), expected);
     }
@@ -6822,26 +5672,120 @@ mod tests {
     }
 
     #[test]
+    fn http_completion_leaves_only_accept_exec_and_protocol_dependencies() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let packages = fl_core::install::HTTP_COMPLETION_PACKAGES;
+        let members = [packages, &["fl-exec", "fl-wire"]].concat();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            format!(
+                "[workspace]\nmembers = {members:?}\n\n[workspace.dependencies]\n\
+                 contracts = {{ package = \"ferrohost-contracts\", version = \"1\" }}\n\
+                 protocol = {{ package = {:?}, version = \"1\" }}\n",
+                packages[0]
+            ),
+        )
+        .unwrap();
+        for package in &members {
+            fs::create_dir(tmp.path().join(package)).unwrap();
+        }
+        for package in packages {
+            fs::write(
+                tmp.path().join(package).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = {package:?}\n\n[dependencies]\ncontracts.workspace = true\n\
+                     serde_json = \"1\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(
+            tmp.path().join("fl-exec/Cargo.toml"),
+            "[package]\nname = \"fl-exec\"\n\n[dependencies]\nprotocol.workspace = true\n",
+        )
+        .unwrap();
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(forbidden(&model).is_empty());
+
+        fs::write(
+            tmp.path().join("fl-wire/Cargo.toml"),
+            "[package]\nname = \"fl-wire\"\n\n[target.'cfg(unix)'.dev-dependencies]\n\
+             protocol.workspace = true\n",
+        )
+        .unwrap();
+        let mut expected = BTreeSet::from([format!(
+            "package `fl-wire` must not depend on `{}` (in `fl-wire/Cargo.toml`)",
+            packages[0]
+        )]);
+        for package in packages {
+            let manifest = tmp.path().join(package).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                manifest,
+                format!(
+                    "{text}\n[target.'cfg(unix)'.dev-dependencies]\n\
+                     transport = {{ package = \"ureq\", version = \"3\" }}\n"
+                ),
+            )
+            .unwrap();
+            let component = package.replace('-', "_");
+            model.edges.push(fl_core::ArchEdge {
+                from: component.clone(),
+                to: "fl_core".into(),
+                label: "forbidden model edge".into(),
+            });
+            model.edges.push(fl_core::ArchEdge {
+                from: "fl_wire".into(),
+                to: component.clone(),
+                label: "forbidden model edge".into(),
+            });
+            expected.extend([
+                format!(
+                    "package `{package}` must not depend on `ureq` (in `{package}/Cargo.toml`)"
+                ),
+                format!("component `{component}` must not depend on `fl_core`"),
+                format!("component `fl_wire` must not depend on `{component}`"),
+            ]);
+        }
+        assert_eq!(forbidden(&model), expected);
+    }
+
+    #[test]
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
-            let allowed: &[&str] = if matches!(
-                *package,
-                "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence"
-            ) {
-                &["serde_json"]
-            } else {
-                &[]
+            let allowed: &[&str] = match *package {
+                "ferrohost-claude-route-evidence" => &["serde", "serde_json", "sha2"],
+                "ferrohost-antigravity-route-evidence" | "ferrohost-codex-route-evidence" => {
+                    &["serde", "serde_json"]
+                }
+                "ferrohost-grok-route-evidence" | "ferrohost-muse-route-evidence" => {
+                    &["ferrohost-contracts", "serde", "serde_json"]
+                }
+                _ => &[],
             };
             assert_isolated_evidence_leaf(package, allowed);
         }
     }
 
     #[test]
-    fn antigravity_connect_rpc_isolation_allows_only_serde_json() {
-        assert_isolated_evidence_leaf(
-            fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE,
-            &["serde_json"],
-        );
+    fn antigravity_connect_rpc_dependencies_are_limited_to_json_and_http() {
+        const PACKAGE: &str = fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json", "ureq"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     #[test]
@@ -6849,6 +5793,27 @@ mod tests {
         assert_isolated_evidence_leaf(
             fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE,
             &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn antigravity_terminal_isolated_from_composition_and_policy() {
+        use fl_core::install::{
+            ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE, ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
+            ANTIGRAVITY_TERMINAL_PACKAGE, CONTRACTS_PACKAGE,
+        };
+        assert_isolated_evidence_leaf(
+            ANTIGRAVITY_TERMINAL_PACKAGE,
+            &[
+                ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE,
+                ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
+                CONTRACTS_PACKAGE,
+            ],
+        );
+        assert_native_leaf_ingress(
+            ANTIGRAVITY_TERMINAL_PACKAGE,
+            &["ferrohost-adapter-antigravity", "fl-wire"],
+            "fl-hub",
         );
     }
 
@@ -6876,15 +5841,23 @@ mod tests {
     }
 
     #[test]
-    fn claude_quota_evidence_is_dependency_free_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, &[]);
+    fn shared_allowance_window_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf("ferrohost-allowance-window-evidence", &["serde_json"]);
     }
 
     #[test]
-    fn grok_model_evidence_is_hub_only_and_allows_only_serde_json_and_toml() {
+    fn claude_quota_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn grok_model_evidence_is_hub_only_and_allows_contracts_serde_json_and_toml() {
         assert_hub_only_evidence_leaf(
             fl_core::install::GROK_MODEL_EVIDENCE_PACKAGE,
-            &["serde_json", "toml"],
+            &["ferrohost-contracts", "serde_json", "toml"],
         );
     }
 
@@ -6897,18 +5870,39 @@ mod tests {
     }
 
     #[test]
-    fn claude_transcript_evidence_is_serde_json_only_and_hub_only() {
+    fn antigravity_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
+    }
+
+    #[test]
+    fn grok_transcript_evidence_is_serde_json_only_and_hub_only() {
         assert_hub_only_evidence_leaf(
-            fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
+            fl_core::install::GROK_TRANSCRIPT_EVIDENCE_PACKAGE,
             &["serde_json"],
         );
     }
 
     #[test]
-    fn codex_usage_evidence_is_serde_json_only_and_hub_only() {
+    fn claude_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
+    }
+
+    #[test]
+    fn codex_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
+    }
+
+    #[test]
+    fn codex_usage_evidence_is_hub_only_and_allows_account_file_dependencies() {
         assert_hub_only_evidence_leaf(
             fl_core::install::CODEX_USAGE_EVIDENCE_PACKAGE,
-            &["serde_json"],
+            &["base64", "libc", "serde_json"],
         );
     }
 
@@ -6921,11 +5915,10 @@ mod tests {
     }
 
     #[test]
-    fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(
-            fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
-            &["serde_json"],
-        );
+    fn muse_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     fn assert_hub_only_evidence_leaf(package: &str, allowed_dependencies: &[&str]) {
@@ -7073,10 +6066,17 @@ inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
                 r#"{clean}
 [dependencies]
 json_syntax = {{ package = "serde_json", version = "1" }}
+base64_codec = {{ package = "base64", version = "0.22" }}
+serde_syntax = {{ package = "serde", version = "1" }}
+path_hasher = {{ package = "sha2", version = "0.10" }}
+contracts = {{ package = "ferrohost-contracts", version = "1" }}
 toml_syntax = {{ package = "toml", version = "1" }}
 
 [dev-dependencies]
 {package} = {{ path = "." }}
+
+[target.'cfg(unix)'.dependencies]
+unix_files = {{ package = "libc", version = "0.2" }}
 
 [target.'cfg(unix)'.build-dependencies]
 builder = {{ package = "fl-mcp", version = "1" }}
@@ -7089,7 +6089,12 @@ inherited.workspace = true
         .unwrap();
         let expected = [
             "serde_json",
+            "base64",
+            "serde",
+            "sha2",
+            "ferrohost-contracts",
             "toml",
+            "libc",
             package,
             "fl-mcp",
             "ferrohost-adapter-antigravity",
@@ -7201,6 +6206,105 @@ inherited.workspace = true
     }
 
     #[test]
+    fn codex_rollout_records_preserve_ordered_turns_and_generic_fallback() {
+        let jsonl = r##"
+not json
+[]
+{"role":"user","content":"generic missing type"}
+{"type":42,"role":"user","content":"generic nonstring type"}
+{"type":"other","role":"user","content":"generic unknown type"}
+{"type":"session_meta","role":"user","content":"ignore metadata"}
+{"type":"turn_context","role":"user","content":"ignore context"}
+{"type":"event_msg","role":"user","content":"ignore event"}
+{"type":"response_item","role":"user","content":"ignore missing payload"}
+{"type":"response_item","payload":false,"role":"user","content":"ignore malformed payload"}
+{"type":"response_item","payload":{"type":"future"},"role":"user","content":"ignore unknown payload type"}
+{"type":"response_item","payload":{"type":"message"}}
+{"type":"response_item","payload":{"type":"reasoning","summary":["   ",{"text":false},25]}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[" first ",{"text":"second"},{"text":"  "},null,"third"]}}
+{"type":"response_item","timestamp":"message-time","payload":{"type":"message","role":42,"content":[{"type":"output_text","text":"answer"}]}}
+{"type":"response_item","timestamp":"attached-time","payload":{"type":"function_call","name":"primary","tool_name":"shadowed","arguments":"{\"answer\":42}","input":false}}
+{"type":"response_item","timestamp":"standalone-time","payload":{"type":"custom_tool_call","tool_name":"custom","input":"raw input","args":false}}
+{"type":"response_item","payload":{"type":"function_call","function":{"name":"nested","arguments":"[1,2]"}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"args","args":{"x":1}}}
+{"type":"response_item","payload":{"type":"function_call","name":"null-wins","arguments":null,"input":{"shadowed":true}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":null,"tool_name":"suppressed"}}
+{"type":"response_item","payload":{"type":"function_call","name":"defaults"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"function result"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"thinking","text":"discard thinking"},{"type":"tool_use","name":"discard call"},{"type":"tool_result","content":[{"type":"text","text":"nested result"}]},"tail"]}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":{}}}
+{"type":"response_item","role":"user","content":"ignore tool output without output","payload":{"type":"function_call_output"}}
+{"type":"response_item","payload":{"type":"message","role":"developer","content":"instruction"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /project"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"<user_shell_command>output</user_shell_command>"}}
+{"type":"response_item","created_at":"reasoning-time","timestamp":"shadowed-time","payload":{"type":"reasoning","summary":[{"text":"follow-up"}]}}
+{"type":"response_item","timestamp":"answer-time","payload":{"type":"message","role":"assistant","content":"merged"}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[{"text":"standalone"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"thinking","thinking":"explicit"},{"type":"output_text","text":"separate"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"\u2003<user_shell_command>output"},{"type":"input_text","text":"second part</user_shell_command>"}]}}
+{"type":"response_item","payload":{"type":"message","role":"User","content":"<user_shell_command>output</user_shell_command>"}}
+"##;
+        let turns = parse_jsonl_transcript(jsonl);
+        assert_eq!(
+            serde_json::to_value(turns).unwrap(),
+            serde_json::json!([
+                {"index":0,"role":"user","content":"generic missing type","tool_calls":[]},
+                {"index":1,"role":"user","content":"generic nonstring type","tool_calls":[]},
+                {"index":2,"role":"user","content":"generic unknown type","tool_calls":[]},
+                {"index":3,"role":"assistant","content":"answer","thinking":" first \nsecond\nthird","tool_calls":[{"name":"primary","arguments":{"answer":42}}],"created_at":"message-time"},
+                {"index":4,"role":"assistant","content":"","tool_calls":[{"name":"custom","arguments":"raw input"}],"created_at":"standalone-time"},
+                {"index":5,"role":"assistant","content":"","tool_calls":[{"name":"nested","arguments":[1,2]}]},
+                {"index":6,"role":"assistant","content":"","tool_calls":[{"name":"args","arguments":{"x":1}}]},
+                {"index":7,"role":"assistant","content":"","tool_calls":[{"name":"null-wins","arguments":null}]},
+                {"index":8,"role":"assistant","content":"","tool_calls":[{"name":"defaults","arguments":null}]},
+                {"index":9,"role":"tool","content":"function result","tool_calls":[]},
+                {"index":10,"role":"tool","content":"nested result\ntail","tool_calls":[]},
+                {"index":11,"role":"system","content":"instruction","tool_calls":[]},
+                {"index":12,"role":"system","content":"# AGENTS.md instructions for /project","tool_calls":[]},
+                {"index":13,"role":"tool","content":"<user_shell_command>output</user_shell_command>","tool_calls":[]},
+                {"index":14,"role":"assistant","content":"merged","thinking":"follow-up","tool_calls":[],"created_at":"reasoning-time"},
+                {"index":15,"role":"assistant","content":"","thinking":"standalone","tool_calls":[]},
+                {"index":16,"role":"assistant","content":"separate","thinking":"explicit","tool_calls":[]},
+                {"index":17,"role":"tool","content":"\u{2003}<user_shell_command>output\nsecond part</user_shell_command>","tool_calls":[]},
+                {"index":18,"role":"user","content":"<user_shell_command>output</user_shell_command>","tool_calls":[]}
+            ])
+        );
+    }
+
+    #[test]
+    fn grok_reasoning_summary_preserves_mixed_transcript_turns() {
+        let jsonl = r#"
+{"type":"reasoning","source":"USER_EXPLICIT","timestamp":"summary-time","thinking":" prelude ","reasoning":"shadowed","summary":[" raw ",{"type":"summary_text","text":" next\n "},false,{"text":false},[],{"text":"\u2003"},"\u2003","final"]}
+{"type":"assistant","timestamp":"assistant-time","tool_calls":[{"name":"native_tool","arguments":{"q":1}}]}
+{"type":"Reasoning","role":"assistant","content":"wrong type preserves content","summary":["ignored"]}
+{"type":"reasoning","role":"user","content":[{"type":"thinking","text":" content thought "},{"type":"text","text":"visible user"}],"thinking":"\u2003","reasoning":"shadowed","summary":["user summary"]}
+{"type":"reasoning","summary":{"text":"discard"}}
+{"type":"reasoning","summary":[false,{"text":[]},null,{"text":""},"\t"]}
+{"type":"reasoning","reasoning":" fallback text ","summary":["raw tail"]}
+{"type":"assistant","content":"independent","thinking":"other"}
+{"type":"reasoning","summary":["ignored Grok"],"thinking":"ignored top","payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"reasoning_summary_committed","text":" muse thought "}},"created_at":"muse-time"}
+{"type":"reasoning","summary":["generic after invalid Muse"],"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"reasoning_summary_committed","text":false}}}
+{"type":"response_item","thinking":"ignored Codex","summary":["ignored outer"],"payload":{"type":"reasoning","summary":[{"text":" codex thought "}]},"timestamp":"codex-time"}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"codex answer"}]}}
+{"type":"reasoning","role":"Manual","summary":["custom role"]}
+"#;
+        assert_eq!(
+            serde_json::to_value(parse_jsonl_transcript(jsonl)).unwrap(),
+            serde_json::json!([
+                {"index":0,"role":"assistant","content":"","thinking":" prelude \n raw \n next\n \nfinal","tool_calls":[{"name":"native_tool","arguments":{"q":1}}],"created_at":"summary-time"},
+                {"index":1,"role":"assistant","content":"wrong type preserves content","tool_calls":[]},
+                {"index":2,"role":"user","content":"visible user","thinking":" content thought \nuser summary","tool_calls":[]},
+                {"index":3,"role":"assistant","content":"","thinking":" fallback text \nraw tail","tool_calls":[]},
+                {"index":4,"role":"assistant","content":"independent","thinking":"other","tool_calls":[]},
+                {"index":5,"role":"assistant","content":"","thinking":"muse thought","tool_calls":[],"created_at":"muse-time"},
+                {"index":6,"role":"assistant","content":"","thinking":"generic after invalid Muse","tool_calls":[]},
+                {"index":7,"role":"assistant","content":"codex answer","thinking":" codex thought ","tool_calls":[],"created_at":"codex-time"},
+                {"index":8,"role":"manual","content":"","thinking":"custom role","tool_calls":[]}
+            ])
+        );
+    }
+
+    #[test]
     fn parse_jsonl_transcript_normalizes_antigravity_claude_and_codex_turns() {
         let jsonl = r#"
 {"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Check hub status","created_at":"2026-10-27T01:00:00Z"}
@@ -7230,6 +6334,60 @@ inherited.workspace = true
         assert_eq!(turns[2].thinking.as_deref(), Some("Checking files"));
         assert_eq!(turns[2].tool_calls.len(), 1);
         assert_eq!(turns[2].tool_calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn parse_jsonl_transcript_preserves_role_evidence_precedence() {
+        let jsonl = r#"
+{"type":"attachment","role":"assistant","message":{"role":"system"},"source":"model","content":"Ignored","timestamp":"row-time","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"Queued prompt","timestamp":"queued-time"}}
+{"role":" UsEr_ExPlIcIt ","message":{"role":"system","content":"Top-level role"},"type":"PLANNER_RESPONSE","source":"model"}
+{"role":7,"message":{"role":" SyStEm_MeSsAgE ","content":"Nested role"},"type":"PLANNER_RESPONSE","source":"USER_EXPLICIT"}
+{"role":" Custom ","message":{"role":"user","content":"Unknown explicit role"},"type":"SYSTEM","source":"USER_EXPLICIT"}
+{"type":"USER_INPUT","source":"model","content":"Native user"}
+{"type":"PLANNER_RESPONSE","source":"USER_EXPLICIT","content":"Native planner"}
+{"type":"GENERIC","source":"model","content":"Native generic tool"}
+{"type":"TOOL_RESULT","source":"model","content":"Native tool result"}
+{"type":"SYSTEM","source":"model","content":"Native system"}
+{"type":"SYSTEM_MESSAGE","source":"model","content":"Native system message"}
+{"type":"PlAnNeR_ReSpOnSe","source":" UsEr_ExPlIcIt ","content":"Mixed type falls back"}
+{"type":" USER_INPUT ","source":" PlAnNeR_ReSpOnSe ","content":"Padded type falls back"}
+{"type":"UNKNOWN","source":" SyStEm_MeSsAgE ","content":"Unknown type falls back"}
+{"type":7,"source":" Custom ","content":"Non-string type falls back"}
+{"type":"planner_response","content":"Unknown type without source is dropped"}
+{"type":"human","source":"model","content":"Generic user"}
+{"type":"result","source":"USER_EXPLICIT","content":"Generic assistant"}
+{"type":"tool_result","source":"model","content":"Generic tool"}
+{"type":"system","source":"model","content":"Generic system"}
+"#;
+        let turns = parse_jsonl_transcript(jsonl);
+        let actual: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.role.as_str(), turn.content.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("user", "Queued prompt"),
+                ("user", "Top-level role"),
+                ("system", "Nested role"),
+                ("custom", "Unknown explicit role"),
+                ("user", "Native user"),
+                ("assistant", "Native planner"),
+                ("tool", "Native generic tool"),
+                ("tool", "Native tool result"),
+                ("system", "Native system"),
+                ("system", "Native system message"),
+                ("user", "Mixed type falls back"),
+                ("assistant", "Padded type falls back"),
+                ("system", "Unknown type falls back"),
+                ("custom", "Non-string type falls back"),
+                ("user", "Generic user"),
+                ("assistant", "Generic assistant"),
+                ("tool", "Generic tool"),
+                ("system", "Generic system"),
+            ]
+        );
+        assert_eq!(turns[0].created_at.as_deref(), Some("queued-time"));
     }
 
     #[test]
@@ -7994,25 +7152,25 @@ inherited.workspace = true
     }
 
     #[test]
-    fn strip_agy_user_request_wrapper_mirrors_the_ui_twin() {
+    fn normalize_agy_user_request_wrapper_mirrors_the_ui_twin() {
         let raw = "<USER_REQUEST>\nPlease continue\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-29T18:44:28Z.\n</ADDITIONAL_METADATA>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "Please continue");
+        assert_eq!(normalize_system_turn("user", raw).1, "Please continue");
 
         // Metadata first, mixed case tags, and blank-line runs collapse to one blank line.
         let raw = "<additional_metadata>\nx\n</additional_metadata>\n\n\n<User_Request>\n a\n\n\n\nb \n</User_Request>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "a\n\nb");
+        assert_eq!(normalize_system_turn("user", raw).1, "a\n\nb");
 
         let raw = "<EPHEMERAL_MESSAGE>\n[Notice] stopped\n</EPHEMERAL_MESSAGE>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "[Notice] stopped");
+        assert_eq!(normalize_system_turn("user", raw).1, "[Notice] stopped");
 
         // A tag that is not at the start is quoted text and stays intact.
         let quoted = "Here is a snippet:\n<USER_REQUEST>\nhello\n</USER_REQUEST>";
-        assert_eq!(strip_agy_user_request_wrapper(quoted), quoted);
-        assert_eq!(strip_agy_user_request_wrapper(""), "");
+        assert_eq!(normalize_system_turn("user", quoted).1, quoted);
+        assert_eq!(normalize_system_turn("user", "").1, "");
 
         // An unclosed tag is left alone rather than swallowing the rest.
         assert_eq!(
-            strip_agy_user_request_wrapper("<USER_REQUEST>\nno close"),
+            normalize_system_turn("user", "<USER_REQUEST>\nno close").1,
             "<USER_REQUEST>\nno close"
         );
     }
@@ -8093,13 +7251,12 @@ inherited.workspace = true
         let two = format!(
             "{GROK_SKILLS}\n<user_query>\nold\n</user_query>\n<user_query>\nnew\n</user_query>"
         );
-        assert_eq!(strip_grok_user_query_wrapper(&two), "new");
+        assert_eq!(grok_roles_and_content(&[&two])[0].1, "new");
 
         // A truncated block keeps the rest of the text.
         let cut = format!("{GROK_SKILLS}\n<user_query>\nhalf a prompt");
-        assert_eq!(strip_grok_user_query_wrapper(&cut), "half a prompt");
         assert_eq!(
-            strip_grok_user_query_wrapper("<user_query>\nhalf a prompt"),
+            grok_roles_and_content(&["<user_query>\nhalf a prompt"])[0].1,
             "half a prompt"
         );
         let turns = grok_roles_and_content(&[&cut]);
@@ -8111,7 +7268,7 @@ inherited.workspace = true
         // A mid-run notice before the query is dropped too.
         let notice =
             "The user sent a message while you were working:\n<user_query>\nAlso x\n</user_query>";
-        assert_eq!(strip_grok_user_query_wrapper(notice), "Also x");
+        assert_eq!(grok_roles_and_content(&[notice])[0].1, "Also x");
     }
 
     #[test]
@@ -8128,8 +7285,65 @@ inherited.workspace = true
                 vec![("user".to_string(), text.to_string())],
                 "{text}"
             );
-            assert_eq!(strip_grok_user_query_wrapper(text), text);
         }
+    }
+
+    #[test]
+    fn native_wrappers_preserve_notice_and_prompt_precedence_in_mixed_rows() {
+        let rows = [
+            grok_user_line("<rules><user_query><EPHEMERAL_MESSAGE>status</EPHEMERAL_MESSAGE></user_query>"),
+            grok_user_line("<EPHEMERAL_MESSAGE>[Operator Prompt via FerroDeck — from owner]\n\noperator wins</EPHEMERAL_MESSAGE>"),
+            serde_json::json!({"type":"user", "isCompactSummary":true, "content":"<USER_REQUEST>compacted</USER_REQUEST>"}).to_string(),
+            serde_json::json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text","text":"<rules>Codex payload</rules>"}]}}).to_string(),
+        ];
+        let turns = parse_jsonl_transcript(&rows.join("\n"));
+        let roles_and_content: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.role.as_str(), turn.content.as_str()))
+            .collect();
+        assert_eq!(
+            roles_and_content,
+            [
+                ("system", "status"),
+                ("user", "operator wins"),
+                ("system", "<USER_REQUEST>compacted</USER_REQUEST>"),
+                ("user", "<rules>Codex payload</rules>"),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_display_filters_preserve_mixed_transcript_order() {
+        let rows = [
+            serde_json::json!({"step_index": 0, "type": "USER_INPUT", "content": "step zero"}),
+            serde_json::json!({"step_index": 27, "type": "PLANNER_RESPONSE", "content": "stale"}),
+            serde_json::json!({"step_index": 1, "type": "attachment", "content": "hidden rewind"}),
+            serde_json::json!({
+                "type": "response_item", "isSidechain": true,
+                "payload": {"type": "message", "role": "user", "content": "Codex prompt"},
+            }),
+            serde_json::json!({
+                "type": "api-request", "isSidechain": true,
+                "payload_type": "runtime.user_intent.accepted",
+                "payload": {"model_messages": [{"content": "Muse prompt"}]},
+            }),
+            serde_json::json!({"type": "file-history-lookalike", "role": "user", "content": "visible"}),
+        ];
+        let jsonl = rows.map(|row| row.to_string()).join("\n");
+        let turns = parse_jsonl_transcript(&jsonl);
+        let indexed_content: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.index, turn.role.as_str(), turn.content.as_str()))
+            .collect();
+        assert_eq!(
+            indexed_content,
+            [
+                (0, "user", "step zero"),
+                (1, "user", "Codex prompt"),
+                (2, "user", "Muse prompt"),
+                (3, "user", "visible"),
+            ]
+        );
     }
 
     #[test]
@@ -8156,7 +7370,6 @@ inherited.workspace = true
 
         // A real request with trailing metadata + settings change renders just the request.
         let raw = format!("<USER_REQUEST>\nPlease continue\n</USER_REQUEST>\n{meta}\n{settings}");
-        assert_eq!(strip_agy_user_request_wrapper(&raw), "Please continue");
         let (role, content) = normalize_system_turn("user", &raw);
         assert_eq!(
             (role.as_str(), content.as_str()),
@@ -8165,7 +7378,7 @@ inherited.workspace = true
 
         // Case-insensitive, as the other wrappers are.
         let lower = "<user_request>\nhi\n</user_request>\n<user_settings_change>\nx\n</user_settings_change>";
-        assert_eq!(strip_agy_user_request_wrapper(lower), "hi");
+        assert_eq!(normalize_system_turn("user", lower).1, "hi");
 
         // Metadata plus settings change and nothing else: system, empty.
         let raw = format!("{meta}\n{settings}");
@@ -8781,6 +7994,21 @@ inherited.workspace = true
 
     #[test]
     fn agy_step_offset_comes_from_the_last_transcript_line() {
+        fn agy_tail_step_offset(transcript_path: Option<&str>) -> u64 {
+            let mut offset = 0;
+            let _ = agy_model::observe_generator_model(
+                || agy_transcript_tail(transcript_path),
+                |query| {
+                    if let agy_model::TrajectoryQuery::Tail { step_offset } = query {
+                        offset = step_offset;
+                    }
+                    None
+                },
+                &agy_built_in_model_ids,
+            );
+            offset
+        }
+
         let tmp = TempDir::new().unwrap();
         let line = |n: u64| format!("{{\"step_index\":{n},\"type\":\"PLANNER_RESPONSE\"}}\n");
 
@@ -9499,6 +8727,7 @@ inherited.workspace = true
     fn claude_model_comes_from_the_latest_transcript_entry_then_settings() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
+        let expected_models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
         let project = home.join(".claude").join("projects").join("p");
         fs::create_dir_all(&project).unwrap();
         let session_id = "claude-model-sess-1";
@@ -9535,21 +8764,35 @@ inherited.workspace = true
         assert_eq!(claude.adapter, "claude");
         assert_eq!(claude.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(claude.thinking_level, None);
-        assert_eq!(claude.available_models, strings(&CLAUDE_MODELS));
+        assert_eq!(claude.available_models, expected_models);
+        assert!(!claude.model_is_default);
 
         // No transcript entry names a model: settings.json supplies it.
         let info = claude_model_info(None, Some(home));
         assert_eq!(info.model.as_deref(), Some("claude-sonnet-5-5"));
-        assert_eq!(info.available_models, strings(&CLAUDE_MODELS));
+        assert_eq!(info.available_models, expected_models);
+        assert!(info.model_is_default);
 
-        // Malformed or missing settings never fail the lookup.
-        fs::write(home.join(".claude").join("settings.json"), "{ broken").unwrap();
-        assert_eq!(claude_model_info(None, Some(home)).model, None);
-        fs::remove_file(home.join(".claude").join("settings.json")).unwrap();
-        assert_eq!(claude_model_info(None, Some(home)).model, None);
+        // Bad settings cannot displace the built-in list or supply a default.
+        let settings = home.join(".claude").join("settings.json");
+        for invalid in [
+            "{ broken".to_owned(),
+            r#"{"model":"sonnet"}"#.to_owned() + &" ".repeat(1_048_576),
+        ] {
+            fs::write(&settings, invalid).unwrap();
+            let info = claude_model_info(None, Some(home));
+            assert_eq!(info.model, None);
+            assert!(!info.model_is_default);
+            assert_eq!(info.available_models, expected_models);
+        }
+        fs::remove_file(&settings).unwrap();
+        let info = claude_model_info(None, Some(home));
+        assert_eq!(info.model, None);
+        assert!(!info.model_is_default);
+        assert_eq!(info.available_models, expected_models);
         assert_eq!(
             claude_model_info(Some("/definitely/missing.jsonl"), None).available_models,
-            strings(&CLAUDE_MODELS)
+            expected_models
         );
     }
 
@@ -10007,29 +9250,29 @@ inherited.workspace = true
         fs::write(&settings, r#"{"model":"opus"}"#).unwrap();
         set_mtime_secs(&settings, 2_000);
         set_mtime_secs(&transcript, 2_000);
-        assert_eq!(
-            claude_model_info(Some(tp), Some(home)).model.as_deref(),
-            Some("claude-sonnet-5-5")
-        );
+        let info = claude_model_info(Some(tp), Some(home));
+        assert_eq!(info.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert!(!info.model_is_default);
 
         // A transcript path to a missing file: settings supplies the model.
         let missing = home.join("missing.jsonl");
-        assert_eq!(
-            claude_model_info(missing.to_str(), Some(home))
-                .model
-                .as_deref(),
-            Some("claude-opus-5-5")
-        );
+        let info = claude_model_info(missing.to_str(), Some(home));
+        assert_eq!(info.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(info.model_is_default);
 
         // A newer settings.json whose model is unusable never erases the transcript's.
         let oversized = "m".repeat(129);
         for bad in [oversized.as_str(), "bad\u{7}model"] {
-            fs::write(&settings, serde_json::json!({ "model": bad }).to_string()).unwrap();
+            fs::write(
+                &settings,
+                serde_json::json!({"model": bad, "effortLevel": "low"}).to_string(),
+            )
+            .unwrap();
             set_mtime_secs(&settings, 3_000);
-            assert_eq!(
-                claude_model_info(Some(tp), Some(home)).model.as_deref(),
-                Some("claude-sonnet-5-5")
-            );
+            let info = claude_model_info(Some(tp), Some(home));
+            assert_eq!(info.model.as_deref(), Some("claude-sonnet-5-5"));
+            assert_eq!(info.thinking_level.as_deref(), Some("low"));
+            assert!(!info.model_is_default);
         }
     }
 
@@ -10041,7 +9284,7 @@ inherited.workspace = true
         fs::create_dir_all(&codex).unwrap();
         fs::write(
             codex.join("config.toml"),
-            "model = \"gpt-6.1-terra\"\nmodel_reasoning_effort = \"high\"\n",
+            "model = \" gpt-6.1-terra \"\nmodel_reasoning_effort = \" high \"\n",
         )
         .unwrap();
         fs::write(
@@ -10648,6 +9891,16 @@ inherited.workspace = true
             assert_eq!(info.thinking_level.as_deref(), Some(effort));
             assert!(info.model_is_default);
         }
+
+        fs::write(
+            &config,
+            "[models]\ndefault = '  '\ndefault_reasoning_effort = ' medium '\n",
+        )
+        .unwrap();
+        let info = grok_model_info(None, Some(tmp.path()));
+        assert_eq!(info.model, None);
+        assert_eq!(info.thinking_level.as_deref(), Some("medium"));
+        assert!(!info.model_is_default);
     }
 
     #[test]
@@ -10979,7 +10232,8 @@ inherited.workspace = true
             decommissioned_session_ids: BTreeSet::from(["snapshot-thread".into()]),
             ..DiscoveryStoreSnapshot::default()
         };
-        let (targets, costs) = cost_counters::measure(|| saved_reset_targets(&snap, Some(home)));
+        let (targets, costs) =
+            cost_counters::measure(|| saved_reset_targets(&snap, RouteFiles::for_home(Some(home))));
         assert_eq!(costs.route_scans, 0);
         assert_eq!(
             targets
@@ -11076,8 +10330,8 @@ inherited.workspace = true
             tmux_target: Some("Ada:grok".into()),
             tmux_pane: None,
         };
-        assert!(!crate::api::route_matches_session_id(&route, "grok-ada"));
-        assert!(!crate::api::route_matches_session_id(&route, ""));
+        assert!(!route.matches_session_id("grok-ada"));
+        assert!(!route.matches_session_id(""));
     }
 
     #[test]
@@ -11658,6 +10912,45 @@ inherited.workspace = true
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].role, "user");
         assert_eq!(turns[0].content, "Please check this");
+    }
+
+    #[test]
+    fn claude_queued_prompt_preserves_mixed_transcript_fallbacks() {
+        let jsonl = r#"
+{"type":"attachment","timestamp":"row-time","content":"shadowed","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"timestamp":false,"prompt":[{"type":"text","text":"Queued text"},{"type":"thinking","thinking":"Queued thinking"},{"type":"tool_use","name":"Read","input":{"path":"fixture"}},{"type":"tool_result","content":["Nested result"]}]}}
+{"type":"attachment","timestamp":"shadowed-time","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"timestamp":"","prompt":"Peer text"}}
+{"type":"attachment","content":"shadowed","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":""}}
+{"type":"attachment","content":"shadowed","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":[]}}
+{"type":"attachment","role":"user","content":"malformed attachment must stay hidden","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":{"type":"text","text":"malformed"}}}
+{"type":"user","timestamp":"plain-time","content":"Ordinary text","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"not an attachment row"}}
+"#;
+        assert_eq!(
+            serde_json::to_value(parse_jsonl_transcript(jsonl)).unwrap(),
+            serde_json::json!([
+                {
+                    "index": 0,
+                    "role": "user",
+                    "content": "Queued text\nNested result",
+                    "thinking": "Queued thinking",
+                    "tool_calls": [{"name": "Read", "arguments": {"path": "fixture"}}],
+                    "created_at": "row-time"
+                },
+                {
+                    "index": 1,
+                    "role": "user",
+                    "content": "Peer text",
+                    "tool_calls": [],
+                    "created_at": ""
+                },
+                {
+                    "index": 2,
+                    "role": "user",
+                    "content": "Ordinary text",
+                    "tool_calls": [],
+                    "created_at": "plain-time"
+                }
+            ])
+        );
     }
 
     #[test]
@@ -12663,39 +11956,6 @@ inherited.workspace = true
 
     #[cfg(unix)]
     #[test]
-    fn codex_auth_override_directory_swap_never_reads_outside_home() {
-        use base64::Engine as _;
-        use std::os::unix::fs::symlink;
-        let home = TempDir::new().unwrap();
-        let outside = TempDir::new().unwrap();
-        let dir = home.path().join(".codex");
-        fs::create_dir(&dir).unwrap();
-        let make_auth = |plan: &str| {
-            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-                serde_json::json!({"https://api.openai.com/auth":{"chatgpt_plan_type":plan}})
-                    .to_string(),
-            );
-            serde_json::json!({"tokens":{"id_token":format!("e30.{payload}.sig")}}).to_string()
-        };
-        fs::write(dir.join("auth.json"), make_auth("plus")).unwrap();
-        fs::write(outside.path().join("auth.json"), make_auth("enterprise")).unwrap();
-        let original = dir.clone();
-        let parked = home.path().join("old-codex");
-        let target = outside.path().to_owned();
-        BEFORE_CODEX_AUTH_OPEN.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                fs::rename(&original, &parked).unwrap();
-                symlink(&target, &original).unwrap();
-            }))
-        });
-        assert_ne!(
-            codex_auth_plan(Some(home.path())).as_deref(),
-            Some("enterprise")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn codex_session_and_matrix_account_use_their_own_homes() {
         use base64::Engine as _;
         const CHILD: &str = "FL_TEST_CODEX_HOME_BINDING_CHILD";
@@ -12886,85 +12146,6 @@ inherited.workspace = true
         let account = codex_account_quota(Some(home.path())).unwrap();
         assert_eq!(account.tier.as_deref(), Some("pro"));
         assert!(account.primary_window.is_none());
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn sandboxed_auth_without_anchored_open_fails_closed() {
-        let home = TempDir::new().unwrap();
-        fs::create_dir(home.path().join(".codex")).unwrap();
-        fs::write(home.path().join(".codex/auth.json"), "{}").unwrap();
-        assert!(codex_auth_plan(Some(home.path())).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn codex_auth_fifo_is_refused_without_blocking() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let home = TempDir::new().unwrap();
-        fs::create_dir(home.path().join(".codex")).unwrap();
-        let path = home.path().join(".codex/auth.json");
-        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: name is a valid NUL-terminated path, owned for this call.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let (send, recv) = std::sync::mpsc::channel();
-        let root = home.path().to_path_buf();
-        std::thread::spawn(move || send.send(codex_auth_plan(Some(&root))).unwrap());
-        assert_eq!(
-            recv.recv_timeout(std::time::Duration::from_secs(1))
-                .unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn codex_auth_path_honors_explicit_home_and_isolates_overrides() {
-        use std::ffi::OsStr;
-        let home = TempDir::new().unwrap();
-        let other = TempDir::new().unwrap();
-        fs::create_dir(home.path().join(".codex")).unwrap();
-        let configured = other.path().as_os_str();
-        assert_eq!(
-            codex_auth_path(None, Some(configured), Some(home.path().as_os_str())),
-            Some(other.path().join("auth.json"))
-        );
-        assert_eq!(
-            codex_auth_path(None, None, Some(home.path().as_os_str())),
-            Some(home.path().join(".codex/auth.json"))
-        );
-        assert!(
-            codex_auth_path(
-                None,
-                Some(OsStr::new("relative")),
-                Some(home.path().as_os_str())
-            )
-            .is_none()
-        );
-        assert!(codex_auth_path(None, None, Some(OsStr::new("relative"))).is_none());
-        assert_eq!(
-            codex_auth_path(Some(home.path()), Some(configured), None),
-            Some(home.path().join(".codex/auth.json"))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn codex_auth_does_not_follow_symlink_or_escape_sandbox() {
-        use std::os::unix::fs::symlink;
-        let home = TempDir::new().unwrap();
-        let outside = TempDir::new().unwrap();
-        symlink(outside.path(), home.path().join(".codex")).unwrap();
-        assert!(codex_auth_plan(Some(home.path())).is_none());
-        fs::remove_file(home.path().join(".codex")).unwrap();
-        fs::create_dir(home.path().join(".codex")).unwrap();
-        fs::write(outside.path().join("auth.json"), "{}").unwrap();
-        symlink(
-            outside.path().join("auth.json"),
-            home.path().join(".codex/auth.json"),
-        )
-        .unwrap();
-        assert!(codex_auth_plan(Some(home.path())).is_none());
     }
 
     #[test]
@@ -14118,6 +13299,135 @@ inherited.workspace = true
     }
 
     #[test]
+    fn transcript_candidate_lookup_preserves_precedence_and_lexical_paths() {
+        let home = TempDir::new().unwrap();
+        let intermediary = home.path().join("intermediary");
+        fs::create_dir(&intermediary).unwrap();
+        let spelled_home = intermediary.join("..");
+        let id = "session-42";
+        let candidates = [
+            ".gemini/antigravity-cli/brain/session-42/.system_generated/logs/transcript.jsonl",
+            ".local/share/muse/sessions/session-42/session.jsonl",
+            ".grok/sessions/session-42/chat_history.jsonl",
+            ".grok/sessions/session-42.jsonl",
+            ".grok/sessions/group/session-42/chat_history.jsonl",
+            ".claude/projects/session-42/chat_history.jsonl",
+            ".codex/sessions/session-42/session.jsonl",
+            ".local/share/muse/deep/rollout-session-42.jsonl",
+        ];
+        for candidate in candidates {
+            write_transcript(home.path(), candidate, b"{}\n");
+        }
+        write_transcript(
+            home.path(),
+            ".claude/cache/session-42/chat_history.jsonl",
+            b"{}\n",
+        );
+        for candidate in candidates {
+            let expected = spelled_home.join(candidate.split('/').collect::<PathBuf>());
+            assert_eq!(
+                find_transcript_file_in_home(&spelled_home, id),
+                Some(expected.display().to_string()),
+                "{candidate}",
+            );
+            fs::remove_file(expected).unwrap();
+        }
+        assert_eq!(find_transcript_file_in_home(&spelled_home, id), None);
+    }
+
+    #[test]
+    fn grok_transcript_lookup_visits_nested_candidates_in_read_dir_order() {
+        let home = TempDir::new().unwrap();
+        let sessions = home.path().join(".grok/sessions");
+        let id = "session-42";
+        assert_eq!(
+            find_transcript_file_in_home(&home.path().join("missing"), id),
+            None
+        );
+
+        let fallback = write_transcript(home.path(), ".grok/session-42.jsonl", b"{}\n");
+        fs::write(&sessions, b"not a directory").unwrap();
+        assert_eq!(
+            find_transcript_file_in_home(home.path(), id),
+            Some(fallback.display().to_string())
+        );
+        fs::remove_file(fallback).unwrap();
+        fs::remove_file(&sessions).unwrap();
+
+        let groups = ["z group", ".tmp", "a group"];
+        for group in groups {
+            write_transcript(
+                home.path(),
+                &format!(".grok/sessions/{group}/{id}/chat_history.jsonl"),
+                b"{}\n",
+            );
+        }
+        write_transcript(
+            home.path(),
+            ".grok/sessions/summary-only/session-42/summary.json",
+            b"{}\n",
+        );
+        fs::create_dir_all(sessions.join("directory/session-42/chat_history.jsonl")).unwrap();
+        fs::write(sessions.join("stray-file"), b"{}\n").unwrap();
+
+        let in_order: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| groups.contains(&name))
+            })
+            .map(|entry| entry.path().join(id).join("chat_history.jsonl"))
+            .collect();
+        assert_eq!(in_order.len(), groups.len());
+        for expected in in_order {
+            assert_eq!(
+                find_transcript_file_in_home(home.path(), id),
+                Some(expected.display().to_string())
+            );
+            fs::remove_file(expected).unwrap();
+        }
+        assert_eq!(find_transcript_file_in_home(home.path(), id), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_transcript_lookup_preserves_the_lexical_paths_of_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let home = TempDir::new().unwrap();
+        let id = "session-42";
+        let sessions = home.path().join(".grok/sessions");
+        let direct = sessions.join("session-42/chat_history.jsonl");
+        let flat = sessions.join("session-42.jsonl");
+        let nested = sessions.join("project/session-42/chat_history.jsonl");
+        let target = write_transcript(
+            home.path(),
+            "alternate/session-42/chat_history.jsonl",
+            b"{}\n",
+        );
+        fs::create_dir_all(direct.parent().unwrap()).unwrap();
+        symlink(&target, &direct).unwrap();
+        symlink(&target, &flat).unwrap();
+        symlink(home.path().join("alternate"), sessions.join("project")).unwrap();
+
+        for (expected, remove) in [
+            (&direct, &direct),
+            (&flat, &flat),
+            (&nested, &sessions.join("project")),
+        ] {
+            assert_eq!(
+                find_transcript_file_in_home(home.path(), id),
+                Some(expected.display().to_string())
+            );
+            fs::remove_file(remove).unwrap();
+        }
+        assert_eq!(find_transcript_file_in_home(home.path(), id), None);
+    }
+
+    #[test]
     fn utc_offset_with_multibyte_text_is_rejected_not_a_panic() {
         // `+1é1` is four bytes after the sign, so a byte split at 2 lands inside `é`.
         for raw in [
@@ -14131,10 +13441,15 @@ inherited.workspace = true
         assert_eq!(parse_utc_offset_minutes("+0530"), Some(330));
         assert_eq!(parse_utc_offset_minutes("-05:30"), Some(-330));
         // The same input reaches the parser through a Muse reset hint.
-        assert_eq!(
-            parse_reset_instant_from_reason("quota resets at 2026-01-01T00:00:00+1\u{e9}1 soon"),
-            None
-        );
+        let failure = serde_json::json!({
+            "payload_type": "runtime.session",
+            "payload": {"event": {
+                "kind": "failed",
+                "reason": "Subscription quota exhausted, resets at 2026-01-01T00:00:00+1\u{e9}1 soon"
+            }}
+        });
+        let quota = muse_quota_from_session(&failure.to_string()).unwrap();
+        assert_eq!(quota.primary_window.unwrap().resets_at_ms, None);
     }
 
     #[test]
@@ -14431,6 +13746,67 @@ inherited.workspace = true
     }
 
     #[test]
+    fn claude_envelope_display_preserves_native_trimming_and_fallback() {
+        const MALFORMED: &str = " \n<agent-message from=\"a\" missing bracket \n";
+        let wrapped_malformed = format!(" Another Claude session sent a message:\n{MALFORMED}");
+        let (role, content) = normalize_system_turn("user", MALFORMED);
+        assert_eq!((role.as_str(), content.as_str()), ("user", MALFORMED));
+        assert_eq!(
+            normalize_system_turn("user", " Another Claude session sent a message:  "),
+            ("user".to_string(), String::new())
+        );
+
+        let cases = [
+            (
+                "Another Claude session sent a message:\n\nFirst line\nSecond line\n\nThis came from another Claude session (quoted)\n\nLast line\n\nThis came from another Claude session (footer)\n\nMore footer text.",
+                "user",
+                "First line\nSecond line\n\nThis came from another Claude session (quoted)\n\nLast line",
+            ),
+            (
+                &wrapped_malformed,
+                "user",
+                "<agent-message from=\"a\" missing bracket",
+            ),
+            (
+                " <\\agent-message\u{2003}from=\"a\">\n Unclosed body \n",
+                "wire:subagent",
+                "Unclosed body",
+            ),
+            (
+                "<agent-message>\nBody\n</agent-message>\n</\\agent-message>",
+                "wire:subagent",
+                "Body\n</agent-message>",
+            ),
+            // A nested paste wrapper preserves the space needed for recognition.
+            (
+                "Another Claude session sent a message:\n<pasted_content id=\"x\">\n[Subagent \n</pasted_content id=\"x\">",
+                "wire:subagent",
+                "[Subagent",
+            ),
+        ];
+        for (input, role, body) in cases {
+            let result = claude_user_turn(serde_json::json!(input));
+            assert_eq!((result.0.as_str(), result.1.as_str()), (role, body));
+        }
+    }
+
+    #[test]
+    fn claude_envelope_report_header_cutoff_counts_utf8_bytes() {
+        let prefix = format!("[Subagent x] {}xx", "é".repeat(504));
+        assert_eq!(prefix.len(), 1023);
+        let inside = format!("{prefix}The report follows:\n  Body ");
+        let outside = format!("{prefix}xThe report follows:\n  Body");
+        assert_eq!(
+            claude_user_turn(serde_json::json!(inside)),
+            ("wire:subagent".to_string(), "Body".to_string())
+        );
+        assert_eq!(
+            claude_user_turn(serde_json::json!(outside)),
+            ("wire:subagent".to_string(), outside)
+        );
+    }
+
+    #[test]
     fn harness_notice_openers_only_count_at_the_start() {
         for opener in [
             "<task-notification>",
@@ -14448,38 +13824,44 @@ inherited.workspace = true
     fn agy_wrappers_handle_unclosed_nested_mixed_case_and_multibyte_text() {
         // Unclosed: left as it is.
         assert_eq!(
-            strip_agy_user_request_wrapper("<USER_REQUEST>no close"),
+            normalize_system_turn("user", "<USER_REQUEST>no close").1,
             "<USER_REQUEST>no close"
         );
         // Mixed case and multibyte text around the tags keep the byte offsets right.
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<User_Request>\u{130}\u{e9}\u{1f600} hi</USER_REQUEST>"
-            ),
+            )
+            .1,
             "\u{130}\u{e9}\u{1f600} hi"
         );
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<USER_REQUEST>a</USER_REQUEST>\u{e9}<ADDITIONAL_METADATA>m</ADDITIONAL_METADATA>"
-            ),
+            )
+            .1,
             "a\u{e9}"
         );
         // Nested same-name tags: non-greedy, so the first close ends the block.
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<USER_REQUEST><USER_REQUEST>a</USER_REQUEST>b</USER_REQUEST>"
-            ),
+            )
+            .1,
             "<USER_REQUEST>ab</USER_REQUEST>"
         );
         // Text that only quotes a tag is untouched.
         assert_eq!(
-            strip_agy_user_request_wrapper("say <USER_REQUEST>x</USER_REQUEST>"),
+            normalize_system_turn("user", "say <USER_REQUEST>x</USER_REQUEST>").1,
             "say <USER_REQUEST>x</USER_REQUEST>"
         );
         // A long run of opens with no close must stay linear.
         let many = "<user_request>".repeat(100_000);
         let started = std::time::Instant::now();
-        assert_eq!(strip_agy_user_request_wrapper(&many), many);
+        assert_eq!(normalize_system_turn("user", &many).1, many);
         assert!(started.elapsed() < Duration::from_secs(5));
         // A closed ephemeral block is a system notice.
         let (role, content) = normalize_system_turn(
@@ -14709,6 +14091,80 @@ inherited.workspace = true
     }
 
     #[test]
+    fn grok_context_uses_the_nearest_exact_catalog_with_unreadable_optional_sidecars() {
+        let _catalog = TestCatalogRegistry::install_defaults();
+        let home = TempDir::new().unwrap();
+        let outer = home.path().join(".grok");
+        let inner = outer.join("project/.grok");
+        let lookalike = inner.join("sessions/.grok-local/.Grok");
+        let session = lookalike.join("sid");
+        fs::create_dir_all(&session).unwrap();
+        for (dir, max) in [(&outer, 100_000), (&inner, 200_000), (&lookalike, 300_000)] {
+            fs::write(
+                dir.join("models_cache.json"),
+                serde_json::json!({"models": {"grok-x": {"info": {
+                    "context_window": max, "context_windows": [max, max * 2]
+                }}}})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        fs::write(
+            session.join("signals.json"),
+            r#"{"contextTokensUsed":25,"primaryModelId":"grok-x"}"#,
+        )
+        .unwrap();
+        fs::create_dir(session.join("summary.json")).unwrap();
+        fs::write(session.join("usage.json"), b"\xff").unwrap();
+        let chat = session.join("chat_history.jsonl");
+        assert_eq!(
+            context_at(&chat),
+            Some(SessionContextUsage {
+                used_tokens: 25,
+                max_tokens: 200_000,
+                source: ContextWindowSource::Catalog,
+                offered_windows: vec![200_000, 400_000],
+            })
+        );
+
+        fs::write(inner.join("models_cache.json"), "invalid JSON").unwrap();
+        assert_eq!(
+            context_at(&chat),
+            Some(SessionContextUsage {
+                used_tokens: 25,
+                max_tokens: fallback_context_window("grok"),
+                source: ContextWindowSource::Assumed,
+                offered_windows: Vec::new(),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_context_sidecars_follow_links_even_when_an_optional_target_is_missing() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let session = tmp.path().join("session");
+        fs::create_dir(&session).unwrap();
+        let metadata = tmp.path().join("metadata.json");
+        fs::write(&metadata, r#"{"session":{"totalTokens":25}}"#).unwrap();
+        symlink(&metadata, session.join("usage.json")).unwrap();
+        symlink(tmp.path().join("missing"), session.join("summary.json")).unwrap();
+        fs::write(session.join("signals.json"), "invalid JSON").unwrap();
+
+        assert_eq!(
+            context_at(&session.join("chat_history.jsonl")),
+            Some(SessionContextUsage {
+                used_tokens: 25,
+                max_tokens: fallback_context_window("grok"),
+                source: ContextWindowSource::Assumed,
+                offered_windows: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
     fn grok_without_a_reported_window_takes_the_models_cache_as_catalog() {
         let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
@@ -14839,6 +14295,49 @@ inherited.workspace = true
     }
 
     #[test]
+    fn codex_context_usage_keeps_legacy_path_and_row_selection() {
+        let home = TempDir::new().unwrap();
+        let raw = concat!(
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":8},"model_context_window":80}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":0},"total_token_usage":{"total_tokens":21},"model_context_window":210}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_\u0063ount","info":{"last_token_usage":{"total_tokens":31},"model_context_window":310}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":410}}}"#,
+        );
+
+        let substring_only = home.path().join("retained.codex-copy");
+        let outer_config = home.path().join(".codex");
+        let nearest_config = outer_config.join("archive/.codex");
+        for dir in [&substring_only, &nearest_config] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("observed.jsonl"), raw).unwrap();
+        }
+        fs::write(
+            outer_config.join("config.toml"),
+            "model_context_window = 900\n",
+        )
+        .unwrap();
+        fs::write(
+            nearest_config.join("config.toml"),
+            "model_context_window_shadow = 100\nmodel_context_window = 0\nmodel_context_window = legacy(5_00) # 9\n",
+        )
+        .unwrap();
+        for (dir, max_tokens) in [(substring_only, 210), (nearest_config, 500)] {
+            assert_eq!(
+                context_at(&dir.join("observed.jsonl")),
+                Some(SessionContextUsage {
+                    used_tokens: 21,
+                    max_tokens,
+                    source: ContextWindowSource::Reported,
+                    offered_windows: Vec::new(),
+                }),
+            );
+        }
+    }
+
+    #[test]
     fn codex_discovery_keeps_cache_order_and_uses_the_first_exact_window() {
         let home = TempDir::new().unwrap();
         let path = codex_rollout(
@@ -14876,6 +14375,32 @@ inherited.workspace = true
         cache["models"][1]["context_window"] = serde_json::json!(u64::MAX);
         fs::write(&cache_path, cache.to_string()).unwrap();
         assert_eq!(codex_catalog_window(&path, &raw), Some(u64::MAX));
+    }
+
+    #[test]
+    fn codex_catalog_window_uses_the_nearest_codex_directory() {
+        let home = TempDir::new().unwrap();
+        let outer = home.path().join(".codex");
+        let inner = outer.join("nested/.codex");
+        let rollouts = inner.join("sessions");
+        fs::create_dir_all(&rollouts).unwrap();
+        for (dir, window) in [(&outer, 100), (&inner, 200)] {
+            fs::write(dir.join("config.toml"), "model = \" model-a \"\n").unwrap();
+            fs::write(
+                dir.join("models_cache.json"),
+                serde_json::json!({"models": [{"slug": "model-a", "context_window": window}]})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let path = rollouts.join("rollout.jsonl");
+        assert_eq!(codex_catalog_window(&path, ""), Some(200));
+
+        // An unusable inner default does not fall through to the outer config.
+        fs::write(inner.join("config.toml"), "model = 42\n").unwrap();
+        assert_eq!(codex_catalog_window(&path, ""), None);
+        let raw = r#"{"type":"turn_context","payload":{"model":"model-a"}}"#;
+        assert_eq!(codex_catalog_window(&path, raw), Some(200));
     }
 
     #[test]
@@ -15538,13 +15063,13 @@ inherited.workspace = true
         // A very long run of opens with no close is a single pass, and unchanged.
         let many = "<command-name>".repeat(200_000);
         let started = std::time::Instant::now();
-        assert_eq!(slash_command_text(&many), None);
+        assert_eq!(claude_display::slash_command_text(&many), None);
         assert!(started.elapsed() < Duration::from_secs(5));
         let big_args = "x".repeat(1_000_000);
         let text =
             format!("<command-name>/compact</command-name><command-args>{big_args}</command-args>");
         assert_eq!(
-            slash_command_text(&text),
+            claude_display::slash_command_text(&text),
             Some(format!("/compact {big_args}"))
         );
     }
@@ -16115,7 +15640,7 @@ inherited.workspace = true
         // and header-only owner prompts fall back to preserving the header line instead of returning empty.
         let attrless_nested = "<pasted_content id=\"9999\">\n<\\pasted_content>inner<\\/pasted_content> and </\\pasted_content>\n</pasted_content id=\"9999\">";
         assert_eq!(
-            strip_outer_pasted_content_wrapper(attrless_nested).as_deref(),
+            claude_display::strip_outer_pasted_content_wrapper(attrless_nested).as_deref(),
             Some("<pasted_content>inner</pasted_content> and </pasted_content>")
         );
         assert_eq!(

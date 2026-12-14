@@ -167,7 +167,7 @@ describe("held operator prompts (#496 defect 1)", () => {
     const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
     const item = heldItem({ id: "old-prompt", session_id: "old-native", prompt: "Keep this draft",
       hold_reason: null, delivery_state: "refused", refusal_reason: "session_replaced",
-      delivery_error: "The original conversation changed.", retained_as_draft: true, claude_terminal: true });
+      delivery_error: "Raw refusal detail from the native adapter", retained_as_draft: true, claude_terminal: true });
     vi.spyOn(client, "getSessionTranscript").mockRejectedValue(new HubApiError(503, "HTTP 503", undefined, undefined, {
       code: "transcript_unavailable", queue: [item], queue_epoch: "hub-1", is_busy: false,
     }));
@@ -179,7 +179,8 @@ describe("held operator prompts (#496 defect 1)", () => {
       authority={{ tier: "owner", login: "owner" }} />);
     const dismiss = await screen.findByRole("button", { name: "Discard draft" });
     expect(screen.getByText("Keep this draft")).toBeVisible();
-    expect(screen.getByText("The original conversation changed.")).toBeVisible();
+    expect(screen.getByText("The original conversation changed. Its queued prompt is available as a draft.")).toBeVisible();
+    expect(screen.queryByText("Raw refusal detail from the native adapter")).not.toBeInTheDocument();
     expect(screen.queryByTestId("prompt-queue-bar")).toBeNull();
     fireEvent.click(dismiss);
     await waitFor(() => expect(dismiss).not.toBeInTheDocument());

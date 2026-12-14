@@ -97,7 +97,7 @@ area with no path that names a set of agents.
 ] }
 ```
 
-Every field is always present. `slug` (also `id`) never changes. `name` is the full display
+Every field is present in the default response. `slug` (also `id`) never changes. `name` is the full display
 name. `parent` is the verified immediate parent's slug, and `ancestors` lists verified slugs
 from the root to that parent. Top-level projects and projects with an incomplete or invalid
 ancestor chain return `parent: null` and `ancestors: []`. `path` and `store_path` are `null` for a
@@ -108,6 +108,12 @@ area's name, ignoring case. `artifacts_dir`, `default_artifacts_dir` and `effect
 are the project's artifacts directories (below); a group has none, so they are `null`. The list is
 ordered by slug and holds the Hub's available projects (the default one is always present), every
 `[[project]]` block of the Hub's config, and every virtual group.
+
+Add `?include_ancestors=0` to either `GET /api/v1/projects` or `GET /api/v1/agents` to
+omit the per-row `ancestors` arrays from `projects` or `areas`, respectively. This view
+returns the verified immediate `parent` at any depth. Root projects and projects with a
+missing or cyclic parent chain return `parent: null`. The default projections retain
+their 32-link ancestry limit.
 
 `POST` and `PATCH` are **Owner only**: they write the Owner's config and may `git init` a path.
 Both return the project in the shape above: `201` for a new one, `200` when `POST` found it
@@ -124,13 +130,15 @@ already made or `PATCH` set it.
 `kind` is `"project"` (the default) or `"virtual"`. `"virtual": true` is the same as
 `"kind": "virtual"`. Unknown fields are refused. If `slug` is omitted or blank, the Hub uses the
 configured slug for the path if available, then derives one from `name`, then falls back to the
-directory when no name is supplied. Names with `/` can have up to four nonempty segments. Each
-prefix names an ancestor. `create_parent` is an optional boolean and defaults to `false`. With
-`true`, the Hub creates missing ancestors as virtual groups when it can derive an available slug
-for each. Create an ancestor with an explicit slug first if needed. The Hub returns `400` for a
-missing ancestor when `create_parent` is `false` or for an underivable ancestor slug. An ambiguous
-ancestor name, incompatible ancestor chain, or occupied ancestor slug returns `409`. Reusing a
-legacy project's slug preserves its existing placement, even if its stored name contains `/`.
+directory when no name is supplied. Use `/` to separate nonempty segments, each prefix naming
+an ancestor. The full display name can have up to 80 characters and each slug up to 64 characters.
+`create_parent` is an optional boolean and defaults to `false`. With `true`, the Hub creates missing
+ancestors as virtual groups when it can derive an available slug for each. Create an ancestor with
+an explicit slug first if needed. The Hub returns `400` for a missing ancestor when `create_parent`
+is `false` or for an underivable ancestor slug. An ambiguous ancestor name, incompatible ancestor
+chain, or occupied ancestor slug returns `409`. Display-path placement still looks up existing
+ancestors through at most 32 parent links. Reusing a legacy project's slug preserves its existing
+placement, even if its stored name contains `/`.
 The first parent link raises the workspace store to schema 10. Upgrade all binaries that open
 the store, then send `raise_format: true` to consent. Without consent, the Hub returns `409` with
 `needs_raise_format: true` before project setup. New links and their Owner audits commit together.
@@ -150,6 +158,19 @@ The author recorded is the caller's name. The config is the Hub's `$XDG_CONFIG_H
 (default `$HOME/.config/fl/config.toml`), a project's store is `$HOME/.local/share/fl/<slug>.fls`,
 and the workspace area goes into the Hub store. A group writes its area and any requested missing
 ancestors. A successful request broadcasts `project.created` on the `projects` channel.
+
+To select an existing parent directly, send its slug in `parent`. Supply a single leaf `name`
+without `/`. Use this form for either kind of project, at any supported registry depth. For
+example, `{ "kind": "virtual", "name": "Experiments", "parent": "kaggle" }` creates the
+`experiments` group under the registered `kaggle` area. `create_parent: true` is invalid with
+`parent`. An unknown parent returns `400`, and a missing or cyclic link in the selected parent's
+ancestry returns `409`.
+
+A request with `parent` always uses create-or-retry behavior. A matching slug, leaf name, parent
+and, for a project, root can be retried. A matching legacy child stored with a slash-separated
+display name keeps that name. A different identity or parent returns `409`. The first-link
+format consent still applies. The response and `project.created` event contain the verified
+immediate `parent` and omit `ancestors`, like the compact GET response.
 
 `PATCH /api/v1/projects/:slug` changes any of these, all optional:
 

@@ -1,7 +1,11 @@
-//! Minimal RFC 6455 WebSocket framing and client/server upgrade over TCP (`ws://`) and TLS (`wss://`).
+//! Minimal RFC 6455 WebSocket framing over TCP, TLS, and local Unix sockets.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,6 +71,17 @@ pub struct WsFrame {
 enum Transport {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    #[cfg(unix)]
+    Unix(UnixStream, Instant),
+}
+
+#[cfg(unix)]
+fn time_remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(remaining)
 }
 
 impl Read for Transport {
@@ -74,6 +89,11 @@ impl Read for Transport {
         match self {
             Self::Plain(s) => s.read(buf),
             Self::Tls(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s, deadline) => {
+                s.set_read_timeout(Some(time_remaining(*deadline)?))?;
+                s.read(buf)
+            }
         }
     }
 }
@@ -83,6 +103,11 @@ impl Write for Transport {
         match self {
             Self::Plain(s) => s.write(buf),
             Self::Tls(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s, deadline) => {
+                s.set_write_timeout(Some(time_remaining(*deadline)?))?;
+                s.write(buf)
+            }
         }
     }
 
@@ -90,6 +115,8 @@ impl Write for Transport {
         match self {
             Self::Plain(s) => s.flush(),
             Self::Tls(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s, _) => s.flush(),
         }
     }
 }
@@ -106,24 +133,64 @@ pub struct WsStream {
     last_rx: Instant,
 }
 
+pub(crate) struct PeerWrite {
+    bytes: Vec<u8>,
+    offset: usize,
+    last_progress: Instant,
+}
+
+fn write_nonblocking(result: io::Result<usize>) -> io::Result<usize> {
+    match result {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(0)
+        }
+        result => result,
+    }
+}
+
 impl WsStream {
+    #[cfg(test)]
+    pub(crate) fn limit_test_socket_buffers(&self, bytes: usize) -> usize {
+        let socket = self.socket();
+        socket.set_send_buffer_size(bytes).unwrap();
+        socket.set_recv_buffer_size(bytes).unwrap();
+        socket.send_buffer_size().unwrap() + socket.recv_buffer_size().unwrap()
+    }
+
     /// `true` when this end opened the connection (and so masks the frames it sends).
     pub fn is_client(&self) -> bool {
         self.is_client
     }
 
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        match &self.transport {
-            Transport::Plain(s) => s.set_read_timeout(dur),
-            Transport::Tls(s) => s.get_ref().set_read_timeout(dur),
-        }
+        self.socket().set_read_timeout(dur)
     }
 
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.socket().set_write_timeout(dur)
+    }
+
+    fn socket(&self) -> socket2::SockRef<'_> {
         match &self.transport {
-            Transport::Plain(s) => s.set_write_timeout(dur),
-            Transport::Tls(s) => s.get_ref().set_write_timeout(dur),
+            Transport::Plain(socket) => socket2::SockRef::from(socket),
+            Transport::Tls(stream) => socket2::SockRef::from(stream.get_ref()),
+            #[cfg(unix)]
+            Transport::Unix(socket, _) => socket2::SockRef::from(socket),
         }
+    }
+
+    pub(crate) fn enter_peer_mode(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if matches!(self.transport, Transport::Unix(..)) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.socket().set_nonblocking(true)
     }
 
     /// Connect to a `ws://host:port[/path]` or `wss://host:port[/path]` endpoint.
@@ -205,7 +272,24 @@ impl WsStream {
         } else {
             Transport::Plain(tcp)
         };
+        Self::upgrade_client(transport, host_port, path)
+    }
 
+    /// Connect to a local Unix socket with one deadline covering upgrade and subsequent I/O.
+    #[cfg(unix)]
+    pub(crate) fn connect_unix(path: &Path, deadline: Instant) -> Result<Self, WsError> {
+        #[cfg(feature = "wire-test-isolation")]
+        crate::test_isolation::ensure_socket(path)?;
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.connect_timeout(&socket2::SockAddr::unix(path)?, time_remaining(deadline)?)?;
+        if let Some(error) = socket.take_error()? {
+            return Err(error.into());
+        }
+        socket.peer_addr()?;
+        Self::upgrade_client(Transport::Unix(socket.into(), deadline), "localhost", "/")
+    }
+
+    fn upgrade_client(transport: Transport, host_port: &str, path: &str) -> Result<Self, WsError> {
         let rng = SystemRandom::new();
         let mut key_bytes = [0u8; 16];
         rng.fill(&mut key_bytes)
@@ -305,14 +389,50 @@ impl WsStream {
     /// Read one frame. A read timeout or `WouldBlock` can surface part-way through a frame; the
     /// bytes already read are kept, and calling `read_frame` again resumes the same frame.
     pub fn read_frame(&mut self) -> Result<WsFrame, WsError> {
+        self.read_frame_with(Transport::read, None)
+            .map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn read_peer_frame(&mut self) -> Result<WsFrame, WsError> {
+        self.read_frame_with(
+            |transport, buf| match transport {
+                Transport::Plain(socket) => socket.read(buf),
+                #[cfg(unix)]
+                Transport::Unix(..) => Err(io::ErrorKind::Unsupported.into()),
+                // StreamOwned::read tries to flush queued output first. In peer mode inbound
+                // TLS records must remain readable while the socket cannot accept writes.
+                Transport::Tls(stream) => loop {
+                    match stream.conn.reader().read(buf) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        result => break result,
+                    }
+                    stream.conn.read_tls(&mut stream.sock)?;
+                    stream
+                        .conn
+                        .process_new_packets()
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                },
+            },
+            None,
+        )
+        .map(|(frame, _)| frame)
+    }
+
+    fn read_frame_with(
+        &mut self,
+        read: impl Fn(&mut Transport, &mut [u8]) -> io::Result<usize>,
+        fragmented_message_limit: Option<usize>,
+    ) -> Result<(WsFrame, bool), WsError> {
         loop {
-            if let Some((frame, used)) = parse_frame(&self.rbuf, self.is_client)? {
+            if let Some((frame, fin, used)) =
+                parse_frame(&self.rbuf, self.is_client, fragmented_message_limit)?
+            {
                 self.rbuf.drain(..used);
                 self.last_rx = Instant::now();
-                return Ok(frame);
+                return Ok((frame, fin));
             }
             let mut chunk = [0u8; 8192];
-            let n = match self.transport.read(&mut chunk) {
+            let n = match read(&mut self.transport, &mut chunk) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(WsError::Io(e)),
@@ -329,6 +449,13 @@ impl WsStream {
     }
 
     pub fn write_frame(&mut self, opcode: WsOpcode, payload: &[u8]) -> Result<(), WsError> {
+        let bytes = self.encode_frame(opcode, payload)?;
+        self.transport.write_all(&bytes)?;
+        self.transport.flush()?;
+        Ok(())
+    }
+
+    fn encode_frame(&self, opcode: WsOpcode, payload: &[u8]) -> Result<Vec<u8>, WsError> {
         if payload.len() > MAX_FRAME_PAYLOAD {
             return Err(WsError::Protocol(format!(
                 "frame payload {} exceeds maximum ({MAX_FRAME_PAYLOAD})",
@@ -359,9 +486,70 @@ impl WsStream {
         } else {
             buf.extend_from_slice(payload);
         }
-        self.transport.write_all(&buf)?;
-        self.transport.flush()?;
-        Ok(())
+        Ok(buf)
+    }
+
+    pub(crate) fn prepare_peer_write(
+        &self,
+        opcode: WsOpcode,
+        payload: &[u8],
+    ) -> Result<PeerWrite, WsError> {
+        Ok(PeerWrite {
+            bytes: self.encode_frame(opcode, payload)?,
+            offset: 0,
+            last_progress: Instant::now(),
+        })
+    }
+
+    pub(crate) fn prepare_peer_json<T: Serialize>(&self, value: &T) -> Result<PeerWrite, WsError> {
+        self.prepare_peer_write(WsOpcode::Text, &serde_json::to_vec(value)?)
+    }
+
+    /// Advance one encoded frame without discarding accepted bytes when a socket fills.
+    /// TLS must also drain its encrypted bytes before the next WebSocket frame starts.
+    pub(crate) fn advance_peer_write(
+        &mut self,
+        pending: &mut Option<PeerWrite>,
+        timeout: Duration,
+    ) -> Result<bool, WsError> {
+        let bytes = pending
+            .as_ref()
+            .map_or(&[][..], |out| &out.bytes[out.offset..]);
+        let (accepted, sent, flushed) = match &mut self.transport {
+            Transport::Plain(socket) if !bytes.is_empty() => {
+                (write_nonblocking(socket.write(bytes))?, 0, true)
+            }
+            Transport::Plain(_) => (0, 0, true),
+            #[cfg(unix)]
+            Transport::Unix(..) => return Err(WsError::Io(io::ErrorKind::Unsupported.into())),
+            Transport::Tls(stream) => {
+                let accepted = if !bytes.is_empty() && !stream.conn.wants_write() {
+                    // Feed one TLS record at a time so the pump can alternate with reads.
+                    let chunk = &bytes[..bytes.len().min(16 * 1024)];
+                    write_nonblocking(stream.conn.writer().write(chunk))?
+                } else {
+                    0
+                };
+                let sent = if stream.conn.wants_write() {
+                    write_nonblocking(stream.conn.write_tls(&mut stream.sock))?
+                } else {
+                    0
+                };
+                (accepted, sent, !stream.conn.wants_write())
+            }
+        };
+        let progressed = accepted != 0 || sent != 0;
+        if let Some(out) = pending {
+            out.offset += accepted;
+            if out.offset == out.bytes.len() && flushed {
+                *pending = None;
+            } else if progressed {
+                out.last_progress = Instant::now();
+            } else if out.last_progress.elapsed() >= timeout {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "peer write stalled").into());
+            }
+        }
+        Ok(progressed)
     }
 
     pub fn send_json<T: Serialize>(&mut self, value: &T) -> Result<(), WsError> {
@@ -393,6 +581,52 @@ impl WsStream {
         }
     }
 
+    /// Native control RPCs accept only complete text messages as JSON evidence.
+    #[cfg(unix)]
+    pub(crate) fn recv_native_json<T: DeserializeOwned>(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<T, WsError> {
+        // Match the native Codex client's limit for a single message, including its fragments.
+        const MAX_MESSAGE: usize = 1024 * 1024;
+        let mut partial: Option<WsFrame> = None;
+        loop {
+            time_remaining(deadline)?;
+            let (frame, fin) = self.read_frame_with(Transport::read, Some(MAX_MESSAGE))?;
+            let complete = match frame.opcode {
+                WsOpcode::Ping => {
+                    self.write_frame(WsOpcode::Pong, &frame.payload)?;
+                    continue;
+                }
+                WsOpcode::Pong => continue,
+                WsOpcode::Close => return Err(WsError::Closed),
+                WsOpcode::Text | WsOpcode::Binary => {
+                    if partial.is_some() {
+                        return Err(WsError::Protocol(
+                            "new data frame inside a fragmented message".into(),
+                        ));
+                    }
+                    frame
+                }
+                WsOpcode::Continuation => {
+                    let Some(mut message) = partial.take() else {
+                        return Err(WsError::Protocol("stray continuation frame".into()));
+                    };
+                    if message.payload.len() + frame.payload.len() > MAX_MESSAGE {
+                        return Err(WsError::Protocol("native message exceeds 1 MiB".into()));
+                    }
+                    message.payload.extend_from_slice(&frame.payload);
+                    message
+                }
+            };
+            if !fin {
+                partial = Some(complete);
+            } else if complete.opcode == WsOpcode::Text {
+                return Ok(serde_json::from_slice(&complete.payload)?);
+            }
+        }
+    }
+
     pub fn send_ping(&mut self, payload: &[u8]) -> Result<(), WsError> {
         self.write_frame(WsOpcode::Ping, payload)
     }
@@ -405,7 +639,11 @@ impl WsStream {
 /// Parse the frame at the start of `buf`: `Ok(None)` when more bytes are needed, else the frame
 /// and how many bytes it used. Everything that can be refused from the header alone is refused
 /// before the payload is waited for.
-fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, WsError> {
+fn parse_frame(
+    buf: &[u8],
+    is_client: bool,
+    fragmented_message_limit: Option<usize>,
+) -> Result<Option<(WsFrame, bool, usize)>, WsError> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -433,6 +671,9 @@ fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, 
             return Ok(None);
         }
         len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        if fragmented_message_limit.is_some() && len < 126 {
+            return Err(WsError::Protocol("non-minimal frame payload length".into()));
+        }
         pos += 2;
     } else if len == 127 {
         if buf.len() < pos + 8 {
@@ -440,7 +681,13 @@ fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, 
         }
         let mut ext = [0u8; 8];
         ext.copy_from_slice(&buf[pos..pos + 8]);
-        len = usize::try_from(u64::from_be_bytes(ext))
+        let extended = u64::from_be_bytes(ext);
+        if fragmented_message_limit.is_some() && (extended < 65_536 || extended >> 63 != 0) {
+            return Err(WsError::Protocol(
+                "invalid 64-bit frame payload length".into(),
+            ));
+        }
+        len = usize::try_from(extended)
             .map_err(|_| WsError::Protocol("frame payload too large".into()))?;
         pos += 8;
     }
@@ -449,14 +696,15 @@ fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, 
             "control frame is fragmented or longer than 125 bytes".into(),
         ));
     }
-    if !is_control && !fin {
+    if !is_control && !fin && fragmented_message_limit.is_none() {
         return Err(WsError::Protocol(
             "fragmented messages are not supported".into(),
         ));
     }
-    if len > MAX_FRAME_PAYLOAD {
+    let limit = fragmented_message_limit.unwrap_or(MAX_FRAME_PAYLOAD);
+    if len > limit {
         return Err(WsError::Protocol(format!(
-            "frame payload {len} exceeds maximum ({MAX_FRAME_PAYLOAD})"
+            "frame payload {len} exceeds maximum ({limit})"
         )));
     }
     let mut mask = [0u8; 4];
@@ -476,7 +724,7 @@ fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, 
             *b ^= mask[i & 3];
         }
     }
-    Ok(Some((WsFrame { opcode, payload }, pos + len)))
+    Ok(Some((WsFrame { opcode, payload }, fin, pos + len)))
 }
 
 fn split_host_port(host_port: &str, default_port: u16) -> Option<(&str, u16)> {
@@ -867,5 +1115,113 @@ mod tests {
         assert!(read_http_headers(&mut huge.as_slice()).is_err());
         let mut eof = &b"GET / HTTP/1.1\r\n"[..];
         assert!(read_http_headers(&mut eof).is_err());
+    }
+
+    #[test]
+    fn peer_tls_reads_while_encrypted_output_is_backpressured() {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use std::sync::mpsc;
+
+        let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../store/src/ferrostore/testdata/tls");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_file(testdata.join("server.pem")).unwrap()],
+                PrivateKeyDer::from_pem_file(testdata.join("server.key")).unwrap(),
+            )
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(testdata.join("ca.pem")).unwrap())
+            .unwrap();
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (blocked, wait_for_backpressure) = mpsc::channel();
+        let (resume, wait_to_read) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let payload = vec![b'x'; 192 * 1024];
+        std::thread::scope(|scope| {
+            let expected = &payload;
+            let server = scope.spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(timeout)).unwrap();
+                socket.set_write_timeout(Some(timeout)).unwrap();
+                let conn = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
+                let mut stream = StreamOwned::new(conn, socket);
+                while stream.conn.is_handshaking() {
+                    stream.conn.complete_io(&mut stream.sock).unwrap();
+                }
+                let frame_len = wait_for_backpressure.recv_timeout(timeout).unwrap();
+                stream.write_all(b"\x81\x04peer").unwrap();
+                stream.flush().unwrap();
+                wait_to_read.recv_timeout(timeout).unwrap();
+                let mut encoded = vec![0; frame_len];
+                stream.read_exact(&mut encoded).unwrap();
+                let (received, _, used) = parse_frame(&encoded, false, None).unwrap().unwrap();
+                assert_eq!(used, frame_len);
+                assert_eq!(received.opcode, WsOpcode::Binary);
+                assert_eq!(&received.payload, expected);
+            });
+
+            let socket = TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            socket.set_write_timeout(Some(timeout)).unwrap();
+            let conn = ClientConnection::new(
+                Arc::new(client_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut stream = StreamOwned::new(conn, socket);
+            while stream.conn.is_handshaking() {
+                stream.conn.complete_io(&mut stream.sock).unwrap();
+            }
+            let mut ws = WsStream {
+                transport: Transport::Tls(Box::new(stream)),
+                is_client: true,
+                rng: SystemRandom::new(),
+                rbuf: Vec::new(),
+                last_rx: Instant::now(),
+            };
+            ws.limit_test_socket_buffers(4096);
+            ws.enter_peer_mode().unwrap();
+            let mut pending = Some(ws.prepare_peer_write(WsOpcode::Binary, &payload).unwrap());
+            let frame_len = pending.as_ref().unwrap().bytes.len();
+            while ws.advance_peer_write(&mut pending, timeout).unwrap() {}
+            assert!(pending.is_some(), "expected a partial WebSocket write");
+            assert!(matches!(&ws.transport, Transport::Tls(stream) if stream.conn.wants_write()));
+            blocked.send(frame_len).unwrap();
+            let deadline = Instant::now() + timeout;
+            let received = loop {
+                match ws.read_peer_frame() {
+                    Ok(frame) => break frame,
+                    Err(WsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "TLS read stalled behind output");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("TLS read failed: {error}"),
+                }
+            };
+            assert_eq!(received.opcode, WsOpcode::Text);
+            assert_eq!(received.payload, b"peer");
+            resume.send(()).unwrap();
+            while pending.is_some() {
+                if !ws.advance_peer_write(&mut pending, timeout).unwrap() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            server.join().unwrap();
+        });
     }
 }

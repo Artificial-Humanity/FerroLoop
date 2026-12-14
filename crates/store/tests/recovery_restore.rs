@@ -293,6 +293,140 @@ fn restore_finalize_records_evidence_before_guard_removal() {
     assert!(FerroStore::open(&f.source).is_ok());
 }
 #[test]
+fn restore_wire_queue_guard_retains_local_quarantine_and_allows_ack() {
+    use fl_core::{
+        At,
+        agent::{AgentRole, RegisterAgentArgs},
+        ferrowire::{DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress},
+        store::{AgentRegistry, MessageStore, WireQueueGuardArm},
+    };
+
+    let fixture = Fixture::new();
+    let store = FerroStore::open(&fixture.source).unwrap();
+    let agent = store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Recipient".into(),
+            email: None,
+            project: "fixture".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(1),
+            by: "fixture".into(),
+        })
+        .unwrap();
+    let (message, receipts) = store
+        .send_wire_recover_hosted(
+            SendWireArgs {
+                id: None,
+                sender_id: Some(agent.id.clone()),
+                sender_name: "recipient".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("recipient".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "fixture mail".into(),
+                body: "fixture body".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(2),
+            },
+            At::from_unix_millis(2),
+        )
+        .unwrap();
+    let receipt = &receipts[0];
+    assert_eq!(
+        store
+            .wire_unattempted_delivery_proofs(&[&message.id])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store.arm_wire_queue_guard(receipt, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    assert!(
+        store
+            .wire_unattempted_delivery_proofs(&[&message.id])
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+
+    let bundle = fixture.bundle();
+    let store = FerroStore::open(&fixture.source).unwrap();
+    assert!(
+        store
+            .clear_wire_queue_guard_after_no_spawn(receipt)
+            .unwrap()
+    );
+    assert!(!store.wire_queue_guarded(receipt).unwrap());
+    drop(store);
+
+    let (request, lease) = prepare_restore_bundle(&fixture, &fixture.source, bundle);
+    let RestoreOutcome::Installed { journal } =
+        restore_offline(&request, &lease, &fixture.filesystem()).unwrap()
+    else {
+        panic!("not installed");
+    };
+    let outcome = fl_store::recovery::readiness::finalize_restore(
+        &journal,
+        &lease,
+        &reconciliation(&journal),
+        &fixture.filesystem(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, RestoreOutcome::Finalized { .. }));
+
+    let reopened = FerroStore::open(&fixture.source).unwrap();
+    assert_eq!(reopened.list_wire_receipts(&message.id).unwrap(), receipts);
+    assert!(reopened.wire_queue_guarded(receipt).unwrap());
+    let exact_key = format!("{}\u{1f}{}", receipt.recipient_id, message.id);
+    assert_eq!(
+        reopened.get_doc("wire_queue_guard", &exact_key).unwrap(),
+        Some(serde_json::Value::Null)
+    );
+    assert!(
+        reopened
+            .wire_unattempted_delivery_proofs(&[&message.id])
+            .unwrap()
+            .is_empty()
+    );
+
+    let acked = reopened
+        .update_wire_receipt(
+            &message.id,
+            "recipient",
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(3),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(acked.status, DeliveryStatus::Acked);
+    assert_eq!(acked.attempts, 0);
+    drop(reopened);
+
+    let reopened = FerroStore::open(&fixture.source).unwrap();
+    assert_eq!(
+        reopened.list_wire_receipts(&message.id).unwrap(),
+        vec![acked.clone()]
+    );
+    assert!(reopened.wire_queue_guarded(&acked).unwrap());
+    assert_eq!(reopened.prune_wire(At::from_unix_millis(4)).unwrap(), 1);
+    assert!(
+        reopened
+            .get_doc("wire_queue_guard", &exact_key)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn restore_rejects_wrong_inventory_identity_before_guard() {
     let f = Fixture::new();
     let (mut request, lease) = prepare_restore(&f, &f.source);

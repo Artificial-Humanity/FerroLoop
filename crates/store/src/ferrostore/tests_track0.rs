@@ -4,7 +4,7 @@
 use super::layout::{self, FORMAT_V1, FORMAT_V2, SLOT_LEN, SlotRead, Superblock};
 use super::{FerroStore, FerroStoreServer, latest_superblock};
 use crate::{
-    FORMAT_VERSION, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_ROUTING,
+    FORMAT_VERSION, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_ROUTING, FORMAT_WITH_WIRE_QUEUE_GUARD,
     FORMAT_WITH_WORKFLOW,
 };
 use fl_core::StoreError;
@@ -457,7 +457,7 @@ fn a_schema_newer_than_this_build_is_refused() {
             .put_doc_unchecked(
                 "__meta",
                 "schema_version",
-                &json!(FORMAT_WITH_AREA_PARENT + 1),
+                &json!(FORMAT_WITH_WIRE_QUEUE_GUARD + 1),
                 false,
             )
             .unwrap();
@@ -469,8 +469,8 @@ fn a_schema_newer_than_this_build_is_refused() {
     assert!(
         matches!(
             err,
-            StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_AREA_PARENT }
-                if v == FORMAT_WITH_AREA_PARENT + 1
+            StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_WIRE_QUEUE_GUARD }
+                if v == FORMAT_WITH_WIRE_QUEUE_GUARD + 1
         ),
         "{err:?}"
     );
@@ -665,7 +665,7 @@ fn ensure_superblock_says_when_it_initialized_the_file() {
 mod reserved {
     use super::super::{DocState, FerroStore, Inner, Op, SyncAdapter, SyncBatch, SyncMode, SyncOp};
     use crate::{
-        FORMAT_VERSION, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_ROUTING, FORMAT_WITH_STATE,
+        FORMAT_VERSION, FORMAT_WITH_ROUTING, FORMAT_WITH_STATE, FORMAT_WITH_WIRE_QUEUE_GUARD,
         FORMAT_WITH_WORKFLOW,
     };
     use fl_core::StoreError;
@@ -889,6 +889,172 @@ mod reserved {
         assert!(has(&replica, "docs", "a"));
     }
 
+    fn one_wire_receipt(source: &FerroStore) -> fl_core::ferrowire::DeliveryReceipt {
+        use fl_core::at::At;
+        use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
+        use fl_core::store::MessageStore;
+
+        let (_, receipts) = source
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "jarvis".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("ferris".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "Replicate queue guard".into(),
+                body: "Keep the exact receipt guarded".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(1),
+            })
+            .unwrap();
+        receipts.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_wire_queue_guard_replicates_only_after_its_schema_raise() {
+        use super::super::doc;
+        use fl_core::ferrowire::WireQueueGuardArm;
+        use fl_core::store::MessageStore;
+
+        let (source, recorder) = attached(FerroStore::in_memory(), SyncMode::WriteThrough);
+        let receipt = &one_wire_receipt(&source);
+        let key = doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str());
+        assert_reserved(
+            source
+                .put_doc(doc::WIRE_QUEUE_GUARD, &key, &json!(null))
+                .unwrap_err(),
+        );
+        assert_reserved(source.delete_doc(doc::WIRE_QUEUE_GUARD, &key).unwrap_err());
+        assert_eq!(
+            source.arm_wire_queue_guard(receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+        let sent = recorder.commits.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[1].ops,
+            vec![
+                schema_put(json!(FORMAT_WITH_WIRE_QUEUE_GUARD)),
+                put(doc::WIRE_QUEUE_GUARD, &key, json!(null)),
+            ]
+        );
+
+        let (replica, inbound) = attached(FerroStore::in_memory(), SyncMode::WriteBehind);
+        let mut without_raise = sent.clone();
+        without_raise[1].ops.remove(0);
+        *inbound.pull.lock().unwrap() = without_raise;
+        assert!(
+            replica
+                .sync_pull()
+                .unwrap_err()
+                .to_string()
+                .contains("schema 11")
+        );
+        assert_eq!(replica.read_state().unwrap().last_seq, 0);
+        assert!(!replica.wire_queue_guarded(receipt).unwrap());
+
+        *inbound.pull.lock().unwrap() = sent;
+        assert_eq!(replica.sync_pull().unwrap(), 2);
+        assert_eq!(
+            replica.format_version().unwrap(),
+            Some(FORMAT_WITH_WIRE_QUEUE_GUARD)
+        );
+        assert!(replica.wire_queue_guarded(receipt).unwrap());
+
+        assert!(
+            source
+                .clear_wire_queue_guard_after_no_spawn(receipt)
+                .unwrap()
+        );
+        let cleared = recorder.commits.lock().unwrap()[2].clone();
+        *inbound.pull.lock().unwrap() = vec![cleared];
+        assert_eq!(replica.sync_pull().unwrap(), 3);
+        assert!(!replica.wire_queue_guarded(receipt).unwrap());
+        assert_eq!(
+            replica.format_version().unwrap(),
+            Some(FORMAT_WITH_WIRE_QUEUE_GUARD)
+        );
+    }
+
+    #[test]
+    fn a_wire_queue_guard_sync_requires_its_exact_inbox_in_the_same_batch_view() {
+        use super::super::doc;
+        use fl_core::At;
+        use fl_core::ferrowire::DeliveryStatus;
+        use fl_core::store::MessageStore;
+
+        let receipt = one_wire_receipt(&FerroStore::in_memory());
+        let key = doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str());
+        let guard = put(doc::WIRE_QUEUE_GUARD, &key, Value::Null);
+        let inbox = put(doc::WIRE_INBOX, &key, json!(receipt));
+        let mut wrong_receipt = json!(receipt);
+        wrong_receipt["recipient_id"] = json!("urn:fl:agent:other");
+        let (replica, inbound) = attached(
+            at_schema(Some(FORMAT_WITH_WIRE_QUEUE_GUARD)),
+            SyncMode::WriteBehind,
+        );
+
+        // A guard-only partial prewarm can omit the receipt's earlier commit.
+        for malformed in [
+            vec![guard.clone()],
+            vec![put(doc::WIRE_QUEUE_GUARD, "missing-pair", Value::Null)],
+            vec![
+                inbox.clone(),
+                put(doc::WIRE_QUEUE_GUARD, &key, json!(false)),
+            ],
+            vec![put(doc::WIRE_INBOX, &key, wrong_receipt), guard.clone()],
+        ] {
+            pulled(&inbound, vec![malformed]);
+            assert!(
+                replica
+                    .sync_prewarm(&[doc::WIRE_QUEUE_GUARD])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Wire queue guard")
+            );
+            assert_eq!(replica.read_state().unwrap().last_seq, 0);
+            assert!(!replica.wire_queue_guarded(&receipt).unwrap());
+            assert!(!has(&replica, doc::WIRE_INBOX, &key));
+        }
+
+        // The Inbox may follow the guard in a valid atomic batch. Advanced
+        // receipts remain valid because the guard identifies its immutable key.
+        let advanced =
+            receipt.with_status_update(DeliveryStatus::Acked, true, At::from_unix_millis(2));
+        pulled(
+            &inbound,
+            vec![vec![guard, put(doc::WIRE_INBOX, &key, json!(advanced))]],
+        );
+        assert_eq!(replica.sync_pull().unwrap(), 1);
+        assert!(replica.wire_queue_guarded(&advanced).unwrap());
+        let remove = |collection: &str| SyncOp::DeleteDoc {
+            collection: collection.into(),
+            id: key.clone(),
+        };
+
+        *inbound.pull.lock().unwrap() = vec![SyncBatch {
+            seq: 2,
+            ops: vec![remove(doc::WIRE_INBOX)],
+        }];
+        assert!(replica.sync_pull().is_err());
+        assert_eq!(replica.read_state().unwrap().last_seq, 1);
+        assert!(has(&replica, doc::WIRE_INBOX, &key));
+        assert!(replica.wire_queue_guarded(&advanced).unwrap());
+
+        *inbound.pull.lock().unwrap() = vec![SyncBatch {
+            seq: 2,
+            ops: vec![remove(doc::WIRE_INBOX), remove(doc::WIRE_QUEUE_GUARD)],
+        }];
+        assert_eq!(replica.sync_pull().unwrap(), 2);
+        assert!(!has(&replica, doc::WIRE_INBOX, &key));
+        assert!(!replica.wire_queue_guarded(&advanced).unwrap());
+    }
+
     #[test]
     fn an_inbound_older_schema_version_is_dropped() {
         let (store, recorder) = attached(at_schema(Some(FORMAT_WITH_STATE)), SyncMode::WriteBehind);
@@ -933,7 +1099,7 @@ mod reserved {
     #[test]
     fn an_inbound_schema_newer_than_this_build_is_refused() {
         let (store, recorder) = attached(FerroStore::in_memory(), SyncMode::WriteBehind);
-        let newer = FORMAT_WITH_AREA_PARENT + 1;
+        let newer = FORMAT_WITH_WIRE_QUEUE_GUARD + 1;
         pulled(
             &recorder,
             vec![
@@ -948,7 +1114,7 @@ mod reserved {
             assert!(
                 matches!(
                     err,
-                    StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_AREA_PARENT }
+                    StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_WIRE_QUEUE_GUARD }
                         if v == newer
                 ),
                 "{err:?}"

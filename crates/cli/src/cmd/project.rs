@@ -320,7 +320,7 @@ pub fn create(
     }
     let workspace = open_workspace(&paths.workspace_store)?;
     let held = workspace.list_projects()?;
-    let summary = project_list::list_projects(&paths.config_path, &[], &held, &*workspace)
+    let summary = project_list::list_projects_in(&paths, &[], &held, &*workspace)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .into_iter()
         .find(|p| p.slug == outcome.slug)
@@ -402,13 +402,10 @@ pub fn list(
     }
     let hints = store_hints(&paths);
     let projects = match workspace {
-        Some(w) => project_list::list_projects(&paths.config_path, &hints, &held, w),
-        None => project_list::list_projects(
-            &paths.config_path,
-            &hints,
-            &held,
-            &fl_core::MemStore::default(),
-        ),
+        Some(w) => project_list::list_projects_in(&paths, &hints, &held, w),
+        None => {
+            project_list::list_projects_in(&paths, &hints, &held, &fl_core::MemStore::default())
+        }
     }
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     if json {

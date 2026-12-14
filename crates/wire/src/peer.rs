@@ -20,6 +20,15 @@ pub const PEER_PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const PEER_READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectDeliveryProof {
+    /// The sender still held a first-delivery admission for this exact receipt.
+    Unattempted(Box<DeliveryReceipt>),
+    /// The sender has no proof the message is safe to deliver automatically.
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PeerFrame {
     Challenge {
@@ -38,10 +47,17 @@ pub enum PeerFrame {
         registry_events: Vec<RegistryEvent>,
         messages: Vec<WireMessage>,
         receipts: Vec<DeliveryReceipt>,
+        /// Current proofs for direct envelopes in this batch. Upgraded peers send
+        /// this field even when empty. Only `receipts` advances the journal cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_delivery_proofs: Option<Vec<DeliveryReceipt>>,
     },
     Publish {
         message: WireMessage,
         receipts: Vec<DeliveryReceipt>,
+        /// Absence indicates a legacy peer or an envelope outside direct delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_delivery_proof: Option<DirectDeliveryProof>,
     },
     ReceiptUpdate {
         receipt: DeliveryReceipt,
@@ -263,7 +279,150 @@ pub fn handshake_peer_with_cursors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fl_core::at::At;
+    use fl_core::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, WireAddress, fallback_agent_iri,
+    };
+    use fl_core::ids::MessageId;
+    use fl_core::iri::Iri;
     use std::net::TcpListener;
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum LegacyDeliveryFrame {
+        SyncBatch {
+            registry_events: Vec<RegistryEvent>,
+            messages: Vec<WireMessage>,
+            receipts: Vec<DeliveryReceipt>,
+        },
+        Publish {
+            message: Box<WireMessage>,
+            receipts: Vec<DeliveryReceipt>,
+        },
+    }
+
+    fn direct_mail() -> (WireMessage, DeliveryReceipt) {
+        let id = MessageId(Iri::parse("urn:fl:message:delivery-proof").unwrap());
+        let at = At::from_unix_millis(1_700_000_000_000);
+        let recipient = "recipient";
+        let message = WireMessage {
+            id: id.clone(),
+            thread_id: id.clone(),
+            reply_to: None,
+            correlation_id: None,
+            sender_id: None,
+            sender_name: "sender".into(),
+            sender_host: None,
+            to: WireAddress::AgentName(recipient.into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: false,
+            subject: "Delivery proof".into(),
+            body: "Peer protocol fixture.".into(),
+            created_at: at.clone(),
+            deadline_at: None,
+        };
+        let receipt = DeliveryReceipt {
+            message_id: id,
+            recipient_id: fallback_agent_iri(recipient),
+            recipient_name: recipient.into(),
+            status: DeliveryStatus::Pending,
+            attempts: 0,
+            updated_at: at,
+            acked_at: None,
+        };
+        (message, receipt)
+    }
+
+    #[test]
+    fn wire_v2_publish_distinguishes_legacy_ambiguous_and_unattempted() {
+        let (message, receipt) = direct_mail();
+        let legacy = LegacyDeliveryFrame::Publish {
+            message: Box::new(message.clone()),
+            receipts: vec![receipt.clone()],
+        };
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        for proof in [
+            None,
+            Some(DirectDeliveryProof::Ambiguous),
+            Some(DirectDeliveryProof::Unattempted(Box::new(receipt.clone()))),
+        ] {
+            let absent = proof.is_none();
+            let frame = PeerFrame::Publish {
+                message: message.clone(),
+                receipts: vec![receipt.clone()],
+                direct_delivery_proof: proof,
+            };
+            let json = serde_json::to_value(&frame).unwrap();
+            assert_eq!(json.get("direct_delivery_proof").is_none(), absent);
+            assert_eq!(
+                serde_json::from_value::<PeerFrame>(json.clone()).unwrap(),
+                frame
+            );
+            assert_eq!(
+                serde_json::from_value::<LegacyDeliveryFrame>(json.clone()).unwrap(),
+                legacy
+            );
+            if absent {
+                assert_eq!(json, legacy_json);
+            }
+        }
+    }
+
+    #[test]
+    fn wire_v2_catchup_proof_stays_outside_receipt_journal_rows() {
+        let (message, receipt) = direct_mail();
+        let legacy = LegacyDeliveryFrame::SyncBatch {
+            registry_events: vec![],
+            messages: vec![message.clone()],
+            receipts: vec![],
+        };
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        let default_frame = PeerFrame::SyncBatch {
+            registry_events: vec![],
+            messages: vec![message.clone()],
+            receipts: vec![],
+            direct_delivery_proofs: None,
+        };
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(legacy_json.clone()).unwrap(),
+            default_frame
+        );
+        assert_eq!(serde_json::to_value(default_frame).unwrap(), legacy_json);
+
+        let explicit_empty = PeerFrame::SyncBatch {
+            registry_events: vec![],
+            messages: vec![message.clone()],
+            receipts: vec![],
+            direct_delivery_proofs: Some(vec![]),
+        };
+        let empty_json = serde_json::to_value(&explicit_empty).unwrap();
+        assert_eq!(empty_json["direct_delivery_proofs"], serde_json::json!([]));
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(empty_json.clone()).unwrap(),
+            explicit_empty
+        );
+        assert_eq!(
+            serde_json::from_value::<LegacyDeliveryFrame>(empty_json).unwrap(),
+            legacy
+        );
+
+        let proved_frame = PeerFrame::SyncBatch {
+            registry_events: vec![],
+            messages: vec![message],
+            receipts: vec![],
+            direct_delivery_proofs: Some(vec![receipt]),
+        };
+        let proved_json = serde_json::to_value(&proved_frame).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(proved_json.clone()).unwrap(),
+            proved_frame
+        );
+        assert_eq!(
+            serde_json::from_value::<LegacyDeliveryFrame>(proved_json).unwrap(),
+            legacy
+        );
+    }
 
     #[test]
     fn mutual_psk_handshake_succeeds_for_matching_token_and_rejects_mismatch() {

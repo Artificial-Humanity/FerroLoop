@@ -68,6 +68,12 @@ pub fn open_private_lock(path: &Path) -> io::Result<File> {
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
+    verify_private_lock(path, &file)?;
+    Ok(file)
+}
+
+/// Verify that an open lock descriptor is the private inode named at `path`.
+pub(crate) fn verify_private_lock(path: &Path, file: &File) -> io::Result<()> {
     let opened = file.metadata()?;
     let named = fs::symlink_metadata(path)?;
     if !opened.is_file() || !named.is_file() {
@@ -87,7 +93,7 @@ pub fn open_private_lock(path: &Path) -> io::Result<File> {
             return Err(io::Error::other("requires one user-owned 0600 lock inode"));
         }
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Create the empty store file at `path` with mode 0600, unless something is already there.

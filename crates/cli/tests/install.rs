@@ -785,11 +785,17 @@ fn install_manifest_matches_the_code() {
         "permission syntax leaves have forbidden dependencies:\n{}",
         syntax_problems.join("\n")
     );
-    for leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
-        for (from, to) in [
-            ("fl-core", *leaf),
-            (*leaf, fl_core::install::CONTRACTS_PACKAGE),
-        ] {
+    for &leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
+        let mut edges = vec![("fl-core", leaf)];
+        if leaf == fl_core::install::TOOL_PERMISSION_SYNTAX_PACKAGE {
+            edges.extend([
+                ("ferrohost-claude-settings-syntax", leaf),
+                ("ferrohost-grok-permission-syntax", leaf),
+            ]);
+        } else {
+            edges.push((leaf, fl_core::install::CONTRACTS_PACKAGE));
+        }
+        for (from, to) in edges {
             assert!(
                 scan.package_deps
                     .iter()

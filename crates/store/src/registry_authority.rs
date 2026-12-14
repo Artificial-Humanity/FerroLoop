@@ -30,6 +30,22 @@ pub struct RegistryAuthorityIdentity {
     store_kind: BackendKind,
 }
 
+impl RegistryAuthorityIdentity {
+    /// Read the binding from an already-open Store for a local control request.
+    /// A request without an unambiguous file binding must use its own Store.
+    pub fn from_store(store: &AnyStore) -> Result<Self, RegistryAuthorityError> {
+        let store_path = store.registry_path()?;
+        verify_registry_path(&store_path)?;
+        if store_path.to_str().is_none() {
+            return Err(RegistryAuthorityError::IdentityChanged);
+        }
+        Ok(Self {
+            store_path,
+            store_kind: store.kind(),
+        })
+    }
+}
+
 /// Hold from the final assignment check through the resulting effects. Owner assignment
 /// writers (Recast and Owner Git import) take it exclusively before their first write.
 /// Acquisition never waits, including when called with a store handle already open.
@@ -39,7 +55,30 @@ pub struct RegistryAuthorityGuard {
     identity: RegistryAuthorityIdentity,
 }
 
+pub(crate) fn imports_agent_assignment(events: &[fl_core::agent::RegistryEvent]) -> bool {
+    use fl_core::agent::RegistryEventKind;
+    events.iter().any(|event| {
+        matches!(
+            event.kind,
+            RegistryEventKind::AgentUpsert(_) | RegistryEventKind::AgentRetire { .. }
+        )
+    })
+}
+
 impl RegistryAuthorityGuard {
+    /// File-backed ordinary agent imports share the physical lifecycle lock. A memory
+    /// store has no process-shared lifecycle, so it has no file guard to acquire.
+    pub(crate) fn for_import(
+        path: Option<PathBuf>,
+        kind: BackendKind,
+    ) -> Result<Option<Self>, StoreError> {
+        path.map(|p| {
+            Self::acquire_for_bound_file(p, kind, true)
+                .map_err(|err| StoreError::InvalidState(err.to_string()))
+        })
+        .transpose()
+    }
+
     pub fn acquire(store: &AnyStore, exclusive: bool) -> Result<Self, RegistryAuthorityError> {
         Self::acquire_for_bound_file(store.registry_path()?, store.kind(), exclusive)
     }

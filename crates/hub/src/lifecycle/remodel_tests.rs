@@ -9,6 +9,7 @@ use tempfile::TempDir;
 
 fn env(home: &TempDir) -> LifecycleEnv<'_> {
     LifecycleEnv {
+        hub_route_files: None,
         home_override: Some(home.path()),
         spawn_runtime: false,
         runtime: &TmuxRuntime,
@@ -1746,6 +1747,13 @@ impl fl_core::store::MessageStore for FaultyStore {
     > {
         self.inner.send_wire_awaiting_daemon(args)
     }
+    fn mark_wire_awaiting_daemon(
+        &self,
+        id: &fl_core::ids::MessageId,
+        queued_at: fl_core::At,
+    ) -> Result<(), StoreError> {
+        self.inner.mark_wire_awaiting_daemon(id, queued_at)
+    }
     fn list_wire_awaiting_daemon(
         &self,
     ) -> Result<Vec<(fl_core::ids::MessageId, fl_core::At)>, StoreError> {
@@ -2240,6 +2248,7 @@ fn a_failed_remodel_refreshes_tombstones_when_it_undoes_the_new_record() {
         pid_start_time: None,
         created_at_ms: 1,
         updated_at_ms: 1,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
         context_window: None,
     };

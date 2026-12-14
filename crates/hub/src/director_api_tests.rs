@@ -2,6 +2,7 @@
 
 use fl_core::agent::AreaRecord;
 use fl_core::at::At;
+use fl_core::authority::pr_target::REPOSITORY_BINDINGS_SLUG;
 use fl_core::authority::{
     AUTHORITY_AUDIT_PREFIX, AuthorityAudit, DIRECTOR_SETTING_SLUG, DirectorModel,
     read_director_setting,
@@ -162,7 +163,11 @@ fn the_generic_state_api_refuses_the_reserved_authority_keys() {
     let tmp = TempDir::new().unwrap();
     let state = hub(&tmp);
     for token in [PEER, OWNER] {
-        for slug in [DIRECTOR_SETTING_SLUG, "fl-authority-audit-1-0"] {
+        for slug in [
+            DIRECTOR_SETTING_SLUG,
+            REPOSITORY_BINDINGS_SLUG,
+            "fl-authority-audit-1-0",
+        ] {
             let (status, body) = post(
                 &state,
                 "/api/v1/state",

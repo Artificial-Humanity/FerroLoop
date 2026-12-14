@@ -76,9 +76,16 @@ mod as_a_build_script {
             &exe,
             &pkg,
             tmp.path(),
-            &[("SOURCE_DATE_EPOCH", "1700000000")],
+            &[
+                ("SOURCE_DATE_EPOCH", "1700000000"),
+                (
+                    "FL_BUILD_FERROHOST_COMMIT",
+                    "0123456789abcdef0123456789abcdef01234567",
+                ),
+            ],
         );
         assert_eq!(value(&lines, "FL_BUILD_COMMIT"), Some("unknown"));
+        assert_eq!(value(&lines, "FL_BUILD_FERROHOST_COMMIT"), Some("unknown"));
         assert_eq!(value(&lines, "FL_BUILD_DIRTY"), Some("unknown"));
         // SOURCE_DATE_EPOCH, not the clock.
         assert_eq!(value(&lines, "FL_BUILD_TIME"), Some("1700000000"));
@@ -270,6 +277,135 @@ mod as_a_build_script {
         std::fs::create_dir_all(&pkg).unwrap();
         assert_eq!(release(&pkg), None);
     }
+
+    #[test]
+    fn cargo_refreshes_the_ferrohost_stamp_when_only_git_metadata_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("crates/probe");
+        let host = tmp.path().join("submodules/FerroHost");
+        let host_crate = host.join("host");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::create_dir_all(host_crate.join("src")).unwrap();
+        if !git(&host, &["--version"]) {
+            eprintln!("SKIP cargo_refreshes_the_ferrohost_stamp: no usable git");
+            return;
+        }
+        std::fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             [dependencies]\nfixture-host = { path = \"../../submodules/FerroHost/host\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            host_crate.join("Cargo.toml"),
+            "[package]\nname = \"fixture-host\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(host_crate.join("src/lib.rs"), "pub fn linked() {}").unwrap();
+        std::fs::write(
+            pkg.join("src/main.rs"),
+            "fn main() { fixture_host::linked(); println!(\"{}\", env!(\"FL_BUILD_FERROHOST_COMMIT\")); }",
+        )
+        .unwrap();
+        let stamp = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/stamp.rs");
+        std::fs::write(
+            pkg.join("build.rs"),
+            format!(
+                "#[path = {:?}]\nmod stamp;\n\
+                 fn main() {{ stamp::emit(&[\".\", \"../../submodules/FerroHost/host\"]); }}\n",
+                stamp.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let cargo_run = || {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let out = Command::new(cargo)
+                .current_dir(&pkg)
+                .args(["run", "--offline", "--quiet"])
+                .env("CARGO_TARGET_DIR", tmp.path().join("target"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_eq!(cargo_run(), "unknown");
+        let git_dir = tmp.path().join("host.git");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(git(
+            &host,
+            &[
+                "init",
+                "-q",
+                "--separate-git-dir",
+                git_dir.to_str().unwrap()
+            ]
+        ));
+        assert_eq!(cargo_run(), "unknown");
+        // Only the already-linked Git directory changes when its first ref is written.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(git(&host, &["add", "."]));
+        assert!(git(&host, &["commit", "-q", "-m", "first child commit"]));
+        let read_git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(&host).args(args);
+            let out = super::stamp::scrub_git_env(&mut cmd).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let first = read_git(&["rev-parse", "HEAD"]);
+        assert_eq!(cargo_run(), first);
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(git(&host, &["pack-refs", "--all"]));
+        let loose_ref = git_dir.join(read_git(&["symbolic-ref", "HEAD"]));
+        assert!(!loose_ref.exists());
+        assert_eq!(cargo_run(), first);
+        let packed_refs = std::fs::read(git_dir.join("packed-refs")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(git(
+            &host,
+            &["commit", "-q", "--allow-empty", "-m", "new loose ref"]
+        ));
+        assert!(loose_ref.is_file());
+        assert_eq!(
+            std::fs::read(git_dir.join("packed-refs")).unwrap(),
+            packed_refs
+        );
+        let second = read_git(&["rev-parse", "HEAD"]);
+        assert_ne!(first, second);
+        assert_eq!(cargo_run(), second);
+
+        let foreign = tmp.path().join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        let unchanged_paths = [
+            host_crate.join("src/lib.rs"),
+            host.join(".git"),
+            git_dir.join("HEAD"),
+            loose_ref,
+        ];
+        let unchanged_bytes = unchanged_paths
+            .clone()
+            .map(|path| std::fs::read(path).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(git(
+            &host,
+            &["config", "core.worktree", foreign.to_str().unwrap()]
+        ));
+        assert_eq!(read_git(&["rev-parse", "HEAD"]), second);
+        assert_eq!(cargo_run(), "unknown");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(git(&host, &["config", "--unset", "core.worktree"]));
+        assert_eq!(cargo_run(), second);
+        assert_eq!(
+            unchanged_paths.map(|path| std::fs::read(path).unwrap()),
+            unchanged_bytes
+        );
+    }
 }
 
 /// Every `build.rs` names the crates its package builds from. A crate added to the package's
@@ -372,9 +508,11 @@ mod closure {
                 ferrohost.join("adapters/claude/settings-syntax"),
                 ferrohost.join("adapters/claude/terminal"),
                 ferrohost.join("adapters/claude/session-maintenance"),
+                ferrohost.join("adapters/codex/config-syntax"),
                 ferrohost.join("adapters/codex/permission-syntax"),
                 ferrohost.join("adapters/grok/permission-syntax"),
                 ferrohost.join("adapters/muse/permission-syntax"),
+                ferrohost.join("adapters/tool-permission-syntax"),
             ])
         );
         assert_eq!(

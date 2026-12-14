@@ -1480,7 +1480,7 @@ export class HubApiClient {
       qs.set("thread", params.thread);
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return this.request<{ messages: WireInboxItem[] }>(`/api/v1/wire/messages${suffix}`);
+    return this.request<{ messages: WireInboxItem[] }>(`/api/v1/wire/messages${suffix}`, { cache: "no-store" });
   }
 
   public async sendWireMessage(payload: WireSendRequest): Promise<WireSendResponse> {

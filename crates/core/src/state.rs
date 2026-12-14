@@ -16,8 +16,28 @@ pub const MAX_NOTES_BYTES: usize = 64 * 1024;
 /// Workspace runtime key prefix for per-session automatic respawn and crash-loop state.
 pub const HOSTED_RESPAWN_STATE_SLUG_PREFIX: &str = "hosted-respawn-state-";
 
+/// Slug shared by recovery writers and consumers of their generation-bound launch evidence.
+pub fn hosted_respawn_state_slug(session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const MAX_LEN: usize = 64;
+    let slug = format!(
+        "{HOSTED_RESPAWN_STATE_SLUG_PREFIX}{}",
+        session_id.replace(':', "-")
+    );
+    if slug.len() <= MAX_LEN {
+        return slug;
+    }
+    const MARKER: &str = "h_";
+    let digest = format!("{:x}", Sha256::digest(session_id.as_bytes()));
+    let n = MAX_LEN - HOSTED_RESPAWN_STATE_SLUG_PREFIX.len() - MARKER.len();
+    format!("{HOSTED_RESPAWN_STATE_SLUG_PREFIX}{MARKER}{}", &digest[..n])
+}
+
 /// Workspace runtime key prefix for sensitive hosted recovery notice excerpts.
 pub const NOTICE_STATE_SLUG_PREFIX: &str = "hosted-recovery-notice-";
+
+/// Workspace runtime keys for locally witnessed native session ownership.
+pub const HOSTED_NATIVE_STATE_SLUG_PREFIX: &str = "hosted-native-";
 
 /// Workspace runtime key prefixes for the private hosted vendor version observer.
 pub const HOSTED_VERSION_LAUNCH_PREFIX: &str = "hosted-vendor-launch-";
@@ -73,7 +93,7 @@ pub enum StateError {
     #[error("memory `{0}` cannot supersede itself")]
     SelfSupersede(StateId),
     #[error(
-        "invalid wire address `{0}`: expected `<agent>`, `urn:uuid:...`, `@all`, `@council`, `@<group>`, `@area:<slug>`, `@role:<role>`, or `@area:<slug>/<role>`"
+        "invalid wire address `{0}`: expected `<agent>`, `urn:uuid:...`, `@all`, `@council`, `@<group>`, `@area:<slug>`, `@role:<role>`, `@area:<slug>/<role>`, or `@tree:<slug>[/<role>]`"
     )]
     InvalidAddress(String),
     #[error("message subject must be a single non-empty line of at most 512 bytes")]
@@ -101,6 +121,35 @@ pub fn validate_slug(raw: &str) -> Result<String, StateError> {
         return Err(StateError::InvalidSlug(raw.to_string()));
     }
     Ok(lower)
+}
+
+/// Derive a slug from a human-readable label, collapsing punctuation and spaces.
+pub fn slug_from_display(name: &str) -> Result<String, StateError> {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c.to_ascii_lowercase());
+        } else if c == '-' || c.is_whitespace() || c.is_ascii_punctuation() {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            // Not ASCII: nothing to carry over.
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    let derived = out.trim_matches('-').to_string();
+    validate_slug(&derived)
+}
+
+/// The slug for a project held in the workspace catalog, derived from its root directory.
+pub fn catalog_project_slug(root: &str) -> Option<String> {
+    let base = std::path::Path::new(root).file_name()?.to_str()?;
+    validate_slug(base)
+        .or_else(|_| slug_from_display(base))
+        .ok()
 }
 
 pub fn validate_summary(s: &str) -> Result<String, StateError> {
@@ -202,6 +251,7 @@ pub fn is_internal_hosted_runtime_key(
         && concern == StateConcern::Runtime
         && (slug.starts_with(HOSTED_RESPAWN_STATE_SLUG_PREFIX)
             || slug.starts_with(NOTICE_STATE_SLUG_PREFIX)
+            || slug.starts_with(HOSTED_NATIVE_STATE_SLUG_PREFIX)
             || is_hosted_version_state_slug(slug)
             || crate::authority::is_reserved_authority_slug(slug))
 }

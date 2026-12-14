@@ -9,79 +9,18 @@
 use super::{Cx, safe_token, surface_of};
 use crate::permissions::facts::{ProvenFact, Surface};
 use crate::permissions::plan::{CompileRefusal, Origin, ReceiptClass, ReceiptSubject};
-use crate::permissions::policy::{Capability, Effect, Pattern, Posture, Rule};
+use crate::permissions::policy::{Capability, Effect, Pattern, Posture};
 use ferrohost_antigravity_permission_syntax::{
-    ACCEPT_EDITS_ARGS, AUTO_ARGS, BYPASS_ARGS, PLAN_ARGS, command_entry, settings_args,
+    ACCEPT_EDITS_ARGS, AUTO_ARGS, BYPASS_ARGS, CommandRule, CommandSelector,
+    ExactCommandEnumeration, PLAN_ARGS, command_entry, settings_args,
 };
 
-/// `*` is the only wildcard. Iterative two-pointer matching: at most `pattern.len() *
-/// s.len()` steps, with no backtracking blow-up.
-pub(crate) fn wild_match(pat: &str, s: &str) -> bool {
-    let (p, s) = (pat.as_bytes(), s.as_bytes());
-    let (mut pi, mut si) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
-    let mut mark = 0usize;
-    while si < s.len() {
-        if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            mark = si;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == s[si] {
-            pi += 1;
-            si += 1;
-        } else if let Some(st) = star {
-            pi = st + 1;
-            mark += 1;
-            si = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// Cheap rejections before the matcher: the literal bytes the glob needs must fit, and its
-/// literal head must be a prefix.
-fn glob_could_match(glob: &str, s: &str) -> bool {
-    let needed = glob.bytes().filter(|b| *b != b'*').count();
-    let head = glob.split('*').next().unwrap_or("");
-    needed <= s.len() && s.starts_with(head)
-}
-
-/// Most byte steps (a bound on matcher work) one compile may spend on matching.
-const MATCH_BUDGET: usize = 100_000_000;
-
-/// An upper bound on the matcher steps for one (rule, command) pair.
-fn pair_cost(rule: &Rule, cmd: &str) -> usize {
-    let p = match &rule.pattern {
-        Some(Pattern::ShellGlob { glob }) => glob.len(),
-        Some(Pattern::ArgvPrefix { argv }) => argv.len(),
-        _ => 0,
-    };
-    (p + 1) * (cmd.len() + 1)
-}
-
-fn plain_command(c: &str) -> bool {
-    !c.is_empty()
-        && c.len() <= 512
-        && !c.starts_with(' ')
-        && !c.ends_with(' ')
-        && !c.contains("  ")
-        && c.split(' ').all(safe_token)
-}
-
-fn covers(rule: &Rule, cmd: &str) -> bool {
-    match &rule.pattern {
-        None => true,
-        Some(Pattern::ArgvPrefix { argv }) => {
-            let t: Vec<&str> = cmd.split(' ').collect();
-            t.len() >= argv.len() && t.iter().zip(argv).all(|(a, b)| a == b)
-        }
-        Some(Pattern::ShellGlob { glob }) => glob_could_match(glob, cmd) && wild_match(glob, cmd),
-        Some(_) => false,
+fn command_selector(pattern: Option<&Pattern>) -> CommandSelector<'_> {
+    match pattern {
+        None => CommandSelector::Any,
+        Some(Pattern::ArgvPrefix { argv }) => CommandSelector::ArgvPrefix(argv),
+        Some(Pattern::ShellGlob { glob }) => CommandSelector::ShellGlob(glob),
+        Some(_) => CommandSelector::Unsupported,
     }
 }
 
@@ -158,9 +97,15 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         return Ok(());
     }
 
-    let mut commands: Vec<String> = Vec::new();
+    let mut enumeration = ExactCommandEnumeration::default();
     let shell_rules = cx.rules(Capability::ShellExec);
-    let mut work = 0usize;
+    let shell_selectors: Vec<_> = shell_rules
+        .iter()
+        .map(|rule| CommandRule {
+            selector: command_selector(rule.pattern.as_ref()),
+            blocks: rule.effect != Effect::Allow,
+        })
+        .collect();
     let mut non_ws: Option<bool> = None;
 
     for cap in Capability::ALL {
@@ -266,36 +211,19 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         cx.dropped_allow(r, surface, "an all-commands allow has no exact-command form");
                         continue;
                     }
-                    let mut total = 0usize;
-                    let mut skipped = 0usize;
-                    let mut mine: Vec<String> = Vec::new();
-                    for c in &cx.facts.exact_commands {
-                        work += pair_cost(r, c)
-                            + shell_rules.iter().map(|o| pair_cost(o, c)).sum::<usize>();
-                        if work > MATCH_BUDGET {
-                            return Err(CompileRefusal::InvalidFacts(
-                                "too many exact commands for the shell rules to match within the work budget".into(),
-                            ));
-                        }
-                        if !covers(r, c) {
-                            continue;
-                        }
-                        total += 1;
-                        if !plain_command(c) {
-                            skipped += 1;
-                            continue;
-                        }
-                        let blocked = shell_rules.iter().any(|o| o.effect != Effect::Allow && covers(o, c));
-                        if !blocked {
-                            mine.push(c.clone());
-                        }
-                    }
-                    mine.sort();
-                    mine.dedup();
-                    commands.extend(mine.iter().cloned());
-                    let n = mine.len();
+                    let matches = enumeration.add(
+                        command_selector(r.pattern.as_ref()),
+                        &shell_selectors,
+                        &cx.facts.exact_commands,
+                        safe_token,
+                    ).map_err(|_| CompileRefusal::InvalidFacts(
+                        "too many exact commands for the shell rules to match within the work budget".into(),
+                    ))?;
+                    let n = matches.commands.len();
+                    let total = matches.matching;
+                    let skipped = matches.skipped_not_plain;
                     cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(),
-                        mine.iter().map(|command| command_entry(command)).collect(), ReceiptClass::StricterDowngrade, surface,
+                        matches.commands.iter().map(|command| command_entry(command)).collect(), ReceiptClass::StricterDowngrade, surface,
                         format!("enumeration: {n} supplied exact command(s) pre-seeded ({skipped} of {total} matching skipped as not plain); everything else stays ask"));
                 }
                 (Capability::NetworkWeb | Capability::McpToolCall, Effect::Ask) => {
@@ -317,9 +245,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         }
     }
 
-    commands.sort();
-    commands.dedup();
-    if let Some(args) = settings_args(&commands, non_ws)
+    if let Some(args) = settings_args(&enumeration.into_commands(), non_ws)
         .map_err(|e| CompileRefusal::InternalInvariant(e.to_string()))?
     {
         cx.args.extend(args);

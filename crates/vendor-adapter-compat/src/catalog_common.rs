@@ -5,7 +5,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
+use ferrohost_adapter_antigravity::AntigravityCatalogAdapter;
+use ferrohost_adapter_codex::CodexCatalogAdapter;
 use ferrohost_adapter_support::catalog::ParseReport;
+use ferrohost_codex_permission_syntax::ENABLED_NETWORK_RECEIPT;
+use ferrohost_contracts::{
+    CatalogPermissionMetadata, PermissionAxis, TailoredPermissionPreset, TailoredPresetNote,
+};
+use ferrohost_muse_permission_syntax::NetworkMode;
 use fl_core::permissions::{
     AutoApproval, CODEX_HOSTED_WRITABLE_ROOTS_NOTE, Capability, CompileRefusal, CompiledPlan,
     Effect, Origin, PermissionPolicy, Posture, Preset as RulePreset, PresetPolicy, ReceiptClass,
@@ -43,15 +50,22 @@ pub(crate) fn permission_modes_for(vendor: Vendor) -> Vec<PermissionModeOption> 
         .collect()
 }
 
-/// The facts every catalog compile uses: a PTY transport and nothing proven, and for Codex a
-/// hosted launch ([`VendorFacts::remote_app_server`]): a `codex --remote unix://` client of the
-/// shared app-server, the Hub's normal launch form (remote control is on unless
-/// `FL_WIRE_REMOTE_CONTROL` turns it off). The catalog has no view of that switch, so the Codex
-/// texts describe the hosted launch, and its hosted-only sentences say "hosted" (#697). The
-/// launch argv differs between the two forms only by the empty `writable_roots` list; the
-/// posture list and the unenforced-defaults choice are the same.
-pub(crate) fn catalog_facts(vendor: Vendor) -> VendorFacts {
-    VendorFacts::new(Transport::Pty).with_remote_app_server(vendor == Vendor::Codex)
+/// Inputs declared by the native adapter. The other vendors use the shared presets and a
+/// local reference PTY launch.
+fn catalog_permission_metadata(vendor: Vendor) -> CatalogPermissionMetadata {
+    match vendor {
+        Vendor::Antigravity => AntigravityCatalogAdapter::PERMISSION_METADATA,
+        Vendor::Codex => CodexCatalogAdapter::PERMISSION_METADATA,
+        Vendor::Claude | Vendor::Grok | Vendor::Muse => CatalogPermissionMetadata::default(),
+    }
+}
+
+/// Every catalog compile models a reference PTY launch with nothing proven. The native adapter
+/// identifies a shared app-server for the reference launch when its catalog describes one
+/// (#697). Actual launch facts come from the launcher.
+fn catalog_facts(vendor: Vendor) -> VendorFacts {
+    VendorFacts::new(Transport::Pty)
+        .with_remote_app_server(catalog_permission_metadata(vendor).remote_app_server)
 }
 
 /// One of the owner's four permission presets (2026-11-29), before the vendor's posture list and
@@ -163,7 +177,7 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
 const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network.";
 
 /// [`OPEN_NETWORK_SENTENCE`] when the open network is Codex's `network_access=true`
-/// ([`SERVER_NETWORK_FORM`]). A hosted Codex seat is a `--remote` client of the shared
+/// ([`ENABLED_NETWORK_RECEIPT`]). A hosted Codex seat is a `--remote` client of the shared
 /// app-server, which runs the sandbox, and it is not yet runtime-proven that the server applies
 /// the key (#697). The sentence still says that commands can reach any host (the safe side) and
 /// marks only the hosted case unproven; it never reads as a closed network. It is terse so that
@@ -171,22 +185,13 @@ const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network
 /// accept (#699).
 const SERVER_NETWORK_SENTENCE: &str = " Commands can reach any host (unproven if hosted).";
 
-/// The native form of a web allow that a hosted Codex seat passes to the shared app-server
-/// rather than to a sandbox of its own ([`SERVER_NETWORK_SENTENCE`]).
-const SERVER_NETWORK_FORM: &str = "network_access=true";
-
-/// The native forms of a web allow that open the sandbox network to every host for commands,
-/// as the compiler records them on the allow's receipt lines: Codex's workspace-write sandbox
-/// setting and Muse's network mode. The plan has no typed field for this (a receipt line
-/// keeps no surface), so the native form is the narrowest signal the plan carries; a web allow
-/// whose native forms are tool rules (`WebFetch`, `WebSearch`) is scoped to those tools.
-const SANDBOX_NETWORK_FORMS: [&str; 2] = ["network_access=true", "--sandbox-network enabled"];
-
 /// Whether any exact receipt line of a rule allow of `network_web` in `plan` opens the sandbox
-/// network: its native form is one of [`SANDBOX_NETWORK_FORMS`]. Other lines of the same allow
+/// network: its native form enables the Codex or Muse sandbox network. Other lines of the same allow
 /// may be downgraded; the network is still open.
 fn opens_sandbox_network(plan: &CompiledPlan) -> bool {
-    web_allow_has_exact_form(plan, |form| SANDBOX_NETWORK_FORMS.contains(&form))
+    web_allow_has_exact_form(plan, |form| {
+        form == ENABLED_NETWORK_RECEIPT || NetworkMode::Enabled.matches_receipt(form)
+    })
 }
 
 /// Whether any exact receipt line of a rule allow of `network_web` in `plan` has a native form
@@ -212,7 +217,7 @@ struct Grants {
     /// An exact line of the web allow opens the sandbox network for commands
     /// ([`opens_sandbox_network`]), even when the whole allow is not granted exactly.
     open_network: bool,
-    /// That open network is Codex's `network_access=true` ([`SERVER_NETWORK_FORM`]), which a
+    /// That open network is Codex's `network_access=true` ([`ENABLED_NETWORK_RECEIPT`]), which a
     /// hosted seat passes to the shared app-server, unproven to apply there.
     server_network: bool,
 }
@@ -309,8 +314,7 @@ fn with_notes(description: &str, notes: Vec<&str>) -> String {
 
 /// The order presets are listed in, by posture: from the posture that changes least on its own
 /// to the one that changes most. The owner's presets ([`PRESETS`]) are already in this order, so
-/// a tailored preset ([`TailoredPreset`]) lands between them by its posture, after any owner
-/// preset with the same posture.
+/// an adapter's [`TailoredPermissionPreset`] follows any owner preset with the same posture.
 const PRESET_POSTURE_ORDER: [Posture; 5] = [
     Posture::Plan,
     Posture::Ask,
@@ -359,41 +363,6 @@ fn finish_presets(
 /// tailored preset never uses one.
 pub(crate) const SHARED_PRESET_IDS: [&str; 4] = ["read-only", "ask", "workspace", "full-access"];
 
-/// A permission preset that one adapter adds to the owner's presets (owner decision
-/// 2026-11-30, P6 slice E): a vendor working mode under a plain name, such as Antigravity's
-/// plan mode. It sets the posture and sandbox and can pin the reviewer for auto. The vendor's
-/// default rules apply and a launch compiles only the axes (`LaunchPermission::Axes`). It is never
-/// the default and never acknowledges unenforced defaults.
-///
-/// A working mode is not a permission boundary: the user or the agent can leave it in the chat.
-/// The description says what the compiled plan emits and never claims that something is
-/// blocked. The preset is offered only when its posture is listed, its axes compile, `describes`
-/// is not empty, and the plan has an exact receipt line for each native form in `describes`, so
-/// the fixed description always matches what a launch emits.
-///
-/// A preset promises no more than the plan enforces. An axes-only plan has no rule set, so it
-/// records none of the default receipt lines that carry the shared presets' notes (such as MCP
-/// tool calls the vendor never gates); `notes` restates each of those that applies, with the
-/// same sentence the shared presets use.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TailoredPreset {
-    /// A vendor-specific id, prefixed with the vendor id; never one of [`SHARED_PRESET_IDS`].
-    pub(crate) id: &'static str,
-    pub(crate) label: &'static str,
-    /// The description, derived from the receipts named in `describes`. `notes`, then the
-    /// compiled plan's notes ([`fit_from`]) that `notes` does not already have, follow it.
-    pub(crate) description: &'static str,
-    /// The fixed notes for what the plan does not enforce, in order: the same sentences the
-    /// shared presets use (such as [`MCP_UNGATED_NOTE`] and [`VENDOR_DECIDES_REST_NOTE`]).
-    pub(crate) notes: &'static [&'static str],
-    pub(crate) posture: Posture,
-    pub(crate) sandbox: SandboxChoice,
-    pub(crate) auto_approval: Option<AutoApproval>,
-    /// The receipt lines that the description describes: for each, the subject and the native
-    /// forms of a line that must be in the compiled plan and exact.
-    pub(crate) describes: &'static [(ReceiptSubject, &'static [&'static str])],
-}
-
 /// Whether `plan` has an exact receipt line about `subject` whose native forms are `native`.
 fn has_exact_line(plan: &CompiledPlan, subject: ReceiptSubject, native: &[&str]) -> bool {
     plan.receipts.iter().any(|line| {
@@ -407,6 +376,15 @@ fn has_exact_line(plan: &CompiledPlan, subject: ReceiptSubject, native: &[&str])
     })
 }
 
+fn tailored_note_text(note: &TailoredPresetNote) -> &'static str {
+    match *note {
+        TailoredPresetNote::HostedWritableRoots => HOSTED_CODEX_ROOTS_SENTENCE,
+        TailoredPresetNote::UngatedMcp => MCP_UNGATED_NOTE,
+        TailoredPresetNote::VendorSettings => VENDOR_DECIDES_REST_NOTE,
+        TailoredPresetNote::Text(note) => note,
+    }
+}
+
 /// `spec` as `vendor` offers it, or `None` when it is not offered: its id is a shared one, its
 /// posture is not in `modes`, it describes no receipt line (an empty `describes` would pass the
 /// check vacuously), its axes do not compile ([`compile_preset`] with no rule set), or the plan
@@ -414,7 +392,7 @@ fn has_exact_line(plan: &CompiledPlan, subject: ReceiptSubject, native: &[&str])
 fn tailored_preset(
     vendor: Vendor,
     modes: &[PermissionModeOption],
-    spec: &TailoredPreset,
+    spec: &TailoredPermissionPreset,
 ) -> Option<PermissionPreset> {
     if SHARED_PRESET_IDS.contains(&spec.id)
         || spec.describes.is_empty()
@@ -424,11 +402,14 @@ fn tailored_preset(
     }
     let compiled =
         compile_preset(vendor, spec.posture, spec.sandbox, None, spec.auto_approval).ok()?;
-    if !spec
-        .describes
-        .iter()
-        .all(|(subject, native)| has_exact_line(&compiled.0, *subject, native))
-    {
+    if !spec.describes.iter().all(|(axis, native)| {
+        let subject = match axis {
+            PermissionAxis::Posture => ReceiptSubject::Posture,
+            PermissionAxis::Sandbox => ReceiptSubject::Sandbox,
+            PermissionAxis::ApprovalReviewer => ReceiptSubject::ApprovalReviewer,
+        };
+        has_exact_line(&compiled.0, subject, native)
+    }) {
         return None;
     }
     let PresetFit::Offered {
@@ -439,15 +420,16 @@ fn tailored_preset(
     else {
         return None;
     };
+    let fixed_notes: Vec<_> = spec.notes.iter().map(tailored_note_text).collect();
     Some(PermissionPreset {
         id: spec.id.to_owned(),
         label: spec.label.to_owned(),
         description: Some(with_notes(
             spec.description,
-            spec.notes
+            fixed_notes
                 .iter()
                 .copied()
-                .chain(notes.into_iter().filter(|note| !spec.notes.contains(note)))
+                .chain(notes.into_iter().filter(|note| !fixed_notes.contains(note)))
                 .collect(),
         )),
         posture: spec.posture,
@@ -548,12 +530,12 @@ fn ungated_asks(plan: &CompiledPlan) -> impl Iterator<Item = Capability> + '_ {
 
 /// The note for MCP tool calls that the vendor does not gate ([`ungated_ask_note`]). A tailored
 /// preset whose vendor never gates MCP tool calls carries it as a fixed note
-/// ([`TailoredPreset::notes`]), as its axes-only plan records no ask to leave ungated.
-pub(crate) const MCP_UNGATED_NOTE: &str = "Does not ask before MCP tool calls.";
+/// ([`TailoredPermissionPreset::notes`]), as its axes-only plan records no ask to leave ungated.
+const MCP_UNGATED_NOTE: &str = "Does not ask before MCP tool calls.";
 
 /// The note of a tailored preset whose vendor settings that FerroLoop does not pin (such as
 /// Codex's `~/.codex` sandbox and command rules) still decide what the text does not describe.
-pub(crate) const VENDOR_DECIDES_REST_NOTE: &str = "The vendor's own settings decide the rest.";
+const VENDOR_DECIDES_REST_NOTE: &str = "The vendor's own settings decide the rest.";
 
 /// The fixed sentence a preset's description gains for an ask on `capability` that the vendor
 /// does not gate.
@@ -577,7 +559,7 @@ fn ungated_ask_note(capability: Capability) -> &'static str {
 /// the extra writable roots ([`CODEX_HOSTED_WRITABLE_ROOTS_NOTE`], #697). Codex still asks before
 /// writes outside the workspace and those roots, so the generic sentence would overstate it.
 /// Terse, as [`SERVER_NETWORK_SENTENCE`], for the 256-byte limit of deployed clients (#699).
-pub(crate) const HOSTED_CODEX_ROOTS_SENTENCE: &str = "Hosted: server adds writable folders.";
+const HOSTED_CODEX_ROOTS_SENTENCE: &str = "Hosted: server adds writable folders.";
 
 /// The sentence for each ask that `plan` leaves ungated ([`ungated_asks`]): the
 /// [`HOSTED_CODEX_ROOTS_SENTENCE`] for an external-write default whose receipt line carries
@@ -641,7 +623,7 @@ fn grants_of(plan: &CompiledPlan) -> Grants {
         writes: grants_exactly(plan, Capability::FsWriteWorkspace),
         web: grants_exactly(plan, Capability::NetworkWeb),
         open_network: opens_sandbox_network(plan),
-        server_network: web_allow_has_exact_form(plan, |form| form == SERVER_NETWORK_FORM),
+        server_network: web_allow_has_exact_form(plan, |form| form == ENABLED_NETWORK_RECEIPT),
     }
 }
 
@@ -768,18 +750,21 @@ fn fit_from(
     }
 }
 
-/// The owner's permission presets that `vendor` can launch, in display order: those whose
-/// posture [`permission_modes_for`] lists and whose posture, sandbox and rule set compile
-/// ([`compile_preset`], acknowledging canonical defaults the vendor cannot enforce only when
-/// needed). A preset that does not compile is left out, never offered without its rule set, and
-/// when only full access is left, no preset is offered ([`finish_presets`]). Pure: no I/O.
+/// The shared permission presets alone, for adapters with no tailored presets.
 pub(crate) fn default_presets(vendor: Vendor) -> Vec<PermissionPreset> {
-    presets_for(vendor, &[])
+    compile_presets(vendor, &[])
 }
 
-/// [`default_presets`] with the adapter's `tailored` presets added ([`tailored_preset`]), in
-/// display order ([`finish_presets`]). Pure: no I/O.
-pub(crate) fn presets_for(vendor: Vendor, tailored: &[TailoredPreset]) -> Vec<PermissionPreset> {
+/// The shared and adapter-supplied permission presets that `vendor` can launch, in display order.
+/// Each preset's posture must be listed by [`permission_modes_for`], and its axes and rules
+/// must compile ([`compile_preset`], acknowledging canonical defaults the vendor cannot enforce
+/// only when needed). A preset that does not compile is left out, never offered without its rule set, and
+/// when only full access is left, no preset is offered ([`finish_presets`]). Pure: no I/O.
+pub(crate) fn presets_for(vendor: Vendor) -> Vec<PermissionPreset> {
+    compile_presets(vendor, catalog_permission_metadata(vendor).tailored_presets)
+}
+
+fn compile_presets(vendor: Vendor, tailored: &[TailoredPermissionPreset]) -> Vec<PermissionPreset> {
     let modes = permission_modes_for(vendor);
     let mut presets = shared_presets(
         &modes,
@@ -1008,6 +993,23 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn catalog_reference_facts_use_the_native_shared_server_setting() {
+        let local = VendorFacts::new(Transport::Pty);
+        for vendor in [
+            Vendor::Antigravity,
+            Vendor::Claude,
+            Vendor::Grok,
+            Vendor::Muse,
+        ] {
+            assert_eq!(catalog_facts(vendor), local, "{vendor}");
+        }
+        assert_eq!(
+            catalog_facts(Vendor::Codex),
+            local.with_remote_app_server(true)
+        );
+    }
+
     /// FerroDeck offers ask, accept-edits, auto (default), plan and bypass to every vendor
     /// today; the catalog drops the postures each vendor's compiler refuses at launch.
     #[test]
@@ -1082,17 +1084,13 @@ mod tests {
     }
 
     /// The tailored presets that `vendor`'s adapter adds ([`presets_for`]).
-    fn tailored_of(vendor: Vendor) -> &'static [TailoredPreset] {
-        match vendor {
-            Vendor::Antigravity => &crate::antigravity::AGY_TAILORED_PRESETS,
-            Vendor::Codex => &crate::codex_catalog::CODEX_TAILORED_PRESETS,
-            _ => &[],
-        }
+    fn tailored_of(vendor: Vendor) -> &'static [TailoredPermissionPreset] {
+        catalog_permission_metadata(vendor).tailored_presets
     }
 
     /// The presets `vendor`'s adapter offers: the owner's and its tailored ones.
     fn offered_presets(vendor: Vendor) -> Vec<PermissionPreset> {
-        presets_for(vendor, tailored_of(vendor))
+        presets_for(vendor)
     }
 
     #[test]
@@ -2040,6 +2038,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn open_network_disclosures_match_exact_receipts_across_vendors() {
+        let (mut plan, _) = compile_preset(
+            Vendor::Codex,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::WorkspaceWeb),
+            None,
+        )
+        .unwrap();
+        plan.receipts
+            .retain(|line| line.native.iter().any(|form| form == "network_access=true"));
+        assert_eq!(plan.receipts.len(), 1);
+        for (form, opens, server) in [
+            ("network_access=true", true, true),
+            ("--sandbox-network enabled", true, false),
+            ("network_access=true ", false, false),
+            ("network_access=True", false, false),
+            ("--sandbox-network  enabled", false, false),
+            ("--sandbox-network proxy-only", false, false),
+        ] {
+            plan.receipts[0].native = vec![form.to_owned()];
+            let grants = grants_of(&plan);
+            assert_eq!(
+                (grants.open_network, grants.server_network),
+                (opens, server),
+                "{form:?}"
+            );
+        }
+    }
+
     /// A web allow that is only partly granted (one receipt line downgraded) but whose exact
     /// sandbox-network line opens the network: the description makes no web claim, has the
     /// not-granted note, and still says that commands can reach any host. No vendor emits such
@@ -2063,11 +2092,7 @@ mod tests {
             .find(|line| {
                 line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
                     && line.effect == Some(Effect::Allow)
-                    && line
-                        .native
-                        .iter()
-                        .all(|form| !SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
-                    && !line.native.is_empty()
+                    && line.native.iter().any(|form| form == "--search")
             })
             .unwrap();
         search.class = ReceiptClass::StricterDowngrade;
@@ -2176,7 +2201,12 @@ mod tests {
                 assert!(!spec.notes.is_empty(), "{}", spec.id);
                 assert_eq!(
                     preset.description,
-                    Some(with_notes(spec.description, spec.notes.to_vec()))
+                    Some(with_notes(
+                        spec.description,
+                        spec.notes.iter().map(tailored_note_text).collect(),
+                    )),
+                    "{}",
+                    spec.id,
                 );
             }
         }
@@ -2256,7 +2286,7 @@ mod tests {
     /// emits something else.
     #[test]
     fn a_tailored_preset_is_offered_only_when_the_plan_has_what_it_describes() {
-        let spec = TailoredPreset {
+        let spec = TailoredPermissionPreset {
             id: "antigravity-plan-first",
             label: "Plan first",
             description: "Starts in plan mode.",
@@ -2264,55 +2294,55 @@ mod tests {
             posture: Posture::Plan,
             sandbox: SandboxChoice::VendorDefault,
             auto_approval: None,
-            describes: &[(ReceiptSubject::Posture, &["--mode", "plan"])],
+            describes: &[(PermissionAxis::Posture, &["--mode", "plan"])],
         };
         let modes = permission_modes_for(Vendor::Antigravity);
         assert!(tailored_preset(Vendor::Antigravity, &modes, &spec).is_some());
         // A shared id keeps its meaning: never reused by a tailored preset.
-        let shared = TailoredPreset {
+        let shared = TailoredPermissionPreset {
             id: "read-only",
             ..spec
         };
         assert!(tailored_preset(Vendor::Antigravity, &modes, &shared).is_none());
         // The text describes a native form the plan does not emit.
-        let other_mode = TailoredPreset {
-            describes: &[(ReceiptSubject::Posture, &["--mode", "auto"])],
+        let other_mode = TailoredPermissionPreset {
+            describes: &[(PermissionAxis::Posture, &["--mode", "auto"])],
             ..spec
         };
         assert!(tailored_preset(Vendor::Antigravity, &modes, &other_mode).is_none());
         // The text describes a line the plan has but not exactly: Antigravity's sandbox-off line
         // is unsupported (no flag), so an empty native form under sandbox off is not exact.
-        let inexact = TailoredPreset {
+        let inexact = TailoredPermissionPreset {
             posture: Posture::Bypass,
             sandbox: SandboxChoice::Off,
-            describes: &[(ReceiptSubject::Sandbox, &[])],
+            describes: &[(PermissionAxis::Sandbox, &[])],
             ..spec
         };
         assert!(tailored_preset(Vendor::Antigravity, &modes, &inexact).is_none());
         // An empty `describes` would pass the receipt check vacuously: refused.
-        let describes_nothing = TailoredPreset {
+        let describes_nothing = TailoredPermissionPreset {
             describes: &[],
             ..spec
         };
         assert!(tailored_preset(Vendor::Antigravity, &modes, &describes_nothing).is_none());
         // A posture the vendor does not list: Codex has no `ask`.
-        let ask = TailoredPreset {
+        let ask = TailoredPermissionPreset {
             id: "codex-ask",
             posture: Posture::Ask,
-            describes: &[(ReceiptSubject::Posture, &["-a", "untrusted"])],
+            describes: &[(PermissionAxis::Posture, &["-a", "untrusted"])],
             ..spec
         };
         assert!(
             tailored_preset(Vendor::Codex, &permission_modes_for(Vendor::Codex), &ask).is_none()
         );
         // The Codex preset needs both of the lines its text describes.
-        let codex = crate::codex_catalog::CODEX_TAILORED_PRESETS[0];
+        let codex = tailored_of(Vendor::Codex)[0];
         let codex_modes = permission_modes_for(Vendor::Codex);
         assert!(tailored_preset(Vendor::Codex, &codex_modes, &codex).is_some());
-        let read_only_sandbox = TailoredPreset {
+        let read_only_sandbox = TailoredPermissionPreset {
             describes: &[
-                (ReceiptSubject::Posture, &["-a", "on-request"]),
-                (ReceiptSubject::Sandbox, &["-s", "read-only"]),
+                (PermissionAxis::Posture, &["-a", "on-request"]),
+                (PermissionAxis::Sandbox, &["-s", "read-only"]),
             ],
             ..codex
         };

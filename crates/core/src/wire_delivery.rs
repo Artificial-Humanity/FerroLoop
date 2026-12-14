@@ -688,6 +688,12 @@ fn immutable_reason(
         WireAddress::AgentId(id) => id.as_str().len() <= 4096,
         WireAddress::Role(role) => role.as_wire().len() <= 4096,
         WireAddress::AreaRole { area, role } => area.len() <= 4096 && role.as_wire().len() <= 4096,
+        WireAddress::Tree { area, role } => {
+            area.len() <= 4096
+                && role
+                    .as_ref()
+                    .is_none_or(|role| role.as_wire().len() <= 4096)
+        }
         WireAddress::All | WireAddress::Council => true,
     };
     if !selector_bounded

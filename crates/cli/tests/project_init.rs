@@ -570,6 +570,48 @@ fn add_registers_a_directory_that_is_not_a_git_repository() {
 }
 
 #[test]
+fn legacy_store_binding_outside_the_cli_listing_owns_its_agent_assignment() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs, RegistryEvent, RegistryEventKind};
+    let env = Env::new();
+    let data = env.home.path().join("data/fl");
+    env.linked_project("Beta", "Notes", "beta-notes", &env.dir("child"));
+    {
+        let store = fl_store::open_store(&data.join("fl.fls")).unwrap();
+        let mut agent = store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Ada".into(),
+                email: None,
+                project: "beta".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: false,
+                replace: false,
+                at: fl_core::At::from_unix_millis(1),
+                by: "test".into(),
+            })
+            .unwrap();
+        agent.project = "notes".into();
+        store
+            .import_registry_events(&[RegistryEvent {
+                event_id: fl_core::ids::seq_iri(1),
+                at: fl_core::At::from_unix_millis(2),
+                by: "legacy".into(),
+                kind: RegistryEventKind::AgentUpsert(agent),
+            }])
+            .unwrap();
+    }
+    std::fs::File::create(data.join("NOTES.redb")).unwrap();
+    let list = env.run_json("list", &[]);
+    let nested = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["slug"] == "beta-notes")
+        .unwrap();
+    assert_eq!(nested["active_agent_count"], 0);
+}
+
+#[test]
 fn list_shows_both_kinds_with_the_tracker_and_the_active_agents() {
     let env = Env::new();
     let root = env.dir("listed");

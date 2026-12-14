@@ -1,14 +1,21 @@
 //! Store transaction inputs and validation for staged Owner Director edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
-use fl_core::agent::{AgentRecord, AreaRecord};
-use fl_core::at::At;
-use fl_core::authority::{
-    AreaTreeError, AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args,
-    parent_chain, relink_area,
+use fl_core::agent::{
+    AgentRecord, AmbiguousProjectAssignment, AreaRecord, ProjectAssignments, RegistryEvent,
+    RegistryEventKind,
 };
-use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs};
+use fl_core::at::At;
+use fl_core::authority::pr_target::{
+    REPOSITORY_BINDINGS_SLUG, RepositoryBindings, RepositoryKey, TooManyRepositoryBindings,
+};
+use fl_core::authority::{
+    AuthorityAudit, DIRECTOR_SETTING_SLUG, DirectorSetting, ParentLinkError,
+    authority_runtime_args, director_setting_from_entry, relink_area,
+};
+use fl_core::iri::Iri;
+use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs, validate_slug};
 use fl_core::store::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -25,6 +32,14 @@ pub enum DirectorEdit {
         parent: Option<String>,
         raise_format: bool,
     },
+    BindRepository {
+        repository: RepositoryKey,
+        area: String,
+    },
+    RevokeRepository {
+        repository: RepositoryKey,
+        area: String,
+    },
 }
 
 /// The saved setting or area after the change and audit both commit.
@@ -32,6 +47,11 @@ pub enum DirectorEdit {
 pub enum DirectorChange {
     Setting(DirectorSetting),
     Parent(AreaRecord),
+    RepositoryBinding {
+        repository: RepositoryKey,
+        area: String,
+        bound: bool,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -60,8 +80,18 @@ pub enum DirectorEditError {
     ProjectHasChild { area: String, child: String },
     #[error("project has active agents")]
     ProjectHasAgents(Vec<String>),
+    #[error(transparent)]
+    ProjectAmbiguousAssignment(#[from] AmbiguousProjectAssignment),
     #[error("a parent link requires format consent")]
     FormatConsent(Option<u64>),
+    #[error("repository bindings require a registered, non-virtual area: `{0}`")]
+    InvalidRepositoryArea(String),
+    #[error("repository bindings require corroborated registry history for area `{0}`")]
+    UnverifiedRepositoryArea(String),
+    #[error("no such repository and area binding")]
+    UnknownRepositoryBinding,
+    #[error(transparent)]
+    TooManyRepositoryBindings(#[from] TooManyRepositoryBindings),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -69,22 +99,26 @@ pub enum DirectorEditError {
 pub(crate) struct DirectorPlan {
     pub change: DirectorChange,
     pub audit: AuthorityAudit,
+    pub state_write: Option<(&'static str, Value)>,
 }
 
 impl DirectorEdit {
     pub(crate) fn plan(
         &self,
-        at: &At,
-        by: &str,
-        read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
+        actor: (&At, &str),
+        read_runtime: impl FnOnce(&str) -> Result<Option<StateEntry>, StoreError>,
         read_area: impl FnOnce(&str) -> Result<Option<AreaRecord>, StoreError>,
         list_areas: impl FnOnce() -> Result<Vec<AreaRecord>, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
+        read_area_event: impl FnOnce(&AreaRecord) -> Result<Option<Iri>, StoreError>,
     ) -> Result<DirectorPlan, DirectorEditError> {
-        let (change, kind, area, before, after) = match self {
+        let (at, by) = actor;
+        let (change, kind, area, before, after, state_write) = match self {
             Self::Setting(patch) => {
                 // The Owner can repair a stored setting that no longer reads.
-                let before = read_setting().ok();
+                let before = read_runtime(DIRECTOR_SETTING_SLUG)
+                    .and_then(director_setting_from_entry)
+                    .ok();
                 let mut value = encode(before.clone().unwrap_or_default())?;
                 value
                     .as_object_mut()
@@ -112,7 +146,8 @@ impl DirectorEdit {
                     "director_setting",
                     None,
                     encode(before)?,
-                    after,
+                    after.clone(),
+                    Some((DIRECTOR_SETTING_SLUG, after)),
                 )
             }
             Self::Parent {
@@ -126,7 +161,9 @@ impl DirectorEdit {
                     .collect();
                 let mut record = relink_area(&areas, area, parent.as_deref())?;
                 if record.parent.is_some() {
-                    if read_setting()?.workspace_node.as_deref() == Some(&record.area_key) {
+                    let setting =
+                        director_setting_from_entry(read_runtime(DIRECTOR_SETTING_SLUG)?)?;
+                    if setting.workspace_node.as_deref() == Some(&record.area_key) {
                         return Err(DirectorEditError::WorkspaceHasParent(record.area_key));
                     }
                     require_format_consent(*raise_format, format_version)?;
@@ -149,6 +186,41 @@ impl DirectorEdit {
                     Some(key),
                     before,
                     after,
+                    None,
+                )
+            }
+            Self::BindRepository { repository, area }
+            | Self::RevokeRepository { repository, area } => {
+                let key = validate_slug(area)
+                    .map_err(|_| DirectorEditError::InvalidRepositoryArea(area.clone()))?;
+                let mut bindings =
+                    RepositoryBindings::from_entry(read_runtime(REPOSITORY_BINDINGS_SLUG)?)?;
+                let bound = matches!(self, Self::BindRepository { .. });
+                let (before, after) = if bound {
+                    let record = read_area(&key)?
+                        .filter(|record| record.area_key == key && !record.is_virtual())
+                        .ok_or_else(|| DirectorEditError::InvalidRepositoryArea(key.clone()))?;
+                    let area_event = read_area_event(&record)?
+                        .ok_or_else(|| DirectorEditError::UnverifiedRepositoryArea(key.clone()))?;
+                    let (before, after) = bindings.set(repository.clone(), &key, &area_event)?;
+                    (encode(before)?, encode(after)?)
+                } else {
+                    let before = bindings
+                        .remove(repository, &key)
+                        .ok_or(DirectorEditError::UnknownRepositoryBinding)?;
+                    (encode(before)?, Value::Null)
+                };
+                (
+                    DirectorChange::RepositoryBinding {
+                        repository: repository.clone(),
+                        area: key.clone(),
+                        bound,
+                    },
+                    "director_repository_binding",
+                    Some(key),
+                    before,
+                    after,
+                    Some((REPOSITORY_BINDINGS_SLUG, encode(bindings)?)),
                 )
             }
         };
@@ -162,8 +234,57 @@ impl DirectorEdit {
                 before,
                 after,
             },
+            state_write,
         })
     }
+}
+
+/// Staged claims and the registry state needed to resolve them at one read boundary.
+pub struct RepositoryBindingSnapshot {
+    pub bindings: RepositoryBindings,
+    pub areas: Vec<AreaRecord>,
+    pub area_events: BTreeMap<String, Iri>,
+}
+
+/// Corroborate the current row against its last effective mutation. The caller supplies
+/// the local append order, newest first. Registry import does not append duplicate
+/// events, and an imported event's ID and timestamp do not describe its local order.
+pub(crate) fn effective_area_events(
+    areas: &[AreaRecord],
+    events: impl IntoIterator<Item = Result<RegistryEvent, StoreError>>,
+) -> Result<BTreeMap<String, Iri>, StoreError> {
+    let mut pending: BTreeMap<_, _> = areas
+        .iter()
+        .filter(|area| !area.is_virtual())
+        .map(|area| (area.area_key.as_str(), area))
+        .collect();
+    let mut revisions = BTreeMap::new();
+    let mut events = events.into_iter();
+    while !pending.is_empty() {
+        let Some(event) = events.next().transpose()? else {
+            break;
+        };
+        match event.kind {
+            RegistryEventKind::AreaUpsert(area) => {
+                let area = area
+                    .normalized()
+                    .map_err(|error| StoreError::InvalidState(error.to_string()))?;
+                if pending.remove(area.area_key.as_str()) == Some(&area) {
+                    revisions.insert(area.area_key, event.event_id);
+                }
+            }
+            RegistryEventKind::AreaDelete { area_key } => {
+                // Current import normalizes delete keys, while legacy import may
+                // have used the original key. Either way, stop on a plausible
+                // matching deletion rather than corroborating from an older event.
+                if let Ok(key) = validate_slug(area_key.trim()) {
+                    pending.remove(key.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(revisions)
 }
 
 pub(crate) const PROJECT_AREA_RECEIPT_SLUG: &str = "fl-authority-project-area-receipt";
@@ -282,12 +403,24 @@ pub enum ProjectAreaEdit<'a> {
     },
 }
 
+/// External membership and catalog selection for one final project transaction.
+#[derive(Default, Clone, Copy)]
+pub struct ProjectAreaBindings<'a> {
+    pub slugs: &'a [String],
+    pub incomplete_store_scan: bool,
+    /// Catalog rows selected for removal, including their original roots.
+    pub catalog: Option<&'a [fl_core::Project]>,
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectAreaPlan {
     pub upserts: Vec<AreaRecord>,
     pub delete: Option<AreaRecord>,
+    pub remove_projects: Vec<fl_core::ids::ProjectId>,
     pub audits: Vec<AuthorityAudit>,
 }
+
+type ProjectMembershipRows = (Vec<AgentRecord>, Vec<fl_core::Project>);
 
 impl ProjectAreaEdit<'_> {
     pub(crate) fn actor(&self) -> (&At, &str) {
@@ -302,7 +435,8 @@ impl ProjectAreaEdit<'_> {
         list_areas: impl FnOnce() -> Result<Vec<AreaRecord>, StoreError>,
         read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
-        final_agents: Option<impl FnOnce() -> Result<Vec<AgentRecord>, StoreError>>,
+        final_membership: Option<impl FnOnce() -> Result<ProjectMembershipRows, StoreError>>,
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<ProjectAreaPlan, DirectorEditError> {
         let mut areas: BTreeMap<_, _> = list_areas()?
             .into_iter()
@@ -393,17 +527,36 @@ impl ProjectAreaEdit<'_> {
                     }
                     plan.delete = Some(deleted);
                 }
-                if let Some(list_agents) = final_agents {
-                    let mut active = list_agents()?
-                        .into_iter()
-                        .filter(|agent| {
-                            agent.active_in_project(key, before.map(|area| area.name.as_str()))
-                        })
-                        .collect::<Vec<_>>();
+                if let Some(read_membership) = final_membership {
+                    let (agents, projects) = read_membership()?;
+                    if let Some(expected) = bindings.catalog {
+                        let current = projects
+                            .iter()
+                            .filter(|p| {
+                                fl_core::state::catalog_project_slug(&p.root).as_deref()
+                                    == Some(key)
+                            })
+                            .collect::<Vec<_>>();
+                        if current.len() != expected.len()
+                            || current.iter().any(|p| !expected.contains(p))
+                        {
+                            return Err(DirectorEditError::ProjectChanged(key.to_owned()));
+                        }
+                        plan.remove_projects
+                            .extend(current.into_iter().map(|p| p.id.clone()));
+                    }
+                    let assignments = ProjectAssignments::new(areas.values())
+                        .with_project_slugs(bindings.slugs)
+                        .with_incomplete_store_scan(bindings.incomplete_store_scan)
+                        .with_catalog_projects(&projects);
+                    let mut active = assignments.for_project(key).deletion_members(&agents)?;
                     if !active.is_empty() {
                         active.sort_by(|a, b| a.name_key.cmp(&b.name_key));
                         return Err(DirectorEditError::ProjectHasAgents(
-                            active.into_iter().map(|agent| agent.display_name).collect(),
+                            active
+                                .into_iter()
+                                .map(|agent| agent.display_name.clone())
+                                .collect(),
                         ));
                     }
                 }
@@ -489,17 +642,35 @@ pub(crate) fn validate_registry_import_tree(
             ));
         }
     }
-    for area in areas.values() {
-        parent_chain(&areas, area).map_err(|error| {
-            let message = match error {
-                AreaTreeError::Cycle(_) => "registry import leaves an area parent cycle",
-                AreaTreeError::UnknownParent { .. } => {
-                    "registry import leaves an area with an unknown parent"
+    let mut visited_by = HashMap::with_capacity(areas.len());
+    for start in areas.keys().map(String::as_str) {
+        let mut current = start;
+        loop {
+            match visited_by.entry(current) {
+                Entry::Occupied(entry) => {
+                    // An earlier walk verified this suffix. Only the current
+                    // walk can revisit a key whose suffix is still unchecked.
+                    if *entry.get() == start {
+                        return Err(StoreError::InvalidState(
+                            "registry import leaves an area parent cycle".into(),
+                        ));
+                    }
+                    break;
                 }
-                AreaTreeError::TooDeep(_) => "registry import exceeds the area parent depth limit",
-            };
-            StoreError::InvalidState(message.into())
-        })?;
+                Entry::Vacant(entry) => {
+                    let area = areas.get(current).ok_or_else(|| {
+                        StoreError::InvalidState(
+                            "registry import leaves an area with an unknown parent".into(),
+                        )
+                    })?;
+                    entry.insert(start);
+                    let Some(parent) = area.parent.as_deref() else {
+                        break;
+                    };
+                    current = parent;
+                }
+            }
+        }
     }
     Ok(())
 }

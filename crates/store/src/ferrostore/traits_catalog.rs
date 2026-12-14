@@ -87,6 +87,33 @@ impl FerroStore {
     }
 }
 
+pub(super) fn remove_project_in(txn: &mut super::Txn, id: &ProjectId) -> Result<bool, StoreError> {
+    let key = id.iri().as_str();
+    if txn.get(PROJECTS, key).is_none() {
+        return Ok(false);
+    }
+    let gates = doc::scan_json::<GateDef>(txn, GATES)?
+        .iter()
+        .filter(|g| &g.project == id)
+        .count();
+    let transitions = doc::scan_json::<Transition>(txn, TRANSITIONS)?
+        .iter()
+        .filter(|t| &t.project == id)
+        .count();
+    let gone = doc::tombstoned(txn)?;
+    let records = doc::scan_json::<Record>(txn, RECORDS)?
+        .iter()
+        .filter(|r| &r.project == id && !gone.contains(r.id.iri().as_str()))
+        .count();
+    let routing = doc::get_json::<RoutingMap>(txn, ROUTING, key)?;
+    if let Some(map) = &routing {
+        map.check().map_err(decode)?;
+    }
+    fl_core::store::check_project_data_counts(id, gates, transitions, records, routing.is_some())?;
+    txn.delete(PROJECTS, key);
+    Ok(true)
+}
+
 impl Catalog for FerroStore {
     fn add_project(&self, root: &str) -> Result<ProjectId, StoreError> {
         let root = root.to_string();
@@ -125,21 +152,9 @@ impl Catalog for FerroStore {
     }
 
     fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
-        let held = self.with_read(|txn| {
-            doc::check_kind(txn, &self.label, id.iri(), Kind::Project)?;
-            Ok(doc::get_owned::<Project>(txn, &self.label, PROJECTS, id.iri())?.is_some())
-        })?;
-        if !held {
-            return Ok(false);
-        }
-        fl_core::store::check_project_removable(self, id)?;
         self.with_write(|txn| {
             doc::check_kind(txn, &self.label, id.iri(), Kind::Project)?;
-            let held = doc::get_owned::<Project>(txn, &self.label, PROJECTS, id.iri())?.is_some();
-            if held {
-                txn.delete(PROJECTS, id.iri().as_str());
-            }
-            Ok(held)
+            remove_project_in(txn, id)
         })
     }
 

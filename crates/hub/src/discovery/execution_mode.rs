@@ -17,11 +17,15 @@
 //! | Muse        | `~/.config/muse/settings.json` `permissions.default_profile`                        |
 
 use super::*;
+use ferrohost_antigravity_permission_syntax as antigravity_permissions;
 use ferrohost_claude_model_evidence::settings_path as claude_settings_path;
 use ferrohost_claude_settings_syntax::default_permission_mode as claude_default_permission_mode;
 use ferrohost_claude_transcript_evidence as claude_transcript;
 use ferrohost_codex_config_syntax::{self as codex_config, ApprovalBehavior};
 use ferrohost_codex_model_evidence::{self as codex_rollout, RolloutPermissionMode};
+use ferrohost_grok_model_evidence::config_path as grok_config_path;
+use ferrohost_grok_permission_syntax as grok_permissions;
+use ferrohost_muse_permission_syntax as muse_permissions;
 
 /// Longest accepted vendor mode value.
 const EXECUTION_MODE_MAX_CHARS: usize = 64;
@@ -118,34 +122,19 @@ fn codex_execution_mode(transcript: Option<&str>, home: Option<&Path>) -> Option
 
 // --- Grok, Antigravity, Muse ------------------------------------------------
 
-/// Grok's `[ui]` table: `yolo = true` is `yolo`, else `permission_mode` (for example
-/// `always-approve`) passes through.
 fn grok_execution_mode(home: Option<&Path>) -> Option<String> {
-    let config = read_toml_file(&home?.join(".grok").join("config.toml"))?;
-    let ui = config.get("ui")?.as_table()?;
-    if ui.get("yolo").and_then(toml::Value::as_bool) == Some(true) {
-        return Some("yolo".to_string());
-    }
-    normalize_execution_mode(&toml_non_empty_str(ui, "permission_mode")?)
+    let config = read_toml_file(&grok_config_path(home?))?;
+    normalize_execution_mode(grok_permissions::configured_permission_mode(&config)?)
 }
 
-/// Antigravity's `toolPermission` setting (for example `always-proceed`), passed through.
 fn antigravity_execution_mode(home: Option<&Path>) -> Option<String> {
-    let settings = read_json_file(
-        &home?
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("settings.json"),
-    )?;
-    normalize_execution_mode(settings.get("toolPermission")?.as_str()?)
+    let settings = read_json_file(&antigravity_permissions::settings_path(home?))?;
+    normalize_execution_mode(antigravity_permissions::tool_permission(&settings)?)
 }
 
-/// Muse's default permission profile, passed through without the leading `:` Muse puts on a
-/// built-in profile name (`:unrestricted` is `unrestricted`).
 fn muse_execution_mode(home: Option<&Path>) -> Option<String> {
-    let settings = read_json_file(&home?.join(".config").join("muse").join("settings.json"))?;
-    let profile = settings.pointer("/permissions/default_profile")?.as_str()?;
-    normalize_execution_mode(profile.trim().trim_start_matches(':'))
+    let settings = read_json_file(&muse_permissions::settings_path(home?))?;
+    normalize_execution_mode(muse_permissions::default_permission_profile(&settings)?)
 }
 
 #[cfg(test)]
@@ -538,11 +527,20 @@ mod tests {
             grok_execution_mode(Some(home.path())).as_deref(),
             Some("yolo")
         );
+        write(
+            home.path(),
+            ".grok/config.toml",
+            "permission_mode = \"plan\"\n[ui]\nyolo = \"true\"\npermission_mode = \"  AcceptEdits  \"\n",
+        );
+        assert_eq!(
+            grok_execution_mode(Some(home.path())).as_deref(),
+            Some("accept-edits")
+        );
 
         write(
             home.path(),
             ".gemini/antigravity-cli/settings.json",
-            r#"{"model":"x"}"#,
+            r#"{"toolPermission":true,"permissions":{"toolPermission":"plan"}}"#,
         );
         assert_eq!(antigravity_execution_mode(Some(home.path())), None);
         write(
@@ -558,13 +556,13 @@ mod tests {
         write(
             home.path(),
             ".config/muse/settings.json",
-            r#"{"permissions":{"schema_version":1}}"#,
+            r#"{"default_profile":"plan","permissions":{"default_profile":1}}"#,
         );
         assert_eq!(muse_execution_mode(Some(home.path())), None);
         write(
             home.path(),
             ".config/muse/settings.json",
-            r#"{"permissions":{"default_profile":":unrestricted"}}"#,
+            r#"{"permissions":{"default_profile":"  :: Unrestricted  "}}"#,
         );
         assert_eq!(
             muse_execution_mode(Some(home.path())).as_deref(),

@@ -6,11 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use ferrohost_antigravity_route_evidence as antigravity_route;
 use ferrohost_claude_route_evidence::{
-    MESSAGING_SOCKET_ENV,
+    MESSAGING_SOCKET_ENV, SESSION_ID_ENV as CLAUDE_SESSION_ID_ENV,
     hook::{self as claude_hook, HookEvent},
-    sessions_root,
+    messaging_socket_pid, sessions_root,
 };
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_muse_route_evidence as muse_route;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
     validate_agent_identity,
@@ -34,13 +38,13 @@ use fl_wire::dispatch_diagnostics::{
     RegistrationConflictReason, RegistrationDiagnosticOutcome, RouteAdapter,
     RouteRegistrationDiagnostic, sanitize_generation_token,
 };
-use fl_wire::dispatcher::dispatch_message_for_store;
+use fl_wire::dispatcher::dispatch_message_for_workspace_store;
 use fl_wire::hosted_socket_hook::HostedClaudeHook;
 use fl_wire::identity::{
     PersonaSource, RegisterRouteCheckArgs, RouteEntry, RouteTable, VendorRoute,
     canonical_vendor_id, capture_current_env_route, grok_session_is_headless, host_probes_allowed,
-    parse_hosted_identity, resolve_claude_key_path, resolve_persona_with_source,
-    scan_transcript_for_persona,
+    hosted_codex_assistant_binding, parse_hosted_identity, resolve_claude_key_path,
+    resolve_persona_with_source, scan_transcript_for_persona,
 };
 use serde_json::{Value, json};
 
@@ -1015,19 +1019,22 @@ fn record_caller_route_with_provenance_meta(
             return Ok(());
         }
         if explicit {
-            if let Err(refusal) = table.register_route_checked(RegisterRouteCheckArgs {
-                persona: persona.to_string(),
-                route,
-                explicit: true,
-                replace: meta.replace,
-                hosted_id: meta.hosted_id.map(str::to_string),
-                hydration_generation: meta.hydration_generation.map(str::to_string),
-                hosted_session_verified: meta.hosted_session_verified,
-                unverified_process: meta.unverified_process,
-                allow_host_probes: cli_host_probes_allowed(),
-                incumbent_dead_override,
-                at: now_at(),
-            }) {
+            if let Err(refusal) = table.register_workspace_hosted_route_checked(
+                RegisterRouteCheckArgs {
+                    persona: persona.to_string(),
+                    route,
+                    explicit: true,
+                    replace: meta.replace,
+                    hosted_id: meta.hosted_id.map(str::to_string),
+                    hydration_generation: meta.hydration_generation.map(str::to_string),
+                    hosted_session_verified: meta.hosted_session_verified,
+                    unverified_process: meta.unverified_process,
+                    allow_host_probes: cli_host_probes_allowed(),
+                    incumbent_dead_override,
+                    at: now_at(),
+                },
+                |name| hosted_codex_assistant_binding(registry, name),
+            ) {
                 let _ = table.save(Some(&rpath));
                 return Err(refusal.message);
             }
@@ -1096,38 +1103,12 @@ fn lock_standalone_route_registration(
     ))
 }
 
-/// Remove just this persona from the external Muse restore list, preserving other entries.
+/// Remove the persona from the external Muse restore list for the current home.
 fn prune_muse_roster(persona: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(());
     };
-    let path = PathBuf::from(home).join(".config/muse/active-sessions.json");
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut value: Value = serde_json::from_slice(&raw).map_err(std::io::Error::other)?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Muse roster must be a JSON object",
-        )
-    })?;
-    let before = object.len();
-    object.retain(|name, _| !name.eq_ignore_ascii_case(persona.trim()));
-    if object.len() == before {
-        return Ok(());
-    }
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().expect("roster has parent"))?;
-    if let Ok(metadata) = std::fs::metadata(&path) {
-        temp.as_file().set_permissions(metadata.permissions())?;
-    }
-    serde_json::to_writer_pretty(&mut temp, &value).map_err(std::io::Error::other)?;
-    writeln!(temp)?;
-    temp.persist(&path).map_err(|error| error.error)?;
-    Ok(())
+    fl_vendor_adapters::prune_muse_restore_roster(Path::new(&home), persona)
 }
 
 pub(crate) fn remove_caller_route(env: &StateEnv<'_>, persona: &str) -> Result<(), String> {
@@ -1401,6 +1382,15 @@ pub fn execute_send(
     execute_send_with_options(env, args, wire_no_daemon_env())
 }
 
+#[cfg(test)]
+type BeforeInlineWireDispatch = Box<dyn FnOnce(&AnyStore, &WireMessage)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INLINE_WIRE_DISPATCH: std::cell::RefCell<Option<BeforeInlineWireDispatch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn execute_send_with_options(
     env: &StateEnv<'_>,
     mut args: SendWireArgs,
@@ -1439,10 +1429,43 @@ pub fn execute_send_with_options(
         return Ok((msg, receipts));
     }
     let store = env.open_for_scope(Some(&StateScope::Workspace))?;
-    let (msg, receipts) = store.send_wire(args).map_err(|e| e.to_string())?;
     let rpath = resolve_routes_path_for(env);
     let mut routes = RouteTable::load(Some(&rpath));
-    let _ = dispatch_message_for_store(&store, &mut routes, None, &msg, now_at());
+    let direct_recipient = match &args.to {
+        WireAddress::AgentName(name) => fl_wire::identity::normalize_persona(name),
+        WireAddress::AgentId(id) => store
+            .get_agent(id)
+            .map_err(|e| e.to_string())?
+            .map(|agent| agent.name_key),
+        _ => None,
+    };
+    if let Some(recipient) = direct_recipient
+        && hosted_codex_assistant_binding(&store, &recipient)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|binding| !binding.allows_route(&recipient, routes.get(&recipient)))
+    {
+        return store
+            .send_wire_awaiting_daemon(args)
+            .map_err(|e| e.to_string());
+    }
+    let stored = if args.to.is_direct() {
+        store.send_wire_recover_hosted(args, now_at())
+    } else {
+        store.send_wire(args)
+    };
+    let (msg, receipts) = stored.map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    if let Some(change_ownership) = BEFORE_INLINE_WIRE_DISPATCH.take() {
+        change_ownership(&store, &msg);
+    }
+    dispatch_message_for_workspace_store(&store, &mut routes, None, &msg, now_at()).map_err(
+        |error| {
+            format!(
+                "message {} was stored but could not be dispatched: {error}",
+                msg.id
+            )
+        },
+    )?;
     let latest_receipts = store.list_wire_receipts(&msg.id).unwrap_or(receipts);
     Ok((msg, latest_receipts))
 }
@@ -2190,11 +2213,13 @@ fn vendor_hook_response(
     if claude_hook::stop_hook_active(&payload) {
         return Ok(json!({}));
     }
-    let env_grok_event = std::env::var("GROK_HOOK_EVENT").ok();
+    let env_grok_event = std::env::var(grok_route::HOOK_EVENT_ENV).ok();
+    let grok_event = grok_route::hook_event_field(&payload);
+    let muse_event = muse_route::hook_event_field(&payload);
     let event = HookEvent::from_name(
         claude_hook::event_field(&payload)
-            .or_else(|| payload.get("hookEventName"))
-            .or_else(|| payload.get("event"))
+            .or(grok_event)
+            .or(muse_event)
             .and_then(Value::as_str)
             .or(env_grok_event.as_deref()),
     );
@@ -2203,8 +2228,8 @@ fn vendor_hook_response(
         .map(PathBuf::from)
         .unwrap_or_else(|| env.cwd.to_path_buf());
     let session_id = claude_hook::session_field(&payload)
-        .or_else(|| payload.get("sessionId"))
-        .or_else(|| payload.get("thread_id"))
+        .or_else(|| grok_route::hook_session_field(&payload))
+        .or_else(|| codex_route::hook_session_field(&payload))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -2223,11 +2248,12 @@ fn vendor_hook_response(
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let is_grok = vendor_str == Some("grok")
-        || tp_str.contains(".grok")
-        || std::env::var_os("GROK_HOOK_EVENT").is_some()
-        || payload.get("hookEventName").is_some();
-    let is_codex = vendor_str == Some("codex") || tp_str.contains(".codex");
+    let is_grok = vendor_str == Some(grok_route::VENDOR_ID)
+        || grok_route::hook_transcript_path_matches(&tp_str)
+        || std::env::var_os(grok_route::HOOK_EVENT_ENV).is_some()
+        || grok_event.is_some();
+    let is_codex = vendor_str == Some(codex_route::VENDOR_ID)
+        || codex_route::hook_transcript_path_matches(&tp_str);
     // Muse's `.claude-plugin` (`agent-bus-claude-hook`) invokes `fl wire hook claude` with a
     // Claude-shaped payload (`hook_event_name`, `session_id`, `cwd`) and no `vendor`, `event`, or
     // `transcript_path`. That subcommand sets `explicit_vendor=Some("claude")`, so the FS match
@@ -2252,10 +2278,9 @@ fn vendor_hook_response(
     {
         transcript_path = Some(path.clone());
     }
-    let is_muse = vendor_str == Some("muse")
-        || tp_str.contains(".muse")
-        || tp_str.contains("/muse/")
-        || payload.get("event").is_some()
+    let is_muse = vendor_str == Some(muse_route::VENDOR_ID)
+        || muse_route::hook_transcript_path_matches(&tp_str)
+        || muse_event.is_some()
         || muse_fs_match.is_some();
 
     // `grok -p` is a one-shot command, not an agent. It fires the same hooks as an interactive
@@ -2269,11 +2294,11 @@ fn vendor_hook_response(
     }
 
     let hook_vendor = if is_muse {
-        "muse"
+        muse_route::VENDOR_ID
     } else if is_grok {
-        "grok"
+        grok_route::VENDOR_ID
     } else if is_codex {
-        "codex"
+        codex_route::VENDOR_ID
     } else {
         vendor_str.unwrap_or("claude")
     };
@@ -2295,10 +2320,10 @@ fn vendor_hook_response(
                 .entries
                 .values()
                 .find(|entry| {
-                    matches!(
-                        &entry.route,
-                        VendorRoute::Codex { thread_id, .. } if thread_id == &session_id
-                    )
+                    entry
+                        .route
+                        .codex_binding()
+                        .is_some_and(|binding| binding.raw_thread_id() == session_id.as_str())
                 })
         {
             (entry.persona.clone(), PersonaSource::Transcript)
@@ -2334,14 +2359,11 @@ fn vendor_hook_response(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let has_foreign_agy_env = persona_source == PersonaSource::Env
-        && (std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty()));
-    let claude_sock_pid = std::env::var_os(MESSAGING_SOCKET_ENV).and_then(|sock| {
-        Path::new(&sock)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-    });
+        && (std::env::var_os(antigravity_route::CONVERSATION_ID_ENV)
+            .is_some_and(|v| !v.is_empty())
+            || std::env::var_os(antigravity_route::AGENT_ENV).is_some_and(|v| !v.is_empty()));
+    let claude_sock_pid = std::env::var_os(MESSAGING_SOCKET_ENV)
+        .and_then(|sock| messaging_socket_pid(Path::new(&sock)));
     let hook_caller_pid = if canonical_hook_vendor == "claude" {
         claude_sock_pid.unwrap_or_else(std::process::id)
     } else {
@@ -2362,34 +2384,26 @@ fn vendor_hook_response(
                 .filter(|s| !s.trim().is_empty()),
         })
     } else if is_grok && !session_id.is_empty() {
-        let mut cap = persona.clone();
-        if let Some(first) = cap.get_mut(0..1) {
-            first.make_ascii_uppercase();
-        }
         Some(VendorRoute::Grok {
             session_id: session_id.clone(),
             cwd: Some(hook_cwd.clone()),
-            tmux_target: Some(format!("{cap}:grok")),
+            tmux_target: Some(grok_route::default_tmux_target(&persona)),
             tmux_pane: std::env::var("TMUX_PANE")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
         })
     } else if is_codex && !session_id.is_empty() {
-        Some(VendorRoute::Codex {
-            thread_id: session_id.clone(),
-            cwd: Some(hook_cwd.clone()),
-        })
+        Some(VendorRoute::codex(
+            session_id.clone(),
+            Some(hook_cwd.clone()),
+        ))
     } else if !is_muse
         && !is_grok
         && !is_codex
         && let Some(sock) = std::env::var_os(MESSAGING_SOCKET_ENV)
     {
         let socket_path = PathBuf::from(sock);
-        let pid = socket_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(std::process::id);
+        let pid = messaging_socket_pid(&socket_path).unwrap_or_else(std::process::id);
         let key_path = std::env::var_os("HOME")
             .map(PathBuf::from)
             .and_then(|h| resolve_claude_key_path(&sessions_root(&h), pid, &socket_path));
@@ -2503,6 +2517,26 @@ fn vendor_hook_response(
         )
     {
         return Ok(json!({}));
+    }
+
+    if is_codex {
+        let Some(store) = store_opt.as_ref() else {
+            return Ok(json!({}));
+        };
+        match hosted_codex_assistant_binding(store, &persona) {
+            Ok(None) => {}
+            Ok(Some(binding)) => {
+                let routes = RouteTable::load(Some(&resolve_routes_path_for(&hook_env)));
+                let entry = routes.get(&persona);
+                let thread = entry
+                    .and_then(|entry| entry.route.codex_binding())
+                    .and_then(|route| route.normalized_thread_id());
+                if !binding.allows_route(&persona, entry) || thread != Some(session_id.as_str()) {
+                    return Ok(json!({}));
+                }
+            }
+            Err(_) => return Ok(json!({})),
+        }
     }
 
     let items = execute_read(
@@ -2858,10 +2892,10 @@ fn hosted_supervisor_route(
         return None;
     }
     match captured {
-        VendorRoute::Codex { .. } => Some(VendorRoute::Codex {
-            thread_id: native_id.to_string(),
-            cwd: assignment.cwd.clone(),
-        }),
+        VendorRoute::Codex { .. } => Some(VendorRoute::codex(
+            native_id.to_string(),
+            assignment.cwd.clone(),
+        )),
         _ => incumbent.filter(|route| *route == captured).cloned(),
     }
 }
@@ -2948,7 +2982,7 @@ fn execute_register_with_hydration_env_output(
         .as_ref()
         .map(VendorRoute::canonical_vendor)
         .or_else(|| {
-            std::env::var_os("CLAUDE_SESSION_ID")
+            std::env::var_os(CLAUDE_SESSION_ID_ENV)
                 .is_some_and(|v| !v.is_empty())
                 .then_some("claude")
         });
@@ -2961,9 +2995,9 @@ fn execute_register_with_hydration_env_output(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let has_foreign_agy_env = std::env::var_os("ANTIGRAVITY_CONVERSATION_ID")
+    let has_foreign_agy_env = std::env::var_os(antigravity_route::CONVERSATION_ID_ENV)
         .is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty());
+        || std::env::var_os(antigravity_route::AGENT_ENV).is_some_and(|v| !v.is_empty());
 
     let hid_persona_mismatch = trimmed_hid.is_some_and(|hid| {
         parse_hosted_identity(hid)
@@ -3054,7 +3088,21 @@ fn execute_register_with_hydration_env_output(
         (Some(supervisor), Some(captured)) => {
             let incumbent = existing_route_for(env, &by);
             let hosted_route = verdict.hosted_assignment.as_ref().and_then(|assignment| {
-                hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())
+                let route =
+                    hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())?;
+                if let Some(binding) = route.codex_binding()
+                    && !fl_wire::supervisor_startup::writable_thread(
+                        &store,
+                        supervisor,
+                        verdict.effective_hosted_id.as_deref()?,
+                        verdict.effective_generation.as_deref()?,
+                        route.session_identity()?.1,
+                        binding.cwd(),
+                    )
+                {
+                    return None;
+                }
+                Some(route)
             });
             hosted_reattachment = hosted_route.is_some();
             let same_route = incumbent.as_ref().is_some_and(|route| {
@@ -4055,6 +4103,7 @@ pub(crate) mod tests {
             pid_start_time: Some(98765),
             created_at_ms: 2,
             updated_at_ms: 2,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         };
         fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -4299,6 +4348,41 @@ pub(crate) mod tests {
         assert_eq!(rig.route_of("jarvis"), Some(agy_route("conv-1")));
     }
 
+    #[test]
+    fn mixed_hook_payload_keeps_grok_and_codex_guards_when_muse_wins() {
+        let rig = HookRig::new(Some("jarvis"));
+        rig.grok_summary("headless", json!({"session_kind": "headless"}));
+        let headless = rig.run(
+            "claude",
+            json!({"hookEventName": null, "event": false, "sessionId": "headless", "thread_id": "other"}),
+        );
+        assert_eq!(headless, json!({}));
+        assert!(rig.route_of("jarvis").is_none());
+
+        let transcript = rig.dir.path().join("rollout.codex-copy.jsonl");
+        let mixed = json!({
+            "hookEventName": null,
+            "event": false,
+            "sessionId": "interactive",
+            "thread_id": "other",
+            "transcript_path": transcript,
+        });
+        assert_eq!(rig.run("claude", mixed.clone()), json!({}));
+        assert!(rig.route_of("jarvis").is_none());
+
+        std::fs::write(
+            &transcript,
+            r#"{"type":"user","content":"agent-msg register Freya"}"#,
+        )
+        .unwrap();
+        rig.run("claude", mixed);
+        assert!(rig.route_of("jarvis").is_none());
+        assert!(matches!(
+            rig.route_of("freya"),
+            Some(VendorRoute::Muse { session_id, .. }) if session_id == "interactive"
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_grok_event_signal_does_not_supply_an_event_name() {
@@ -4342,6 +4426,71 @@ pub(crate) mod tests {
             rig.route_of("jarvis"),
             Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-from-env"
         ));
+    }
+
+    #[test]
+    fn grok_event_env_presence_selects_vendor_and_payload_event_takes_precedence() {
+        for (env_event, payload_event, expected_event) in [
+            (None, None, Some("Stop")),
+            (Some(""), None, None),
+            (Some("SessionStart"), None, Some("SessionStart")),
+            (
+                Some("SessionStart"),
+                Some("PostToolUse"),
+                Some("PostToolUse"),
+            ),
+        ] {
+            let rig = HookRig::new(Some("jarvis"));
+            if let Some(event) = env_event {
+                // SAFETY: the rig holds the env lock and restores the variable on drop.
+                unsafe { std::env::set_var("GROK_HOOK_EVENT", event) };
+            }
+            let env = StateEnv {
+                explicit_db: Some(&rig.db),
+                default_store: &rig.db,
+                cfg: &rig.cfg,
+                cwd: rig.dir.path(),
+            };
+            env.open_for_scope(Some(&StateScope::Workspace))
+                .unwrap()
+                .send_wire(SendWireArgs {
+                    id: None,
+                    sender_id: None,
+                    sender_name: "ferris".into(),
+                    sender_host: None,
+                    to: WireAddress::AgentName("jarvis".into()),
+                    kind: MessageKind::Mail,
+                    urgency: MessageUrgency::Normal,
+                    durable: true,
+                    subject: "Hook event selection".into(),
+                    body: "Check the selected event.".into(),
+                    reply_to: None,
+                    thread_id: None,
+                    deadline_at: None,
+                    at: now_at(),
+                })
+                .unwrap();
+
+            let mut payload = json!({"session_id": "grok-from-env"});
+            if let Some(event) = payload_event {
+                payload["hook_event_name"] = json!(event);
+            }
+            let out = rig.run("claude", payload);
+            match expected_event {
+                Some("Stop") => assert_eq!(out["decision"], "block"),
+                Some(event) => assert_eq!(out["hookSpecificOutput"]["hookEventName"], event),
+                None => assert_eq!(out, json!({})),
+            }
+            let route = rig.route_of("jarvis");
+            if env_event.is_some() {
+                assert!(matches!(
+                    route,
+                    Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-from-env"
+                ));
+            } else {
+                assert!(route.is_none());
+            }
+        }
     }
 
     #[test]
@@ -4412,7 +4561,8 @@ pub(crate) mod tests {
         rig.run("grok", grok_hook_payload("sid-new"));
         assert!(matches!(
             rig.route_of("jarvis"),
-            Some(VendorRoute::Grok { session_id, .. }) if session_id == "sid-new"
+            Some(VendorRoute::Grok { session_id, tmux_target, .. })
+                if session_id == "sid-new" && tmux_target.as_deref() == Some("Jarvis:grok")
         ));
     }
 
@@ -5032,6 +5182,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -5086,23 +5237,25 @@ pub(crate) mod tests {
             );
         }
 
-        // A foreign inherited hosted identity causes the guard to discard the supplied
-        // generation. The registration itself may succeed, but it must not report full
-        // hydration success or write an acknowledgement for this attempt.
-        assert_eq!(
-            execute_register_with_hydration_env(
-                &env,
-                "Feira".into(),
-                "ferroloop".into(),
-                "assistant".into(),
-                None,
-                true,
-                Some(&g1),
-                Some("claude:someone-else"),
-            )
-            .unwrap(),
-            3
+        // A foreign inherited hosted identity cannot publish a route or acknowledge this launch.
+        let binding_refusal = (
+            1,
+            "route registration failed: refused route registration for `feira`: hosted Codex launch does not match the current native binding".to_owned(),
         );
+        let route_before_foreign = rig.route_of("feira");
+        let err = execute_register_with_hydration_env(
+            &env,
+            "Feira".into(),
+            "ferroloop".into(),
+            "assistant".into(),
+            None,
+            true,
+            Some(&g1),
+            Some("claude:someone-else"),
+        )
+        .unwrap_err();
+        assert_eq!(err, binding_refusal);
+        assert_eq!(rig.route_of("feira"), route_before_foreign);
         {
             use fl_core::StateStore;
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
@@ -5203,21 +5356,20 @@ pub(crate) mod tests {
             );
         }
 
-        // Registration without AGENT_HYDRATION_GENERATION is not subject to generation fencing.
-        assert_eq!(
-            execute_register_with_hydration_env(
-                &env,
-                "Feira".into(),
-                "ferroloop".into(),
-                "assistant".into(),
-                None,
-                true,
-                None,
-                None,
-            )
-            .unwrap(),
-            0
-        );
+        // Removing the stale generation still cannot rebind an active hosted persona.
+        let err = execute_register_with_hydration_env(
+            &env,
+            "Feira".into(),
+            "ferroloop".into(),
+            "assistant".into(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, binding_refusal);
+        assert_eq!(rig.route_of("feira"), Some(route_entry.route.clone()));
 
         // I1: Inherited token for `feira` (via AGENT_PERSONA=feira or FL_HOSTED_ID=claude:feira)
         // must not fence or write a receipt when registering a different persona `Kacey`, even
@@ -5261,6 +5413,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &kacey_decom, "owner").unwrap();
@@ -5477,11 +5630,14 @@ pub(crate) mod tests {
                     hosted_id: None,
                     hydration_generation: None,
                     registered_hosted_native_id: None,
+                    external_rebind_from: None,
                     pid_start_time: None,
                 }],
                 dispatch_diagnostics: None,
                 registration_diagnostics: vec![],
                 pending_recipients: vec![],
+                delivery_observations: vec![],
+                delivery_observations_complete: None,
                 codex_queues: vec![],
             });
             writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
@@ -5709,6 +5865,7 @@ pub(crate) mod tests {
                 pid_start_time: fl_wire::identity::proc_start_time_ticks(std::process::id()),
                 created_at_ms: 10,
                 updated_at_ms: 10,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &hosted_claude, "owner").unwrap();
@@ -6006,11 +6163,14 @@ pub(crate) mod tests {
                                 hosted_id: Some("antigravity:feira".into()),
                                 hydration_generation: Some("gen-1".into()),
                                 registered_hosted_native_id: None,
+                                external_rebind_from: None,
                                 pid_start_time: None,
                             }],
                             dispatch_diagnostics: None,
                             registration_diagnostics: vec![],
                             pending_recipients: vec![],
+                            delivery_observations: vec![],
+                            delivery_observations_complete: None,
                             codex_queues: vec![],
                         });
                         writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
@@ -6113,6 +6273,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &hosted_agy, "owner").unwrap();
@@ -6220,6 +6381,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 2,
                 updated_at_ms: 2,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &remodeled, "owner").unwrap();
@@ -6563,6 +6725,7 @@ pub(crate) mod tests {
                 pid_start_time: hosted_st,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -6916,6 +7079,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 2,
                 updated_at_ms: 2,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec_no_pid, "owner").unwrap();
@@ -7043,6 +7207,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -7122,11 +7287,14 @@ pub(crate) mod tests {
                                 hosted_id: Some("antigravity:feira".into()),
                                 hydration_generation: Some("gen-1".into()),
                                 registered_hosted_native_id: None,
+                                external_rebind_from: None,
                                 pid_start_time: None,
                             }],
                             dispatch_diagnostics: None,
                             registration_diagnostics: vec![],
                             pending_recipients: vec![],
+                            delivery_observations: vec![],
+                            delivery_observations_complete: None,
                             codex_queues: vec![],
                         });
                         writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
@@ -7163,7 +7331,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn claude_resume_same_session_id_and_codex_same_vendor_refresh_succeed_over_live_explicit_incumbent()
+    fn claude_resume_same_session_id_and_external_codex_refresh_succeed_over_live_explicit_incumbent()
      {
         let rig = HookRig::new(Some("feira"));
         let env = StateEnv {
@@ -7214,19 +7382,16 @@ pub(crate) mod tests {
                 if pid == new_pid && session_id == "019d0000-0000-7000-8000-000000000123"
         ));
 
-        // 2. Codex session re-registering over a live explicit `VendorRoute::Codex` incumbent
-        // (via both hook and `fl wire register`) succeeds cleanly!
+        // 2. An external Codex session can refresh an explicit route through the hook
+        // and `fl wire register`.
         let mut codex_table = RouteTable::default();
-        codex_table.upsert_explicit_with_meta(
+        codex_table.upsert_explicit(
             "feira",
             VendorRoute::Codex {
                 thread_id: "thread-codex-1".into(),
                 cwd: Some(rig.dir.path().to_path_buf()),
             },
             now_at(),
-            Some("codex:feira".into()),
-            Some("gen-1".into()),
-            false,
         );
         codex_table.save(Some(&rig.routes_path())).unwrap();
 
@@ -7438,12 +7603,116 @@ pub(crate) mod tests {
             listener.accept().is_ok(),
             "explicit --no-daemon must dispatch in-process"
         );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let admissions = env
+            .open_for_scope(Some(&StateScope::Workspace))
+            .unwrap()
+            .list_wire_delivery_admissions()
+            .unwrap();
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0].message_id, queued_msg.id);
 
         unsafe {
             std::env::remove_var("FL_WIRE_SOCKET");
             std::env::remove_var("FL_WIRE_ROUTES");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_send_keeps_inline_admission_when_hosted_ownership_starts_before_push() {
+        use std::os::unix::net::UnixListener;
+
+        fn assert_unattempted_admission(store: &AnyStore, id: &MessageId) {
+            let receipts = store.list_wire_receipts(id).unwrap();
+            let [receipt] = receipts.as_slice() else {
+                panic!("expected one direct receipt, got {receipts:?}");
+            };
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(receipt.attempts, 0);
+            let admissions = store.list_wire_delivery_admissions().unwrap();
+            let [admission] = admissions.as_slice() else {
+                panic!("expected one delivery admission, got {admissions:?}");
+            };
+            assert_eq!(&admission.message_id, id);
+            assert!(admission.hosted.is_some());
+        }
+
+        let rig = HookRig::new(None);
+        let socket = rig.dir.path().join("felicia.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        rig.seed(
+            "felicia",
+            VendorRoute::Webhook {
+                socket_path: socket,
+            },
+        );
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        BEFORE_INLINE_WIRE_DISPATCH.set(Some(Box::new(|store, message| {
+            assert!(
+                hosted_codex_assistant_binding(store, "felicia")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_unattempted_admission(store, &message.id);
+            let record = serde_json::from_value(json!({
+                "session_id":"codex:felicia", "persona":"felicia", "project":"ferroloop",
+                "role":"assistant", "vendor":"codex", "node_id":"local", "hosted":true,
+                "status":"running", "restart_policy":"on-failure", "restart_count":1,
+                "hydration_dispatched":false,
+                "hydration_generation":"01900000-0000-7000-8000-000000000002",
+                "vendor_session_id":"replacement-thread", "created_at_ms":1, "updated_at_ms":2
+            }))
+            .unwrap();
+            fl_hub::lifecycle::persist_hosted_session(store, &record, "test").unwrap();
+        })));
+        let (message, receipts) = execute_send_with_options(
+            &env,
+            SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "felix".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("felicia".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "during hosted recovery".into(),
+                body: "wait for the replacement".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: now_at(),
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, DeliveryStatus::Pending);
+        assert_eq!(receipts[0].attempts, 0);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let reopened = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        assert!(
+            hosted_codex_assistant_binding(&reopened, "felicia")
+                .unwrap()
+                .is_some()
+        );
+        assert_unattempted_admission(&reopened, &message.id);
+    }
+
     #[test]
     fn muse_hook_resolves_persona_past_50_lines_and_via_fl_hosted_id() {
         let rig = HookRig::new(None);
@@ -7762,6 +8031,7 @@ pub(crate) mod tests {
             pid_start_time: None,
             created_at_ms: 2,
             updated_at_ms: 2,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         };
         fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();

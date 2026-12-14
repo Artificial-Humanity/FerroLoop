@@ -9,6 +9,38 @@ use fl_core::at::At;
 use std::os::unix::net::UnixListener;
 use tempfile::TempDir;
 
+#[test]
+fn shared_tmux_address_preserves_legacy_spelling_and_runtime_units() {
+    for (target, shared, unit) in [
+        ("muse:ada", true, "muse:ada"),
+        ("muse:muse", true, "muse:muse"),
+        ("muse: ", true, "muse: "),
+        ("muse:ada:child", true, "muse:ada:child"),
+        ("muse:", false, "muse"),
+        ("muse", false, "muse"),
+        ("Muse:ada", false, "Muse"),
+        ("muse-copy:ada", false, "muse-copy"),
+        ("muse :ada", false, "muse "),
+        ("Ada:muse", false, "Ada"),
+        ("=muse:=ada", false, "=muse"),
+        ("", false, ""),
+    ] {
+        assert_eq!(is_muse_window_target(target), shared, "{target:?}");
+        assert_eq!(runtime_unit(target), unit, "{target:?}");
+    }
+    assert_eq!(
+        hosted_tmux_target("muse", "  Ada:child  "),
+        "muse:  Ada:child  "
+    );
+    assert_eq!(hosted_tmux_target("muse", ""), "muse:");
+    assert_eq!(hosted_tmux_target("Muse", "ada"), "Ada:Muse");
+    assert_eq!(hosted_tmux_target("codex", "ada"), "Ada:codex");
+    assert_eq!(
+        runtime_names("muse", "  Ada:child  "),
+        ("muse".into(), "  Ada:child  ".into())
+    );
+}
+
 fn req(persona: &str, vendor: &str) -> SpinUpRequest {
     SpinUpRequest {
         persona: persona.into(),
@@ -1026,6 +1058,56 @@ fn tmux_new_session_runs_the_launch_as_an_argument_vector() {
 }
 
 #[test]
+fn shared_muse_tmux_spawn_preserves_command_and_launch_arguments() {
+    let dir = TempDir::new().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let launch = LaunchSpec {
+        env: vec![("AGENT_PERSONA".into(), "ada".into())],
+        argv: vec!["/bin/muse".into(), "Keep $HOME literal; say 'ready'".into()],
+    };
+    let window = " Ada:child ";
+    let hosted_id = " hosted-ada ";
+
+    for output_format in ["#{window_id}", "#{window_id}\t#{pane_pid}"] {
+        for (session_runs, command, session_flag, session_target) in [
+            (true, "new-window", "-t", "=muse:"),
+            (false, "new-session", "-s", "muse"),
+        ] {
+            assert_eq!(
+                tmux_muse_spawn_args_with_hosted_id(
+                    session_runs,
+                    window,
+                    Some(cwd),
+                    Some(&launch),
+                    hosted_id,
+                    output_format,
+                ),
+                [
+                    command,
+                    "-d",
+                    "-P",
+                    "-F",
+                    output_format,
+                    session_flag,
+                    session_target,
+                    "-n",
+                    window,
+                    "-c",
+                    cwd,
+                    "-e",
+                    "AGENT_PERSONA=ada",
+                    "-e",
+                    "FL_HOSTED_ID=hosted-ada",
+                    "--",
+                    "/bin/muse",
+                    "Keep $HOME literal; say 'ready'",
+                ]
+            );
+        }
+    }
+}
+
+#[test]
 fn the_muse_argv_after_the_tmux_separator_has_no_further_separator() {
     // Muse's CLI rejects a bare `--`; only tmux's own `--` (before the command) is right.
     let _bin = MuseBinEnv::cleared();
@@ -1077,10 +1159,7 @@ fn a_muse_route_without_a_session_id_matches_no_session_id() {
         tmux_pane: None,
     };
     for raw in ["", " ", "muse-", "muse-ada", "muse:ada", "ada"] {
-        assert!(
-            !crate::api::route_matches_session_id(&route, raw),
-            "matched `{raw}`"
-        );
+        assert!(!route.matches_session_id(raw), "matched `{raw}`");
         assert!(!route_serves_session(&route, raw), "serves `{raw}`");
     }
     let with_id = VendorRoute::Muse {
@@ -1089,8 +1168,8 @@ fn a_muse_route_without_a_session_id_matches_no_session_id() {
         tmux_target: None,
         tmux_pane: None,
     };
-    assert!(crate::api::route_matches_session_id(&with_id, "abc"));
-    assert!(crate::api::route_matches_session_id(&with_id, "muse-abc"));
+    assert!(with_id.matches_session_id("abc"));
+    assert!(with_id.matches_session_id("muse-abc"));
 }
 
 #[test]
@@ -1102,10 +1181,7 @@ fn a_grok_route_without_a_session_id_matches_no_session_id() {
         tmux_pane: None,
     };
     for raw in ["", " ", "grok-", "grok-ada", "ada"] {
-        assert!(
-            !crate::api::route_matches_session_id(&route, raw),
-            "matched `{raw}`"
-        );
+        assert!(!route.matches_session_id(raw), "matched `{raw}`");
         assert!(!route_serves_session(&route, raw), "serves `{raw}`");
     }
     let with_id = VendorRoute::Grok {
@@ -1114,8 +1190,8 @@ fn a_grok_route_without_a_session_id_matches_no_session_id() {
         tmux_target: None,
         tmux_pane: None,
     };
-    assert!(crate::api::route_matches_session_id(&with_id, "abc"));
-    assert!(crate::api::route_matches_session_id(&with_id, "grok-abc"));
+    assert!(with_id.matches_session_id("abc"));
+    assert!(with_id.matches_session_id("grok-abc"));
 }
 
 // ------------------------------------------------------------------- end to end
@@ -1192,7 +1268,7 @@ fn a_spun_up_muse_resolves_to_its_tmux_window_before_it_has_a_transcript() {
         // The window the launch opened, as tmux lists it. No transcript exists yet.
         let query = RouteQuery::persona("muselaunch", &out.session_id);
         let _tmux = FakeTmuxWindows::install(home.path(), &["muse:muselaunch", "Other:zsh"]);
-        let route = lookup_route(Some(home.path()), query)
+        let route = lookup_route(RouteFiles::for_home(Some(home.path())), query)
             .expect("the window makes a route")
             .into_route();
 
@@ -1207,7 +1283,7 @@ fn a_spun_up_muse_resolves_to_its_tmux_window_before_it_has_a_transcript() {
         );
         // Nothing to refuse the delivery before it is tried, and no session id to match.
         assert_eq!(undeliverable(&route), None);
-        assert!(!crate::api::route_matches_session_id(&route, ""));
+        assert!(!route.matches_session_id(""));
     });
 }
 
@@ -1220,7 +1296,10 @@ fn without_the_window_a_muse_with_no_transcript_has_no_route() {
         let out = spin(&store, &fake.env(home.path()), "museabsent", "muse");
         let query = RouteQuery::persona("museabsent", &out.session_id);
         let _tmux = FakeTmuxWindows::install(home.path(), &["Other:muse"]);
-        assert_eq!(lookup_route(Some(home.path()), query), None);
+        assert_eq!(
+            lookup_route(RouteFiles::for_home(Some(home.path())), query),
+            None
+        );
     });
 }
 

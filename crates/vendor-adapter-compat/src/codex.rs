@@ -1,13 +1,11 @@
-//! FerroLoop's hosted Codex adapter. Launch admission and permission compilation are
-//! composed here with the Codex implementation in FerroHost.
+//! FerroLoop compatibility API for hosted Codex and Doctor.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ferrohost_adapter_codex::{
-    CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, archive_codex_target,
-    preflight_hosted_codex_daemon, prepare_hosted_launch, probe_codex_launch_auth,
-    resolve_hosted_binary, resolve_hosted_control_socket, validate_hosted_config,
+    CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, HostedCodexAdapter,
+    resolve_hosted_binary, resolve_hosted_control_socket,
 };
 pub use ferrohost_adapter_codex::{
     CODEX_CONTROL_SOCKET_REL, CODEX_RPC_TIMEOUT, archive_codex_thread, interrupt_codex_turn,
@@ -15,10 +13,10 @@ pub use ferrohost_adapter_codex::{
     submit_codex_turn,
 };
 use fl_core::vendor_adapter::{
-    Adapter, ConfigEffectiveScope, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, Session,
-    TeardownOutcome, TeardownTarget, VendorAdapterError, VendorConfigSpec,
-    VendorDaemonLaunchEvidence, VendorDoctorContext, VendorHostAdapter, VendorLaunchPlan,
-    VendorLaunchRequest, VendorRuntimeFacts, VendorUpdateStatus,
+    Adapter, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, Session, TeardownOutcome,
+    TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorDaemonLaunchEvidence,
+    VendorDoctorContext, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
+    VendorRuntimeFacts, VendorUpdateStatus,
 };
 
 #[derive(Debug, Clone)]
@@ -41,6 +39,10 @@ impl CodexHostAdapter {
 
     pub fn with_rpc_timeout(rpc_timeout: Duration) -> Self {
         Self { rpc_timeout }
+    }
+
+    fn native(&self) -> HostedCodexAdapter {
+        HostedCodexAdapter::with_rpc_timeout(crate::CODEX_PERMISSION_FALLBACK, self.rpc_timeout)
     }
 
     /// Resolve the `codex` binary path using `FL_WIRE_CODEX_BIN`, `<home>/.local/bin/codex`,
@@ -125,36 +127,61 @@ impl Launch for CodexHostAdapter {
         &self,
         config_home: Option<&Path>,
     ) -> Result<(), LaunchPrerequisiteRefusal> {
-        self.preflight_launch_with_daemon(config_home).map(drop)
+        self.native().preflight_launch(config_home)
     }
 
     fn preflight_launch_with_daemon(
         &self,
         config_home: Option<&Path>,
     ) -> Result<Option<VendorDaemonLaunchEvidence>, LaunchPrerequisiteRefusal> {
-        preflight_hosted_codex_daemon(config_home).map(Some)
+        self.native().preflight_launch_with_daemon(config_home)
     }
 
     fn probe_launch_auth(&self, config_home: &Path, cwd: &Path) -> Option<LaunchSignInIssue> {
-        probe_codex_launch_auth(config_home, cwd)
+        self.native().probe_launch_auth(config_home, cwd)
     }
 
     fn prepare_launch(
         &self,
         request: &VendorLaunchRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        let permission_args = crate::host_permission_args(
-            fl_core::permissions::Vendor::Codex,
-            self.vendor_id(),
-            request.permission_args.as_deref(),
-            request.posture,
-            request.auto_approval,
-        )?;
-        prepare_hosted_launch(request, permission_args)
+        self.native().prepare_launch(request)
     }
 }
 
 impl VendorHostAdapter for CodexHostAdapter {
+    fn provision_hosted_thread(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        cwd: &Path,
+        persona: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<String, VendorAdapterError> {
+        self.native()
+            .provision_hosted_thread(endpoint, cwd, persona, model, effort)
+    }
+
+    fn prepare_bound_launch(
+        &self,
+        request: &VendorLaunchRequest,
+        thread: &str,
+    ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+        self.native().prepare_bound_launch(request, thread)
+    }
+
+    fn archive_provisioned_thread(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        thread: &str,
+    ) -> Result<TeardownOutcome, VendorAdapterError> {
+        self.native().archive_provisioned_thread(endpoint, thread)
+    }
+
+    fn confirms_startup(&self, claim: &fl_core::vendor_adapter::HostedStartupClaim<'_>) -> bool {
+        self.native().confirms_startup(claim)
+    }
+
     fn binary_env_var(&self) -> Option<&str> {
         Some(CODEX_BINARY_ENV_VAR)
     }
@@ -164,27 +191,20 @@ impl VendorHostAdapter for CodexHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        let (normalized_model, normalized_thinking_effort) =
-            validate_hosted_config(model, thinking_effort)?;
-        Ok(VendorConfigSpec {
-            normalized_model,
-            normalized_thinking_effort,
-            model_scope: ConfigEffectiveScope::NextTurn,
-            thinking_effort_scope: ConfigEffectiveScope::NextTurn,
-        })
+        self.native().validate_config(model, thinking_effort)
     }
 }
 
 impl Session for CodexHostAdapter {
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        archive_codex_target(target, self.rpc_timeout)
+        self.native().archive(target)
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use fl_core::vendor_adapter::AdapterIdentityBinding;
+    use fl_core::vendor_adapter::{AdapterIdentityBinding, ConfigEffectiveScope};
     use std::os::unix::net::{UnixListener, UnixStream};
     use tempfile::TempDir;
 

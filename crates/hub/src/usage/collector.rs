@@ -5,7 +5,9 @@ use ferrohost_codex_route_evidence as codex;
 use ferrohost_grok_route_evidence as grok;
 use ferrohost_muse_route_evidence as muse;
 use fl_store::AnyStore;
-use fl_watch::usage::{IdentityMappingDocument, SourceUsageDocument, UsageVendor};
+use fl_watch::usage::{
+    HOSTED_NATIVE_PROVENANCE_PREFIX, IdentityMappingDocument, SourceUsageDocument, UsageVendor,
+};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
@@ -102,44 +104,32 @@ fn read_source(
 }
 
 fn claude_subagent_parent(source: &UsageSource) -> Option<&str> {
-    if source.vendor != UsageVendor::Claude || !source.session_id.starts_with("agent-") {
+    if source.vendor != UsageVendor::Claude {
         return None;
     }
-    let subagents = source
-        .path
-        .parent()?
-        .ancestors()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("subagents"))?;
-    let parent = subagents.parent()?.file_name()?.to_str()?;
+    let parent = claude::usage_subagent_parent_candidate(&source.session_id, &source.path)?;
     uuid::Uuid::parse_str(parent).ok()?;
     Some(parent)
 }
 /// Structural Claude child identity; read only the first bounded record for launch time.
 fn claude_subagent_identity(source: &UsageSource) -> Option<IdentityMappingDocument> {
     use std::io::{BufRead, BufReader, Read};
+    const MAX_FIRST_RECORD_BYTES: usize = 1024 * 1024;
+
     let parent = claude_subagent_parent(source)?;
     let file = std::fs::File::open(&source.path).ok()?;
     let mut first = Vec::new();
     BufReader::new(file)
-        .take(1024 * 1024 + 1)
+        .take(MAX_FIRST_RECORD_BYTES as u64 + 1)
         .read_until(b'\n', &mut first)
         .ok()?;
-    let record: Option<serde_json::Value> = if first.len() <= 1024 * 1024 {
-        serde_json::from_slice(&first).ok()
-    } else {
-        None
-    };
-    if let Some(session) = record
-        .as_ref()
-        .and_then(|v| v.get("sessionId"))
-        .and_then(|v| v.as_str())
-        && session != parent
-    {
-        return None;
-    }
+    let record = claude::usage_subagent_first_record(
+        (first.len() <= MAX_FIRST_RECORD_BYTES).then_some(first.as_slice()),
+        parent,
+    )?;
     let launch_time_ms = record
+        .timestamp
         .as_ref()
-        .and_then(|v| v.get("timestamp"))
         .and_then(crate::discovery::parse_timestamp_value_ms);
     Some(IdentityMappingDocument {
         session_id: source.session_id.clone(),
@@ -399,27 +389,29 @@ fn unchanged_source(progress: &SourceProgress, metadata: &std::fs::Metadata) -> 
         && progress.file_identity == file_identity(metadata)
 }
 fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
-    let (snap, hosted) = {
+    let files = state.route_files();
+    let (snap, hosted, owners) = {
         let store = state.open_store()?;
         store
             .as_ferro()
             .ok_or_else(|| anyhow::anyhow!("usage unsupported on redb backend"))?;
-        (
-            crate::discovery::snapshot_discovery_store(&store),
-            crate::lifecycle::list_hosted_sessions(&*store).unwrap_or_default(),
-        )
+        let hosted = crate::lifecycle::list_hosted_sessions(&*store)?;
+        let snap = crate::discovery::snapshot_discovery_names_with_records(&store, &hosted);
+        let owners = crate::lifecycle::session_history::refresh(&*store, &hosted, files)?;
+        (snap, hosted, owners)
     };
-    let mut identities: Vec<_> =
-        crate::discovery::usage_route_claims(&snap, state.config.home_override.as_deref())
-            .into_iter()
-            .map(|(session_id, persona, vendor)| IdentityMappingDocument {
-                session_id,
-                persona: Some(persona.clone()),
-                parent_id: None,
-                launch_time_ms: None,
-                provenance: format!("route:{vendor}:{persona}"),
-            })
-            .collect();
+    let mut identities: Vec<_> = crate::discovery::usage_route_claims(&snap, files)
+        .into_iter()
+        .map(|(session_id, persona, vendor)| IdentityMappingDocument {
+            session_id,
+            persona: Some(persona.clone()),
+            parent_id: None,
+            launch_time_ms: None,
+            provenance: format!("route:{vendor}:{persona}"),
+        })
+        .collect();
+    // Keep the legacy usage fallback for current records. Tombstones are discovery aliases,
+    // so only independently proven ownership belongs in session history.
     for record in hosted {
         let mut native_ids = crate::lifecycle::record_native_ids(&record);
         if let Some(id) = record.vendor_session_id.as_deref()
@@ -428,16 +420,28 @@ fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
         {
             native_ids.push(id.to_owned());
         }
-        for id in native_ids {
-            identities.push(IdentityMappingDocument {
-                session_id: id,
-                persona: Some(record.persona.clone()),
-                parent_id: None,
-                launch_time_ms: None,
-                provenance: format!("hosted:{}:{}", record.vendor, record.persona),
-            });
-        }
+        identities.extend(
+            native_ids
+                .into_iter()
+                .map(|session_id| IdentityMappingDocument {
+                    session_id,
+                    persona: Some(record.persona.clone()),
+                    parent_id: None,
+                    launch_time_ms: None,
+                    provenance: format!("hosted:{}:{}", record.vendor, record.persona),
+                }),
+        );
     }
+    identities.extend(owners.into_iter().map(|owner| IdentityMappingDocument {
+        session_id: owner.native_id,
+        persona: Some(owner.persona.clone()),
+        parent_id: None,
+        launch_time_ms: None,
+        provenance: format!(
+            "{HOSTED_NATIVE_PROVENANCE_PREFIX}{}:{}:{}",
+            owner.vendor, owner.persona, owner.project
+        ),
+    }));
     let store = state.open_store()?;
     for identity in &identities {
         put_identity(&store, identity)?;
@@ -1256,6 +1260,69 @@ mod tests {
         let err = collect_hub(&state, &mut CollectionScheduler::default()).unwrap_err();
         assert!(err.downcast_ref::<UsageUnsupported>().is_some());
     }
+    #[test]
+    fn claude_subagent_identity_reads_only_the_first_bounded_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+        let directory = temp.path().join(parent).join("subagents");
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = UsageSource {
+            source_id: "fixture".into(),
+            session_id: "agent-child".into(),
+            vendor: UsageVendor::Claude,
+            path: directory.join("alternative.jsonl"),
+        };
+        assert_eq!(claude_subagent_parent(&source), Some(parent));
+        assert!(claude_subagent_identity(&source).is_none());
+
+        let matching = serde_json::json!({
+            "sessionId": parent,
+            "timestamp": "2026-11-10T12:30:00Z"
+        })
+        .to_string();
+        let conflicting = serde_json::json!({"sessionId": parent.to_ascii_lowercase()});
+        std::fs::write(&source.path, format!("{conflicting}\n{matching}\n")).unwrap();
+        assert!(claude_subagent_identity(&source).is_none());
+
+        for (first_line_bytes, launch_time_ms) in [
+            (1024 * 1024, Some(1_794_313_800_000)),
+            (1024 * 1024 + 1, None),
+        ] {
+            let mut transcript = matching.as_bytes().to_vec();
+            transcript.resize(first_line_bytes - 1, b' ');
+            transcript.extend_from_slice(format!("\n{conflicting}\n").as_bytes());
+            std::fs::write(&source.path, transcript).unwrap();
+            let identity = claude_subagent_identity(&source).unwrap();
+            assert_eq!(identity.session_id, "agent-child");
+            assert_eq!(identity.parent_id.as_deref(), Some(parent));
+            assert_eq!(identity.launch_time_ms, launch_time_ms);
+            assert_eq!(
+                identity.provenance,
+                format!("claude-subagent-path:{parent}")
+            );
+        }
+    }
+
+    #[test]
+    fn claude_subagent_parent_requires_claude_and_a_valid_nearest_parent() {
+        let mut source = UsageSource {
+            source_id: "fixture".into(),
+            session_id: "agent-child".into(),
+            vendor: UsageVendor::Claude,
+            path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/subagents/agent-child.jsonl".into(),
+        };
+        assert!(claude_subagent_parent(&source).is_some());
+
+        source.vendor = UsageVendor::Codex;
+        assert_eq!(claude_subagent_parent(&source), None);
+
+        source.vendor = UsageVendor::Claude;
+        source.path =
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/subagents/invalid/subagents/agent-child.jsonl"
+                .into();
+        assert_eq!(claude_subagent_parent(&source), None);
+    }
+
     #[test]
     fn claude_subagent_path_attributes_usage_and_counts_launch() {
         let (_dir, store) = store();
@@ -2171,6 +2238,88 @@ mod tests {
             fl_watch::usage::resolve_persona("shared-session", &mappings),
             fl_watch::usage::Attribution::Ambiguous
         );
+    }
+
+    #[test]
+    fn retained_legacy_spelling_agrees_with_exact_hosted_history() {
+        use crate::lifecycle::{HostedSessionRecord, persist_hosted_session};
+        use fl_watch::usage::{Attribution, UsageGroupBy, UsageReportQuery, aggregate_usage};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.fls"),
+            home_override: Some(home.path().into()),
+            ..Default::default()
+        });
+        let native_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let record: HostedSessionRecord = serde_json::from_value(json!({
+            "session_id": "claude:ada",
+            "persona": "Ada",
+            "vendor": "claude",
+            "project": "project",
+            "role": "assistant",
+            "node_id": "local",
+            "status": "running",
+            "hosted": true,
+            "restart_policy": "never",
+            "restart_count": 0,
+            "hydration_dispatched": false,
+            "vendor_session_id": native_id,
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+        }))
+        .unwrap();
+        let legacy = IdentityMappingDocument {
+            session_id: native_id.into(),
+            persona: Some("Ada".into()),
+            parent_id: None,
+            launch_time_ms: None,
+            provenance: "hosted:claude:Ada".into(),
+        };
+        {
+            let store = state.open_store().unwrap();
+            put_identity(&store, &legacy).unwrap();
+            persist_hosted_session(&*store, &record, "legacy").unwrap();
+        }
+        let logs = home.path().join(".claude/projects/p");
+        std::fs::create_dir_all(&logs).unwrap();
+        writeln!(
+            std::fs::File::create(logs.join(format!("{native_id}.jsonl"))).unwrap(),
+            "{}",
+            json!({
+                "type": "assistant", "timestamp": "2026-11-10T12:30:00Z",
+                "message": { "id": "msg1", "usage": { "input_tokens": 42 } }
+            }),
+        )
+        .unwrap();
+
+        collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
+        let store = state.open_store().unwrap();
+        let mappings = read_identities(&store).unwrap();
+        assert!(mappings.contains(&legacy));
+        assert!(mappings.iter().any(|mapping| {
+            mapping.session_id == native_id
+                && mapping.persona.as_deref() == Some("ada")
+                && mapping.provenance == "hosted-native:claude:ada:project"
+        }));
+        assert_eq!(
+            fl_watch::usage::resolve_persona(native_id, &mappings),
+            Attribution::Persona("Ada".into())
+        );
+        let report = aggregate_usage(
+            &store,
+            &UsageReportQuery {
+                since_ms: 0,
+                by: UsageGroupBy::Persona,
+            },
+            1_800_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(report.coverage.ambiguous_sources, 0);
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].key, "Ada");
+        assert_eq!(report.rows[0].input, Some(42));
     }
 
     #[test]

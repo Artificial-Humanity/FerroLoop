@@ -1,58 +1,13 @@
 //! Portable, content-free documents for retained per-source usage.
+pub use fl_core::vendor_adapter::{ClaudeWorkflowPath, claude_workflow_path};
 use serde::{Deserialize, Serialize};
 mod report;
 pub use report::*;
 
 pub const USAGE_PARSER_REVISION: u32 = 2;
 
-/// Classify only the known Claude project layout; unrelated files must never
-/// be discarded as duplicate usage or legacy workflow journals.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClaudeWorkflowPath {
-    Subagent { canonical: String, workflow: bool },
-    Journal,
-}
-pub fn claude_workflow_path(path: &str) -> Option<ClaudeWorkflowPath> {
-    let parts: Vec<_> = path
-        .split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    let i = parts
-        .windows(2)
-        .position(|w| w == [".claude", "projects"])?;
-    let tail = &parts[i + 2..];
-    if tail.len() < 4 || tail[2] != "subagents" {
-        return None;
-    }
-    let uuid = tail[1];
-    if uuid.len() != 36
-        || uuid.bytes().enumerate().any(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b != b'-'
-            } else {
-                !b.is_ascii_hexdigit()
-            }
-        })
-    {
-        return None;
-    }
-    let (file, workflow) = match &tail[3..] {
-        [file] => (*file, false),
-        ["workflows", wf, file] if wf.starts_with("wf_") => (*file, true),
-        _ => return None,
-    };
-    if workflow && file == "journal.jsonl" {
-        return Some(ClaudeWorkflowPath::Journal);
-    }
-    if !file.starts_with("agent-") || !file.ends_with(".jsonl") {
-        return None;
-    }
-    let canonical = format!("{}/{}/{}/{}", parts[..i].join("/"), tail[0], uuid, file);
-    Some(ClaudeWorkflowPath::Subagent {
-        canonical,
-        workflow,
-    })
-}
+/// Provenance namespace for exact ownership projected from hosted session history.
+pub const HOSTED_NATIVE_PROVENANCE_PREFIX: &str = "hosted-native:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -343,43 +298,104 @@ pub enum Attribution {
     Ambiguous,
 }
 
+#[derive(Clone, Copy)]
+struct PersonaClaim<'a> {
+    label: &'a str,
+    legacy: bool,
+}
+
+impl PersonaClaim<'_> {
+    /// Prefer legacy display spelling, using lexical order to break casing ties.
+    fn preferred(self, other: Self) -> Self {
+        if (!other.legacy, other.label) < (!self.legacy, self.label) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedIdentity<'a> {
+    Persona(PersonaClaim<'a>),
+    Unattributed,
+    Ambiguous,
+}
+
+impl<'a> ResolvedIdentity<'a> {
+    fn merge(self, other: Self) -> Self {
+        use ResolvedIdentity::*;
+        match (self, other) {
+            (Ambiguous, _) | (_, Ambiguous) => Ambiguous,
+            (Unattributed, claim) | (claim, Unattributed) => claim,
+            (Persona(a), Persona(b)) if a.label.eq_ignore_ascii_case(b.label) => {
+                Persona(a.preferred(b))
+            }
+            (Persona(_), Persona(_)) => Ambiguous,
+        }
+    }
+
+    fn attribution(self) -> Attribution {
+        match self {
+            Self::Persona(claim) => Attribution::Persona(claim.label.into()),
+            Self::Unattributed => Attribution::Unattributed,
+            Self::Ambiguous => Attribution::Ambiguous,
+        }
+    }
+}
+
+struct SessionIdentity<'a> {
+    persona: ResolvedIdentity<'a>,
+    parent: Option<&'a str>,
+}
+
+fn session_identity<'a>(
+    mappings: impl IntoIterator<Item = &'a IdentityMappingDocument>,
+) -> Option<SessionIdentity<'a>> {
+    let mut resolved = ResolvedIdentity::Unattributed;
+    let mut parent = None;
+    for mapping in mappings {
+        if let Some(label) = mapping.persona.as_deref() {
+            resolved = resolved.merge(ResolvedIdentity::Persona(PersonaClaim {
+                label,
+                legacy: !mapping
+                    .provenance
+                    .starts_with(HOSTED_NATIVE_PROVENANCE_PREFIX),
+            }));
+            if matches!(resolved, ResolvedIdentity::Ambiguous) {
+                return None;
+            }
+        }
+        if let Some(id) = mapping.parent_id.as_deref()
+            && *parent.get_or_insert(id) != id
+        {
+            return None;
+        }
+    }
+    Some(SessionIdentity {
+        persona: resolved,
+        parent,
+    })
+}
+
 pub fn resolve_persona(session: &str, mappings: &[IdentityMappingDocument]) -> Attribution {
     use std::collections::HashSet;
     let mut current = session;
-    let mut resolved: Option<String> = None;
+    let mut resolved = ResolvedIdentity::Unattributed;
     let mut seen = HashSet::new();
     loop {
-        if !seen.insert(current.to_owned()) {
+        if !seen.insert(current) {
             return Attribution::Ambiguous;
         }
-        let mut persona = None;
-        let mut parent = None;
-        let mut found = false;
-        for entry in mappings.iter().filter(|m| m.session_id == current) {
-            found = true;
-            if let Some(p) = entry.persona.as_deref() {
-                if persona.is_some_and(|old| old != p) {
-                    return Attribution::Ambiguous;
-                }
-                persona = Some(p);
-            }
-            if let Some(p) = entry.parent_id.as_deref() {
-                if parent.is_some_and(|old| old != p) {
-                    return Attribution::Ambiguous;
-                }
-                parent = Some(p);
-            }
-        }
-        if let Some(p) = persona {
-            if resolved.as_deref().is_some_and(|old| old != p) {
-                return Attribution::Ambiguous;
-            }
-            resolved = Some(p.to_owned());
-        }
-        if !found || parent.is_none() {
-            return resolved.map_or(Attribution::Unattributed, Attribution::Persona);
-        }
-        current = parent.unwrap();
+        let Some(identity) = session_identity(mappings.iter().filter(|m| m.session_id == current))
+        else {
+            return Attribution::Ambiguous;
+        };
+        resolved = resolved.merge(identity.persona);
+        let Some(parent) = identity.parent else {
+            return resolved.attribution();
+        };
+        current = parent;
     }
 }
 

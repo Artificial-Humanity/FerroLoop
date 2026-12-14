@@ -6,9 +6,21 @@ use super::columnar::{ColumnDef, ColumnTable, check_new_table, validate_row_grou
 use super::layout::{Op, backend, corrupt};
 use super::vector::{self, Fusion, KnowledgeHit, VectorCollection};
 use fl_core::StoreError;
+use fl_core::ferrowire::DeliveryReceipt;
+use fl_core::iri::Iri;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::ops::Bound::{Included, Unbounded};
+use std::sync::{Arc, OnceLock};
+
+#[cfg(target_os = "linux")]
+#[path = "durable_wire_lane.rs"]
+#[allow(
+    dead_code,
+    reason = "the private scheduler transport is not yet provisioned"
+)]
+pub(super) mod durable_wire_lane;
 
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
@@ -28,10 +40,191 @@ pub(super) type Vectors = BTreeMap<String, Arc<VectorCollection>>;
 /// copies only the collections it touches. A collection with no document is
 /// not kept, so two states with the same documents compare equal. Iteration is
 /// in `(collection, id)` order, the order the snapshot writes.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Docs(BTreeMap<String, Arc<Collection>>);
+#[derive(Clone, Debug, Default)]
+pub(super) struct Docs(
+    BTreeMap<String, Arc<Collection>>,
+    [WireJournalKeys; 2],
+    OnceLock<Arc<BTreeSet<Vec<u8>>>>,
+);
+
+impl PartialEq for Docs {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+fn reversed_key(key: &str) -> Vec<u8> {
+    key.bytes().rev().collect()
+}
+
+/// Journal keys are decimal strings without padding. Keep their numeric
+/// maxima derived from the documents so enrollment need not scan the table.
+#[derive(Clone, Debug, Default)]
+struct WireJournalKeys {
+    max: u64,
+    malformed: bool,
+    references: OnceLock<Arc<WireJournalReferences>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WireJournalReferences {
+    messages: BTreeMap<Iri, usize>,
+    malformed: usize,
+}
+
+impl WireJournalReferences {
+    fn message(slot: usize, row: &Value) -> Option<Iri> {
+        if slot == 0 {
+            crate::ferrowire::wire_journal_forward_id(row.as_str()?)
+        } else {
+            DeliveryReceipt::deserialize(row)
+                .ok()
+                .map(|receipt| receipt.message_id.0)
+        }
+    }
+
+    fn add(&mut self, message: Option<Iri>) {
+        if let Some(message) = message {
+            *self.messages.entry(message).or_default() += 1;
+        } else {
+            self.malformed += 1;
+        }
+    }
+
+    fn remove(&mut self, message: Option<Iri>) {
+        if let Some(message) = message {
+            let count = self
+                .messages
+                .get_mut(&message)
+                .expect("indexed Wire journal row");
+            *count -= 1;
+            if *count == 0 {
+                self.messages.remove(&message);
+            }
+        } else {
+            self.malformed -= 1;
+        }
+    }
+
+    fn replace(index: &mut Arc<Self>, slot: usize, prior: Option<&Value>, next: Option<&Value>) {
+        let prior = prior.map(|row| Self::message(slot, row));
+        let next = next.map(|row| Self::message(slot, row));
+        if prior == next {
+            return;
+        }
+        let index = Arc::make_mut(index);
+        if let Some(prior) = prior {
+            index.remove(prior);
+        }
+        if let Some(next) = next {
+            index.add(next);
+        }
+    }
+}
+
+impl WireJournalKeys {
+    fn slot(collection: &str) -> Option<usize> {
+        match collection {
+            super::doc::WIRE_MSG_LOG => Some(0),
+            super::doc::WIRE_RCPT_LOG => Some(1),
+            _ => None,
+        }
+    }
+
+    fn sequence(key: &str) -> Option<u64> {
+        if key.starts_with('0') || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        key.parse().ok()
+    }
+
+    fn add(&mut self, key: &str) {
+        match Self::sequence(key) {
+            Some(seq) => self.max = self.max.max(seq),
+            None => self.malformed = true,
+        }
+    }
+
+    fn deletion_requires_rebuild(&self, key: &str) -> bool {
+        Self::sequence(key).is_none_or(|seq| seq == self.max)
+    }
+}
 
 impl Docs {
+    pub(super) fn wire_journal_highest(&self, collection: &str) -> Result<u64, StoreError> {
+        let keys = &self.1[WireJournalKeys::slot(collection).expect("Wire journal collection")];
+        if keys.malformed {
+            return Err(StoreError::Decode(
+                "Wire journal has a malformed sequence key".into(),
+            ));
+        }
+        Ok(keys.max)
+    }
+
+    fn rebuild_wire_journal_keys(&mut self, collection: &str, slot: usize) {
+        let mut keys = WireJournalKeys::default();
+        if let Some(docs) = self.0.get(collection) {
+            for key in docs.keys() {
+                keys.add(key);
+            }
+        }
+        self.1[slot].max = keys.max;
+        self.1[slot].malformed = keys.malformed;
+    }
+
+    /// A retained journal-only reference would resolve to a new envelope.
+    /// Build each reverse index on first use and maintain it with document changes.
+    pub(super) fn require_wire_journal_id_absent(&self, id: &Iri) -> Result<(), StoreError> {
+        for collection in [super::doc::WIRE_MSG_LOG, super::doc::WIRE_RCPT_LOG] {
+            let slot = WireJournalKeys::slot(collection).expect("Wire journal collection");
+            let index = self.1[slot].references.get_or_init(|| {
+                let mut index = WireJournalReferences::default();
+                for (_, row) in self.in_collection(collection) {
+                    index.add(WireJournalReferences::message(slot, row));
+                }
+                Arc::new(index)
+            });
+            if index.malformed != 0 {
+                return Err(StoreError::Decode(
+                    "Wire send enrollment found a malformed journal row".into(),
+                ));
+            }
+            if index.messages.contains_key(id) {
+                return Err(StoreError::Decode(
+                    "Wire send enrollment found a preexisting journal reference".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Range over raw Inbox keys sharing the message suffix. The row's typed
+    /// ID disambiguates legacy keys containing the delimiter inside an ID.
+    /// Build the key index only for enrollment.
+    pub(super) fn wire_inbox_contains_message(&self, id: &str) -> bool {
+        let keys = self.2.get_or_init(|| {
+            Arc::new(
+                self.in_collection(super::doc::WIRE_INBOX)
+                    .map(|(key, _)| reversed_key(key))
+                    .collect(),
+            )
+        });
+        let suffix = reversed_key(&super::doc::pair("", id));
+        keys.range::<[u8], _>((Included(suffix.as_slice()), Unbounded))
+            .take_while(|key| key.starts_with(&suffix))
+            .any(|key| {
+                let mut raw = key.clone();
+                raw.reverse();
+                let raw = String::from_utf8(raw).expect("an indexed Inbox key was a string");
+                self.get(super::doc::WIRE_INBOX, &raw)
+                    .and_then(|row| row.get("message_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| {
+                        value == id || Iri::parse(value).is_ok_and(|value| value.as_str() == id)
+                    })
+            })
+    }
+
     pub(super) fn get(&self, collection: &str, id: &str) -> Option<&Value> {
         self.0.get(collection)?.get(id).map(|doc| &**doc)
     }
@@ -75,7 +268,25 @@ impl Docs {
 
     /// Insert or replace one document. Copies the collection only when it is shared.
     pub(super) fn insert(&mut self, collection: String, id: String, doc: Arc<Value>) {
-        Arc::make_mut(self.0.entry(collection).or_default()).insert(id, doc);
+        let journal = WireJournalKeys::slot(&collection);
+        let inbox_keys = self
+            .2
+            .get_mut()
+            .filter(|_| collection == super::doc::WIRE_INBOX);
+        let docs = Arc::make_mut(self.0.entry(collection).or_default());
+        if let Some(slot) = journal {
+            self.1[slot].add(&id);
+            if let Some(index) = self.1[slot].references.get_mut() {
+                let prior = docs.get(&id).map(AsRef::as_ref);
+                WireJournalReferences::replace(index, slot, prior, Some(&doc));
+            }
+        }
+        if let Some(keys) = inbox_keys
+            && !docs.contains_key(&id)
+        {
+            Arc::make_mut(keys).insert(reversed_key(&id));
+        }
+        docs.insert(id, doc);
     }
 
     /// Remove one document. A missing one copies nothing.
@@ -87,9 +298,22 @@ impl Docs {
             return;
         }
         let docs = Arc::make_mut(docs);
-        docs.remove(id);
+        let removed = docs.remove(id);
         if docs.is_empty() {
             self.0.remove(collection);
+        }
+        if collection == super::doc::WIRE_INBOX
+            && let Some(keys) = self.2.get_mut()
+        {
+            Arc::make_mut(keys).remove(&reversed_key(id));
+        }
+        if let Some(slot) = WireJournalKeys::slot(collection) {
+            if let Some(index) = self.1[slot].references.get_mut() {
+                WireJournalReferences::replace(index, slot, removed.as_deref(), None);
+            }
+            if self.1[slot].deletion_requires_rebuild(id) {
+                self.rebuild_wire_journal_keys(collection, slot);
+            }
         }
     }
 
@@ -104,19 +328,55 @@ impl Docs {
         if !changes_something {
             return;
         }
+        let slot = WireJournalKeys::slot(&collection);
+        let rebuild = slot.is_some_and(|slot| {
+            changes
+                .iter()
+                .any(|(key, doc)| doc.is_none() && self.1[slot].deletion_requires_rebuild(key))
+        });
+        let mut inbox_keys = self
+            .2
+            .get_mut()
+            .filter(|_| collection == super::doc::WIRE_INBOX);
         let docs = Arc::make_mut(self.0.entry(collection.clone()).or_default());
         for (id, doc) in changes {
             match doc {
                 Some(doc) => {
+                    if let Some(slot) = slot {
+                        self.1[slot].add(&id);
+                        if let Some(index) = self.1[slot].references.get_mut() {
+                            let prior = docs.get(&id).map(AsRef::as_ref);
+                            WireJournalReferences::replace(index, slot, prior, Some(&doc));
+                        }
+                    }
+                    if let Some(keys) = inbox_keys.as_deref_mut()
+                        && !docs.contains_key(&id)
+                    {
+                        Arc::make_mut(keys).insert(reversed_key(&id));
+                    }
                     docs.insert(id, doc);
                 }
                 None => {
-                    docs.remove(&id);
+                    if let Some(removed) = docs.remove(&id) {
+                        if let Some(keys) = inbox_keys.as_deref_mut() {
+                            Arc::make_mut(keys).remove(&reversed_key(&id));
+                        }
+                        if let Some(slot) = slot
+                            && let Some(index) = self.1[slot].references.get_mut()
+                        {
+                            WireJournalReferences::replace(index, slot, Some(&removed), None);
+                        }
+                    }
                 }
             }
         }
         if docs.is_empty() {
             self.0.remove(&collection);
+        }
+        if let Some(slot) = slot
+            && rebuild
+        {
+            self.rebuild_wire_journal_keys(&collection, slot);
         }
     }
 
@@ -130,13 +390,22 @@ impl Docs {
 impl Docs {
     /// From collections built in place. An empty collection is dropped.
     pub(super) fn from_nested(nested: BTreeMap<String, Collection>) -> Self {
-        Self(
+        let mut docs = Self(
             nested
                 .into_iter()
                 .filter(|(_, docs)| !docs.is_empty())
                 .map(|(collection, docs)| (collection, Arc::new(docs)))
                 .collect(),
-        )
+            Default::default(),
+            OnceLock::new(),
+        );
+        for collection in [super::doc::WIRE_MSG_LOG, super::doc::WIRE_RCPT_LOG] {
+            docs.rebuild_wire_journal_keys(
+                collection,
+                WireJournalKeys::slot(collection).expect("Wire journal collection"),
+            );
+        }
+        docs
     }
 }
 

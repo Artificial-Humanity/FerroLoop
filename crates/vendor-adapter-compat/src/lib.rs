@@ -13,6 +13,7 @@ mod muse_catalog;
 
 pub use claude::{ClaudeHostAdapter, ClaudePostCompactionContext};
 pub use codex::CodexHostAdapter;
+pub use ferrohost_adapter_muse::prune_muse_restore_roster;
 
 /// The native Muse catalog's effort lists and the terminal's accepted order.
 /// The composition test in `fl-cli` checks them against Wire's launch choices.
@@ -40,44 +41,44 @@ pub mod local_wire_copies {
 
 use std::sync::Arc;
 
+use ferrohost_adapter_claude::HostedClaudeAdapter;
+use ferrohost_adapter_codex::HostedCodexAdapter;
+use ferrohost_contracts::HostedPermissionFallback;
+use fl_core::permissions::{Transport, Vendor, VendorFacts, compile_posture};
 use fl_core::vendor_adapter::CatalogRegistry;
-use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
+use fl_core::{VendorAdapterError, VendorHostAdapterRegistry, VendorVersionRegistry};
 
-/// The permission arguments of a host launch or resume plan. The caller's precompiled
-/// arguments (`permission_args` of the request, from `compile_launch` of the agent's launch
-/// permission) are used as they are: the adapter adds no permission flag of its own, so the argv
-/// carries the permission exactly once. Without them (an older caller), the adapter compiles
-/// `posture` with `auto_approval` (the vendor's default when `None`), as before.
-pub(crate) fn host_permission_args(
-    vendor: fl_core::permissions::Vendor,
-    vendor_id: &str,
-    permission_args: Option<&[String]>,
+const CLAUDE_PERMISSION_FALLBACK: HostedPermissionFallback =
+    |posture, reviewer| compile_legacy_host_permissions(Vendor::Claude, posture, reviewer);
+const CODEX_PERMISSION_FALLBACK: HostedPermissionFallback =
+    |posture, reviewer| compile_legacy_host_permissions(Vendor::Codex, posture, reviewer);
+
+fn compile_legacy_host_permissions(
+    vendor: Vendor,
     posture: fl_core::permissions::Posture,
     auto_approval: Option<fl_core::permissions::AutoApproval>,
-) -> Result<Vec<String>, fl_core::VendorAdapterError> {
-    if let Some(args) = permission_args {
-        return Ok(args.to_vec());
-    }
+) -> Result<Vec<String>, VendorAdapterError> {
     let auto_approval = auto_approval.unwrap_or_else(|| vendor.default_auto_approval());
-    fl_core::permissions::compile_posture(
+    compile_posture(
         vendor,
-        &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+        &VendorFacts::new(Transport::Pty),
         posture,
         auto_approval,
     )
     .map(|plan| plan.launch_args)
-    .map_err(|e| fl_core::VendorAdapterError::PermissionRefused {
-        vendor: vendor_id.to_string(),
+    .map_err(|e| VendorAdapterError::PermissionRefused {
+        vendor: vendor.as_str().to_owned(),
         reason: format!("posture: {e}"),
     })
 }
 
-/// Build a [`VendorHostAdapterRegistry`] pre-populated with all concrete vendor host adapters
-/// implemented in this crate.
+/// Compose the native hosted adapters with FerroLoop's legacy permission compiler.
 pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
     let registry = VendorHostAdapterRegistry::new();
-    registry.register(Arc::new(ClaudeHostAdapter::new()));
-    registry.register(Arc::new(CodexHostAdapter::new()));
+    registry.register(Arc::new(HostedClaudeAdapter::new(
+        CLAUDE_PERMISSION_FALLBACK,
+    )));
+    registry.register(Arc::new(HostedCodexAdapter::new(CODEX_PERMISSION_FALLBACK)));
     registry
 }
 
@@ -106,13 +107,198 @@ pub fn default_catalog_registry() -> CatalogRegistry {
 
 #[cfg(test)]
 mod host_registry_tests {
-    use super::default_vendor_host_adapter_registry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{
+        ClaudeHostAdapter, CodexHostAdapter, HostedClaudeAdapter, HostedCodexAdapter,
+        default_vendor_host_adapter_registry,
+    };
+    use fl_core::permissions::{AutoApproval, Posture};
     use fl_core::vendor_adapter::{
-        AdapterIdentityBinding, TeardownTarget, VendorAdapterError, VendorLaunchRequest,
+        AdapterIdentityBinding, AttachOrResumeRequest, Launch, TeardownTarget, VendorAdapterError,
+        VendorHostAdapter, VendorLaunchRequest,
     };
 
     fn binding() -> AdapterIdentityBinding {
         AdapterIdentityBinding::new("test:ferris", 1, "Ferris.test", None)
+    }
+
+    fn launch_request(home: &std::path::Path) -> VendorLaunchRequest {
+        VendorLaunchRequest {
+            binding: binding(),
+            persona: "ferris".into(),
+            model: None,
+            thinking_effort: None,
+            initial_prompt: "hello".into(),
+            cwd: Some(home.to_path_buf()),
+            home_dir: Some(home.to_path_buf()),
+            remote_control: false,
+            posture: Posture::Auto,
+            auto_approval: None,
+            permission_args: None,
+        }
+    }
+
+    #[test]
+    fn default_host_registry_preserves_literal_permission_plans_and_refusal_order() {
+        struct Case<'a> {
+            vendor: &'static str,
+            compatibility: &'a dyn VendorHostAdapter,
+            legacy_args: &'static [&'static str],
+            unsupported_reviewer: AutoApproval,
+            refusal: &'static str,
+        }
+
+        let registry = default_vendor_host_adapter_registry();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let claude = ClaudeHostAdapter;
+        let codex = CodexHostAdapter::with_rpc_timeout(std::time::Duration::from_millis(25));
+        let cases = [
+            Case {
+                vendor: "claude",
+                compatibility: &claude,
+                legacy_args: &["--permission-mode", "auto"],
+                unsupported_reviewer: AutoApproval::AskHuman,
+                refusal: "posture: Claude does not support auto_approval `ask-human` (supported: native)",
+            },
+            Case {
+                vendor: "codex",
+                compatibility: &codex,
+                legacy_args: &["--approve-for-me"],
+                unsupported_reviewer: AutoApproval::Native,
+                refusal: "posture: Codex does not support auto_approval `native` (supported: vendor-reviewer, ask-human)",
+            },
+        ];
+        for Case {
+            vendor,
+            compatibility,
+            legacy_args,
+            unsupported_reviewer,
+            refusal,
+        } in cases
+        {
+            let adapter = registry.lookup(vendor).unwrap();
+            let mut request = launch_request(tmp.path());
+            let plan = adapter.prepare_launch(&request).unwrap();
+            assert_eq!(plan.permission_args, legacy_args);
+            assert_eq!(plan, compatibility.prepare_launch(&request).unwrap());
+
+            request.auto_approval = Some(unsupported_reviewer);
+            request.permission_args = Some(vec!["--caller-flag".into(), "literal".into()]);
+            let plan = adapter.prepare_launch(&request).unwrap();
+            assert_eq!(plan.permission_args, ["--caller-flag", "literal"]);
+            assert_eq!(&plan.argv[1..], ["--caller-flag", "literal", "hello"]);
+            assert_eq!(plan, compatibility.prepare_launch(&request).unwrap());
+
+            request.permission_args = Some(Vec::new());
+            let plan = adapter.prepare_launch(&request).unwrap();
+            assert!(plan.permission_args.is_empty());
+            assert_eq!(&plan.argv[1..], ["hello"]);
+            assert_eq!(plan, compatibility.prepare_launch(&request).unwrap());
+
+            request.model = Some("invalid model".into());
+            assert!(matches!(
+                adapter.prepare_launch(&request),
+                Err(VendorAdapterError::InvalidConfig { .. })
+            ));
+            request.permission_args = None;
+            let expected = VendorAdapterError::PermissionRefused {
+                vendor: vendor.into(),
+                reason: refusal.into(),
+            };
+            assert_eq!(adapter.prepare_launch(&request), Err(expected.clone()));
+            assert_eq!(compatibility.prepare_launch(&request), Err(expected));
+        }
+
+        let mut resume = AttachOrResumeRequest::new(binding(), " ");
+        resume.auto_approval = Some(AutoApproval::AskHuman);
+        let adapter = registry.lookup("claude").unwrap();
+        assert_eq!(
+            adapter.prepare_resume(&resume),
+            Err(VendorAdapterError::PermissionRefused {
+                vendor: "claude".into(),
+                reason:
+                    "posture: Claude does not support auto_approval `ask-human` (supported: native)"
+                        .into(),
+            }),
+        );
+        resume.permission_args = Some(Vec::new());
+        assert_eq!(
+            adapter.prepare_resume(&resume),
+            Err(VendorAdapterError::MissingSessionIdentity {
+                vendor: "claude".into(),
+                reason: concat!(
+                    "Claude `prepare_resume` requires an explicit vendor_session_id; ",
+                    "--continue and newest-by-mtime fallback are forbidden",
+                )
+                .into(),
+            }),
+        );
+    }
+
+    #[test]
+    fn native_hosts_invoke_the_injected_compiler_only_once_for_absent_args() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn fallback(
+            posture: Posture,
+            reviewer: Option<AutoApproval>,
+        ) -> Result<Vec<String>, VendorAdapterError> {
+            assert_eq!(posture, Posture::Bypass);
+            assert_eq!(reviewer, Some(AutoApproval::AskHuman));
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            Ok(vec!["--injected".into()])
+        }
+
+        let claude = HostedClaudeAdapter::new(fallback);
+        let codex = HostedCodexAdapter::new(fallback);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut request = launch_request(tmp.path());
+        request.posture = Posture::Bypass;
+        request.auto_approval = Some(AutoApproval::AskHuman);
+        for adapter in [&claude as &dyn VendorHostAdapter, &codex] {
+            for args in [vec![], vec!["--explicit".into()]] {
+                request.permission_args = Some(args.clone());
+                assert_eq!(
+                    adapter.prepare_launch(&request).unwrap().permission_args,
+                    args
+                );
+            }
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), 0);
+            request.permission_args = None;
+            assert_eq!(
+                adapter.prepare_launch(&request).unwrap().permission_args,
+                ["--injected"],
+            );
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1);
+        }
+
+        let mut resume = AttachOrResumeRequest::new(binding(), "explicit-id");
+        resume.posture = Posture::Bypass;
+        resume.auto_approval = Some(AutoApproval::AskHuman);
+        resume.permission_args = Some(Vec::new());
+        assert!(
+            claude
+                .prepare_resume(&resume)
+                .unwrap()
+                .permission_args
+                .is_empty()
+        );
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 0);
+        resume.permission_args = None;
+        assert_eq!(
+            claude.prepare_resume(&resume).unwrap().permission_args,
+            ["--injected"]
+        );
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(
+            codex.prepare_resume(&resume),
+            Err(VendorAdapterError::Unsupported {
+                vendor: "codex".into(),
+                operation: "prepare_resume".into(),
+                reason: "vendor `codex` does not support CLI resume launch plans".into(),
+            }),
+        );
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 0);
     }
 
     fn assert_overridden<T: std::fmt::Debug>(
@@ -141,19 +327,7 @@ mod host_registry_tests {
             let vendor = adapter.vendor_id().to_string();
             let tmp = tempfile::TempDir::new().unwrap();
 
-            let launch = adapter.prepare_launch(&VendorLaunchRequest {
-                binding: binding(),
-                persona: "ferris".into(),
-                model: None,
-                thinking_effort: None,
-                initial_prompt: "hello".into(),
-                cwd: Some(tmp.path().to_path_buf()),
-                home_dir: Some(tmp.path().to_path_buf()),
-                remote_control: false,
-                posture: Default::default(),
-                auto_approval: None,
-                permission_args: None,
-            });
+            let launch = adapter.prepare_launch(&launch_request(tmp.path()));
             assert_overridden(&vendor, "prepare_launch", &launch);
 
             // No session ID: every real `archive` refuses before touching the file system or a

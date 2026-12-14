@@ -219,6 +219,8 @@ fn registry_authority_is_held_during_wire_route_publication() {
                 dispatch_diagnostics: None,
                 registration_diagnostics: vec![],
                 pending_recipients: vec![],
+                delivery_observations: vec![],
+                delivery_observations_complete: None,
                 codex_queues: vec![],
             });
             writeln!(stream, "{}", serde_json::to_string(&status).unwrap()).unwrap();
@@ -388,6 +390,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         pid_start_time: None,
         created_at_ms: 1,
         updated_at_ms: 1,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     };
     if !owner_overlap {
@@ -456,7 +459,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
     // Codex supplies the thread ID. Hosted hydration adds only persona and generation.
     let mut current = register("hosted-native-thread");
     current.env("AGENT_HYDRATION_GENERATION", &generation);
-    let current = if owner_overlap {
+    let output = if owner_overlap {
         use fl_store::registry_authority::RegistryAuthorityGuard;
 
         let owner_guard = RegistryAuthorityGuard::acquire(&store, true).unwrap();
@@ -495,14 +498,40 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         drop(owner_guard);
         let output = child.wait_with_output().unwrap();
         assert!(
-            early_exit.is_none() && output.status.success(),
+            early_exit.is_none(),
             "startup should wait for the Owner guard: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap()
+        output
     } else {
-        run_json(current)
+        current.output().unwrap()
     };
+    if supervisor {
+        // The Owner-created row has an ID but no writable launch binding. It cannot
+        // establish a new supervisor destination or accept startup on that thread.
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("authenticated Owner"));
+        assert!(
+            RouteTable::load(Some(&env.routes_file))
+                .get("feira")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &ack_slug)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.agent_by_name("feira").unwrap(), supervisor_record);
+        daemon.stop();
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let current: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(current["hydration_ack"], "written");
     let ack = store
         .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &ack_slug)
@@ -568,16 +597,58 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         return;
     }
 
-    assert_eq!(foreign.status.code(), Some(3));
+    assert!(!foreign.status.success());
     let table = RouteTable::load(Some(&env.routes_file));
     assert_eq!(
         table
             .get("feira")
             .unwrap()
             .registered_hosted_launch("feira"),
-        None
+        Some(("codex:feira", generation.as_str()))
+    );
+    assert!(
+        !register("external-native-thread")
+            .output()
+            .unwrap()
+            .status
+            .success()
     );
 
+    hosted.vendor_session_id = Some("replacement-native-thread".into());
+    persist_hosted_session(&*store, &hosted, "owner").unwrap();
+    let wrong_current_native = register("hosted-native-thread")
+        .env("AGENT_HYDRATION_GENERATION", &newer_generation)
+        .output()
+        .unwrap();
+    assert!(!wrong_current_native.status.success());
+    let mut current = register("replacement-native-thread");
+    current.env("AGENT_HYDRATION_GENERATION", &newer_generation);
+    assert_eq!(run_json(current)["hydration_ack"], "written");
+    let table = RouteTable::load(Some(&env.routes_file));
+    let replacement = table.get("feira").unwrap();
+    assert_eq!(
+        replacement.route.session_identity(),
+        Some(("codex", "replacement-native-thread"))
+    );
+    assert_eq!(
+        replacement.registered_hosted_launch("feira"),
+        Some(("codex:feira", newer_generation.as_str()))
+    );
+
+    // Releasing the hosted route still permits external registration.
+    hosted.status = "stopped".into();
+    persist_hosted_session(&*store, &hosted, "owner").unwrap();
+    use fl_wire::daemon::{LocalClient, LocalRequest, LocalResponse};
+    let mut client =
+        LocalClient::connect(&env.sock_file, std::time::Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        client
+            .request(&LocalRequest::UnregisterRoute {
+                persona: "feira".into()
+            })
+            .unwrap(),
+        LocalResponse::RouteUnregistered
+    ));
     assert_eq!(
         run_json(register("external-native-thread"))["hydration_ack"],
         "not_written"
@@ -692,6 +763,7 @@ fn claude_hosted_fixture_for(
             runtime_leader_pid: Some(pid),
             created_at_ms: 3,
             updated_at_ms: 3,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         },
         message.id,
@@ -1223,6 +1295,7 @@ fn standalone_registration_refuses_a_partially_decodable_route_snapshot() {
     let damaged_snapshots: &[&[u8]] = &[
         br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"partial":null}"#,
         br#"{"entries":{},"unrelated":{"vendor":"codex","thread_id":"saved"}}"#,
+        br#"{"route_format":"ferrowire-route-envelope-v1","entries":{"unrelated":{"persona":"unrelated","updated_at":"2026-12-03T12:00:00.000Z","route":{"vendor":"codex","native_id":"saved","payload":{}}},"partial":null}}"#,
     ];
     let register = || {
         env.fl()
@@ -1416,6 +1489,108 @@ fn daemon_rebases_route_changes_after_other_process_publication() {
     assert!(after.get("stale").is_none());
     assert_eq!(after.get("separate"), before.get("separate"));
     assert!(after.get("online").is_some());
+    daemon.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_and_daemon_registrations_read_envelopes_and_write_legacy_routes() {
+    use fl_wire::daemon::{LocalClient, LocalRequest, LocalResponse};
+    use fl_wire::identity::{RouteTable, VendorRoute};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    let mut envelope = json!({
+        "route_format": "ferrowire-route-envelope-v1",
+        "entries": {"unrelated": {
+            "persona": "unrelated",
+            "updated_at": "2026-12-03T12:00:00.000Z",
+            "identity_at": "2026-12-03T11:59:00.000Z",
+            "explicit": true,
+            "hosted_id": "codex:unrelated",
+            "hydration_generation": "fixture-generation",
+            "registered_hosted_native_id": "saved-thread",
+            "route": {
+                "vendor": "codex", "native_id": "saved-thread",
+                "payload": {"cwd": "../workspace/./unrelated"},
+            },
+        }},
+        "registration_diagnostics": [{
+            "at": "2026-12-03T12:00:01.000Z", "count": 2, "persona": "unrelated",
+            "outcome": "refused", "reason": "registration_contention",
+            "challenger_adapter": "claude", "replace": false,
+        }],
+    });
+    let mut expected_unrelated = envelope["entries"]["unrelated"].clone();
+    expected_unrelated["route"] = json!({
+        "kind": "codex", "thread_id": "saved-thread", "cwd": "../workspace/./unrelated",
+    });
+    let publish_envelope = |snapshot: &Value| {
+        let _writer = RouteTable::lock_registration_file(&env.routes_file).unwrap();
+        std::fs::write(&env.routes_file, serde_json::to_vec(snapshot).unwrap()).unwrap();
+    };
+    let read_legacy = || -> Value {
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&env.routes_file).unwrap()).unwrap();
+        assert!(saved.get("route_format").is_none(), "{saved}");
+        assert_eq!(saved["entries"]["unrelated"], expected_unrelated);
+        saved
+    };
+    publish_envelope(&envelope);
+
+    let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
+    let mut daemon = claude_hook_store_daemon(&env, &store);
+    let output = env
+        .fl()
+        .env("FL_WIRE_SOCKET", env.root.join("offline.sock"))
+        .env("CODEX_THREAD_ID", "separate-thread")
+        .args(["wire", "register", "separate", "--project", "ferroloop"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let after_cli = read_legacy();
+    assert_eq!(
+        after_cli["registration_diagnostics"],
+        envelope["registration_diagnostics"]
+    );
+    let separate = &after_cli["entries"]["separate"];
+    assert_eq!(separate["route"]["kind"], "codex");
+    assert_eq!(separate["route"]["thread_id"], "separate-thread");
+
+    // Simulate a newer writer publishing the CLI's registration as an envelope
+    // while the daemon still holds its startup snapshot.
+    envelope["entries"]["separate"] = separate.clone();
+    envelope["entries"]["separate"]["route"] = json!({
+        "vendor": "codex", "native_id": "separate-thread",
+        "payload": {"cwd": separate["route"]["cwd"]},
+    });
+    envelope["registration_diagnostics"][0]["count"] = json!(3);
+    publish_envelope(&envelope);
+    let online_socket = env.root.join("online.sock");
+    let mut client = LocalClient::connect(&env.sock_file, Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        client
+            .request(&LocalRequest::register(
+                "online",
+                VendorRoute::Webhook {
+                    socket_path: online_socket.clone(),
+                },
+                true,
+            ))
+            .unwrap(),
+        LocalResponse::RouteRegistered
+    ));
+    let after_daemon = read_legacy();
+    assert_eq!(after_daemon["entries"]["separate"], *separate);
+    assert_eq!(
+        after_daemon["entries"]["online"]["route"],
+        json!({"kind": "webhook", "socket_path": online_socket})
+    );
+    assert_eq!(
+        after_daemon["registration_diagnostics"],
+        envelope["registration_diagnostics"]
+    );
     daemon.stop();
 }
 
@@ -3172,6 +3347,7 @@ fn daemon_hosted_replace_operator_replace_and_foreign_child_replace_e2e() {
         pid_start_time: None,
         created_at_ms: 1,
         updated_at_ms: 1,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     };
     fl_hub::lifecycle::persist_hosted_session(&*store, &hosted_agy, "owner").unwrap();

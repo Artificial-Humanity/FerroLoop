@@ -1323,6 +1323,8 @@ fn ferrostore_meets_the_store_contracts() {
     fl_core::conformance::agent_registry(fresh);
     fl_core::conformance::state_store(fresh);
     fl_core::conformance::message_store(fresh);
+    fl_core::conformance::wire_queue_guard_store(fresh);
+    fl_core::conformance::wire_queue_retention_store(fresh);
     fl_core::conformance::workflow_store(fresh);
     fl_core::conformance::escalations(|| {
         let (s, g) = fresh();
