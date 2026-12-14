@@ -1,6 +1,7 @@
 #[path = "common/registry.rs"]
 mod registry;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -119,6 +120,49 @@ impl Drop for RunningHubGuard {
 }
 
 #[test]
+fn arch_scan_walk_respects_monorepo_component_boundaries() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("Cargo.toml"), include_str!("../../../Cargo.toml")).unwrap();
+
+    let included = [
+        "crates/core/Cargo.toml",
+        "components/FerroHost/Cargo.toml",
+        "components/FerroHost/host/Cargo.toml",
+        "components/FerroHost/proto/Cargo.toml",
+        "components/FerroHost/contracts/Cargo.toml",
+        "components/FerroHost/build/stamp.rs",
+    ];
+    let excluded = [
+        "submodules/FerroState/Cargo.toml",
+        "submodules/FerroHost/host/Cargo.toml",
+        "components/FerroHost/.git",
+        "components/FerroDeck/Cargo.toml",
+        "components/FerroGate/Cargo.toml",
+        "components/FerroState/Cargo.toml",
+        "components/FerroStore/Cargo.toml",
+        "components/FerroTrack/Cargo.toml",
+        "components/FerroWire/Cargo.toml",
+    ];
+    for path in included.into_iter().chain(excluded) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+
+    let discovered: BTreeSet<_> = fl_hub::discovery::arch_scan_walk(root)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.path().strip_prefix(root).unwrap().to_path_buf())
+        .collect();
+    let expected = included
+        .into_iter()
+        .chain(["Cargo.toml"])
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(discovered, expected);
+}
+
+#[test]
 fn fl_arch_init_show_check_and_likec4_export_end_to_end() {
     let env = TestEnv::new();
     env.write_config();
@@ -143,43 +187,6 @@ fn fl_arch_init_show_check_and_likec4_export_end_to_end() {
         repo_check["violations"]
     );
     assert_eq!(repo_check["violations"].as_array().unwrap().len(), 0);
-
-    let repo_scan = fl_hub::scan_workspace_for_arch(repo_root).unwrap();
-    for path in [
-        "components/FerroHost/host/Cargo.toml",
-        "components/FerroHost/proto/Cargo.toml",
-        "components/FerroHost/contracts/Cargo.toml",
-        "components/FerroHost/build/stamp.rs",
-    ] {
-        assert!(
-            repo_scan.repo_files.iter().any(|file| file == path),
-            "{path}"
-        );
-    }
-    assert!(
-        !repo_scan
-            .repo_files
-            .iter()
-            .any(|file| file == "components/FerroHost/.git")
-    );
-
-    for standalone in [
-        "FerroDeck",
-        "FerroGate",
-        "FerroState",
-        "FerroStore",
-        "FerroTrack",
-        "FerroWire",
-    ] {
-        let prefix = format!("components/{standalone}/");
-        assert!(
-            repo_scan
-                .repo_files
-                .iter()
-                .all(|file| !file.starts_with(&prefix)),
-            "architecture scan included {standalone}"
-        );
-    }
 
     let repo_show = run_json({
         let mut c = env.fl_in(repo_root);
