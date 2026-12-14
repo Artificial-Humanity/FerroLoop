@@ -131,62 +131,112 @@ pub fn dirty_str(d: Option<bool>) -> &'static str {
     }
 }
 
-/// The git directory of the checkout holding `start`: `<dir>/.git` as a directory, or as a
-/// file `gitdir: <path>` (a linked worktree or a submodule), searched from `start` upward.
-/// Only the first `.git` is considered. It must belong to a standalone FerroHost checkout
-/// or to a parent checkout with FerroHost committed at [`MONOREPO_COMPONENT`].
-pub fn git_dir(start: &Path) -> Option<PathBuf> {
-    git_dir_until(start, &[])
+struct Checkout {
+    root: PathBuf,
+    git_dir: PathBuf,
+    embedded: bool,
 }
 
-/// [`git_dir`] that does not ascend into a directory of `ceilings` (git's
-/// `GIT_CEILING_DIRECTORIES`): `start` itself is always checked.
-pub fn git_dir_until(start: &Path, ceilings: &[PathBuf]) -> Option<PathBuf> {
-    for dir in start.ancestors() {
-        if dir != start && ceilings.iter().any(|c| c == dir) {
+/// Find metadata for a possible FerroHost checkout, regardless of whether HEAD contains it.
+/// Stop at the first `.git` entry, even when it is malformed.
+fn checkout_candidate(start: &Path, ceilings: &[PathBuf]) -> Option<Checkout> {
+    for root in start.ancestors() {
+        if root != start && ceilings.iter().any(|c| c == root) {
             break;
         }
-        let dot = dir.join(".git");
-        match dot.symlink_metadata() {
+        let dot = root.join(".git");
+        let metadata = match dot.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
-            Ok(_) => {}
+            Ok(metadata) => metadata,
+        };
+        let component = root.join(MONOREPO_COMPONENT);
+        let embedded = start.starts_with(&component);
+        let workspace = if embedded { &component } else { root };
+        if !workspace.join(WORKSPACE_MARKER).is_file() {
+            return None;
         }
-        let git_dir = if dot.is_dir() {
+        let git_dir = if metadata.is_dir() {
             dot
-        } else if dot.is_file() {
+        } else if metadata.is_file() {
             let text = std::fs::read_to_string(&dot).ok()?;
-            let target = text.trim().strip_prefix("gitdir:")?.trim();
+            let target = text
+                .strip_prefix("gitdir: ")?
+                .trim_end_matches(['\r', '\n']);
             if target.is_empty() {
                 return None;
             }
-            let p = Path::new(target);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                dir.join(p)
-            }
+            root.join(target)
         } else {
             return None;
         };
-        return is_workspace_checkout(dir, start).then_some(git_dir);
+        return Some(Checkout {
+            root: root.to_path_buf(),
+            git_dir,
+            embedded,
+        });
     }
     None
 }
 
-fn is_workspace_checkout(root: &Path, start: &Path) -> bool {
-    let component = root.join(MONOREPO_COMPONENT);
-    if !start.starts_with(&component) {
-        return root.join(WORKSPACE_MARKER).is_file();
+impl Checkout {
+    fn verified(mut self) -> Option<Self> {
+        self.git_dir = self.git_dir.canonicalize().ok()?;
+        self.root = self.root.canonicalize().ok()?;
+        // Git can walk past an invalid .git directory. Accept discovery only if both
+        // paths match our candidate, then pin all subsequent commands to those paths.
+        let identity = run_git(
+            &self.root,
+            &["rev-parse", "--absolute-git-dir", "--show-toplevel"],
+        )?;
+        let mut paths = identity.lines();
+        let git_dir = Path::new(paths.next()?).canonicalize().ok()?;
+        let root = Path::new(paths.next()?).canonicalize().ok()?;
+        if git_dir != self.git_dir || root != self.root || paths.next().is_some() {
+            return None;
+        }
+        let dot = self.root.join(".git");
+        if dot.is_file() {
+            // Git may infer this root from a gitfile that points at someone else's
+            // metadata. Require the metadata to identify this worktree in return.
+            if self.git_dir.join("commondir").is_file() {
+                let backlink = std::fs::read_to_string(self.git_dir.join("gitdir")).ok()?;
+                let backlink = self.git_dir.join(backlink.trim_end_matches(['\r', '\n']));
+                if backlink.canonicalize().ok()? != dot {
+                    return None;
+                }
+            } else {
+                let worktree =
+                    self.git(&["config", "--local", "--path", "--get", "core.worktree"])?;
+                let worktree = self.git_dir.join(worktree.trim_end_matches(['\r', '\n']));
+                if worktree.canonicalize().ok()? != self.root {
+                    return None;
+                }
+            }
+        }
+        Some(self)
     }
 
-    // A source copy can have the expected path and marker on disk. Require both the
-    // marker and the daemon manifest in HEAD before borrowing the parent's provenance.
-    component.join(WORKSPACE_MARKER).is_file()
-        && [WORKSPACE_MARKER, "host/Cargo.toml"].iter().all(|file| {
-            let object = format!("HEAD:{MONOREPO_COMPONENT}/{file}");
-            run_git(root, &["cat-file", "-t", &object]).is_some_and(|kind| kind.trim() == "blob")
-        })
+    fn git(&self, args: &[&str]) -> Option<String> {
+        let mut cmd = git_command(&self.root);
+        cmd.arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
+            .arg(&self.root)
+            .args(args);
+        git_output(cmd)
+    }
+
+    fn contains_workspace(&self, commit: &str) -> bool {
+        // A source copy can have the expected path and marker on disk. Before stamping
+        // with the parent commit, require its tree to contain both identifying files.
+        !self.embedded
+            || [WORKSPACE_MARKER, "host/Cargo.toml"].iter().all(|file| {
+                let object = format!("{commit}:{MONOREPO_COMPONENT}/{file}");
+                self.git(&["cat-file", "-t", &object])
+                    .is_some_and(|kind| kind.trim() == "blob")
+            })
+    }
 }
 
 /// The directory that holds `refs/` and `packed-refs`: `commondir` of a linked worktree
@@ -205,22 +255,33 @@ pub fn common_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
-/// The files whose change moves the commit: `HEAD`, the ref it names and `packed-refs`. Not
-/// the index: a `git add` changes no commit and no dirty state, and a rerun costs a rebuild.
-/// Only those that exist: a path that is missing makes cargo rerun the script on every build.
+/// Watch the metadata that can move HEAD. Only watch paths that exist, since Cargo
+/// reruns the script on every build for a missing path.
 pub fn watch_paths(git_dir: &Path) -> Vec<PathBuf> {
     let common = common_dir(git_dir);
-    let mut out = vec![git_dir.join("HEAD")];
+    let mut out = vec![git_dir.join("HEAD"), common.join("packed-refs")];
     if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD"))
-        && let Some(r) = head.trim().strip_prefix("ref:")
+        && let Some(reference) = head.trim().strip_prefix("ref:").map(str::trim)
+        && reference.starts_with("refs/")
+        && !reference.contains('\\')
+        && !reference
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
     {
-        let r = r.trim();
-        // A ref name is a relative path under `refs/`; refuse anything that climbs out.
-        if r.starts_with("refs/") && !r.split('/').any(|c| c == ".." || c.is_empty()) {
-            out.push(common.join(r));
+        let loose = common.join(reference);
+        if loose.is_file() {
+            out.push(loose);
+        } else if let Some(dir) = loose
+            .ancestors()
+            .skip(1)
+            .take_while(|path| path.starts_with(&common))
+            .find(|path| path.is_dir())
+        {
+            // A commit on a packed branch can create a loose ref without touching
+            // HEAD or packed-refs. Watch the nearest existing ref directory.
+            out.push(dir.to_path_buf());
         }
     }
-    out.push(common.join("packed-refs"));
     out.retain(|p| p.exists());
     out
 }
@@ -251,40 +312,29 @@ pub fn inputs(manifest_dir: &Path, crates: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
+fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.env("GIT_NO_LAZY_FETCH", "1")
+    scrub_git_env(&mut cmd)
+        .env("GIT_NO_LAZY_FETCH", "1")
         .arg("-C")
-        .arg(dir)
-        .args(args);
-    let out = scrub_git_env(&mut cmd).output().ok()?;
+        .arg(dir);
+    cmd
+}
+
+fn git_output(mut cmd: Command) -> Option<String> {
+    let out = cmd.output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Stamp the checkout holding `manifest_dir` with the real git, clock and environment.
-pub fn collect(manifest_dir: &Path, inputs: &[PathBuf]) -> Stamp {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let ceilings: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
-        .map(|v| std::env::split_paths(&v).collect())
-        .unwrap_or_default();
-    collect_in(
-        manifest_dir,
-        &ceilings,
-        inputs,
-        std::env::var("SOURCE_DATE_EPOCH").ok().as_deref(),
-        now,
-    )
+fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = git_command(dir);
+    cmd.args(args);
+    git_output(cmd)
 }
 
-/// [`collect`] with the ceilings, `SOURCE_DATE_EPOCH` and clock passed in.
-///
-/// Our own probe ([`git_dir_until`]) decides whether this is a checkout at all: git is asked
-/// only inside one. No `.git` at or above `manifest_dir` (a tarball, `cargo publish`) stamps
-/// [`UNKNOWN`]; so does a `git` that is missing or fails.
+/// Collect a stamp with explicit ceilings, `SOURCE_DATE_EPOCH` and clock.
 pub fn collect_in(
     manifest_dir: &Path,
     ceilings: &[PathBuf],
@@ -292,10 +342,22 @@ pub fn collect_in(
     source_date_epoch: Option<&str>,
     now: u64,
 ) -> Stamp {
-    let have_git = git_dir_until(manifest_dir, ceilings).is_some();
-    let rev = have_git
-        .then(|| run_git(manifest_dir, &["rev-parse", "HEAD"]))
-        .flatten();
+    let checkout = checkout_candidate(manifest_dir, ceilings).and_then(Checkout::verified);
+    collect_checkout(checkout.as_ref(), inputs, source_date_epoch, now)
+}
+
+fn collect_checkout(
+    checkout: Option<&Checkout>,
+    inputs: &[PathBuf],
+    source_date_epoch: Option<&str>,
+    now: u64,
+) -> Stamp {
+    let Some((checkout, rev)) = checkout.and_then(|checkout| {
+        let rev = parse_commit(&checkout.git(&["rev-parse", "--verify", "HEAD^{commit}"])?)?;
+        checkout.contains_workspace(&rev).then_some((checkout, rev))
+    }) else {
+        return make_stamp(None, None, None, source_date_epoch, now);
+    };
     // Dirty is the state of the binary's own inputs; with none given, of the whole tree.
     let mut status_args: Vec<&str> = vec![
         "--no-optional-locks",
@@ -311,14 +373,10 @@ pub fn collect_in(
         status_args.push("--");
         status_args.extend(paths.iter().map(String::as_str));
     }
-    let status = have_git
-        .then(|| run_git(manifest_dir, &status_args))
-        .flatten();
-    let ct = have_git
-        .then(|| run_git(manifest_dir, &["log", "-1", "--format=%ct", "HEAD"]))
-        .flatten();
+    let status = checkout.git(&status_args);
+    let ct = checkout.git(&["log", "-1", "--format=%ct", &rev]);
     make_stamp(
-        rev.as_deref(),
+        Some(&rev),
         status.as_deref(),
         ct.as_deref(),
         source_date_epoch,
@@ -357,9 +415,19 @@ pub fn cargo_lines(stamp: &Stamp, release_id: Option<&str>, watch: &[PathBuf]) -
 pub fn emit(crates: &[&str]) {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let inputs = inputs(&manifest_dir, crates);
-    let stamp = collect(&manifest_dir, &inputs);
-    let mut watch = git_dir(&manifest_dir)
-        .map(|g| watch_paths(&g))
+    let ceilings: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let epoch = std::env::var("SOURCE_DATE_EPOCH").ok();
+    let checkout = checkout_candidate(&manifest_dir, &ceilings).and_then(Checkout::verified);
+    let stamp = collect_checkout(checkout.as_ref(), &inputs, epoch.as_deref(), now);
+    // Even before the import is in HEAD, the first commit must invalidate the stamp.
+    let mut watch = checkout
+        .as_ref()
+        .map(|checkout| watch_paths(&checkout.git_dir))
         .unwrap_or_default();
     // Cargo reruns on every build for a watch path that does not exist.
     watch.extend(inputs.into_iter().filter(|path| path.exists()));
@@ -394,7 +462,11 @@ mod tests {
         assert!(dirty_from_porcelain("?? new.rs\n"));
     }
 
-    /// Make `root` look like a checkout of this workspace to [`git_dir_until`].
+    fn git_dir(start: &Path) -> Option<PathBuf> {
+        checkout_candidate(start, &[]).map(|checkout| checkout.git_dir)
+    }
+
+    /// Make `root` look like a possible checkout of this workspace.
     fn add_marker(root: &Path) {
         let m = root.join(WORKSPACE_MARKER);
         std::fs::create_dir_all(m.parent().unwrap()).unwrap();
@@ -603,7 +675,7 @@ mod tests {
         // ...and the marker alone, with no `.git`, is not a checkout.
         let loose = tmp.path().join("loose");
         add_marker(&loose);
-        assert_eq!(git_dir_until(&loose, &[tmp.path().to_path_buf()]), None);
+        assert!(checkout_candidate(&loose, &[tmp.path().to_path_buf()]).is_none());
         // The stamp of such a tree is unknown even though git would answer for `home`.
         let s = collect_in(&pkg, &[], &[], None, 5);
         assert_eq!((s.commit.as_str(), s.dirty, s.time), (UNKNOWN, None, 5));
@@ -674,7 +746,7 @@ mod tests {
             &repo,
             &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]
         ));
-        let g = git_dir_until(&wt, &ceil).unwrap();
+        let g = checkout_candidate(&wt, &ceil).unwrap().git_dir;
         let watch = watch_paths(&g);
         assert!(
             watch.iter().any(|p| p.ends_with("refs/heads/side")),
@@ -746,6 +818,64 @@ mod tests {
 
         std::fs::write(host.join(".git"), "gitdir: ../../../.git\n").unwrap();
         assert_eq!(collect(), unknown);
+    }
+
+    #[test]
+    fn malformed_nested_git_directory_cannot_stamp_the_outer_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path();
+        assert!(git(outer, &["init", "-q"]));
+        let nested = outer.join("nested");
+        for root in [outer, nested.as_path()] {
+            let component = root.join(MONOREPO_COMPONENT);
+            add_marker(&component);
+            std::fs::create_dir_all(component.join("host")).unwrap();
+            std::fs::write(component.join("host/Cargo.toml"), "").unwrap();
+        }
+        assert!(git(outer, &["add", "."]));
+        assert!(git(outer, &["commit", "-qm", "outer checkout"]));
+        std::fs::create_dir(nested.join(".git")).unwrap();
+
+        let host = nested.join(MONOREPO_COMPONENT).join("host");
+        let stamp = collect_in(&host, &[], &[], None, 5);
+        assert_eq!(stamp, make_stamp(None, None, None, None, 5));
+        assert!(
+            !cargo_lines(&stamp, Some("outer-release"), &[])
+                .iter()
+                .any(|line| line.contains("FL_RELEASE_ID="))
+        );
+    }
+
+    #[test]
+    fn a_gitfile_cannot_claim_another_worktrees_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(git(&repo, &["init", "-q"]));
+        add_marker(&repo);
+        assert!(git(&repo, &["add", "."]));
+        assert!(git(&repo, &["commit", "-qm", "standalone Host"]));
+        let linked = tmp.path().join("linked");
+        assert!(git(
+            &repo,
+            &["worktree", "add", "-qd", linked.to_str().unwrap()]
+        ));
+        assert_eq!(collect_in(&linked, &[], &[], None, 5).dirty, Some(false));
+
+        let copy = tmp.path().join("copy");
+        add_marker(&copy);
+        for git_dir in [repo.join(".git"), git_dir(&linked).unwrap()] {
+            std::fs::write(
+                copy.join(".git"),
+                format!("gitdir: {}\n", git_dir.display()),
+            )
+            .unwrap();
+            assert_eq!(
+                collect_in(&copy, &[], &[], None, 5),
+                make_stamp(None, None, None, None, 5),
+                "{git_dir:?}"
+            );
+        }
     }
 
     #[test]
