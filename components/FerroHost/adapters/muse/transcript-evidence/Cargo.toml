@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-muse-transcript-evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Muse transcript display, usage, and accepted user intent evidence"
+
+[dependencies]
+serde_json.workspace = true

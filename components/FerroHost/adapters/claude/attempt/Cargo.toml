@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-claude-attempt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native standalone Claude CLI attempt dialect"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }

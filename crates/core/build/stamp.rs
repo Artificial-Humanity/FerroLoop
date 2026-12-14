@@ -8,8 +8,9 @@
 //!
 //! A build script calls [`emit`]; it prints these `cargo:` lines:
 //! - `rustc-env=FL_BUILD_COMMIT`: the full `HEAD` commit, or `unknown`.
-//! - `rustc-env=FL_BUILD_FERROHOST_COMMIT`: the FerroHost checkout's full `HEAD` commit
-//!   when the build uses its sources and Git can read its checkout, or `unknown`.
+//! - `rustc-env=FL_BUILD_FERROHOST_COMMIT`: the full commit containing FerroHost when the
+//!   build uses its sources. This is the workspace commit for the tracked component
+//!   or the child commit for a legacy gitlink checkout. Otherwise it is `unknown`.
 //! - `rustc-env=FL_BUILD_DIRTY`: `true`, `false` or `unknown`. Dirty means: a file the binary is
 //!   built from (the `src`, `build`, `build.rs` and `Cargo.toml` of every crate in the
 //!   package's path-dependency closure, and the workspace `Cargo.toml` and `Cargo.lock`)
@@ -44,7 +45,7 @@ pub const UNKNOWN: &str = "unknown";
 pub struct Stamp {
     /// A full lowercase hex commit id, or [`UNKNOWN`].
     pub commit: String,
-    /// The checked-out FerroHost commit, when FerroHost is a build input.
+    /// The commit containing FerroHost, when FerroHost is a build input.
     pub ferrohost_commit: Option<String>,
     /// `None` when git could not say.
     pub dirty: Option<bool>,
@@ -286,13 +287,18 @@ pub const CRATE_INPUTS: [&str; 4] = ["src", "build", "build.rs", "Cargo.toml"];
 /// Workspace files every stamped crate builds with, including this shared build helper.
 pub const WORKSPACE_INPUTS: [&str; 3] = ["Cargo.toml", "Cargo.lock", WORKSPACE_MARKER];
 const FERROHOST_SUBMODULE: &str = "submodules/FerroHost";
+const FERROHOST_COMPONENT: &str = "components/FerroHost";
 
-fn ferrohost_input_root(manifest_dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
+fn ferrohost_input_root(
+    manifest_dir: &Path,
+    paths: &[PathBuf],
+    relative_root: &str,
+) -> Option<PathBuf> {
     let host = manifest_dir
         .join("../..")
         .canonicalize()
         .ok()?
-        .join(FERROHOST_SUBMODULE);
+        .join(relative_root);
     paths
         .iter()
         .any(|path| path.starts_with(&host))
@@ -314,13 +320,15 @@ pub fn inputs(manifest_dir: &Path, crates: &[&str]) -> Vec<PathBuf> {
         .chain(WORKSPACE_INPUTS.iter().map(|i| root.join(i)))
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
-    if let Some(host) = ferrohost_input_root(manifest_dir, &out) {
-        out.extend(
-            ["Cargo.toml", "Cargo.lock", "build"]
-                .into_iter()
-                .map(|input| host.join(input))
-                .filter(|path| path.exists()),
-        );
+    for relative_root in [FERROHOST_COMPONENT, FERROHOST_SUBMODULE] {
+        if let Some(host) = ferrohost_input_root(manifest_dir, &out, relative_root) {
+            out.extend(
+                ["Cargo.toml", "Cargo.lock", "build"]
+                    .into_iter()
+                    .map(|input| host.join(input))
+                    .filter(|path| path.exists()),
+            );
+        }
     }
     out.sort();
     out.dedup();
@@ -381,7 +389,7 @@ fn git_status<'a>(
 }
 
 fn workspace_status(dir: &Path, paths: &[PathBuf]) -> Option<String> {
-    let Some(host) = ferrohost_input_root(dir, paths) else {
+    let Some(host) = ferrohost_input_root(dir, paths, FERROHOST_SUBMODULE) else {
         return git_status(dir, paths.iter().map(PathBuf::as_path), None);
     };
     let (child, mut parent): (Vec<_>, Vec<_>) = paths
@@ -445,11 +453,20 @@ pub fn collect_in(
         source_date_epoch,
         now,
     );
-    stamp.ferrohost_commit = ferrohost_input_root(manifest_dir, inputs).and_then(|host| {
+    if ferrohost_input_root(manifest_dir, inputs, FERROHOST_COMPONENT).is_some() {
+        // The component shares the parent commit once its workspace manifest is tracked.
+        let manifest = format!("{}:{FERROHOST_COMPONENT}/Cargo.toml", stamp.commit);
+        if stamp.commit != UNKNOWN
+            && run_git(manifest_dir, ["cat-file", "-t", &manifest])
+                .is_some_and(|kind| kind.trim() == "blob")
+        {
+            stamp.ferrohost_commit = Some(stamp.commit.clone());
+        }
+    } else if let Some(host) = ferrohost_input_root(manifest_dir, inputs, FERROHOST_SUBMODULE) {
         // Even a parent outside the Git ceilings cannot serve as child metadata.
         let parent_git = parent_git.or_else(|| git_dir(manifest_dir));
-        ferrohost_commit(&host, parent_git.as_deref())
-    });
+        stamp.ferrohost_commit = ferrohost_commit(&host, parent_git.as_deref());
+    }
     stamp
 }
 
@@ -491,7 +508,8 @@ pub fn emit(crates: &[&str]) {
     let stamp = collect(&manifest_dir, &inputs);
     let parent_git = git_dir(&manifest_dir);
     let mut watch = parent_git.as_deref().map(watch_paths).unwrap_or_default();
-    if let Some(host) = ferrohost_input_root(&manifest_dir, &inputs) {
+    watch.extend(parent_git.as_deref().and_then(watch_for_loose_head));
+    if let Some(host) = ferrohost_input_root(&manifest_dir, &inputs, FERROHOST_SUBMODULE) {
         watch.extend(ferrohost_watch_paths(
             &host,
             parent_git.as_deref(),
@@ -823,6 +841,59 @@ mod tests {
             (clean.commit.clone(), Some(false))
         );
         assert_eq!(w.time, clean.time);
+    }
+
+    #[test]
+    fn tracked_ferrohost_build_inputs_use_the_workspace_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let manifest = repo.join("crates/a");
+        let host = repo.join(FERROHOST_COMPONENT);
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::create_dir_all(host.join("host/src")).unwrap();
+        std::fs::create_dir_all(host.join("host/tests")).unwrap();
+        if !git(repo, &["init", "-q"]) {
+            eprintln!(
+                "SKIP tracked_ferrohost_build_inputs_use_the_workspace_commit: `git init` failed"
+            );
+            return;
+        }
+        add_marker(repo);
+        std::fs::write(manifest.join("Cargo.toml"), "parent manifest").unwrap();
+        assert!(git(repo, &["add", "."]));
+        assert!(git(repo, &["commit", "-qm", "parent"]));
+
+        std::fs::write(host.join("Cargo.toml"), "host workspace").unwrap();
+        std::fs::write(host.join("Cargo.lock"), "host lockfile").unwrap();
+        std::fs::write(host.join("host/src/lib.rs"), "host source").unwrap();
+        std::fs::write(host.join("host/tests/fixture.rs"), "fixture").unwrap();
+        let build_inputs = inputs(&manifest, &[".", "../../components/FerroHost/host"]);
+        assert!(build_inputs.contains(&host.canonicalize().unwrap().join("Cargo.lock")));
+        let stamp = || collect_in(&manifest, &[], &build_inputs, None, 1);
+        assert_eq!(stamp().ferrohost_commit, None);
+        assert!(git(repo, &["add", FERROHOST_COMPONENT]));
+        assert!(git(repo, &["commit", "-qm", "import host"]));
+
+        let clean = stamp();
+        assert_eq!(
+            clean.ferrohost_commit.as_deref(),
+            Some(clean.commit.as_str())
+        );
+        assert_eq!(clean.dirty, Some(false));
+
+        // Nested metadata cannot replace the identity of the tracked component.
+        assert!(git(&host, &["init", "-q"]));
+        assert!(git(&host, &["commit", "-qm", "nested", "--allow-empty"]));
+        let nested_head = run_git(&host, ["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(clean.commit, nested_head.trim());
+        assert_eq!(stamp(), clean);
+
+        std::fs::write(host.join("host/tests/fixture.rs"), "unrelated edit").unwrap();
+        assert_eq!(stamp(), clean);
+        std::fs::write(host.join("host/src/lib.rs"), "modified build input").unwrap();
+        let edited = stamp();
+        assert_eq!(edited.dirty, Some(true));
+        assert_eq!(edited.ferrohost_commit, clean.ferrohost_commit);
     }
 
     #[test]

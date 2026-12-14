@@ -1,6 +1,6 @@
 # Vendor runtimes
 
-On-disk shapes for the five host runtimes FerroLoop discovers and FerroDeck displays.
+On-disk shapes for the five host runtimes the platform discovers and FerroDeck displays.
 Hub reads these files. It also asks the local `muse` and `claude` CLIs for account
 allowance at most once every 60 seconds. A cold probe waits at most 3 seconds, outside
 the store lock. A home override, as in unit tests, does not run the host binaries
@@ -1125,7 +1125,7 @@ Balance apply acquires its planned persona fences as one sorted group through th
 history and audit commit. Its nonblocking admission gate serializes applies within
 one hub; `fl watch balance --apply` uses HTTP and has no local apply path. Running
 multiple hubs on one runtime is unsupported: global `min_interval_ms` is not
-serialized across separate hubs applying disjoint persona batches ([#599](https://github.com/Artificial-Humanity/FerroLoop/issues/599)).
+serialized across separate hubs applying disjoint persona batches ([#599](https://github.com/FerroLoop/Agent-Orchestration-Platform/issues/599)).
 
 Background dead-session reconciliation, recovery health observation, automatic
 classification/restart and PID refresh use the same file fence and normalized persona
@@ -1136,7 +1136,7 @@ unreadable record is skipped with rate-limited diagnostics so other personas can
 progress. Automatic restart keeps ownership through its survival watch, store reopen,
 recovery notices and final events. Prepare/remodel do not invoke a global sweep while
 holding their transaction. This completes the shared-path implementation of
-[#592](https://github.com/Artificial-Humanity/FerroLoop/issues/592); no deployment is
+[#592](https://github.com/FerroLoop/Agent-Orchestration-Platform/issues/592); no deployment is
 authorized by this change. The command prints `runtime_spawned`,
 `runtime_live`, `hydration_dispatched` and `hydration_status`; it exits non-zero when no
 live runtime resulted. `runtime_live` is a serde-default field on the restart response

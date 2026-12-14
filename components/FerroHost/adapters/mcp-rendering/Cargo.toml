@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-mcp-rendering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shared field rendering for FerroHost project MCP targets"
+
+[dependencies]
+ferrohost-contracts = { path = "../../contracts" }

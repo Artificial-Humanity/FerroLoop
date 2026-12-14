@@ -116,6 +116,30 @@ mod as_a_build_script {
             .is_ok_and(|o| o.status.success())
     }
 
+    fn read_git(dir: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        let out = super::stamp::scrub_git_env(&mut cmd).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn run_cargo(pkg: &Path, target: &Path) -> String {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let out = Command::new(cargo)
+            .current_dir(pkg)
+            .args(["run", "--offline", "--quiet"])
+            .env("CARGO_TARGET_DIR", target)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
     /// A committed checkout shaped like this workspace (the marker file is what makes it
     /// one) with one crate, `crates/x`, whose directory is the returned manifest directory.
     /// `None`, with a SKIP line, when git is not usable here.
@@ -279,6 +303,79 @@ mod as_a_build_script {
     }
 
     #[test]
+    fn cargo_refreshes_parent_and_tracked_ferrohost_stamps_when_a_loose_ref_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((repo, krate)) = checkout(tmp.path(), "cargo_refreshes_parent_stamps") else {
+            return;
+        };
+        let host = repo.join("components/FerroHost");
+        std::fs::create_dir_all(host.join("src")).unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/x\", \"components/FerroHost\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             [dependencies]\nfixture-host = { path = \"../../components/FerroHost\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            host.join("Cargo.toml"),
+            "[package]\nname = \"fixture-host\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(host.join("src/lib.rs"), "pub fn linked() {}").unwrap();
+        std::fs::write(
+            krate.join("src/main.rs"),
+            r#"fn main() {
+                fixture_host::linked();
+                println!("{}", env!("FL_BUILD_COMMIT"));
+                println!("{}", env!("FL_BUILD_FERROHOST_COMMIT"));
+            }"#,
+        )
+        .unwrap();
+        let stamp = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/stamp.rs");
+        std::fs::write(
+            krate.join("build.rs"),
+            format!(
+                "#[path = {:?}]\nmod stamp;\n\
+                 fn main() {{ stamp::emit(&[\".\", \"../../components/FerroHost\"]); }}\n",
+                stamp.display().to_string()
+            ),
+        )
+        .unwrap();
+        let target = tmp.path().join("target");
+        run_cargo(&krate, &target); // Generate Cargo.lock before committing the fixture.
+        assert!(git(&repo, &["add", "."]));
+        assert!(git(
+            &repo,
+            &["commit", "-q", "-m", "track probe and FerroHost"]
+        ));
+        assert!(git(&repo, &["pack-refs", "--all"]));
+        let git_dir = repo.join(".git");
+        let loose_ref = git_dir.join(read_git(&repo, &["symbolic-ref", "HEAD"]));
+        assert!(!loose_ref.exists());
+        let first = read_git(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(run_cargo(&krate, &target), format!("{first}\n{first}"));
+
+        let packed_refs = std::fs::read(git_dir.join("packed-refs")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(repo.join("README.md"), "docs only\n").unwrap();
+        assert!(git(&repo, &["add", "README.md"]));
+        assert!(git(&repo, &["commit", "-q", "-m", "docs only"]));
+        assert!(loose_ref.is_file());
+        assert_eq!(
+            std::fs::read(git_dir.join("packed-refs")).unwrap(),
+            packed_refs
+        );
+        let second = read_git(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(first, second);
+        assert_eq!(run_cargo(&krate, &target), format!("{second}\n{second}"));
+    }
+
+    #[test]
     fn cargo_refreshes_the_ferrohost_stamp_when_only_git_metadata_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let pkg = tmp.path().join("crates/probe");
@@ -318,21 +415,7 @@ mod as_a_build_script {
         )
         .unwrap();
 
-        let cargo_run = || {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let out = Command::new(cargo)
-                .current_dir(&pkg)
-                .args(["run", "--offline", "--quiet"])
-                .env("CARGO_TARGET_DIR", tmp.path().join("target"))
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
-        };
+        let cargo_run = || run_cargo(&pkg, &tmp.path().join("target"));
         assert_eq!(cargo_run(), "unknown");
         let git_dir = tmp.path().join("host.git");
         std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -350,19 +433,12 @@ mod as_a_build_script {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(git(&host, &["add", "."]));
         assert!(git(&host, &["commit", "-q", "-m", "first child commit"]));
-        let read_git = |args: &[&str]| {
-            let mut cmd = Command::new("git");
-            cmd.arg("-C").arg(&host).args(args);
-            let out = super::stamp::scrub_git_env(&mut cmd).output().unwrap();
-            assert!(out.status.success());
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
-        };
-        let first = read_git(&["rev-parse", "HEAD"]);
+        let first = read_git(&host, &["rev-parse", "HEAD"]);
         assert_eq!(cargo_run(), first);
 
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(git(&host, &["pack-refs", "--all"]));
-        let loose_ref = git_dir.join(read_git(&["symbolic-ref", "HEAD"]));
+        let loose_ref = git_dir.join(read_git(&host, &["symbolic-ref", "HEAD"]));
         assert!(!loose_ref.exists());
         assert_eq!(cargo_run(), first);
         let packed_refs = std::fs::read(git_dir.join("packed-refs")).unwrap();
@@ -376,7 +452,7 @@ mod as_a_build_script {
             std::fs::read(git_dir.join("packed-refs")).unwrap(),
             packed_refs
         );
-        let second = read_git(&["rev-parse", "HEAD"]);
+        let second = read_git(&host, &["rev-parse", "HEAD"]);
         assert_ne!(first, second);
         assert_eq!(cargo_run(), second);
 
@@ -396,7 +472,7 @@ mod as_a_build_script {
             &host,
             &["config", "core.worktree", foreign.to_str().unwrap()]
         ));
-        assert_eq!(read_git(&["rev-parse", "HEAD"]), second);
+        assert_eq!(read_git(&host, &["rev-parse", "HEAD"]), second);
         assert_eq!(cargo_run(), "unknown");
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(git(&host, &["config", "--unset", "core.worktree"]));
@@ -475,7 +551,7 @@ mod closure {
     #[test]
     fn each_build_script_names_its_whole_path_dependency_closure() {
         let crates = crates_dir();
-        let host = crates.join("../submodules/FerroHost/host");
+        let host = crates.join("../components/FerroHost/host");
         for krate in [
             crates.join("cli"),
             crates.join("store"),
@@ -491,7 +567,7 @@ mod closure {
     #[test]
     fn the_closure_reader_sees_the_real_dependencies() {
         let crates = crates_dir().canonicalize().unwrap();
-        let ferrohost = crates.parent().unwrap().join("submodules/FerroHost");
+        let ferrohost = crates.parent().unwrap().join("components/FerroHost");
         assert_eq!(
             closure(&crates.join("store")),
             BTreeSet::from([

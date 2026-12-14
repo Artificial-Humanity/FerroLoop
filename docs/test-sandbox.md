@@ -15,8 +15,8 @@ and an offline cargo registry installed:
 scripts/test-sandbox-canary.sh
 ```
 
-The default command of `scripts/test-sandboxed.sh` is
-`cargo test --workspace --offline`; a command may instead follow `--`.
+By default, `scripts/test-sandboxed.sh` tests the root and FerroHost Cargo workspaces offline
+with their lockfiles. To run a specific command, pass it after `--`.
 The owner permits local product tests only through this runner. CI remains the
 merge authority; report local results as sandboxed, including failure counts.
 Cargo build scripts and procedural macros can execute during compilation.
@@ -38,11 +38,10 @@ environment and closes inherited descriptors. It gives the command private
 home, XDG, runtime and temporary directories, proc and devices. System tools,
 libraries, the selected Rust sysroot and cargo registry are read-only; `/usr/libexec` supplies compiler internals and the resolved host C
 compiler is selected explicitly for C builds and the Rust host linker. The disposable source snapshot and recovery fixture are writable host-backed
-mounts, alongside the selected target directory. The snapshot includes tracked FerroLoop files and their working-tree edits. It copies
-FerroHost from the commit in the parent index, with the child checkout supplying the
-local Git objects. Git metadata, untracked files and optional submodules are omitted.
-The default command tests both workspaces offline with their lockfiles. The runner refuses
-nested mounts in the source tree or any host bind;
+mounts, alongside the selected target directory. The snapshot includes tracked platform
+files and their working-tree edits, including `components/FerroHost/`. Git metadata and
+untracked files are omitted. The runner refuses nested mounts in the source tree or any
+host bind;
 the snapshot and default target are removed on exit unless an unsafe recovery fixture must be preserved. The runner rejects unsafe bind
 inputs or missing bubblewrap flags rather than falling back to host execution.
 It refuses to launch when non-ignored untracked files or ignored files in

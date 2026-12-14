@@ -1,0 +1,12 @@
+[package]
+name = "ferrohost-antigravity-permission-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Pure Antigravity permission argument and settings syntax"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }
+serde_json.workspace = true

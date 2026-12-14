@@ -1,0 +1,13 @@
+[package]
+name = "ferrohost-claude-session-maintenance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Claude transcript lookup, repair, and post-compaction context"
+
+[dependencies]
+ferrohost-claude-terminal = { path = "../terminal" }
+ferrohost-contracts = { path = "../../../contracts" }
+serde_json.workspace = true

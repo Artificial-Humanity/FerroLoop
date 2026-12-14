@@ -1,0 +1,13 @@
+[package]
+name = "ferrohost-grok-permission-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Pure Grok Build permission argument and configuration syntax"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }
+ferrohost-tool-permission-syntax = { path = "../../tool-permission-syntax" }
+toml.workspace = true

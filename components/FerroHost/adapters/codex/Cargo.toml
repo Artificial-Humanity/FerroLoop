@@ -1,0 +1,32 @@
+[package]
+name = "ferrohost-adapter-codex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Codex's FerroHost adapter"
+
+[dependencies]
+chrono.workspace = true
+ferrohost-adapter-support = { path = "../support" }
+ferrohost-codex-mcp-target = { path = "mcp-target" }
+ferrohost-codex-model-evidence = { path = "model-evidence" }
+ferrohost-codex-terminal = { path = "terminal" }
+ferrohost-contracts = { path = "../../contracts" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+base64.workspace = true
+ferrohost-codex-app-server-protocol = { path = "app-server-protocol" }
+libc.workspace = true
+ring.workspace = true
+sha2.workspace = true
+shlex = "2"
+semver.workspace = true
+socket2 = "0.6"
+
+[dev-dependencies]
+tempfile.workspace = true

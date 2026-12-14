@@ -13,7 +13,7 @@ shared, tested file, `crates/core/build/stamp.rs`, that each `build.rs` includes
 | Stamp | Value |
 |---|---|
 | `FL_BUILD_COMMIT` | The full `HEAD` commit, or `unknown`. |
-| `FL_BUILD_FERROHOST_COMMIT` | The checked-out FerroHost `HEAD` commit when its sources are build inputs and its checkout is readable, else `unknown`. |
+| `FL_BUILD_FERROHOST_COMMIT` | The full parent workspace `HEAD` (the same SHA as `FL_BUILD_COMMIT`) when the build uses tracked `components/FerroHost` sources and that SHA is available. Older source builds that use the legacy submodule stamp the checked-out child's `HEAD` when readable. Otherwise, the value is `unknown`. |
 | `FL_BUILD_DIRTY` | `true` when a file the binary is built from differs from `HEAD` (staged or not, or new and not ignored), `false`, or `unknown`. "Built from" is the closure below. |
 | `FL_BUILD_TIME` | Unix seconds. `SOURCE_DATE_EPOCH` when it is set to a non-negative integer, else the `HEAD` commit time (`git log -1 --format=%ct`), else the clock when there is no git. |
 | `FL_RELEASE_ID` | Only when `$FL_RELEASE_ID` is set (and not empty) at build time AND the tree is clean. A dirty tree, or one whose dirty flag is `unknown`, reports no release id. |
@@ -87,7 +87,7 @@ could not say, `unknown commit` when there was no checkout, `release <id>` when 
 was set).
 
 `fl --version --json`, `fl -V --json` and `fl version --json` print the same JSON object.
-This example shows the fields and supported formats.
+This example shows the fields and formats for a build that uses tracked `components/FerroHost` sources.
 
 ```json
 {
@@ -95,7 +95,7 @@ This example shows the fields and supported formats.
   "version": "0.1.0",
   "commit": "9fe688d41719150f520a2dbab359264764c05fac",
   "commit_short": "9fe688d41719",
-  "ferrohost_commit": "032af8ddb3edcfeaf163a5f30dab612656a8ba30",
+  "ferrohost_commit": "9fe688d41719150f520a2dbab359264764c05fac",
   "dirty": true,
   "build_time_unix": 1793683357,
   "source": "source-build",
@@ -113,13 +113,15 @@ This example shows the fields and supported formats.
 }
 ```
 
-`dirty`, `build_time_unix` and `release_id` are `null` when unknown. `ferrohost_commit` is omitted
-when the build has no FerroHost inputs or the child checkout's commit is unavailable. It identifies
-the checked-out child, which can differ from the committed gitlink on a dirty build. The human
-version line reports the parent commit as before. Keys are sorted. `fl version`
-needs no store and no valid config. `fl --version --json` is recognised only as exactly those
-two flags (in either order); any other arguments next to `--version` are clap's, and print the
-human line.
+`dirty`, `build_time_unix` and `release_id` are `null` when unknown. JSON reports
+`FL_BUILD_FERROHOST_COMMIT` as `ferrohost_commit` when a full SHA is available and omits the
+field when no FerroHost commit was stamped. For builds that use tracked `components/FerroHost`
+sources, the field matches `commit`. In older source builds with a FerroHost submodule, it
+identifies the checked-out child, which can differ from the committed gitlink on a dirty build.
+The human version line reports the platform commit. Keys are sorted. `fl version` needs no store
+and no valid config.
+`fl --version --json` is recognised only as exactly those two flags (in either order); any
+other arguments next to `--version` are clap's, and print the human line.
 
 Version groups hold what the code checks by:
 
@@ -144,7 +146,7 @@ prints the same stamp fields (with `"name": "ferrostore"`) and `store_formats`.
 
 Any authenticated caller, Owner or Peer, may read it (the same tier as `GET /api/v1/settings`);
 an unauthenticated request is a 401. The body is the Hub's own build, with `name` `fl-hub`, and
-two more keys:
+two more keys. This example comes from a build that uses tracked `components/FerroHost` sources.
 
 ```json
 {
@@ -152,7 +154,7 @@ two more keys:
   "version": "0.1.0",
   "commit": "9fe688d41719150f520a2dbab359264764c05fac",
   "commit_short": "9fe688d41719",
-  "ferrohost_commit": "032af8ddb3edcfeaf163a5f30dab612656a8ba30",
+  "ferrohost_commit": "9fe688d41719150f520a2dbab359264764c05fac",
   "dirty": false,
   "build_time_unix": 1793683357,
   "source": "source-build",
@@ -177,3 +179,11 @@ The UI build writes the file; its expected shape is:
 ```json
 { "commit": "<git rev-parse HEAD>", "build_time_unix": 1793683400, "version": "0.1.0" }
 ```
+
+## Standalone FerroHost
+
+For a standalone FerroHost checkout with a separate Git directory, set `core.worktree` in that
+Git directory's config to the absolute path of the checkout. A default `git init --separate-git-dir`
+can leave the metadata without a backlink, so the build can report `unknown` provenance. After
+setting `core.worktree`, run a fresh Cargo build to restore the stamp. Linked worktrees created
+with `git worktree add` already have the backlink.

@@ -62,7 +62,7 @@ const MARKER_MAGIC: &str = "fl-install build directory v1";
 const NOT_BUILT: &str = "(determined when built)";
 const MAX_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
-const FERROHOST_PATH: &str = "submodules/FerroHost";
+const LEGACY_FERROHOST_PATH: &str = "submodules/FerroHost";
 
 /// What `fl install --from-git` was asked.
 pub struct FromGitArgs<'a> {
@@ -152,7 +152,7 @@ pub enum FromGitResult {
 struct Prepared {
     repo: Repo,
     entries: Vec<TreeEntry>,
-    ferrohost: Option<PinnedSubmodule>,
+    legacy_ferrohost_pin: Option<String>,
     sha: String,
     review: Review,
     commit_time: u64,
@@ -170,36 +170,35 @@ struct PinnedSubmodule {
     sha: String,
 }
 
-fn pinned_ferrohost(repo: &Repo, parent_entries: &[TreeEntry]) -> Result<Option<PinnedSubmodule>> {
-    let Some(link) = parent_entries
-        .iter()
-        .find(|entry| entry.is_submodule() && entry.path == FERROHOST_PATH)
-    else {
+fn pinned_legacy_ferrohost(p: &Prepared) -> Result<Option<PinnedSubmodule>> {
+    let Some(pin) = p.legacy_ferrohost_pin.as_deref() else {
         return Ok(None);
     };
     let unavailable = |why: InstallError| {
         InstallError::refused(format!(
-            "{FERROHOST_PATH} requires local commit {}: {why}; initialize or update it from a \
+            "{LEGACY_FERROHOST_PATH} requires local commit {pin}: {why}; initialize or update it from a \
              trusted checkout of the selected revision with \
-             `git submodule update --init -- {FERROHOST_PATH}`",
-            link.oid,
+             `git submodule update --init -- {LEGACY_FERROHOST_PATH}`"
         ))
     };
-    let repo = repo.open_submodule(FERROHOST_PATH).map_err(unavailable)?;
-    let sha = repo.resolve(&link.oid).map_err(unavailable)?;
-    if sha != link.oid {
+    let repo = p
+        .repo
+        .open_submodule(LEGACY_FERROHOST_PATH)
+        .map_err(unavailable)?;
+    let sha = repo.resolve(pin).map_err(unavailable)?;
+    if sha != pin {
         return Err(unavailable(InstallError::refused(
             "the gitlink must name a commit object directly",
         )));
     }
     let entries = repo.list_tree(&sha).map_err(unavailable)?;
-    if parent_entries.len() + entries.len() > MAX_SOURCE_FILES {
+    if p.entries.len() + entries.len() > MAX_SOURCE_FILES {
         return Err(InstallError::refused(format!(
             "the source holds more than {MAX_SOURCE_FILES} files"
         )));
     }
     for entry in &entries {
-        let path = format!("{FERROHOST_PATH}/{}", entry.path);
+        let path = format!("{LEGACY_FERROHOST_PATH}/{}", entry.path);
         if let Some(why) = tree_path_problem(&path) {
             return Err(InstallError::refused(format!(
                 "the commit holds the path `{}` which {why}; it is not built",
@@ -359,10 +358,13 @@ fn prepare(env: &Env, args: &FromGitArgs<'_>) -> Result<Prepared> {
         ));
     }
 
-    let ferrohost = pinned_ferrohost(&repo, &entries)?;
+    let legacy_ferrohost_pin = entries
+        .iter()
+        .find(|entry| entry.is_submodule() && entry.path == LEGACY_FERROHOST_PATH)
+        .map(|entry| entry.oid.clone());
     let mut notes = review.notes.clone();
-    if let Some(host) = &ferrohost {
-        notes.push(format!("{FERROHOST_PATH} source is pinned at {}", host.sha));
+    if let Some(pin) = &legacy_ferrohost_pin {
+        notes.push(format!("{LEGACY_FERROHOST_PATH} source is pinned at {pin}"));
     }
     let prov = BuildProvenance {
         reviewed: review.reviewed,
@@ -378,7 +380,7 @@ fn prepare(env: &Env, args: &FromGitArgs<'_>) -> Result<Prepared> {
     Ok(Prepared {
         repo,
         entries,
-        ferrohost,
+        legacy_ferrohost_pin,
         sha,
         review,
         commit_time,
@@ -460,6 +462,7 @@ fn source_info(p: &Prepared, args: &FromGitArgs<'_>, bins: &[String]) -> SourceI
 /// Builds nothing and writes nothing, not even the build directory.
 pub fn plan(env: &Env, args: &FromGitArgs<'_>) -> Result<(SourceInfo, FromGitResult)> {
     let p = prepare(env, args)?;
+    let _ = pinned_legacy_ferrohost(&p)?;
     let aargs = ApplyArgs {
         request: args.request,
         manifest: &p.manifest,
@@ -940,6 +943,8 @@ pub fn install(
         )));
     }
 
+    // A new build needs the pinned local objects before it can claim a build directory.
+    let legacy_ferrohost = pinned_legacy_ferrohost(&p)?;
     if !p.review.reviewed {
         (args.on_warning)(&format!(
             "WARNING: --allow-unreviewed: commit {} is NOT an ancestor of origin/main. It will \
@@ -971,8 +976,8 @@ pub fn install(
         let src = dir.join("src");
         let written = extract_tree(&p.repo, &p.entries, &src, MAX_SOURCE_TREE_BYTES)?;
         links_skipped = written.symlinks_skipped.len();
-        if let Some(host) = &p.ferrohost {
-            let child = src.join(FERROHOST_PATH);
+        if let Some(host) = &legacy_ferrohost {
+            let child = src.join(LEGACY_FERROHOST_PATH);
             let written = extract_tree(
                 &host.repo,
                 &host.entries,

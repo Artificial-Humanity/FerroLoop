@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-lemonade-model-evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Lemonade model-list evidence and loopback probe defaults"
+
+[dependencies]
+serde_json.workspace = true

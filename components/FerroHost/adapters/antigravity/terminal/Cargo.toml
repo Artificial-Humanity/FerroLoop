@@ -1,0 +1,13 @@
+[package]
+name = "ferrohost-antigravity-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Antigravity terminal launch and startup prompt behavior"
+
+[dependencies]
+ferrohost-antigravity-model-evidence = { path = "../model-evidence" }
+ferrohost-antigravity-route-evidence = { path = "../route-evidence" }
+ferrohost-contracts = { path = "../../../contracts" }

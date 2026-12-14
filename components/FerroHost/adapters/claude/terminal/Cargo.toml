@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-claude-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Claude terminal launch, startup rules, and model context evidence"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }

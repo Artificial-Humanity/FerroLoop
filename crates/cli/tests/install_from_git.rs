@@ -728,6 +728,7 @@ fn the_build_sees_only_allow_listed_environment() {
         .env("GIT_DIR", "/nonexistent")
         .env("GIT_SSH_COMMAND", "evil")
         .env("CARGO_HOME", "/opt/cargo-home")
+        .env("CARGO_TARGET_DIR", "/outside-build")
         .env("SOURCE_DATE_EPOCH", "42");
     let (code, so, se) = run(&mut c);
     assert_eq!(code, 0, "{so}{se}");
@@ -777,6 +778,10 @@ fn the_build_sees_only_allow_listed_environment() {
     assert_eq!(vars["GIT_CONFIG_GLOBAL"], "/dev/null");
     assert_eq!(vars["GIT_CONFIG_NOSYSTEM"], "1");
     assert_eq!(vars["CARGO_INCREMENTAL"], "0");
+    assert_eq!(
+        vars["CARGO_TARGET_DIR"],
+        build.join("src/target").display().to_string()
+    );
     assert!(
         !vars["PATH"].split(':').any(|d| !d.starts_with('/')),
         "{}",
@@ -952,15 +957,86 @@ fn symlinks_and_submodules_in_the_commit_are_not_written() {
     let w = World::new(FakeCargo::Ok);
     std::os::unix::fs::symlink("/etc/passwd", w.repo.dir.join("evil-link")).unwrap();
     gitrepo::git(&w.repo.dir, &["add", "-A"]);
-    gitrepo::git(&w.repo.dir, &["commit", "-q", "-m", "link"]);
+    gitrepo::git(
+        &w.repo.dir,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},optional-component", w.repo.commits[0]),
+        ],
+    );
+    gitrepo::git(&w.repo.dir, &["commit", "-q", "-m", "links"]);
     let c = gitrepo::git(&w.repo.dir, &["rev-parse", "HEAD"]);
     gitrepo::git(&w.repo.dir, &["update-ref", "refs/remotes/origin/main", &c]);
     let (code, so, se) = run(&mut w.install_git(&c, &["--yes"]));
     assert_eq!(code, 0, "{so}{se}");
     let ls = fs::read_to_string(w.tools.src_dump().join("ls.txt")).unwrap();
     assert!(!ls.contains("evil-link"), "{ls}");
+    assert!(ls.contains("optional-component"), "{ls}");
     assert!(ls.contains("Cargo.toml"), "{ls}");
     assert!(ls.contains(".git"), "{ls}");
+}
+
+#[test]
+fn tracked_ferrohost_exports_from_the_selected_commit_without_nested_git() {
+    let w = World::new(FakeCargo::Fail);
+    let host = w.repo.dir.join("components/FerroHost");
+    fs::create_dir_all(host.join("host/src")).unwrap();
+    fs::write(host.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let tracked = "host/src/lib.rs";
+    fs::write(host.join(tracked), "// pinned\n").unwrap();
+    gitrepo::git(&w.repo.dir, &["add", "components"]);
+    gitrepo::git(&w.repo.dir, &["commit", "-qm", "track FerroHost"]);
+    let pinned = gitrepo::git(&w.repo.dir, &["rev-parse", "HEAD"]);
+    fs::write(host.join(tracked), "// newer commit\n").unwrap();
+    gitrepo::git(&w.repo.dir, &["add", "components"]);
+    gitrepo::git(&w.repo.dir, &["commit", "-qm", "edit tracked FerroHost"]);
+    gitrepo::git(
+        &w.repo.dir,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    fs::write(host.join(tracked), "// dirty worktree\n").unwrap();
+    fs::write(host.join("untracked.rs"), "// local file\n").unwrap();
+
+    let git = w.tools.bin_dir.join("git");
+    let unexpected = w.tools.evidence.join("unexpected-git");
+    exe_script(
+        &git,
+        &format!(
+            r#"for arg do
+    case "$arg" in
+        */components/FerroHost|*/components/FerroHost/*|*/submodules/FerroHost|*/submodules/FerroHost/*|fetch|clone|pull|ls-remote|submodule)
+            printf '%s\n' "$arg" >> '{}'
+            exit 97 ;;
+    esac
+done
+PATH='{}' exec git "$@"
+"#,
+            unexpected.display(),
+            gitrepo::system_path(),
+        ),
+    );
+
+    let (code, so, se) = run(&mut w.install_git(&pinned, &["--yes"]));
+    assert_eq!(code, 1, "{so}{se}");
+    assert_eq!(w.tools.builds(), 1);
+    assert!(!unexpected.exists(), "{:?}", fs::read_to_string(unexpected));
+    let src = w.prefix().join("build").join(&pinned[..12]).join("src");
+    let exported = src.join("components/FerroHost");
+    assert_eq!(
+        fs::read_to_string(exported.join("Cargo.toml")).unwrap(),
+        "[workspace]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(exported.join(tracked)).unwrap(),
+        "// pinned\n"
+    );
+    assert!(!exported.join("untracked.rs").exists());
+    assert!(!exported.join(".git").exists());
+    assert_eq!(gitrepo::git(&src, &["rev-parse", "HEAD"]), pinned);
+    assert_eq!(gitrepo::git(&src, &["status", "--porcelain"]), "");
+    assert!(!src.join("submodules/FerroHost").exists());
 }
 
 // ------------------------------------------------------------------- UI
@@ -1321,11 +1397,9 @@ fn a_different_toolchain_alone_does_not_rebuild_the_same_install() {
 
 // ------------------------------------------------- the real toolchain (ignored)
 
-/// Runs the REAL `cargo` and `rustc` (no network: the tree has no dependencies) against a
-/// synthetic two-package workspace whose `build.rs` is the real `crates/core/build/stamp.rs`.
-/// It checks what the fakes cannot: that the stamp the real build script reads from the
-/// installer's fresh `.git` (alternates, `read-tree`, `git status`, the workspace marker) is the
-/// commit, clean, at the commit's time.
+/// Runs real Cargo and rustc offline against a parent workspace with a tracked FerroHost path
+/// dependency. The real stamp script must report the selected commit as clean and use its
+/// commit time. Cargo's configured target directory must not redirect the staged binaries.
 ///
 /// Not part of CI. Run it by hand:
 ///
@@ -1349,16 +1423,38 @@ fn real_cargo_stamps_the_synthetic_tree() {
     gitrepo::git(&repo, &["init", "-q", "-b", "main"]);
     write(
         "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/cli\", \"crates/store\"]\nresolver = \"3\"\n\n\
+        "[workspace]\nmembers = [\"crates/cli\", \"crates/store\"]\n\
+         exclude = [\"components/FerroHost\"]\nresolver = \"3\"\n\n\
          [workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        ".cargo/config.toml",
+        "[build]\ntarget-dir = \"custom-target\"\n",
+    );
+    write(
+        "components/FerroHost/Cargo.toml",
+        "[workspace]\nmembers = [\"host\"]\nresolver = \"3\"\n",
+    );
+    write(
+        "components/FerroHost/host/Cargo.toml",
+        "[package]\nname = \"fl-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        "components/FerroHost/host/src/lib.rs",
+        "pub const HOST_PRESENT: bool = true;\n",
     );
     write("crates/core/build/stamp.rs", &stamp);
     for (pkg, bin) in [("cli", "fl"), ("store", "ferrostore")] {
+        let host_dep = if pkg == "cli" {
+            "\n[dependencies]\nfl-host = { path = \"../../components/FerroHost/host\" }\n"
+        } else {
+            ""
+        };
         write(
             &format!("crates/{pkg}/Cargo.toml"),
             &format!(
                 "[package]\nname = \"fl-{pkg}\"\nversion.workspace = true\nedition.workspace = true\n\
-                 build = \"build.rs\"\n\n[[bin]]\nname = \"{bin}\"\npath = \"src/main.rs\"\n"
+                 build = \"build.rs\"\n\n[[bin]]\nname = \"{bin}\"\npath = \"src/main.rs\"\n{host_dep}"
             ),
         );
         write(
@@ -1400,6 +1496,7 @@ fn real_cargo_stamps_the_synthetic_tree() {
         .env("PATH", std::env::var("PATH").unwrap())
         .env("CARGO_HOME", cargo_home)
         .env("RUSTUP_HOME", rustup_home)
+        .env("CARGO_NET_OFFLINE", "true")
         .current_dir(base.path())
         .args([
             "install",

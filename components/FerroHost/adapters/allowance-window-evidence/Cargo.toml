@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-allowance-window-evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shared native account allowance-window decoding"
+
+[dependencies]
+serde_json.workspace = true

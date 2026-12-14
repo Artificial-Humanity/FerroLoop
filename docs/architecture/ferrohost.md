@@ -1,6 +1,8 @@
-# FerroHost: vendor adapters in their own repository
+# FerroHost vendor adapter architecture
 
-Status: accepted for #635 on 2026-11-28. The owner subsequently requested that FerroHost become a submodule before further adapter migrations (section 9).
+FerroHost lives in the Agent Orchestration Platform monorepo. The layout and deployment
+sections describe the current checkout. The original decisions for #635 date to 2026-11-28,
+including the submodule phase recorded in sections 8 and 9.
 
 ## 1. Goals
 
@@ -12,7 +14,7 @@ The owner gave these goals (2026-11-26 and 2026-11-28):
 4. **Cleaner development.** A vendor CLI update, or an inference engine update, changes one directory. Tests find the defect in that directory.
 5. **Cleaner deployment.** A vendor fix can ship without a broad FerroLoop change.
 
-## 2. What the code does today
+## 2. Baseline before the adapter split
 
 Survey of `main` at `a24ad898` (2026-11-28).
 
@@ -61,10 +63,12 @@ Survey of `main` at `a24ad898` (2026-11-28).
 
 ## 4. Repository layout
 
-The `Artificial-Humanity/FerroHost` repository is checked out at `submodules/FerroHost` in FerroLoop. The first slice contains `host`, `proto` and `contracts`. The registry, testkit and vendor directories below describe the target layout.
+The platform uses the FerroHost workspace at
+[`components/FerroHost`](../../components/FerroHost/). The tree below describes the target
+adapter layout.
 
 ```
-FerroHost/
+components/FerroHost/
   contracts/            ferrohost-contracts: the contracts and their data types
   host/                 fl-host daemon                      (from crates/host)
   proto/                host protocol and client            (from crates/host-proto)
@@ -121,15 +125,22 @@ All contracts are in `ferrohost-contracts`. That crate depends on no FerroLoop c
 
 ## 6. Deployment and versioning
 
-### One binary and a pinned FerroHost submodule
+### One binary and a shared checkout
 
-* FerroLoop records an exact FerroHost commit in the `submodules/FerroHost` gitlink. Both repositories own their `Cargo.lock`. FerroLoop consumes the checked-out child crates through path dependencies and builds with its own lockfile.
-* `fl` stays one binary. The host runs as `fl host serve`, and supervisors start the same binary again. An embedded host reports the FerroLoop build identity. A standalone FerroHost build reports its own commit. When a FerroLoop binary builds from a FerroHost checkout with readable Git metadata, its machine-readable build stamp includes `ferrohost_commit` from the child's checked-out `HEAD`. The parent dirty flag still tracks the gitlink and child build inputs. The install receipt and Doctor's release identity check can use the child commit in a follow-up.
-* `git submodule update --init -- submodules/FerroHost` fetches the required checkout. The six other submodules remain optional. Commit the reviewed child change in FerroHost, make the commit available to CI, then submit the pin update to FerroLoop.
-* `fl install --from-git` needs the exact child commit from a local checkout to build from the reviewed parent tree offline. The required checkout is resolved before compilation and the optional submodules stay empty. Existing installs need a [compatible installer for the first FerroHost gitlink](../installer.md#upgrading-to-the-first-ferrohost-gitlink). The formal test sandbox also copies the exact child tree from local Git objects.
-* Both repositories are public. Users and CI can fetch the pinned commit without credentials.
-* `ferrohost-contracts` uses semantic versions. A change that breaks a contract is a major version. The host protocol keeps its own major and minor handshake and feature bits.
-* FerroLoop CI compiles the parent against the gitlink and runs standalone FerroHost checks on Linux, macOS and Windows. As FerroHost takes on adapters, its CI can add adapter-only checks, conformance tests and a FerroLoop compatibility job using the candidate child commit.
+* The platform consumes crates in `components/FerroHost` through path dependencies and
+  builds with the root `Cargo.lock`. FerroHost retains its own workspace and lockfile
+  for standalone checks.
+* `fl` stays one binary. The host runs as `fl host serve`, and supervisors start the same
+  binary again. The platform commit identifies the Host sources in an integrated build.
+* `fl install --from-git` reads Host sources from the selected monorepo commit. An older
+  revision that pins `submodules/FerroHost` needs the [local objects for that pin](../installer.md#installing-older-revisions-with-a-pinned-ferrohost-submodule).
+  The [test sandbox](../test-sandbox.md) uses the tracked Host files in a current checkout.
+* `ferrohost-contracts` uses semantic versions. A change that breaks a contract is a major version.
+  The host protocol keeps its own major and minor handshake and feature bits.
+* CI runs full workspace tests, Clippy, and formatting checks for the root workspace on Linux.
+  It runs the same checks for the FerroHost workspace on Linux, macOS, and Windows.
+  The macOS and Windows jobs also check root formatting, and Windows runs targeted
+  `fl-browse` checks.
 
 ### Alternative: adapters as separate processes
 
@@ -141,15 +152,20 @@ Each adapter would be its own executable, and FerroLoop would talk to it over JS
 * **Dependency check.** It extends `arch_check.rs`:
   * FerroHost has no dependency on FerroLoop, including in its tests. Check both Cargo workspaces and build, normal and target-specific dependencies.
   * Individual adapters use the contracts instead of pulling in FerroLoop crates. Only `fl-cli` links the registry.
-  * `fl arch check` scans the pinned FerroHost path. The existing layer checks keep the host, Hub and Wire from depending on vendor adapter implementations.
-* **Each adapter tests alone.** `cargo test -p ferrohost-claude` runs without FerroLoop. Fixtures are real captures, kept in one folder for each CLI version. A vendor update adds a fixture folder, and a failing test names the classifier or parser that broke.
+  * `fl arch check` scans `components/FerroHost`. The existing layer checks keep the host, Hub and Wire from depending on vendor adapter implementations.
+* **Each adapter tests alone.** Select its package in the FerroHost workspace, such as
+  `ferrohost-adapter-claude`. Fixtures are real captures, kept in one folder for each CLI
+  version. A vendor update adds a fixture folder, and a failing test names the classifier
+  or parser that broke.
 * **Conformance suite.** `testkit` runs the same contract tests against every adapter. Examples: the catalog has a default model, a launch plan has no secrets in argv, the screen classifier answers each captured state, and every stored payload migrates.
 * **Fake adapter.** `testkit` has a fake vendor with a made-up name. FerroLoop's own tests use it, which proves the generic code works for a vendor it has never seen.
 * **Mutation testing.** Contract call sites get mutation checks, as the Lab Manager uses in reviews today.
 
 ## 8. Migration
 
-The first submodule slice moves the vendor-neutral daemon, protocol and contracts. Existing adapters stay in FerroLoop while they depend on `fl-core`. Move each adapter under `submodules/FerroHost/adapters/<vendor>/` once the contracts cover its FerroLoop dependencies.
+The first submodule slice moved the vendor-neutral daemon, protocol and contracts. Existing
+adapters stayed in the platform while they depended on `fl-core`. Decoupled adapters now
+live under `components/FerroHost/adapters/`.
 
 | Phase | Content | Result |
 |---|---|---|
@@ -161,7 +177,7 @@ The first submodule slice moves the vendor-neutral daemon, protocol and contract
 | 5 | Vendor-literal allowlist at zero. Dependency rules on. | The boundary is enforced |
 | 6 | **Adapter split complete.** Put each decoupled adapter and its fixtures in the FerroHost workspace. Complete registry, conformance and release identity work (section 6). | FerroLoop composes independently testable vendor adapters |
 
-Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one needs a short pause on other PRs in those files. Phase 4 PRs are small and can run in parallel, one vendor each. Cross-repository changes publish the child commit before updating the parent pin.
+Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one needs a short pause on other PRs in those files. Phase 4 PRs are small and can run in parallel, one vendor each. During the submodule phase, cross-repository changes published the child commit before updating the parent pin.
 
 The Phase 3 reader release accepts a wrapped route snapshot with
 `"route_format": "ferrowire-route-envelope-v1"` alongside `entries` and the
@@ -273,7 +289,7 @@ The owner accepted the original decisions on 2026-11-28. D4 records the revised 
 | D6 | Crate names | `ferrohost-contracts`, `ferrohost-<vendor>`, `ferrohost-adapters`; `fl-host` and `fl-host-proto` keep their names |
 | D7 | FerroHost visibility | Public, like FerroLoop. A private FerroHost needs credentials in every build and blocks outside adopters (section 6). |
 
-The owner created the public `Artificial-Humanity/FerroHost` repository on 2026-11-28. FerroLoop records the reviewed bootstrap commit as the first gitlink under `submodules/FerroHost`.
+The owner created the public `Artificial-Humanity/FerroHost` repository on 2026-11-28. FerroLoop recorded the reviewed bootstrap commit as the first gitlink under `submodules/FerroHost`.
 
 ## 10. Related
 

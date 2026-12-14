@@ -1,0 +1,20 @@
+[package]
+name = "ferrohost-adapter-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shared support for FerroHost vendor adapters"
+
+[dependencies]
+ferrohost-contracts = { path = "../../contracts" }
+ferrohost-mcp-rendering = { path = "../mcp-rendering" }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

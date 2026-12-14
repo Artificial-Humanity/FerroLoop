@@ -70,9 +70,6 @@ jobs:
           test -f tests/vendorLiterals.test.ts
           npm exec -- vitest run tests/vendorLiterals.test.ts
 
-      - name: Initialize the pinned FerroHost checkout
-        run: git submodule update --init -- submodules/FerroHost
-
       - name: Record the toolchain this run used
         run: |
           rustup component add clippy rustfmt
@@ -102,7 +99,7 @@ jobs:
       - name: cargo fmt --all --check
         run: |
           cargo fmt --all --check
-          cargo fmt --manifest-path submodules/FerroHost/Cargo.toml --all --check
+          cargo fmt --manifest-path components/FerroHost/Cargo.toml --all --check
 
       - name: cargo clippy --all-targets -- -D warnings
         run: cargo clippy --locked --all-targets --workspace -- -D warnings
@@ -115,8 +112,8 @@ jobs:
 
       - name: Verify FerroHost workspace
         run: |
-          cargo clippy --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
-          cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace
+          cargo clippy --manifest-path components/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
+          cargo test --manifest-path components/FerroHost/Cargo.toml --locked --workspace
 
   # Not ruleset checks. `test, clippy, fmt` above stays the required check.
   # These jobs run the host crates' real daemon and test-child subprocesses.
@@ -128,9 +125,6 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Initialize the pinned FerroHost checkout
-        run: git submodule update --init -- submodules/FerroHost
-
       - name: Install Rust 1.98
         run: |
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98 --profile minimal --component rustfmt --component clippy
@@ -143,10 +137,10 @@ jobs:
       - name: cargo fmt --all --check
         run: |
           cargo fmt --all --check
-          cargo fmt --manifest-path submodules/FerroHost/Cargo.toml --all --check
+          cargo fmt --manifest-path components/FerroHost/Cargo.toml --all --check
 
       - name: Check FerroHost workspace with Clippy
-        run: cargo clippy --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --manifest-path components/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
       # GitHub's runner temp is too long for macOS sun_path (104 bytes
       # including NUL). Tests build socket paths under the process temp dir.
@@ -156,16 +150,13 @@ jobs:
         run: |
           mkdir -p "$TMPDIR"
           chmod 700 "$TMPDIR"
-          cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --no-fail-fast
+          cargo test --manifest-path components/FerroHost/Cargo.toml --locked --workspace --no-fail-fast
 
   host_windows:
     name: fl-host (windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Initialize the pinned FerroHost checkout
-        run: git submodule update --init -- submodules/FerroHost
-
       - name: Install Rust 1.98
         shell: pwsh
         run: |
@@ -189,15 +180,15 @@ jobs:
         shell: bash
         run: |
           cargo fmt --all --check
-          cargo fmt --manifest-path submodules/FerroHost/Cargo.toml --all --check
+          cargo fmt --manifest-path components/FerroHost/Cargo.toml --all --check
 
       - name: Check FerroHost workspace with Clippy
         shell: bash
-        run: cargo clippy --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --manifest-path components/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
       - name: Test FerroHost workspace
         shell: bash
-        run: cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --no-fail-fast
+        run: cargo test --manifest-path components/FerroHost/Cargo.toml --locked --workspace --no-fail-fast
 
       - name: cargo check -p fl-browse --tests
         shell: bash
@@ -266,3 +257,44 @@ jobs:
 
       - name: npx vitest run
         run: npx vitest run
+
+  standalone:
+    name: standalone (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [FerroDeck, FerroGate, FerroState, FerroStore, FerroTrack, FerroWire]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record the toolchain this run used
+        run: |
+          rustup component add clippy rustfmt
+          rustc --version
+          cargo --version
+          git --version
+
+      - name: cargo fmt --all --check
+        run: cargo fmt --manifest-path components/${{ matrix.component }}/Cargo.toml --all --check
+
+      - name: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --manifest-path components/${{ matrix.component }}/Cargo.toml --locked --workspace --all-targets -- -D warnings
+
+      - name: cargo test --workspace
+        run: cargo test --manifest-path components/${{ matrix.component }}/Cargo.toml --locked --workspace
+
+      - uses: actions/setup-node@v4
+        if: matrix.component == 'FerroDeck'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: components/FerroDeck/ui/package-lock.json
+
+      - name: Test and build the standalone FerroDeck UI
+        if: matrix.component == 'FerroDeck'
+        working-directory: components/FerroDeck/ui
+        run: |
+          npm ci
+          npm test
+          npm run build

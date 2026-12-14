@@ -1,0 +1,20 @@
+[package]
+name = "ferrohost-adapter-claude"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Claude Code vendor adapter for FerroHost"
+
+[dependencies]
+ferrohost-claude-mcp-target = { path = "mcp-target" }
+ferrohost-adapter-support = { path = "../support" }
+ferrohost-claude-session-maintenance = { path = "session-maintenance" }
+ferrohost-claude-settings-syntax = { path = "settings-syntax" }
+ferrohost-claude-terminal = { path = "terminal" }
+ferrohost-contracts = { path = "../../contracts" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

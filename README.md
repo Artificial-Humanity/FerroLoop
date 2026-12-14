@@ -1,15 +1,12 @@
-# FerroLoop
+# Agent Orchestration Platform
 
 <p align="center">
-  <img src="docs/assets/ferroloop-hero.jpg" alt="FerroLoop — Sovereign Agent Orchestration Suite" width="100%" />
+  <img src="docs/assets/ferroloop-hero.jpg" alt="Agent Orchestration Platform" width="100%" />
 </p>
 
-**FerroLoop** ([ferroloop.ai](https://ferroloop.ai)) gates the actions that cost you. You declare what has to be true before a step
-may happen, `fl` checks it against your working tree, and the step is refused when the check
-fails. Its command is `fl`.
-
-**FerroLoop** names both the suite and this CLI; `fl` is the command you type, kept short
-deliberately — the same split as Claude Code and `claude`.
+**Agent Orchestration Platform** by [FerroLoop](https://ferroloop.ai) gates the actions that
+cost you. You declare what has to be true before a step may happen. The `fl` command checks
+those conditions against your working tree and refuses the step when a check fails.
 
 ---
 
@@ -46,23 +43,23 @@ ledger are options you turn on per project.
 
 ## The Ferro Suite
 
-Eight Ferro Suite sub-projects have their own repositories. The FerroLoop build uses FerroHost
-from its pinned submodule. This repository builds and tests the integrated implementations of
-the other subsystems. FerroState's standalone crate is a facade over `fl-core` and `fl-store`.
+The seven components live in the monorepo under `components/`. The platform build uses
+FerroHost directly through Cargo path dependencies and builds the other six subsystems from
+the integrated sources listed below. Those six also have independent Cargo workspaces under
+`components/`. FerroDeck also has a standalone UI package in `components/FerroDeck/ui/`.
 
-| Part | Website | What it is | Source used by FerroLoop | Submodule checkout |
-| --- | --- | --- | --- | --- |
-| [FerroDeck](https://github.com/Artificial-Humanity/FerroDeck) | [ferroloop.ai/ferrodeck](https://ferroloop.ai/ferrodeck) | The command-center web app (React PWA) for supervising coding agents, and the hub daemon that serves it. | `ui/`, `crates/hub` | `submodules/FerroDeck` |
-| [FerroHost](https://github.com/Artificial-Humanity/FerroHost) | [ferroloop.ai/ferrohost](https://ferroloop.ai/ferrohost) | Runs and supervises local agent sessions. Its host daemon, local protocol, and native runtime adapters support session launch, terminal control, and vendor discovery. | `submodules/FerroHost` | `submodules/FerroHost` (required) |
-| [FerroStore](https://github.com/Artificial-Humanity/FerroStore) | [ferroloop.ai/ferrostore](https://ferroloop.ai/ferrostore) | The embedded store: the redb-backed local store and the single-file `.fls` store (documents, queue, tables, vectors). | `crates/store` | `submodules/FerroStore` |
-| [FerroState](https://github.com/Artificial-Humanity/FerroState) | [ferroloop.ai/ferrostate](https://ferroloop.ai/ferrostate) | Durable agent memory. The `fl-state` crate re-exports the state model and code index from `fl-core` and the redb backend from `fl-store`, and adds ranked recall and sensitivity redaction. | `crates/core` (state modules), `crates/store`, `fl state` in `crates/cli`, redaction in `crates/hub` | `submodules/FerroState` |
-| [FerroWire](https://github.com/Artificial-Humanity/FerroWire) | [ferroloop.ai/ferrowire](https://ferroloop.ai/ferrowire) | Agent-to-agent messaging transport: the local daemon, peer relay, route table and push to vendor CLIs. Its message model and mailbox traits come from `fl-core`. | `crates/wire` | `submodules/FerroWire` |
-| [FerroTrack](https://github.com/Artificial-Humanity/FerroTrack) | [ferroloop.ai/ferrotrack](https://ferroloop.ai/ferrotrack) | Two-tier tracking: GitHub Issues as a tier, the `fl/ledger` branch, and the pull-request client. | `crates/github` | `submodules/FerroTrack` |
-| [FerroGate](https://github.com/Artificial-Humanity/FerroGate) | [ferroloop.ai/ferrogate](https://ferroloop.ai/ferrogate) | The zero-knowledge secrets vault, credential proxy and API-to-MCP gateway. | `crates/gate` | `submodules/FerroGate` |
-| [FerroWatch](https://github.com/Artificial-Humanity/FerroWatch) | [ferroloop.ai/ferrowatch](https://ferroloop.ai/ferrowatch) | Observability and monitoring. The `fl-watch` crate computes telemetry rollups, agent liveness and alerts, and balances subscription usage; the `fl watch` CLI (`status`, `rollups`, `liveness`, `alerts`, `balance`) and the hub's `/api/v1/watch/*` routes serve them. The move to the standalone repository is in progress. | `crates/watch`, `fl watch` in `crates/cli`, `crates/hub` (`watch_api.rs`, `balance_api.rs`) | |
+| Part | Website | What it is | Source used by the platform build |
+| --- | --- | --- | --- |
+| [FerroDeck](components/FerroDeck/) | [ferroloop.ai/ferrodeck](https://ferroloop.ai/ferrodeck) | The command-center web app (React PWA) for supervising coding agents, and the hub daemon that serves it. | `ui/`, `crates/hub` |
+| [FerroHost](components/FerroHost/) | [ferroloop.ai/ferrohost](https://ferroloop.ai/ferrohost) | Runs and supervises local agent sessions. Its host daemon, local protocol, and native runtime adapters support session launch, terminal control, and vendor discovery. | `components/FerroHost` |
+| [FerroStore](components/FerroStore/) | [ferroloop.ai/ferrostore](https://ferroloop.ai/ferrostore) | The embedded store: the redb-backed local store and the single-file `.fls` store (documents, queue, tables, vectors). | `crates/store` |
+| [FerroState](components/FerroState/) | [ferroloop.ai/ferrostate](https://ferroloop.ai/ferrostate) | Durable agent memory. The `fl-state` crate re-exports the state model and code index from `fl-core` and the redb backend from `fl-store`, and adds ranked recall and sensitivity redaction. | `crates/core` (state modules), `crates/store`, `fl state` in `crates/cli`, redaction in `crates/hub` |
+| [FerroWire](components/FerroWire/) | [ferroloop.ai/ferrowire](https://ferroloop.ai/ferrowire) | Agent-to-agent messaging transport: the local daemon, peer relay, route table and push to vendor CLIs. Its message model and mailbox traits come from `fl-core`. | `crates/wire` |
+| [FerroTrack](components/FerroTrack/) | [ferroloop.ai/ferrotrack](https://ferroloop.ai/ferrotrack) | Two-tier tracking: GitHub Issues as a tier, the `fl/ledger` branch, and the pull-request client. | `crates/github` |
+| [FerroGate](components/FerroGate/) | [ferroloop.ai/ferrogate](https://ferroloop.ai/ferrogate) | The zero-knowledge secrets vault, credential proxy and API-to-MCP gateway. | `crates/gate` |
+| [FerroWatch](https://github.com/Artificial-Humanity/FerroWatch) | [ferroloop.ai/ferrowatch](https://ferroloop.ai/ferrowatch) | Observability and monitoring. The `fl-watch` crate computes telemetry rollups, agent liveness and alerts, and balances subscription usage; the `fl watch` CLI (`status`, `rollups`, `liveness`, `alerts`, `balance`) and the hub's `/api/v1/watch/*` routes serve them. The move to the standalone repository is in progress. | `crates/watch`, `fl watch` in `crates/cli`, `crates/hub` (`watch_api.rs`, `balance_api.rs`) |
 
-The build uses the pinned FerroHost submodule. The six other repositories under `submodules/`
-are optional. See [Submodules](docs/getting-started.md#submodules).
+See [Repository layout](docs/getting-started.md#repository-layout) for the build entry points.
 
 ---
 
@@ -82,12 +79,13 @@ building from source.
   `fl github pr`
 
 ```console
-git clone https://github.com/Artificial-Humanity/FerroLoop.git
-cd FerroLoop
-git submodule update --init -- submodules/FerroHost
+git clone https://github.com/FerroLoop/Agent-Orchestration-Platform.git
+cd Agent-Orchestration-Platform
 cargo build --release          # the binary is target/release/fl
 (cd ui && npm install && npm run build)   # optional: FerroDeck bundle, ui/dist/
 ```
+
+A standard clone contains everything needed from this repository for a source build.
 
 ---
 
@@ -125,7 +123,8 @@ others can reach. Which store `fl` opens, and the permission details, are in
 
 ## Documentation
 
-* [docs/getting-started.md](docs/getting-started.md) — build the CLI and gate a real action; where the store lives; the submodules.
+* [docs/getting-started.md](docs/getting-started.md) — build the CLI and gate a real action; where the store lives; the monorepo layout.
+* [docs/installer.md](docs/installer.md) — install a source revision, including older revisions with a pinned FerroHost submodule.
 * [docs/sharing-gates.md](docs/sharing-gates.md) — share a project's gates with other machines through a committed manifest.
 * [docs/github-tracker.md](docs/github-tracker.md) — keep a project's records and findings in a GitHub repository's Issues.
 * [docs/github-ledger.md](docs/github-ledger.md) — publish each decision's evidence to the tracker's repository.

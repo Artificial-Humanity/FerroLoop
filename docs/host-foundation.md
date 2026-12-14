@@ -1,6 +1,9 @@
 # Native host foundation
 
 `fl-host` is a standalone daemon. `fl-host-proto` is the local IPC it speaks.
+Both live in [FerroHost](../components/FerroHost/) and are used by the integrated
+platform build.
+
 This slice is authenticated local IPC and pipe-child containment. It does not
 replace a live agent session.
 

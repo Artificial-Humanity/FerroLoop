@@ -1,6 +1,6 @@
 # Installer: manifest, receipt, plan and `fl install`
 
-`fl install` plans an install of the FerroLoop products and, with `--yes`, applies the SAME plan
+`fl install` plans an Agent Orchestration Platform install and, with `--yes`, applies the SAME plan
 as a journaled transaction. `--dry-run` reads a release manifest, the install receipt if one
 exists, and the paths the plan names, and writes nothing. `--yes` installs verified files from a
 local `--artifact-dir`, switches `current`, writes the launcher and the receipt, and can be
@@ -13,6 +13,8 @@ the path guard, the tree reader), `crates/cli/src/cmd/install.rs` (the command).
 ([doctor.md](doctor.md)) reads the same receipt with the same probe.
 
 ## Products and profiles
+
+The core platform uses the installer product ID `ferroloop`.
 
 | Product | Dependencies (required) | Optional modules |
 |---|---|---|
@@ -372,11 +374,26 @@ Builds one commit of a git checkout and installs the result through the same tra
 `--artifact-dir`; the two differ only in where the artifact tree comes from. It is the source
 route: the one that works before signed releases exist.
 
+Monorepo revisions include the FerroHost sources in the commit under `components/FerroHost`.
+A normal clone supplies the sources for these installs.
+
+### Installing older revisions with a pinned FerroHost submodule
+
+For a revision with a gitlink at `submodules/FerroHost`, use a trusted checkout of the
+selected revision to populate the local submodule object database.
+
+```sh
+git submodule update --init -- submodules/FerroHost
+```
+
+Run `fl install --from-git REV` from that checkout or point `--repo` at it. The installer
+reads the exact pin from `REV`.
+
 ### Upgrading to the first FerroHost gitlink
 
 An installer built before #707 leaves the FerroHost gitlink empty even when the local checkout
-has the pinned commit. In the checkout of the reviewed layout revision, run
-`git submodule update --init -- submodules/FerroHost` before using either route below.
+has the pinned commit. Initialize the submodule as described above before using either
+route below from the checkout of the reviewed layout revision.
 
 First install or use an `fl` built from a reviewed pre-layout revision that includes #707.
 Check that `fl --version --json` reports that revision and `"dirty": false`. Use it for
@@ -465,14 +482,14 @@ absolute path, `..`, empty segment, backslash or control character, and no `.git
 spelling a file system folds into it: case, trailing dots or spaces, `::$INDEX_ALLOCATION`, the
 `git~1` short name, HFS+ ignorable code points; bounded count, symlinks and submodules included,
 and size) and one bad path refuses the whole commit. Symlinks are not written (a note counts them);
-a submodule becomes an empty directory unless it is `submodules/FerroHost`. When the selected
-commit pins FerroHost, the installer requires that checkout to be initialized at that path and
-the exact pinned commit to be present in its local object database. From a trusted checkout of
-the selected revision, populate the local objects with
-`git submodule update --init -- submodules/FerroHost`. The installer reads the pin from the
-parent commit and extracts that child commit's blobs under the same combined file and byte
-limits. It does not fetch, resolve URLs, traverse into nested submodules, or use the child's
-checked-out files or `HEAD` as sources.
+Gitlinks become empty directories, with one exception for older revisions. When the
+selected commit contains a gitlink at `submodules/FerroHost`, the installer requires an
+initialized checkout at that path with the exact pinned commit in its local object database.
+[Initialize the checkout](#installing-older-revisions-with-a-pinned-ferrohost-submodule)
+before running the installer. The installer reads the pin from the selected commit and
+extracts the pinned child commit's blobs under the same combined file and byte limits. It does not fetch, resolve URLs, traverse into nested submodules, or use the
+child's checked-out files or `HEAD` as sources. In monorepo revisions, the installer reads
+`components/FerroHost` like any other source directory in the selected commit.
 
 The build scripts need a `HEAD` to stamp, so each extracted tree
 gets a FRESH `.git` (no template, empty config) whose `HEAD` is the commit, whose index is the
@@ -507,6 +524,7 @@ output goes to `build.log` (bounded at 32 MiB per step). The environment is an a
 | `CARGO_HOME`, `RUSTUP_HOME` | the caller's if absolute; else `~/.cargo`, `~/.rustup` when they exist |
 | `RUSTUP_TOOLCHAIN`, `CARGO_NET_OFFLINE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` | the caller's, if set |
 | `HOME`, `XDG_CONFIG_HOME`, `TMPDIR` | inside the build directory |
+| `CARGO_TARGET_DIR` | `<build-dir>/src/target` |
 | `SOURCE_DATE_EPOCH` | the commit time (the caller's value is ignored) |
 | `CARGO_TERM_COLOR=never`, `CARGO_INCREMENTAL=0`, `LC_ALL=C` | fixed |
 | `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_CEILING_DIRECTORIES` | fixed |

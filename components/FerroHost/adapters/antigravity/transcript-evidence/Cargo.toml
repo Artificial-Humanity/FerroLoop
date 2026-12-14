@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-antigravity-transcript-evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Antigravity transcript wrappers, notices, and step rewinds"
+
+[dependencies]
+serde_json.workspace = true
