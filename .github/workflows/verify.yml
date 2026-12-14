@@ -257,3 +257,44 @@ jobs:
 
       - name: npx vitest run
         run: npx vitest run
+
+  standalone:
+    name: standalone (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [FerroDeck, FerroGate, FerroState, FerroStore, FerroTrack, FerroWire]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record the toolchain this run used
+        run: |
+          rustup component add clippy rustfmt
+          rustc --version
+          cargo --version
+          git --version
+
+      - name: cargo fmt --all --check
+        run: cargo fmt --manifest-path components/${{ matrix.component }}/Cargo.toml --all --check
+
+      - name: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --manifest-path components/${{ matrix.component }}/Cargo.toml --locked --workspace --all-targets -- -D warnings
+
+      - name: cargo test --workspace
+        run: cargo test --manifest-path components/${{ matrix.component }}/Cargo.toml --locked --workspace
+
+      - uses: actions/setup-node@v4
+        if: matrix.component == 'FerroDeck'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: components/FerroDeck/ui/package-lock.json
+
+      - name: Test and build the standalone FerroDeck UI
+        if: matrix.component == 'FerroDeck'
+        working-directory: components/FerroDeck/ui
+        run: |
+          npm ci
+          npm test
+          npm run build
