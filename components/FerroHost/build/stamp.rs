@@ -25,6 +25,7 @@
 
 #![allow(dead_code)] // each consumer uses a subset
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -179,10 +180,18 @@ fn checkout_candidate(start: &Path, ceilings: &[PathBuf]) -> Option<Checkout> {
     None
 }
 
+struct VerifiedCheckout {
+    // Keep canonical paths for filesystem operations and Git's own spellings for its
+    // arguments. Windows canonicalization adds a verbatim prefix Git need not accept.
+    root: PathBuf,
+    git_dir: PathBuf,
+    git_worktree_arg: String,
+    git_dir_arg: String,
+    embedded: bool,
+}
+
 impl Checkout {
-    fn verified(mut self) -> Option<Self> {
-        self.git_dir = self.git_dir.canonicalize().ok()?;
-        self.root = self.root.canonicalize().ok()?;
+    fn verified(self) -> Option<VerifiedCheckout> {
         // Git can walk past an invalid .git directory. Accept discovery only if both
         // paths match our candidate, then pin all subsequent commands to those paths.
         let identity = run_git(
@@ -190,40 +199,91 @@ impl Checkout {
             &["rev-parse", "--absolute-git-dir", "--show-toplevel"],
         )?;
         let mut paths = identity.lines();
-        let git_dir = Path::new(paths.next()?).canonicalize().ok()?;
-        let root = Path::new(paths.next()?).canonicalize().ok()?;
-        if git_dir != self.git_dir || root != self.root || paths.next().is_some() {
+        let git_dir_arg = paths.next()?;
+        let git_worktree_arg = paths.next()?;
+        let git_dir = self.git_dir.canonicalize().ok()?;
+        let root = self.root.canonicalize().ok()?;
+        if Path::new(git_dir_arg).canonicalize().ok()? != git_dir
+            || Path::new(git_worktree_arg).canonicalize().ok()? != root
+            || paths.next().is_some()
+        {
             return None;
         }
-        let dot = self.root.join(".git");
+        let checkout = VerifiedCheckout {
+            root,
+            git_dir,
+            git_worktree_arg: git_worktree_arg.to_owned(),
+            git_dir_arg: git_dir_arg.to_owned(),
+            embedded: self.embedded,
+        };
+        let dot = checkout.root.join(".git");
         if dot.is_file() {
             // Git may infer this root from a gitfile that points at someone else's
             // metadata. Require the metadata to identify this worktree in return.
-            if self.git_dir.join("commondir").is_file() {
-                let backlink = std::fs::read_to_string(self.git_dir.join("gitdir")).ok()?;
-                let backlink = self.git_dir.join(backlink.trim_end_matches(['\r', '\n']));
+            if checkout.git_dir.join("commondir").is_file() {
+                let backlink = std::fs::read_to_string(checkout.git_dir.join("gitdir")).ok()?;
+                let backlink = checkout
+                    .git_dir
+                    .join(backlink.trim_end_matches(['\r', '\n']));
                 if backlink.canonicalize().ok()? != dot {
                     return None;
                 }
             } else {
                 let worktree =
-                    self.git(&["config", "--local", "--path", "--get", "core.worktree"])?;
-                let worktree = self.git_dir.join(worktree.trim_end_matches(['\r', '\n']));
-                if worktree.canonicalize().ok()? != self.root {
+                    checkout.git(&["config", "--local", "--path", "--get", "core.worktree"])?;
+                let worktree = checkout
+                    .git_dir
+                    .join(worktree.trim_end_matches(['\r', '\n']));
+                if worktree.canonicalize().ok()? != checkout.root {
                     return None;
                 }
             }
         }
-        Some(self)
+        Some(checkout)
+    }
+}
+
+impl VerifiedCheckout {
+    fn git_command(&self) -> Command {
+        let mut cmd = git_command(Path::new(&self.git_worktree_arg));
+        cmd.arg("--git-dir")
+            .arg(&self.git_dir_arg)
+            .arg("--work-tree")
+            .arg(&self.git_worktree_arg);
+        cmd
     }
 
     fn git(&self, args: &[&str]) -> Option<String> {
-        let mut cmd = git_command(&self.root);
-        cmd.arg("--git-dir")
-            .arg(&self.git_dir)
-            .arg("--work-tree")
-            .arg(&self.root)
-            .args(args);
+        let mut cmd = self.git_command();
+        cmd.args(args);
+        git_output(cmd)
+    }
+
+    fn status(&self, inputs: &[PathBuf]) -> Option<String> {
+        let mut cmd = self.git_command();
+        // An inherited pathspec mode can conflict with literal paths.
+        cmd.env_remove("GIT_GLOB_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS");
+        cmd.args([
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+        ]);
+        if !inputs.is_empty() {
+            cmd.arg("--");
+            for input in inputs {
+                let relative = input.strip_prefix(&self.root).ok()?;
+                let mut pathspec = OsString::from(".");
+                for part in relative.iter() {
+                    pathspec.push("/");
+                    pathspec.push(part);
+                }
+                cmd.arg(pathspec);
+            }
+        }
         git_output(cmd)
     }
 
@@ -316,8 +376,7 @@ fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     scrub_git_env(&mut cmd)
         .env("GIT_NO_LAZY_FETCH", "1")
-        .arg("-C")
-        .arg(dir);
+        .current_dir(dir);
     cmd
 }
 
@@ -347,7 +406,7 @@ pub fn collect_in(
 }
 
 fn collect_checkout(
-    checkout: Option<&Checkout>,
+    checkout: Option<&VerifiedCheckout>,
     inputs: &[PathBuf],
     source_date_epoch: Option<&str>,
     now: u64,
@@ -359,21 +418,7 @@ fn collect_checkout(
         return make_stamp(None, None, None, source_date_epoch, now);
     };
     // Dirty is the state of the binary's own inputs; with none given, of the whole tree.
-    let mut status_args: Vec<&str> = vec![
-        "--no-optional-locks",
-        "status",
-        "--porcelain",
-        "--untracked-files=normal",
-    ];
-    let paths: Vec<String> = inputs
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    if !paths.is_empty() {
-        status_args.push("--");
-        status_args.extend(paths.iter().map(String::as_str));
-    }
-    let status = checkout.git(&status_args);
+    let status = checkout.status(inputs);
     let ct = checkout.git(&["log", "-1", "--format=%ct", &rev]);
     make_stamp(
         Some(&rev),
@@ -475,15 +520,11 @@ mod tests {
 
     /// Run git in `dir` with a clean git environment; `false` when it failed or is missing.
     fn git(dir: &Path, args: &[&str]) -> bool {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        let mut cmd = git_command(dir);
+        cmd.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(["-c", "commit.gpgsign=false"])
             .args(args);
-        scrub_git_env(&mut cmd)
-            .output()
-            .is_ok_and(|o| o.status.success())
+        cmd.output().is_ok_and(|o| o.status.success())
     }
 
     #[test]
@@ -893,6 +934,8 @@ mod tests {
             "a/src/lib.rs",
             "b/src/lib.rs",
             "a/tests/t.rs",
+            "owned[1]/src/lib.rs",
+            "owned1/src/lib.rs",
             "Cargo.toml",
             "Cargo.lock",
         ] {
@@ -934,5 +977,11 @@ mod tests {
         assert_eq!(dirty(&a, &["."]), Some(true));
         assert!(git(&repo, &["add", "a/src/new.rs"]));
         assert_eq!(dirty(&a, &["."]), Some(true));
+
+        let literal = repo.join("owned[1]");
+        std::fs::write(repo.join("owned1/src/lib.rs"), "// unrelated").unwrap();
+        assert_eq!(dirty(&literal, &["."]), Some(false));
+        std::fs::write(literal.join("src/lib.rs"), "// own input").unwrap();
+        assert_eq!(dirty(&literal, &["."]), Some(true));
     }
 }
