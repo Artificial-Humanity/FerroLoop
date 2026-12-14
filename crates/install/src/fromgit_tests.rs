@@ -272,6 +272,28 @@ fn source_build_extracts_only_the_pinned_ferrohost_with_clean_git_stamps() {
     fs::write(child.join("untracked.txt"), "untracked source\n").unwrap();
     let commit = w.repo_with_ferrohost(pinned);
 
+    // Keep the old checkout on disk after the current branch replaces the gitlink.
+    gitrepo::git(
+        &w.repo.dir,
+        &[
+            "rm",
+            "--cached",
+            "--",
+            "submodules/FerroHost",
+            "submodules/Optional",
+        ],
+    );
+    gitrepo::git(&w.repo.dir, &["rm", "--", ".gitmodules"]);
+    let host = w.repo.dir.join("components/FerroHost");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(host.join("Cargo.toml"), "[workspace]\n").unwrap();
+    gitrepo::git(&w.repo.dir, &["add", "components/FerroHost"]);
+    gitrepo::git(&w.repo.dir, &["commit", "-qm", "import FerroHost"]);
+    gitrepo::git(
+        &w.repo.dir,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+
     let (_, plan) = w.run(&commit, false, false, Mode::Ok);
     let (info, _) = plan.unwrap();
     assert!(info.notes.iter().any(|note| note.contains(pinned)));
@@ -282,6 +304,7 @@ fn source_build_extracts_only_the_pinned_ferrohost_with_clean_git_stamps() {
 
     let src = w.prefix.join("build").join(&commit[..12]).join("src");
     let extracted_child = src.join("submodules/FerroHost");
+    assert!(!src.join("components/FerroHost").exists());
     assert_eq!(
         fs::read_to_string(extracted_child.join("README.md")).unwrap(),
         "two\n"

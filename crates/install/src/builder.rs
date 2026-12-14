@@ -36,6 +36,7 @@ pub const ENV_FIXED: &[&str] = &[
     "SOURCE_DATE_EPOCH",
     "CARGO_TERM_COLOR",
     "CARGO_INCREMENTAL",
+    "CARGO_TARGET_DIR",
     "LC_ALL",
     "GIT_CONFIG_NOSYSTEM",
     "GIT_CONFIG_GLOBAL",
@@ -107,6 +108,11 @@ pub fn sandbox_env(
     env.push(kv("SOURCE_DATE_EPOCH", epoch.to_string().into()));
     env.push(kv("CARGO_TERM_COLOR", "never".into()));
     env.push(kv("CARGO_INCREMENTAL", "0".into()));
+    // Artifact assembly reads src/target/release even if Cargo config redirects build output.
+    env.push(kv(
+        "CARGO_TARGET_DIR",
+        build_dir.join("src/target").into_os_string(),
+    ));
     env.push(kv("LC_ALL", "C".into()));
     env.push(kv("GIT_CONFIG_NOSYSTEM", "1".into()));
     env.push(kv("GIT_CONFIG_GLOBAL", "/dev/null".into()));

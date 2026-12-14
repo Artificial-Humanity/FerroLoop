@@ -62,7 +62,8 @@ const MARKER_MAGIC: &str = "fl-install build directory v1";
 const NOT_BUILT: &str = "(determined when built)";
 const MAX_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
-const FERROHOST_PATH: &str = "submodules/FerroHost";
+const TRACKED_FERROHOST_MANIFEST: &str = "components/FerroHost/Cargo.toml";
+const LEGACY_FERROHOST_PATH: &str = "submodules/FerroHost";
 
 /// What `fl install --from-git` was asked.
 pub struct FromGitArgs<'a> {
@@ -152,7 +153,7 @@ pub enum FromGitResult {
 struct Prepared {
     repo: Repo,
     entries: Vec<TreeEntry>,
-    ferrohost: Option<PinnedSubmodule>,
+    legacy_ferrohost: Option<PinnedSubmodule>,
     sha: String,
     review: Review,
     commit_time: u64,
@@ -170,22 +171,35 @@ struct PinnedSubmodule {
     sha: String,
 }
 
-fn pinned_ferrohost(repo: &Repo, parent_entries: &[TreeEntry]) -> Result<Option<PinnedSubmodule>> {
+fn pinned_legacy_ferrohost(
+    repo: &Repo,
+    parent_entries: &[TreeEntry],
+) -> Result<Option<PinnedSubmodule>> {
+    // The selected commit determines the layout. The parent export already includes the
+    // tracked component, so only the old layout needs a second object store and stamp repo.
+    if parent_entries
+        .iter()
+        .any(|entry| entry.is_blob() && entry.path == TRACKED_FERROHOST_MANIFEST)
+    {
+        return Ok(None);
+    }
     let Some(link) = parent_entries
         .iter()
-        .find(|entry| entry.is_submodule() && entry.path == FERROHOST_PATH)
+        .find(|entry| entry.is_submodule() && entry.path == LEGACY_FERROHOST_PATH)
     else {
         return Ok(None);
     };
     let unavailable = |why: InstallError| {
         InstallError::refused(format!(
-            "{FERROHOST_PATH} requires local commit {}: {why}; initialize or update it from a \
+            "{LEGACY_FERROHOST_PATH} requires local commit {}: {why}; initialize or update it from a \
              trusted checkout of the selected revision with \
-             `git submodule update --init -- {FERROHOST_PATH}`",
+             `git submodule update --init -- {LEGACY_FERROHOST_PATH}`",
             link.oid,
         ))
     };
-    let repo = repo.open_submodule(FERROHOST_PATH).map_err(unavailable)?;
+    let repo = repo
+        .open_submodule(LEGACY_FERROHOST_PATH)
+        .map_err(unavailable)?;
     let sha = repo.resolve(&link.oid).map_err(unavailable)?;
     if sha != link.oid {
         return Err(unavailable(InstallError::refused(
@@ -199,7 +213,7 @@ fn pinned_ferrohost(repo: &Repo, parent_entries: &[TreeEntry]) -> Result<Option<
         )));
     }
     for entry in &entries {
-        let path = format!("{FERROHOST_PATH}/{}", entry.path);
+        let path = format!("{LEGACY_FERROHOST_PATH}/{}", entry.path);
         if let Some(why) = tree_path_problem(&path) {
             return Err(InstallError::refused(format!(
                 "the commit holds the path `{}` which {why}; it is not built",
@@ -359,10 +373,13 @@ fn prepare(env: &Env, args: &FromGitArgs<'_>) -> Result<Prepared> {
         ));
     }
 
-    let ferrohost = pinned_ferrohost(&repo, &entries)?;
+    let legacy_ferrohost = pinned_legacy_ferrohost(&repo, &entries)?;
     let mut notes = review.notes.clone();
-    if let Some(host) = &ferrohost {
-        notes.push(format!("{FERROHOST_PATH} source is pinned at {}", host.sha));
+    if let Some(host) = &legacy_ferrohost {
+        notes.push(format!(
+            "{LEGACY_FERROHOST_PATH} source is pinned at {}",
+            host.sha
+        ));
     }
     let prov = BuildProvenance {
         reviewed: review.reviewed,
@@ -378,7 +395,7 @@ fn prepare(env: &Env, args: &FromGitArgs<'_>) -> Result<Prepared> {
     Ok(Prepared {
         repo,
         entries,
-        ferrohost,
+        legacy_ferrohost,
         sha,
         review,
         commit_time,
@@ -971,8 +988,8 @@ pub fn install(
         let src = dir.join("src");
         let written = extract_tree(&p.repo, &p.entries, &src, MAX_SOURCE_TREE_BYTES)?;
         links_skipped = written.symlinks_skipped.len();
-        if let Some(host) = &p.ferrohost {
-            let child = src.join(FERROHOST_PATH);
+        if let Some(host) = &p.legacy_ferrohost {
+            let child = src.join(LEGACY_FERROHOST_PATH);
             let written = extract_tree(
                 &host.repo,
                 &host.entries,
