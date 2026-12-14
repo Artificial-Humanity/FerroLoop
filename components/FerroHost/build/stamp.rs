@@ -4,7 +4,7 @@
 //! the same module.
 //!
 //! A build script calls [`emit`]; it prints these `cargo:` lines:
-//! - `rustc-env=FL_BUILD_COMMIT`: the 40-hex `HEAD` commit, or `unknown`.
+//! - `rustc-env=FL_BUILD_COMMIT`: the full hex `HEAD` commit, or `unknown`.
 //! - `rustc-env=FL_BUILD_DIRTY`: `true`, `false` or `unknown`. Dirty means: a file the binary is
 //!   built from (the `src`, `build`, `build.rs` and `Cargo.toml` of every crate in the
 //!   package's path-dependency closure, and the workspace `Cargo.toml` and `Cargo.lock`)
@@ -76,9 +76,9 @@ pub fn resolve_time(source_date_epoch: Option<&str>, commit_time: Option<&str>, 
         .unwrap_or(now)
 }
 
-/// A file every checkout of this workspace holds. A `.git` whose root lacks it belongs to
-/// something else (a registry or tarball copy under a git-tracked home directory).
+/// The shared build helper identifying the FerroHost workspace.
 pub const WORKSPACE_MARKER: &str = "build/stamp.rs";
+const MONOREPO_COMPONENT: &str = "components/FerroHost";
 
 /// Remove from `cmd` every git variable that would point it at another repository.
 pub fn scrub_git_env(cmd: &mut Command) -> &mut Command {
@@ -133,8 +133,8 @@ pub fn dirty_str(d: Option<bool>) -> &'static str {
 
 /// The git directory of the checkout holding `start`: `<dir>/.git` as a directory, or as a
 /// file `gitdir: <path>` (a linked worktree or a submodule), searched from `start` upward.
-/// The first `.git` found decides, and only a checkout whose root holds [`WORKSPACE_MARKER`]
-/// counts: any other is not this workspace, so `None`.
+/// Only the first `.git` is considered. It must belong to a standalone FerroHost checkout
+/// or to a parent checkout with FerroHost committed at [`MONOREPO_COMPONENT`].
 pub fn git_dir(start: &Path) -> Option<PathBuf> {
     git_dir_until(start, &[])
 }
@@ -147,24 +147,46 @@ pub fn git_dir_until(start: &Path, ceilings: &[PathBuf]) -> Option<PathBuf> {
             break;
         }
         let dot = dir.join(".git");
-        if (dot.is_dir() || dot.is_file()) && !dir.join(WORKSPACE_MARKER).is_file() {
-            return None;
+        match dot.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+            Ok(_) => {}
         }
-        if dot.is_dir() {
-            return Some(dot);
-        }
-        if dot.is_file() {
+        let git_dir = if dot.is_dir() {
+            dot
+        } else if dot.is_file() {
             let text = std::fs::read_to_string(&dot).ok()?;
             let target = text.trim().strip_prefix("gitdir:")?.trim();
+            if target.is_empty() {
+                return None;
+            }
             let p = Path::new(target);
-            return Some(if p.is_absolute() {
+            if p.is_absolute() {
                 p.to_path_buf()
             } else {
                 dir.join(p)
-            });
-        }
+            }
+        } else {
+            return None;
+        };
+        return is_workspace_checkout(dir, start).then_some(git_dir);
     }
     None
+}
+
+fn is_workspace_checkout(root: &Path, start: &Path) -> bool {
+    let component = root.join(MONOREPO_COMPONENT);
+    if !start.starts_with(&component) {
+        return root.join(WORKSPACE_MARKER).is_file();
+    }
+
+    // A source copy can have the expected path and marker on disk. Require both the
+    // marker and the daemon manifest in HEAD before borrowing the parent's provenance.
+    component.join(WORKSPACE_MARKER).is_file()
+        && [WORKSPACE_MARKER, "host/Cargo.toml"].iter().all(|file| {
+            let object = format!("HEAD:{MONOREPO_COMPONENT}/{file}");
+            run_git(root, &["cat-file", "-t", &object]).is_some_and(|kind| kind.trim() == "blob")
+        })
 }
 
 /// The directory that holds `refs/` and `packed-refs`: `commondir` of a linked worktree
@@ -209,20 +231,20 @@ pub const CRATE_INPUTS: [&str; 4] = ["src", "build", "build.rs", "Cargo.toml"];
 /// Workspace files every stamped crate builds with, including this shared build helper.
 pub const WORKSPACE_INPUTS: [&str; 3] = ["Cargo.toml", "Cargo.lock", WORKSPACE_MARKER];
 
-/// The existing source paths of `crates` (directories relative to `manifest_dir`, such as
+/// The source paths of `crates` (directories relative to `manifest_dir`, such as
 /// `"."` and `"../proto"`) plus the shared workspace inputs rooted one level above
-/// `manifest_dir`: absolute, without `..`, sorted.
+/// `manifest_dir`: absolute, without `..`, sorted. Include missing inputs so Git can
+/// report deletions.
 pub fn inputs(manifest_dir: &Path, crates: &[&str]) -> Vec<PathBuf> {
-    let root = manifest_dir.join("..");
     let mut out: Vec<PathBuf> = crates
         .iter()
-        .flat_map(|c| {
-            CRATE_INPUTS
-                .iter()
-                .map(move |i| manifest_dir.join(c).join(i))
-        })
-        .chain(WORKSPACE_INPUTS.iter().map(|i| root.join(i)))
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .map(|c| (manifest_dir.join(c), CRATE_INPUTS.as_slice()))
+        .chain(std::iter::once((
+            manifest_dir.join(".."),
+            WORKSPACE_INPUTS.as_slice(),
+        )))
+        .filter_map(|(dir, files)| Some((std::fs::canonicalize(dir).ok()?, files)))
+        .flat_map(|(dir, files)| files.iter().map(move |file| dir.join(file)))
         .collect();
     out.sort();
     out.dedup();
@@ -231,7 +253,10 @@ pub fn inputs(manifest_dir: &Path, crates: &[&str]) -> Vec<PathBuf> {
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .arg("-C")
+        .arg(dir)
+        .args(args);
     let out = scrub_git_env(&mut cmd).output().ok()?;
     out.status
         .success()
@@ -272,7 +297,12 @@ pub fn collect_in(
         .then(|| run_git(manifest_dir, &["rev-parse", "HEAD"]))
         .flatten();
     // Dirty is the state of the binary's own inputs; with none given, of the whole tree.
-    let mut status_args: Vec<&str> = vec!["--no-optional-locks", "status", "--porcelain"];
+    let mut status_args: Vec<&str> = vec![
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+    ];
     let paths: Vec<String> = inputs
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
@@ -331,7 +361,8 @@ pub fn emit(crates: &[&str]) {
     let mut watch = git_dir(&manifest_dir)
         .map(|g| watch_paths(&g))
         .unwrap_or_default();
-    watch.extend(inputs);
+    // Cargo reruns on every build for a watch path that does not exist.
+    watch.extend(inputs.into_iter().filter(|path| path.exists()));
     let release = std::env::var("FL_RELEASE_ID").ok();
     for line in cargo_lines(&stamp, release.as_deref(), &watch) {
         println!("{line}");
@@ -656,6 +687,65 @@ mod tests {
             (clean.commit.clone(), Some(false))
         );
         assert_eq!(w.time, clean.time);
+    }
+
+    #[test]
+    fn collect_stamps_committed_ferrohost_in_a_parent_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        if !git(&repo, &["init", "-q"]) {
+            eprintln!(
+                "SKIP collect_stamps_committed_ferrohost_in_a_parent_repo: `git init` failed"
+            );
+            return;
+        }
+        let unrelated = repo.join("Cargo.toml");
+        std::fs::write(&unrelated, "[workspace]\n").unwrap();
+        assert!(git(&repo, &["add", "."]));
+        assert!(git(&repo, &["commit", "-qm", "parent workspace"]));
+
+        let component = repo.join(MONOREPO_COMPONENT);
+        add_marker(&component);
+        for (file, contents) in [
+            ("Cargo.lock", ""),
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"host\", \"proto\"]\n",
+            ),
+            ("host/Cargo.toml", "[package]\nname = \"fl-host\"\n"),
+            ("host/src/main.rs", "fn main() {}\n"),
+            ("proto/src/lib.rs", ""),
+        ] {
+            let path = component.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+
+        let host = component.join("host");
+        let collect = || collect_in(&host, &[], &inputs(&host, &[".", "../proto"]), None, 5);
+        let unknown = make_stamp(None, None, None, None, 5);
+        // A tarball copied into an unrelated repo can even have the canonical path.
+        assert_eq!(collect(), unknown);
+        assert!(git(&repo, &["add", MONOREPO_COMPONENT]));
+        assert_eq!(collect(), unknown);
+        assert!(git(&repo, &["commit", "-qm", "import FerroHost"]));
+
+        let commit = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let clean = collect();
+        assert_eq!(clean.commit, commit.trim());
+        assert_eq!(clean.dirty, Some(false));
+        assert_eq!(git_dir(&host), Some(repo.join(".git")));
+
+        std::fs::write(&unrelated, "[workspace]\n# edited\n").unwrap();
+        assert_eq!(collect(), clean);
+        std::fs::write(component.join("proto/src/new.rs"), "").unwrap();
+        assert_eq!(collect().dirty, Some(true));
+        std::fs::remove_file(component.join("proto/src/new.rs")).unwrap();
+        std::fs::remove_file(component.join("Cargo.lock")).unwrap();
+        assert_eq!(collect().dirty, Some(true));
+
+        std::fs::write(host.join(".git"), "gitdir: ../../../.git\n").unwrap();
+        assert_eq!(collect(), unknown);
     }
 
     #[test]
