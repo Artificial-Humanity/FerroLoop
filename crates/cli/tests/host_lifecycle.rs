@@ -8,6 +8,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use fl_core::state::{
+    MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+};
+use fl_core::store::StateStore;
 use fl_host_proto::{
     BlockingHostClient, ChildState, HostEndpoint, SessionId, SpawnKind, SpawnSpec,
 };
@@ -1468,23 +1472,20 @@ fn recorded_spawn_does_not_kill_a_foreign_replacement() {
             .unwrap();
         let mut record = entry["payload"]["runtime"]["value"].clone();
         record["runtime_spawned"] = true.into();
-        f.json(
-            &[
-                "state",
-                "runtime",
-                "set",
-                "--scope",
-                "workspace",
-                "--key",
-                "hosted-session-claude-ada",
-                "--value",
-                &record.to_string(),
-                "--by",
-                "owner",
-                "--json",
-            ],
-            true,
-        );
+        fl_store::open_store(&f.root.path().join("fl.fls"))
+            .unwrap()
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: "hosted-session-claude-ada".into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: record,
+                    merge_mode: MergeMode::Conflict,
+                }),
+                at: fl_exec::stamp::now(),
+                by: "owner".into(),
+            })
+            .unwrap();
         f.raw_spawn("Ada.claude", owner);
         let out = f
             .command()

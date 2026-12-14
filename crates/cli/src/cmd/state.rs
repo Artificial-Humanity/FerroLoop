@@ -19,7 +19,8 @@ use fl_core::ref_index::{
 use fl_core::state::{
     HandoffEntry, MemoryBasis, MemoryCategory, MemoryEntry, MemoryLifecycle, MergeMode,
     RuntimeEntry, SensitivityPatch, StateConcern, StateEntry, StatePayload, StateScope,
-    StateSearchHit, UpsertStateArgs, is_internal_hosted_runtime_key, validate_slug,
+    StateSearchHit, UpsertStateArgs, is_internal_hosted_runtime_key,
+    is_reserved_hosted_runtime_key, validate_slug,
 };
 use fl_core::store::{AgentRegistry, Handles, StateStore};
 use fl_exec::state_sync::{sync_state, verify_state};
@@ -764,10 +765,19 @@ pub fn parse_merge_mode(s: &str) -> Result<MergeMode, String> {
 
 pub(super) fn validate_runtime_key(scope: &StateScope, key: &str) -> Result<String, String> {
     let slug = validate_slug(key).map_err(|e| e.to_string())?;
-    if is_internal_hosted_runtime_key(scope, StateConcern::Runtime, &slug) {
+    ensure_writable_state_key(scope, StateConcern::Runtime, &slug)?;
+    Ok(slug)
+}
+
+fn ensure_writable_state_key(
+    scope: &StateScope,
+    concern: StateConcern,
+    slug: &str,
+) -> Result<(), String> {
+    if is_reserved_hosted_runtime_key(scope, concern, slug) {
         return Err("reserved internal hosted runtime key".into());
     }
-    Ok(slug)
+    Ok(())
 }
 
 fn is_visible_state_entry(entry: &StateEntry) -> bool {
@@ -1517,6 +1527,7 @@ pub fn run(env: &StateEnv<'_>, cmd: StateCmd) -> Result<(), String> {
             let store = env.open_for_id_or_key(&id_or_key, parsed_scope.as_ref())?;
             let entry =
                 resolve_state_in_store(&store, &id_or_key, parsed_scope.as_ref(), parsed_concern)?;
+            ensure_writable_state_key(&entry.scope, entry.concern, &entry.slug)?;
             let resolved = store
                 .resolve_conflict(&entry.id, &RevisionId(keep_iri), now_at(), &by)
                 .map_err(|e| e.to_string())?;

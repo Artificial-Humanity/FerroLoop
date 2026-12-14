@@ -29,6 +29,10 @@ enum CleanupProgress {
 }
 
 impl SupervisorTransfer {
+    pub(super) fn prior_route(&self, path: &Path) -> Option<&RouteEntry> {
+        self.prior_routes.get(path)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture(
         env: &LifecycleEnv<'_>,
@@ -85,6 +89,23 @@ impl SupervisorTransfer {
     pub(super) fn matches(&self, record: &HostedSessionRecord) -> bool {
         record.hydration_generation.as_deref() == Some(self.generation.as_str())
             && record.vendor_session_id.as_deref() == Some(self.thread.as_str())
+    }
+
+    pub(super) fn handback_stream(
+        &self,
+        record: &HostedSessionRecord,
+        generation: &str,
+        assignment: &fl_core::AgentId,
+    ) -> Option<&fl_host_proto::StreamId> {
+        let stream = self.stream.as_ref()?;
+        let target = hosted_tmux_target(&record.vendor, &record.persona);
+        (self.generation == generation
+            && record.vendor_session_id.as_deref() == Some(self.thread.as_str())
+            && &self.assignment == assignment
+            && self.cleanup == CleanupProgress::Pending
+            && self.host_instance.as_ref() == Some(&stream.host)
+            && exact_host_unit(&target, &record.session_id).as_ref() == Some(&stream.session))
+        .then_some(stream)
     }
 
     pub(super) fn admitted_host(&self) -> Option<&fl_host_proto::HostInstance> {

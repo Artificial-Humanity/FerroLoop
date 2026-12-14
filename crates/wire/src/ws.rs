@@ -277,7 +277,11 @@ impl WsStream {
 
     /// Connect to a local Unix socket with one deadline covering upgrade and subsequent I/O.
     #[cfg(unix)]
-    pub(crate) fn connect_unix(path: &Path, deadline: Instant) -> Result<Self, WsError> {
+    pub(crate) fn connect_unix(
+        path: &Path,
+        deadline: Instant,
+        expected_peer_pid: Option<u32>,
+    ) -> Result<Self, WsError> {
         #[cfg(feature = "wire-test-isolation")]
         crate::test_isolation::ensure_socket(path)?;
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
@@ -286,7 +290,15 @@ impl WsStream {
             return Err(error.into());
         }
         socket.peer_addr()?;
-        Self::upgrade_client(Transport::Unix(socket.into(), deadline), "localhost", "/")
+        let stream = socket.into();
+        if let Some(pid) = expected_peer_pid
+            && crate::daemon::extract_peer_cred(&stream).pid != Some(pid)
+        {
+            return Err(
+                io::Error::new(io::ErrorKind::PermissionDenied, "unexpected Unix peer").into(),
+            );
+        }
+        Self::upgrade_client(Transport::Unix(stream, deadline), "localhost", "/")
     }
 
     fn upgrade_client(transport: Transport, host_port: &str, path: &str) -> Result<Self, WsError> {
