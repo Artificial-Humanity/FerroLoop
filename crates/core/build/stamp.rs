@@ -508,6 +508,7 @@ pub fn emit(crates: &[&str]) {
     let stamp = collect(&manifest_dir, &inputs);
     let parent_git = git_dir(&manifest_dir);
     let mut watch = parent_git.as_deref().map(watch_paths).unwrap_or_default();
+    watch.extend(parent_git.as_deref().and_then(watch_for_loose_head));
     if let Some(host) = ferrohost_input_root(&manifest_dir, &inputs, FERROHOST_SUBMODULE) {
         watch.extend(ferrohost_watch_paths(
             &host,
