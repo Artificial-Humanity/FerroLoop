@@ -108,7 +108,7 @@ pub fn sandbox_env(
     env.push(kv("SOURCE_DATE_EPOCH", epoch.to_string().into()));
     env.push(kv("CARGO_TERM_COLOR", "never".into()));
     env.push(kv("CARGO_INCREMENTAL", "0".into()));
-    // Artifact assembly reads src/target/release even if Cargo config redirects build output.
+    // Override Cargo's build.target-dir with the staged source's target directory.
     env.push(kv(
         "CARGO_TARGET_DIR",
         build_dir.join("src/target").into_os_string(),

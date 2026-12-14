@@ -987,16 +987,6 @@ fn tracked_ferrohost_exports_from_the_selected_commit_without_nested_git() {
     let tracked = "host/src/lib.rs";
     fs::write(host.join(tracked), "// pinned\n").unwrap();
     gitrepo::git(&w.repo.dir, &["add", "components"]);
-    // A leftover legacy gitlink is treated like any other optional component.
-    gitrepo::git(
-        &w.repo.dir,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("160000,{},submodules/FerroHost", w.repo.commits[0]),
-        ],
-    );
     gitrepo::git(&w.repo.dir, &["commit", "-qm", "track FerroHost"]);
     let pinned = gitrepo::git(&w.repo.dir, &["rev-parse", "HEAD"]);
     fs::write(host.join(tracked), "// newer commit\n").unwrap();
@@ -1046,12 +1036,7 @@ PATH='{}' exec git "$@"
     assert!(!exported.join(".git").exists());
     assert_eq!(gitrepo::git(&src, &["rev-parse", "HEAD"]), pinned);
     assert_eq!(gitrepo::git(&src, &["status", "--porcelain"]), "");
-    assert_eq!(
-        fs::read_dir(src.join("submodules/FerroHost"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert!(!src.join("submodules/FerroHost").exists());
 }
 
 // ------------------------------------------------------------------- UI
