@@ -4,6 +4,9 @@
 **/*.rs.bk
 *.pdb
 
+# Initialized legacy submodule worktrees can survive a migration fast-forward.
+/submodules/
+
 # Working notes live in the umbrella `Notes/` repo, which is private.
 # `notes` here is a symlink to ../Notes/FerroLoop and must stay untracked.
 # ⚠ NO TRAILING SLASH. Git reads `notes/` as "directory only", and a symlink is not a

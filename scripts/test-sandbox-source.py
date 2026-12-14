@@ -113,16 +113,20 @@ def copy_snapshot(root, destination):
             raise RuntimeError('unsupported tracked source entry: ' + name)
 
 def self_test():
-    with tempfile.TemporaryDirectory(prefix='sandbox-source-fixture-') as root:
+    with tempfile.TemporaryDirectory(prefix='sandbox-source-fixture-') as fixture:
+        root = os.path.realpath(fixture)
+
         def git(*args):
-            subprocess.run(['git', '-C', root, *args], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', root, '-c', 'user.name=Test',
+                            '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+                            *args], check=True, stdout=subprocess.DEVNULL)
         def put(path, data):
             full = os.path.join(root, path)
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, 'w') as f: f.write(data)
-        git('init', '-q')
-        put('.gitignore', 'target/\n*.generated.rs\n*.fls\n')
+        git('init', '-q', '-b', 'legacy')
+        fixture_ignore = 'target/\n*.generated.rs\n*.fls\n'
+        put('.gitignore', fixture_ignore)
         git('add', '.gitignore')
         put('crates/example/src/new.rs', 'source')
         put('crates/example/target/runtime.fls', 'runtime')
@@ -148,9 +152,11 @@ def self_test():
         put(LEGACY_FERROHOST + '/host/src/lib.rs', 'pinned child source')
         git('-C', child, 'init', '-q')
         git('-C', child, 'add', '.')
-        git('-C', child, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
-            '-c', 'commit.gpgsign=false', 'commit', '-qm', 'pinned')
-        git('add', LEGACY_FERROHOST)
+        git('-C', child, 'commit', '-qm', 'pinned')
+        git('submodule', 'add', child, LEGACY_FERROHOST)
+        git('submodule', 'absorbgitdirs', LEGACY_FERROHOST)
+        git('commit', '-qm', 'Legacy checkout with pinned FerroHost')
+        assert not missing_inputs(root)
         put(LEGACY_FERROHOST + '/host/src/lib.rs', 'dirty child source')
         put(LEGACY_FERROHOST + '/host/src/local.rs', 'untracked child source')
         put('crates/example/src/new.rs', 'edited parent source')
@@ -165,7 +171,33 @@ def self_test():
                 assert copied.read() == 'edited parent source'
             assert not os.path.lexists(os.path.join(destination, LEGACY_FERROHOST, '.git'))
             assert not os.path.lexists(os.path.join(destination, LEGACY_FERROHOST, 'host/src/local.rs'))
-    print('PASS: tracked component and pinned submodule source fixtures')
+
+        # Record the new layout, then fast-forward the initialized legacy checkout.
+        git('switch', '-qc', 'migrated')
+        git('rm', '--cached', LEGACY_FERROHOST)
+        git('rm', '.gitmodules')
+        project_ignore = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '.gitignore')
+        with open(project_ignore) as ignore:
+            put('.gitignore', ignore.read() + '\n' + fixture_ignore)
+        git('add', '.gitignore')
+        git('commit', '-qm', 'Migrate out of the legacy submodule layout')
+        git('switch', '-q', '--no-recurse-submodules', 'legacy')
+        git('-c', 'submodule.recurse=false', 'merge', '--ff-only', 'migrated')
+
+        assert not git_files(root, '--', LEGACY_FERROHOST)
+        assert os.path.isfile(os.path.join(child, '.git'))
+        assert os.path.isfile(os.path.join(child, 'host/src/local.rs'))
+        assert not missing_inputs(root)
+        with tempfile.TemporaryDirectory(prefix='sandbox-source-copy-') as destination:
+            copy_snapshot(root, destination)
+            assert not os.path.lexists(os.path.join(destination, 'submodules'))
+
+        unrelated = 'fixtures/submodules/input.txt'
+        ignored_source = 'components/FerroHost/host/src/new.generated.rs'
+        put(unrelated, 'untracked input')
+        put(ignored_source, 'ignored source')
+        assert missing_inputs(root) == [ignored_source, unrelated]
+    print('PASS: tracked component, pinned submodule, and migration source fixtures')
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
