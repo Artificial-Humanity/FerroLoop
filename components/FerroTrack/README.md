@@ -6,7 +6,7 @@
 
 **Two-tier records and findings tracking for FerroLoop: GitHub Issues as the GitHub tier, an append-only `fl/ledger` branch for gate-run, attempt and decision evidence, and the pull-request REST client behind tiered PR governance.**
 
-FerroTrack is an independent sub-product of the [FerroLoop](https://github.com/Artificial-Humanity/FerroLoop) suite, published here as the `fl-github` crate. It is the only FerroLoop crate that talks to GitHub. It is a library: the `fl` command-line tool, the gate engine, the local store and the pure policy engine live in the FerroLoop repository, and the documents in [docs/](docs/) describe the behavior of `fl` commands (`fl github ...`, `fl record ...`) that use this crate.
+FerroTrack is an independent sub-product of the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform) suite. This README covers the standalone `fl-github` library in `components/FerroTrack`. The platform CLI uses the integrated `fl-github` under `crates/github`. The documents in [docs/](docs/) describe the behavior of the FerroLoop commands `fl github ...` and `fl record ...`.
 
 ## What lives here, and what does not
 
@@ -18,7 +18,7 @@ FerroTrack is an independent sub-product of the [FerroLoop](https://github.com/A
 | Pull-request REST operations: create, get, list commits, files and reviews, request reviewers, submit a review, merge. | The pure pull-request policy engine, `fl_core::pr_policy` (see [Tiered PR governance](#tiered-pr-governance)). |
 | An in-process fake GitHub, behind the `fake` feature, for tests. | |
 
-The crate implements `fl-core` traits (`Tracker`, `Handles`, `GithubTier`, `RemoteLedger`) and needs a local store for what it remembers: `GithubTracker::open` takes `fl-core`'s `Bindings` role, and `GithubLedger::new` takes `LedgerMemory` (`Bindings`, `LedgerCache` and `Outbox`). `fl_core::MemStore` and the stores in the `fl-store` crate implement these.
+The crate implements `fl-core` traits (`Tracker`, `Handles`, `GithubTier`, `RemoteLedger`) and needs a local store for what it remembers: `GithubTracker::open` takes `fl-core`'s `Bindings` role, and `GithubLedger::new` takes `LedgerMemory` (`Bindings`, `LedgerCache` and `Outbox`). `fl_core::MemStore` from the pinned core implements these traits. Any other backend must implement the traits from that same `fl-core` Git source and revision.
 
 ## Two-tier tracking
 
@@ -79,7 +79,7 @@ Details that come from reading `src/pr.rs`: a renamed file is listed under both 
 
 The `fake` feature compiles an in-process fake GitHub (`fake::FakeGithub`, on a loopback port, with a fake git layer for the ledger). The crate's own tests always have it. The fake proves structure, not integration: it agrees with the code because both were written from the same reading of GitHub's documentation.
 
-`tests/live.rs` checks that reading against GitHub itself. All 18 tests in it are `#[ignore]`d, so `cargo test` skips them and **`cargo test --workspace` needs no network and no credentials**. To run them, point them at throwaway repositories and a token (see the "The live tests" section of [docs/github-tracker.md](docs/github-tracker.md#the-live-tests) and of [docs/github-ledger.md](docs/github-ledger.md#the-live-tests)):
+`tests/live.rs` checks that reading against GitHub itself. All 18 tests in it are `#[ignore]`d, so `cargo test` skips them. Once dependencies are available, **`cargo test --workspace` needs no access to GitHub**. To run the live tests, use `components/FerroTrack` as the working directory and provide throwaway repositories and a token (see the "The live tests" section of [docs/github-tracker.md](docs/github-tracker.md#the-live-tests) and of [docs/github-ledger.md](docs/github-ledger.md#the-live-tests)):
 
 ```bash
 FL_GITHUB_LIVE_REPO=owner/throwaway-repo \
@@ -90,28 +90,30 @@ They create issues and append to `fl/ledger` and never delete either, so use onl
 
 ## Why `fl-core` is pinned
 
-`fl-github` depends on `fl-core`, a crate in the FerroLoop workspace, for its error type, store traits, ids and the policy types it re-exports. `Cargo.toml` takes it from the FerroLoop repository, pinned to a commit with `rev = "af85c42feb097fa2e1e483391c774a2044dfce0c"`, and `Cargo.lock` is committed. The pin keeps this repository's build reproducible and tied to the exact core API this code was extracted against; move it deliberately and run the verification commands below when you do. The dev-dependency on `fl-core` enables its `conformance` feature for the tests.
+`fl-github` depends on `fl-core`, a crate in the FerroLoop workspace, for its error type, store traits, ids and the policy types it re-exports. `Cargo.toml` uses `crates/core` from the platform repository at `rev = "af85c42feb097fa2e1e483391c774a2044dfce0c"`, and `Cargo.lock` is committed. The pin keeps the standalone build tied to the pull-request summary types this code populates. The dev-dependency on `fl-core` enables its `conformance` feature for the tests.
 
 ## Installation
 
 FerroTrack is a library crate and needs Rust 1.98 or newer (edition 2024):
 
 ```bash
-git clone https://github.com/Artificial-Humanity/FerroTrack.git
-cd FerroTrack
-cargo build
+git clone https://github.com/FerroLoop/Agent-Orchestration-Platform.git
+cd Agent-Orchestration-Platform/components/FerroTrack
+cargo build --locked
 ```
 
-To use it from another project:
+With a platform checkout next to your project directory, add the standalone crate from `components/FerroTrack` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-fl-github = { git = "https://github.com/Artificial-Humanity/FerroTrack.git" }
+fl-github = { path = "../Agent-Orchestration-Platform/components/FerroTrack" }
 ```
 
-Cargo fetches `fl-core` from the FerroLoop repository, so a first build needs network access to GitHub.
+Cargo fetches the pinned `fl-core` from GitHub on the first build.
 
 ## Verification
+
+Run these commands from `components/FerroTrack` in the platform checkout.
 
 ```bash
 cargo fmt --all -- --check

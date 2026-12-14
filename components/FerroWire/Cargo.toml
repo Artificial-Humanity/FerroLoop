@@ -5,13 +5,13 @@ edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
 description = "FerroWire: durable agent messaging with lasting agent IRIs, per-agent mailboxes with receipts, a local Unix-socket daemon, a WebSocket/TLS peer relay, and native push delivery to five coding-agent CLIs."
-repository = "https://github.com/Artificial-Humanity/FerroWire"
+repository = "https://github.com/FerroLoop/Agent-Orchestration-Platform/tree/main/components/FerroWire"
 
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.22"
-fl-core = { git = "https://github.com/Artificial-Humanity/FerroLoop.git" }
-fl-store = { git = "https://github.com/Artificial-Humanity/FerroLoop.git" }
+fl-core = { path = "../../crates/core" }
+fl-store = { path = "../../crates/store" }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.15"

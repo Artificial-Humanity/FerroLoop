@@ -212,7 +212,7 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 [[package]]
 name = "fl-core"
 version = "0.1.0"
-source = "git+https://github.com/Artificial-Humanity/FerroLoop.git#af85c42feb097fa2e1e483391c774a2044dfce0c"
+source = "git+https://github.com/FerroLoop/Agent-Orchestration-Platform.git?rev=af85c42feb097fa2e1e483391c774a2044dfce0c#af85c42feb097fa2e1e483391c774a2044dfce0c"
 dependencies = [
  "globset",
  "serde",
@@ -224,7 +224,7 @@ dependencies = [
 [[package]]
 name = "fl-exec"
 version = "0.1.0"
-source = "git+https://github.com/Artificial-Humanity/FerroLoop.git#af85c42feb097fa2e1e483391c774a2044dfce0c"
+source = "git+https://github.com/FerroLoop/Agent-Orchestration-Platform.git?rev=af85c42feb097fa2e1e483391c774a2044dfce0c#af85c42feb097fa2e1e483391c774a2044dfce0c"
 dependencies = [
  "fl-core",
  "globset",
@@ -242,7 +242,7 @@ dependencies = [
 [[package]]
 name = "fl-gate"
 version = "0.1.0"
-source = "git+https://github.com/Artificial-Humanity/FerroLoop.git#af85c42feb097fa2e1e483391c774a2044dfce0c"
+source = "git+https://github.com/FerroLoop/Agent-Orchestration-Platform.git?rev=af85c42feb097fa2e1e483391c774a2044dfce0c#af85c42feb097fa2e1e483391c774a2044dfce0c"
 dependencies = [
  "base64 0.22.1",
  "fl-core",
@@ -257,7 +257,7 @@ dependencies = [
 [[package]]
 name = "fl-github"
 version = "0.1.0"
-source = "git+https://github.com/Artificial-Humanity/FerroLoop.git#af85c42feb097fa2e1e483391c774a2044dfce0c"
+source = "git+https://github.com/FerroLoop/Agent-Orchestration-Platform.git?rev=af85c42feb097fa2e1e483391c774a2044dfce0c#af85c42feb097fa2e1e483391c774a2044dfce0c"
 dependencies = [
  "base64 0.22.1",
  "fl-core",
@@ -301,7 +301,7 @@ dependencies = [
 [[package]]
 name = "fl-store"
 version = "0.1.0"
-source = "git+https://github.com/Artificial-Humanity/FerroLoop.git#af85c42feb097fa2e1e483391c774a2044dfce0c"
+source = "git+https://github.com/FerroLoop/Agent-Orchestration-Platform.git?rev=af85c42feb097fa2e1e483391c774a2044dfce0c#af85c42feb097fa2e1e483391c774a2044dfce0c"
 dependencies = [
  "fl-core",
  "redb",
@@ -315,7 +315,7 @@ dependencies = [
 [[package]]
 name = "fl-wire"
 version = "0.1.0"
-source = "git+https://github.com/Artificial-Humanity/FerroLoop.git#af85c42feb097fa2e1e483391c774a2044dfce0c"
+source = "git+https://github.com/FerroLoop/Agent-Orchestration-Platform.git?rev=af85c42feb097fa2e1e483391c774a2044dfce0c#af85c42feb097fa2e1e483391c774a2044dfce0c"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

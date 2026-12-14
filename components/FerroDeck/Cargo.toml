@@ -11,12 +11,14 @@ version = "0.1.0"
 [workspace.dependencies]
 anyhow = "1.0.104"
 base64 = "0.22"
-fl-core = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", package = "fl-core" }
-fl-exec = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", package = "fl-exec" }
-fl-gate = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", package = "fl-gate" }
-fl-github = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", package = "fl-github" }
-fl-store = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", package = "fl-store" }
-fl-wire = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", package = "fl-wire" }
+# The standalone hub uses the pre-monorepo crates at this shared revision.
+# Keep their fl-core types and other cross-crate APIs on the same revision.
+fl-core = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "af85c42feb097fa2e1e483391c774a2044dfce0c", package = "fl-core" }
+fl-exec = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "af85c42feb097fa2e1e483391c774a2044dfce0c", package = "fl-exec" }
+fl-gate = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "af85c42feb097fa2e1e483391c774a2044dfce0c", package = "fl-gate" }
+fl-github = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "af85c42feb097fa2e1e483391c774a2044dfce0c", package = "fl-github" }
+fl-store = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "af85c42feb097fa2e1e483391c774a2044dfce0c", package = "fl-store" }
+fl-wire = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "af85c42feb097fa2e1e483391c774a2044dfce0c", package = "fl-wire" }
 flate2 = "1.1"
 globset = "0.4.20"
 libc = "0.2"

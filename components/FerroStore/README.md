@@ -6,7 +6,7 @@
 
 **A single-file embedded store: JSON documents with BM25 search, a durable message queue (FerroMQ), columnar tables, and HNSW vector and hybrid search, all in one `.fls` file or entirely in memory, optionally served over a Unix socket, `ws://` or `wss://`, with a `ferrostore` command-line tool.**
 
-FerroStore is an independent sub-product of the [FerroLoop](https://github.com/Artificial-Humanity/FerroLoop) suite. It can be used standalone as a Rust library, the `fl-store` crate. `FerroStore` also implements FerroLoop's `fl-core` store traits, so FerroLoop can use it as a storage backend. The file format and the wire protocol are specified in [docs/ferrostore-spec.md](docs/ferrostore-spec.md); this README is the overview, and the spec is the authority.
+FerroStore is an independent sub-product of the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform) suite. The standalone `fl-store` library in `components/FerroStore` implements the store traits from a [pinned `fl-core` revision](#why-fl-core-is-pinned). The platform CLI uses the integrated `fl-store` in `crates/store`. The file format and the wire protocol are specified in [docs/ferrostore-spec.md](docs/ferrostore-spec.md); this README is the overview, and the spec is the authority.
 
 FerroStore is Unix-only: it takes an advisory `flock` on the file and uses Unix sockets, through `std::os::unix`.
 
@@ -53,11 +53,11 @@ The spec sections "File layout", "Compaction" and "Concurrency" are the authorit
 
 ## Quick start
 
-Add the crate as a git dependency:
+With a platform checkout next to your project directory, add the standalone crate from `components/FerroStore` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-fl-store = { git = "https://github.com/Artificial-Humanity/FerroStore.git" }
+fl-store = { path = "../Agent-Orchestration-Platform/components/FerroStore" }
 serde_json = "1"
 ```
 
@@ -175,7 +175,7 @@ A process may attach one `SyncAdapter` to replicate commits to a cloud service o
 
 ## The `ferrostore` command
 
-`cargo install --git https://github.com/Artificial-Humanity/FerroStore.git fl-store` installs the `ferrostore` binary (spec, "Command line"). A store is named with `--store`; a path `x.redb` or `x` names `x.fls`. A failure prints `error: ...` on stderr and exits 2.
+From the platform checkout root, `cargo install --locked --path components/FerroStore --bin ferrostore` installs the `ferrostore` binary (spec, "Command line"). A store is named with `--store`; a path `x.redb` or `x` names `x.fls`. A failure prints `error: ...` on stderr and exits 2.
 
 | Command | What it does |
 | --- | --- |
@@ -191,7 +191,7 @@ A process may attach one `SyncAdapter` to replicate commits to a cloud service o
 | `inspect PATH` | Both superblock slots, the schema version, counts and live and dead bytes, read without a lock. `--json` |
 | `bench` | Times put, get, scan and vector workloads on fresh stores. `--json` |
 
-`get`, `put` and `query` take a path (opened embedded) or a `unix://`, `ws://` or `wss://` URI, with the client flags `--psk-file` and `--server-id`, `--token-file`, `--ca-file` or `--pin-spki`, and `--allow-plaintext`. The `fl store` command of FerroLoop calls the same functions and prints the same output.
+`get`, `put` and `query` take a path (opened embedded) or a `unix://`, `ws://` or `wss://` URI, with the client flags `--psk-file` and `--server-id`, `--token-file`, `--ca-file` or `--pin-spki`, and `--allow-plaintext`. The platform CLI provides `fl store` through its integrated crate.
 
 ## Relation to FerroLoop and the redb store
 
@@ -199,21 +199,23 @@ The crate also contains the redb-backed `RedbStore` and FerroLoop's store roles 
 
 ### Why `fl-core` is pinned
 
-`fl-store` depends on `fl-core`, FerroLoop's core crate, for its error and store trait types. `fl-core` is a crate in the FerroLoop workspace, so `Cargo.toml` takes it from the FerroLoop repository, pinned to a commit with `rev = "2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c"`, and `Cargo.lock` is committed. The pin keeps this repository's build reproducible and tied to the exact core API the extracted code was tested against; move it deliberately, and run the verification commands below when you do. The dev-dependency on `fl-core` enables its `conformance` feature for the store test suite.
+`fl-store` depends on `fl-core`, FerroLoop's core crate, for its error and store trait types. `Cargo.toml` uses `crates/core` from the platform repository at `rev = "2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c"`, and `Cargo.lock` is committed. The pin keeps the standalone build tied to the store traits this code implements. The dev-dependency on `fl-core` enables its `conformance` feature for the store test suite.
 
 ## Installation
 
 FerroStore needs Rust 1.98 or newer (edition 2024):
 
 ```bash
-git clone https://github.com/Artificial-Humanity/FerroStore.git
-cd FerroStore
-cargo build
+git clone https://github.com/FerroLoop/Agent-Orchestration-Platform.git
+cd Agent-Orchestration-Platform/components/FerroStore
+cargo build --locked
 ```
 
-To use it from another project, add the git dependency shown in [Quick start](#quick-start); add `default-features = false` to leave out the `cli` feature and `clap`. Cargo fetches `fl-core` from the FerroLoop repository, so a build needs network access to GitHub the first time.
+For library use, see [Quick start](#quick-start). Add `default-features = false` to leave out the `cli` feature and `clap`. Cargo fetches the pinned `fl-core` from GitHub on the first build.
 
 ## Verification
+
+Run these commands from `components/FerroStore` in the platform checkout.
 
 ```bash
 cargo fmt --all -- --check

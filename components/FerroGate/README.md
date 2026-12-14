@@ -6,7 +6,7 @@
 
 **Zero-knowledge AES-256-GCM agent secrets vault, outbound HTTP credential proxy (`{{FERROGATE:KEY}}`), declarative API-to-MCP gateway, local MCP Registry `v0.1`, and inbound/outbound event bridge.**
 
-`FerroGate` is an independent sub-product of the [FerroLoop](https://github.com/Artificial-Humanity/FerroLoop) suite. It can be used standalone as a Rust library (`fl-gate`) or through `fl vault` and `fl gateway` in the `FerroLoop` CLI and [FerroDeck](https://github.com/Artificial-Humanity/FerroDeck).
+`FerroGate` is an independent sub-product of the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform) suite. It can be used standalone as a Rust library (`fl-gate`) or through `fl vault` and `fl gateway` in the `FerroLoop` CLI and [FerroDeck](https://github.com/FerroLoop/Agent-Orchestration-Platform/tree/main/components/FerroDeck).
 
 ---
 
@@ -37,6 +37,8 @@
 ---
 
 ## Verification
+
+Run these commands from `components/FerroGate` in the platform checkout.
 
 ```bash
 cargo fmt --all -- --check

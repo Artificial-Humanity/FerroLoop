@@ -208,7 +208,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 [[package]]
 name = "fl-core"
 version = "0.1.0"
-source = "git+https://github.com/Artificial-Humanity/FerroLoop.git?rev=2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c#2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c"
+source = "git+https://github.com/FerroLoop/Agent-Orchestration-Platform.git?rev=2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c#2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c"
 dependencies = [
  "globset",
  "serde",

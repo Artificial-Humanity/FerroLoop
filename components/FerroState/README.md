@@ -6,7 +6,7 @@
 
 **Durable memory for coding agents: scoped memory, handoff snapshots, automatic git session checkpoints, weighted BM25 recall with sensitivity redaction, and a structural code index with a token-gain ledger.**
 
-FerroState is an independent sub-product of the [FerroLoop](https://github.com/Artificial-Humanity/FerroLoop) suite. It replaces hand-kept Markdown files (`MEMORY.md`, `STATE.md`) with entries in a local database that an agent can search under a token budget and that sync between machines.
+FerroState is an independent sub-product of the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform) suite. It replaces hand-kept Markdown files (`MEMORY.md`, `STATE.md`) with entries in a local database that an agent can search under a token budget and that sync between machines.
 
 ## What lives where
 
@@ -14,9 +14,9 @@ FerroState is an independent sub-product of the [FerroLoop](https://github.com/A
 | --- | --- | --- |
 | Domain model and algorithms | `fl-core` (FerroLoop) | `state`, `ferrostate`, `code_index`; the `StateStore` trait |
 | Durable backend | `fl-store` (FerroLoop) | `RedbStore`, an embedded ACID store (`redb`) |
-| Standalone entry point | `fl-state` (this repo) | one import path for all of the above, plus `recall` and `redact` |
+| Standalone entry point | `fl-state` (`components/FerroState`) | one import path for all of the above, plus `recall` and `redact` |
 
-`fl-core` and `fl-store` are git dependencies on the FerroLoop repository. The `StateStore` trait is defined in `fl-core` in terms of its state types, so those types stay there; `fl-state` re-exports them rather than copying them.
+`fl-core` and `fl-store` are local path dependencies on `crates/core` and `crates/store` in the platform checkout. The `StateStore` trait is defined in `fl-core` in terms of its state types, so those types stay there; `fl-state` re-exports them rather than copying them.
 
 The `fl state` command family and the `fl state mcp` stdio server are not part of this crate. They ship in the FerroLoop CLI, because the MCP server also serves FerroWire and workflow tools and shares the CLI's configuration. See [fl state mcp](#the-fl-state-mcp-server).
 
@@ -59,9 +59,11 @@ A handoff entry records `summary`, `shipped`, `in_flight`, `blockers`, `next_ste
 
 ## Use as a library
 
+With a platform checkout next to your project directory, add this dependency to your `Cargo.toml`.
+
 ```toml
 [dependencies]
-fl-state = { git = "https://github.com/Artificial-Humanity/FerroState.git" }
+fl-state = { path = "../Agent-Orchestration-Platform/components/FerroState" }
 ```
 
 ```rust
@@ -92,7 +94,7 @@ store.upsert_state(UpsertStateArgs {
 let (hits, total) = search_store(&store, "build cache", None, None, Some(5))?;
 ```
 
-The same program is in [examples/quickstart.rs](examples/quickstart.rs): `cargo run --example quickstart`.
+The same program is in [examples/quickstart.rs](examples/quickstart.rs): `cargo run --example quickstart` from `components/FerroState`.
 
 | Module | Holds |
 | --- | --- |
@@ -125,6 +127,8 @@ The same server also exposes agent registry, messaging and workflow tools from o
 They were written inside FerroLoop and keep its paths and crate names.
 
 ## Verification
+
+Run these commands from `components/FerroState` in the platform checkout.
 
 ```bash
 cargo fmt --all -- --check

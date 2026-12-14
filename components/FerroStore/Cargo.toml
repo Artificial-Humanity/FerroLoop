@@ -5,11 +5,11 @@ edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
 description = "FerroStore: the single-file `.fls` embedded store for FerroLoop: document and BM25 engine, FerroMQ durable queue and event log, served mode, columnar analytics, HNSW vector and hybrid search, and sync adapters."
-repository = "https://github.com/Artificial-Humanity/FerroStore"
+repository = "https://github.com/FerroLoop/Agent-Orchestration-Platform/tree/main/components/FerroStore"
 
 [dependencies]
 # Pinned to a FerroLoop commit: see the README ("Why fl-core is pinned").
-fl-core = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", rev = "2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c" }
+fl-core = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c" }
 redb = "4.3.0"
 thiserror = "2.0.20"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -42,4 +42,4 @@ required-features = ["cli"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
-fl-core = { git = "https://github.com/Artificial-Humanity/FerroLoop.git", rev = "2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c", features = ["conformance"] }
+fl-core = { git = "https://github.com/FerroLoop/Agent-Orchestration-Platform.git", rev = "2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c", features = ["conformance"] }

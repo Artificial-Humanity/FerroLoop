@@ -209,6 +209,10 @@ pub enum LocalRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "LocalResponse::Sent exposes WireMessage by value in the public API"
+)]
 pub enum LocalResponse {
     Sent {
         message: WireMessage,
@@ -1374,6 +1378,7 @@ mod tests {
             imported_messages: 3,
             imported_receipts: 4,
             rejected,
+            ..Default::default()
         };
 
         let line = import_warning(evil_peer, "SyncBatch", &Ok(report)).unwrap();

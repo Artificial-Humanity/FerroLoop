@@ -6,7 +6,7 @@
 
 **Durable agent-to-agent messaging: lasting agent IRIs, case-insensitive addresses, per-agent mailboxes with delivery receipts, a local Unix-socket daemon, a WebSocket/TLS peer relay, and native push delivery to five coding-agent CLIs.**
 
-FerroWire is an independent sub-product of the [FerroLoop](https://github.com/Artificial-Humanity/FerroLoop) suite. It is the transport half of agent messaging: `fl-wire` holds the daemon, the peer protocol, the route table and the push dispatcher. The message model (`fl_core::ferrowire`) and the storage traits (`fl_core::store::{MessageStore, AgentRegistry}`) live in `fl-core`, with a durable `RedbStore` backend in `fl-store`. Both come from the FerroLoop repository as git dependencies.
+FerroWire is an independent sub-product of the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform) suite. It is the transport half of agent messaging: `fl-wire` holds the daemon, the peer protocol, the route table and the push dispatcher. The message model (`fl_core::ferrowire`) and the storage traits (`fl_core::store::{MessageStore, AgentRegistry}`) live in `fl-core`, with a durable `RedbStore` backend in `fl-store`. Both are local path dependencies on `crates/core` and `crates/store` in the platform checkout.
 
 ## Why it exists
 
@@ -72,10 +72,14 @@ FerroWire is a drop-in replacement for the older `agent-msg` bus. The `fl wire` 
 
 ## Use as a library
 
+With a platform checkout next to your project directory, add the standalone crate to your `Cargo.toml`.
+
 ```toml
 [dependencies]
-fl-wire = { git = "https://github.com/Artificial-Humanity/FerroWire.git" }
+fl-wire = { path = "../Agent-Orchestration-Platform/components/FerroWire" }
 ```
+
+If you use `fl_store::RedbStore`, use `crates/store` from that same checkout so the store and the daemon use the same core trait types.
 
 ```rust
 use std::sync::Arc;
@@ -106,6 +110,8 @@ println!("listening on {}", handle.socket_path().display());
 | `dispatcher` | push delivery per vendor, retry bound, interrupt and session reset |
 
 ## Verification
+
+Run these commands from `components/FerroWire` in the platform checkout.
 
 ```bash
 cargo fmt --all -- --check

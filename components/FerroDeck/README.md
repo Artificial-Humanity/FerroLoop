@@ -5,7 +5,7 @@
 </p>
 
 **FerroDeck** ([ferroloop.ai/ferrodeck](https://ferroloop.ai/ferrodeck)) is the unified multi-vendor agent cockpit Progressive Web App (PWA) and backing
-HTTP/1.1 + RFC 6455 WebSocket daemon (`fl-hub`) for the [FerroLoop](https://github.com/Artificial-Humanity/FerroLoop)
+HTTP/1.1 + RFC 6455 WebSocket daemon (`fl-hub`) for the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform)
 ([ferroloop.ai](https://ferroloop.ai)) agentic orchestration platform.
 
 Designed for desktop (macOS / Linux) and touch-first tablets and phones (iPadOS / iOS), FerroDeck
@@ -202,6 +202,8 @@ FerroDeck/
 ---
 
 ## Building and Verifying
+
+Run these commands from `components/FerroDeck` in a platform checkout. The standalone hub crate is in `components/FerroDeck/crates/hub`. Its FerroLoop dependencies point to the `crates/` implementations at revision `af85c42feb097fa2e1e483391c774a2044dfce0c`, which provides the APIs this snapshot uses.
 
 ### Prerequisites
 

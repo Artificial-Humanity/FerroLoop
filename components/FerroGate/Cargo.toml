@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
 description = "FerroGate: Zero-knowledge AES-256-GCM agent secrets vault, outbound HTTP credential proxy, declarative API-to-MCP gateway, local MCP registry v0.1, and inbound/outbound event bridge."
-repository = "https://github.com/Artificial-Humanity/FerroGate"
+repository = "https://github.com/FerroLoop/Agent-Orchestration-Platform/tree/main/components/FerroGate"
 
 [dependencies]
 base64 = "0.22"

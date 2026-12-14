@@ -349,6 +349,7 @@ fn the_code_index_finds_definitions_and_the_ledger_accumulates() {
         record_token_gain_query(
             &store,
             found.tokens_saved_this_query,
+            None,
             found.files_indexed,
             found.symbols_indexed,
             at(ms),
