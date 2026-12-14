@@ -49,6 +49,7 @@ pub(crate) mod blockers;
 mod exit_evidence;
 pub(crate) mod external_rebind;
 pub use exit_evidence::HostedExitIncident;
+pub use external_rebind::HostedHandback;
 #[cfg(test)]
 mod fence_tests;
 pub(crate) mod launch_versions;
@@ -4964,6 +4965,9 @@ pub struct HostedRespawnState {
     pub exit_evidence: HostedExitIncident,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<SupervisorTransfer>,
+    /// Journal entry for hosted handback repair. Other callers should leave this at its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handback: Option<HostedHandback>,
 }
 
 fn is_zero_recovery_attempts(value: &u8) -> bool {
@@ -4982,6 +4986,7 @@ impl HostedRespawnState {
             && self.recovery_attention.is_none()
             && self.exit_evidence.is_empty()
             && self.transfer.is_none()
+            && self.handback.is_none()
     }
 
     fn clear_incident(&mut self) {
@@ -4989,6 +4994,7 @@ impl HostedRespawnState {
         *self = Self {
             exit_evidence: std::mem::take(&mut self.exit_evidence),
             transfer: self.transfer.take(),
+            handback: self.handback.take(),
             ..Self::default()
         };
     }
@@ -5192,8 +5198,25 @@ fn delete_hosted_respawn_state<S: StateStore>(
     store: &S,
     session_id: &str,
 ) -> Result<(), LifecycleError> {
+    // Teardown fences pending handbacks before cleanup. Keep the completed receipt
+    // when discarding the mutable recovery state, including a later launch allocation.
+    let handback = match session_id.strip_prefix("codex:") {
+        Some(persona) => external_rebind::handback_for_persona(store, persona)?,
+        None => None,
+    };
     hosted_recovery_notice::discard_for_session(store, session_id)?;
     launch_versions::forget_session(store, session_id)?;
+    if let Some(receipt) = handback {
+        return save_hosted_respawn_state(
+            store,
+            session_id,
+            &HostedRespawnState {
+                handback: Some(receipt),
+                ..HostedRespawnState::default()
+            },
+            "hub:teardown",
+        );
+    }
     store.delete_state_by_key(
         &StateScope::Workspace,
         StateConcern::Runtime,
@@ -5394,6 +5417,14 @@ pub fn fence_hydration_register<S: StateStore>(
         return Ok(());
     }
     let persona_lower = persona.trim().to_ascii_lowercase();
+    if external_rebind::handback_for_persona(store, &persona_lower)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|handback| handback.fences_generation(g_caller))
+    {
+        return Err(format!(
+            "registration refused for `{persona_lower}`: launch generation `{g_caller}` was handed back"
+        ));
+    }
     let records = list_hosted_sessions(store).map_err(|e| e.to_string())?;
     let matching: Vec<&HostedSessionRecord> = records
         .iter()
@@ -7007,6 +7038,9 @@ fn route_looks_live(route: &VendorRoute, home_override: Option<&Path>) -> bool {
             Path::new(&format!("/proc/{pid}")).exists()
         }
         VendorRoute::Webhook { socket_path } => socket_path.exists(),
+        VendorRoute::Codex { thread_id, .. } => {
+            !fl_wire::identity::load_decommissioned_session_ids(home_override).contains(thread_id)
+        }
         _ => true,
     }
 }
@@ -7906,6 +7940,9 @@ fn reload_background_session<S: StateStore>(
         lock::pinned_endpoint().is_some(),
         "background operation requires its runtime pin"
     );
+    if let Some(record) = &record {
+        external_rebind::reject_pending_handback(store, &record.persona)?;
+    }
     Ok(record)
 }
 
@@ -8044,6 +8081,7 @@ where
 {
     let store: &S = &store_guard;
     let (mut v, validated_options) = req.validate_with_permission(env)?;
+    external_rebind::reject_pending_handback(store, &v.persona)?;
     let recast_assignment = current_recast_assignment(store, &v.persona)?;
     let recast_staged_in_store = recast_assignment.is_some();
     if let Some(agent) = recast_assignment {
@@ -8517,7 +8555,10 @@ where
             &hydration_ack_slug(&hydration_generation),
         );
     }
-    let dropped_ids = previous.as_ref().map(record_native_ids).unwrap_or_default();
+    let mut dropped_ids = previous.as_ref().map(record_native_ids).unwrap_or_default();
+    if let Some(receipt) = &respawn_state.handback {
+        dropped_ids.retain(|id| !receipt.archives(id));
+    }
     persist_hosted_session(store, &record, by)?;
     if will_spawn || !record.runtime_spawned {
         respawn_state.exit_evidence = HostedExitIncident::default();
@@ -8533,7 +8574,8 @@ where
         streaks.remove(&(env.home_override.map(Path::to_path_buf), session_id.clone()));
     });
     // The running record replaced any decommissioned one on this slug. Drop that
-    // tombstone before hydration, or discovery would hide the new session.
+    // tombstone before hydration, or discovery would hide a reused session. A
+    // published handback permanently archived its predecessor.
     refresh_decommission_tombstones_dropping(store, env.home_override, &dropped_ids);
 
     let resume_launch_started_ms = now_ms();
@@ -9319,6 +9361,13 @@ pub fn protect_hosted_launch(
     Ok(RegistryAuthorityGuard::acquire(store, true)?)
 }
 
+pub(crate) fn reject_pending_handback<S: StateStore>(
+    store: &S,
+    persona: &str,
+) -> Result<(), LifecycleError> {
+    external_rebind::reject_pending_handback(store, persona)
+}
+
 fn is_decommissioned(record: &HostedSessionRecord) -> bool {
     record.status == STATUS_DECOMMISSIONED
 }
@@ -9751,25 +9800,6 @@ pub(crate) fn refresh_decommission_tombstones_dropping<S: AgentRegistry + StateS
     let Ok(records) = list_hosted_sessions(store) else {
         return;
     };
-    let mut ids: BTreeSet<String> =
-        fl_wire::identity::load_decommissioned_session_ids(home_override)
-            .into_iter()
-            .filter(|id| is_native_session_id(id))
-            .collect();
-    for id in dropped_ids {
-        ids.remove(id);
-    }
-    for record in &records {
-        if !record.status.eq_ignore_ascii_case(STATUS_DECOMMISSIONED) {
-            ids.remove(&record.session_id);
-            if let Some(sid) = record.vendor_session_id.as_deref() {
-                ids.remove(sid);
-            }
-        }
-    }
-    for record in records {
-        ids.extend(record_native_ids(&record));
-    }
     let mut active_names = BTreeSet::new();
     let mut retired_candidates = BTreeSet::new();
     for agent in store.list_agents(None, true).unwrap_or_default() {
@@ -9787,8 +9817,25 @@ pub(crate) fn refresh_decommission_tombstones_dropping<S: AgentRegistry + StateS
         .difference(&active_names)
         .cloned()
         .collect();
-    let _ =
-        fl_wire::identity::save_decommissioned_tombstones(home_override, &ids, &retired_personas);
+    let _ = fl_wire::identity::update_decommissioned_session_ids(
+        home_override,
+        &retired_personas,
+        |ids| {
+            ids.retain(|id| is_native_session_id(id));
+            for id in dropped_ids {
+                ids.remove(id);
+            }
+            for record in &records {
+                if !record.status.eq_ignore_ascii_case(STATUS_DECOMMISSIONED) {
+                    ids.remove(&record.session_id);
+                    if let Some(sid) = record.vendor_session_id.as_deref() {
+                        ids.remove(sid);
+                    }
+                }
+            }
+            ids.extend(records.iter().flat_map(record_native_ids));
+        },
+    );
 }
 
 type DeadStreakKey = (Option<PathBuf>, String);
@@ -10176,6 +10223,7 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
     caller: Caller,
 ) -> Result<(), LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
+    external_rebind::reject_pending_handback(store, &target.persona)?;
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::authorize(store, env, record, caller);
     }
@@ -10352,6 +10400,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     mut cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
+    external_rebind::reject_pending_handback(store, &target.persona)?;
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::teardown(
             store,
@@ -10824,6 +10873,7 @@ where
             "restart target changed persona during selection".into(),
         ));
     }
+    external_rebind::reject_pending_handback(store, &record.persona)?;
     if let Some(target) = strict_target {
         let selected = select_restart_target(&list_hosted_sessions(store)?, target)?;
         if selected != record.session_id {
@@ -13661,6 +13711,9 @@ mod launch_permission_tests;
 
 #[cfg(test)]
 mod restore_source_tests;
+
+#[cfg(test)]
+pub(crate) mod handback_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

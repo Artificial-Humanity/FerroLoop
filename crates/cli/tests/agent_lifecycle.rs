@@ -4,7 +4,10 @@
 use assert_cmd::Command;
 use fl_core::agent::{AgentRole, RegisterAgentArgs};
 use fl_core::at::At;
-use fl_core::store::AgentRegistry;
+use fl_core::state::{
+    MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+};
+use fl_core::store::{AgentRegistry, StateStore};
 use fl_wire::identity::{RouteTable, VendorRoute};
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
@@ -748,24 +751,20 @@ fn hydration_status_legacy_record_decodes_as_unconfirmed_when_saved_again() {
     let mut legacy = env.hosted_records().remove(0);
     legacy.as_object_mut().unwrap().remove("hydration_status");
     legacy["hydration_dispatched"] = true.into();
-    env.fl()
-        .args([
-            "state",
-            "runtime",
-            "set",
-            "--scope",
-            "workspace",
-            "--key",
-            "hosted-session-claude-ada",
-            "--value",
-            &legacy.to_string(),
-            "--merge",
-            "last_writer",
-            "--by",
-            "owner",
-        ])
-        .assert()
-        .success();
+    fl_store::open_store(&env.store())
+        .unwrap()
+        .upsert_state(UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: "hosted-session-claude-ada".into(),
+            sensitivity: SensitivityPatch::Inherit,
+            payload: StatePayload::Runtime(RuntimeEntry {
+                value: legacy,
+                merge_mode: MergeMode::LastWriter,
+            }),
+            at: fl_exec::stamp::now(),
+            by: "owner".into(),
+        })
+        .unwrap();
     env.fl()
         .args([
             "agent",

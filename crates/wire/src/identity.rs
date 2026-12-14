@@ -1026,15 +1026,269 @@ fn persistent_decommissioned_sessions_path() -> Option<PathBuf> {
     legacy_routes_path().and_then(|p| p.parent().map(|dir| dir.join(DECOMMISSIONED_SESSIONS_FILE)))
 }
 
-fn write_decommissioned_session_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// Discovery and every writer use the same sidecar paths, independent of Store routing.
+fn decommissioned_sessions_paths(home_override: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    let primary = decommissioned_sessions_path(home_override);
+    let fallback = home_override
+        .is_none()
+        .then(persistent_decommissioned_sessions_path)
+        .flatten()
+        .filter(|path| *path != primary);
+    (primary, fallback)
+}
+
+fn decommissioned_sidecar_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+type SidecarLockId = (u64, u64);
+#[cfg(windows)]
+type SidecarLockId = (u64, [u8; 16]);
+#[cfg(not(any(unix, windows)))]
+type SidecarLockId = PathBuf;
+
+#[cfg(windows)]
+fn windows_sidecar_lock_id(lock: &fs::File) -> io::Result<SidecarLockId> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    let mut info = FileIdInfo {
+        volume: 0,
+        id: [0; 16],
+    };
+    // The handle is live and the writable buffer has the layout and size of FILE_ID_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            lock.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut info,
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.volume, info.id))
+}
+
+fn open_decommissioned_sidecar_lock(path: &Path) -> io::Result<(SidecarLockId, fs::File)> {
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing decommission sidecar filename",
+        ));
+    }
+    fs::create_dir_all(decommissioned_sidecar_dir(path))?;
+    let lock_path = path.with_added_extension("lock");
+    let lock = fl_store::private::open_private_lock(&lock_path)?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = lock.metadata()?;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(windows)]
+    let id = windows_sidecar_lock_id(&lock)?;
+    #[cfg(not(any(unix, windows)))]
+    let id = lock_path.canonicalize()?;
+    Ok((id, lock))
+}
+
+fn lock_decommissioned_sidecars<'a>(
+    primary: &Path,
+    fallback: Option<&'a Path>,
+    strict: bool,
+) -> io::Result<(Vec<fs::File>, Option<&'a Path>)> {
+    let (primary_id, primary_lock) = open_decommissioned_sidecar_lock(primary)?;
+    // Order by the open file's identity so callers with different path aliases agree.
+    let mut plan = BTreeMap::new();
+    let mut locked_fallback = None;
+    if let Some(path) = fallback {
+        match open_decommissioned_sidecar_lock(path) {
+            // Bind mount aliases can name the same lock inode at distinct canonical paths.
+            Ok((id, _)) if id == primary_id => locked_fallback = Some(path),
+            Ok((id, lock)) => {
+                plan.insert(id, (lock, Some(path)));
+            }
+            Err(error) if strict => return Err(error),
+            Err(_) => {}
+        }
+    }
+    plan.insert(primary_id, (primary_lock, None));
+    let mut locks = Vec::with_capacity(plan.len());
+    for (_, (lock, fallback_path)) in plan {
+        match lock.lock() {
+            Ok(()) => {
+                locks.push(lock);
+                locked_fallback = locked_fallback.or(fallback_path);
+            }
+            Err(error) if strict || fallback_path.is_none() => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok((locks, locked_fallback))
+}
+
+fn write_decommissioned_session_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    PreparedRouteSave::new(path, bytes)?.publish()
+}
+
+/// Add a native session tombstone and make it durable in every effective sidecar.
+///
+/// Handback calls this under its lifecycle and route writer locks. A failed
+/// publication can leave the persistent copy updated; retry syncs both again.
+pub fn ensure_decommissioned_session_id(
+    home_override: Option<&Path>,
+    session_id: &str,
+) -> io::Result<()> {
+    let (primary, persistent) = decommissioned_sessions_paths(home_override);
+    ensure_decommissioned_session_id_at(&primary, persistent.as_deref(), session_id)
+}
+
+fn ensure_decommissioned_session_id_at(
+    primary: &Path,
+    persistent: Option<&Path>,
+    session_id: &str,
+) -> io::Result<()> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty session id",
+        ));
+    }
+    let (_locks, persistent) = lock_decommissioned_sidecars(primary, persistent, true)?;
+    let primary_payload = read_decommissioned_tombstones_strict(primary)?;
+    let persistent_payload = persistent
+        .map(read_decommissioned_tombstones_strict)
+        .transpose()?
+        .flatten();
+
+    // Seed a missing sidecar from its peer so the new file retains tombstones
+    // discovery could see before this update. Existing copies keep their own data.
+    if let Some(path) = persistent {
+        let payload = persistent_payload
+            .as_ref()
+            .or(primary_payload.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        publish_decommissioned_session_id(path, payload, session_id)?;
+    }
+    publish_decommissioned_session_id(
+        primary,
+        primary_payload.or(persistent_payload).unwrap_or_default(),
+        session_id,
+    )
+}
+
+fn read_decommissioned_tombstones_strict(
+    path: &Path,
+) -> io::Result<Option<serde_json::Map<String, Value>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // Follow an existing link for the read. A dangling link fails this check.
+    let metadata = if metadata.is_symlink() {
+        fs::metadata(path)?
+    } else {
+        metadata
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular decommission sidecar", path.display()),
+        ));
+    }
+    let raw = fs::read(path)?;
+    let payload: serde_json::Map<String, Value> =
+        serde_json::from_slice(&raw).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {error}", path.display()),
+            )
+        })?;
+    for field in ["session_ids", "retired_personas"] {
+        if let Some(value) = payload.get(field)
+            && !value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {field} must be an array of strings", path.display()),
+            ));
+        }
+    }
+    Ok(Some(payload))
+}
+
+fn publish_decommissioned_session_id(
+    path: &Path,
+    mut payload: serde_json::Map<String, Value>,
+    session_id: &str,
+) -> io::Result<()> {
+    let ids = payload
+        .entry("session_ids")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .expect("strictly read session ids are an array");
+    if !ids
+        .iter()
+        .any(|id| id.as_str().map(str::trim) == Some(session_id))
+    {
+        ids.push(Value::String(session_id.to_owned()));
+    }
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(io::Error::other)?;
+    let dir = decommissioned_sidecar_dir(path);
+    let directory = fs::File::open(dir)?;
+    write_decommissioned_session_bytes(path, &bytes)?;
+    directory.sync_all()?;
+    sync_decommissioned_sidecar_ancestors(dir, &directory)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_decommissioned_sidecar_ancestors(_dir: &Path, directory: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // An existing directory can still have an unsynced link from a raced mkdir or
+    // a failed publication. Flush the sidecar filesystem on every strict write.
+    // The open leaf covers those links within the mounted filesystem without
+    // needing to open any of its search-only ancestors.
+    // SAFETY: directory keeps this descriptor open for the duration of the call.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_decommissioned_sidecar_ancestors(dir: &Path, _directory: &fs::File) -> io::Result<()> {
+    // Without syncfs, explicitly flush each directory that names an ancestor.
+    // A directory we cannot open or sync prevents a strict durability claim.
+    let dir = dir.canonicalize()?;
+    for parent in dir.ancestors().skip(1) {
+        fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
@@ -1058,18 +1312,18 @@ fn read_decommissioned_sessions_value_from(
 }
 
 fn read_decommissioned_sessions_value(home_override: Option<&Path>) -> Option<serde_json::Value> {
-    let primary = decommissioned_sessions_path(home_override);
-    let fallback = home_override
-        .is_none()
-        .then(persistent_decommissioned_sessions_path)
-        .flatten();
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
     read_decommissioned_sessions_value_from(&primary, fallback.as_deref())
 }
 
 /// Ids in the decommission sidecar. An empty or unreadable file is an empty set.
 /// Empty strings are ignored.
 pub fn load_decommissioned_session_ids(home_override: Option<&Path>) -> BTreeSet<String> {
-    let Some(value) = read_decommissioned_sessions_value(home_override) else {
+    decommissioned_session_ids_from(read_decommissioned_sessions_value(home_override))
+}
+
+fn decommissioned_session_ids_from(value: Option<Value>) -> BTreeSet<String> {
+    let Some(value) = value else {
         return BTreeSet::new();
     };
     value
@@ -1086,7 +1340,11 @@ pub fn load_decommissioned_session_ids(home_override: Option<&Path>) -> BTreeSet
 
 /// Lowercase persona names marked retired in the decommission sidecar.
 pub fn load_retired_personas(home_override: Option<&Path>) -> BTreeSet<String> {
-    let Some(value) = read_decommissioned_sessions_value(home_override) else {
+    retired_personas_from(read_decommissioned_sessions_value(home_override))
+}
+
+fn retired_personas_from(value: Option<Value>) -> BTreeSet<String> {
+    let Some(value) = value else {
         return BTreeSet::new();
     };
     value
@@ -1102,13 +1360,18 @@ pub fn load_retired_personas(home_override: Option<&Path>) -> BTreeSet<String> {
 }
 
 /// Replace the decommission sidecar with `ids` (preserving any existing `retired_personas`).
-/// Callers rebuild it from records that are still decommissioned rather than appending.
 pub fn save_decommissioned_session_ids(
     home_override: Option<&Path>,
     ids: &BTreeSet<String>,
-) -> std::io::Result<()> {
-    let retired = load_retired_personas(home_override);
-    save_decommissioned_tombstones(home_override, ids, &retired)
+) -> io::Result<()> {
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
+    let (_locks, locked_fallback) =
+        lock_decommissioned_sidecars(&primary, fallback.as_deref(), false)?;
+    let retired = retired_personas_from(read_decommissioned_sessions_value_from(
+        &primary,
+        fallback.as_deref(),
+    ));
+    write_decommissioned_tombstones(&primary, locked_fallback, ids, &retired)
 }
 
 /// Replace the decommission sidecar with `ids` and `retired_personas`.
@@ -1116,8 +1379,19 @@ pub fn save_decommissioned_tombstones(
     home_override: Option<&Path>,
     ids: &BTreeSet<String>,
     retired_personas: &BTreeSet<String>,
-) -> std::io::Result<()> {
-    let path = decommissioned_sessions_path(home_override);
+) -> io::Result<()> {
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
+    let (_locks, locked_fallback) =
+        lock_decommissioned_sidecars(&primary, fallback.as_deref(), false)?;
+    write_decommissioned_tombstones(&primary, locked_fallback, ids, retired_personas)
+}
+
+fn write_decommissioned_tombstones(
+    primary: &Path,
+    fallback: Option<&Path>,
+    ids: &BTreeSet<String>,
+    retired_personas: &BTreeSet<String>,
+) -> io::Result<()> {
     let retired_lower: BTreeSet<String> = retired_personas
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1131,13 +1405,10 @@ pub fn save_decommissioned_tombstones(
             "retired_personas": retired_lower,
         })
     };
-    let bytes = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
-    write_decommissioned_session_bytes(&path, &bytes)?;
-    if home_override.is_none()
-        && let Some(persistent) = persistent_decommissioned_sessions_path()
-        && persistent != path
-    {
-        let _ = write_decommissioned_session_bytes(&persistent, &bytes);
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(io::Error::other)?;
+    write_decommissioned_session_bytes(primary, &bytes)?;
+    if let Some(persistent) = fallback {
+        let _ = write_decommissioned_session_bytes(persistent, &bytes);
     }
     Ok(())
 }
@@ -1146,9 +1417,33 @@ pub fn save_decommissioned_tombstones(
 pub fn sync_retired_personas_in_tombstones(
     home_override: Option<&Path>,
     retired_personas: &BTreeSet<String>,
-) -> std::io::Result<()> {
-    let ids = load_decommissioned_session_ids(home_override);
-    save_decommissioned_tombstones(home_override, &ids, retired_personas)
+) -> io::Result<()> {
+    update_decommissioned_session_ids(home_override, retired_personas, |_| {})
+}
+
+/// Update the current session IDs and replace the retired personas under the sidecar locks.
+/// Collect external state before calling this function so the closure only edits the IDs.
+pub fn update_decommissioned_session_ids(
+    home_override: Option<&Path>,
+    retired_personas: &BTreeSet<String>,
+    update: impl FnOnce(&mut BTreeSet<String>),
+) -> io::Result<()> {
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
+    update_decommissioned_session_ids_at(&primary, fallback.as_deref(), retired_personas, update)
+}
+
+fn update_decommissioned_session_ids_at(
+    primary: &Path,
+    fallback: Option<&Path>,
+    retired_personas: &BTreeSet<String>,
+    update: impl FnOnce(&mut BTreeSet<String>),
+) -> io::Result<()> {
+    let (_locks, locked_fallback) = lock_decommissioned_sidecars(primary, fallback, false)?;
+    // A fallback that cannot be locked can still seed a missing primary.
+    let mut ids =
+        decommissioned_session_ids_from(read_decommissioned_sessions_value_from(primary, fallback));
+    update(&mut ids);
+    write_decommissioned_tombstones(primary, locked_fallback, &ids, retired_personas)
 }
 
 /// Vendors whose `vendor:persona` slug is a hosted session name, not a native id.
@@ -13736,6 +14031,209 @@ mod tests {
             load_retired_personas(Some(&home)),
             BTreeSet::from(["ada".to_string()])
         );
+    }
+
+    #[test]
+    fn ensure_decommissioned_session_id_rejects_a_malformed_copy() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let persistent = tmp.path().join("persistent.json");
+        let valid = r#"{"session_ids":["archived"],"retired_personas":["ada"]}"#;
+        for malformed in ["", "{", r#"{"session_ids":"archived"}"#] {
+            fs::write(&primary, valid).unwrap();
+            fs::write(&persistent, malformed).unwrap();
+            let error =
+                ensure_decommissioned_session_id_at(&primary, Some(&persistent), "archived")
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&primary).unwrap(), valid);
+            assert_eq!(fs::read_to_string(&persistent).unwrap(), malformed);
+        }
+    }
+
+    #[test]
+    fn ensure_decommissioned_session_id_repairs_a_partial_publication() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let persistent = tmp.path().join("persistent.json");
+        let mut primary_payload = serde_json::json!({
+            "session_ids": ["primary-old"],
+            "retired_personas": ["ada"],
+            "metadata": {"source": "primary"},
+        });
+        let persistent_payload = serde_json::json!({
+            "session_ids": ["persistent-old", "archived"],
+            "retired_personas": ["fiona"],
+            "metadata": {"source": "persistent"},
+        });
+        fs::write(&primary, primary_payload.to_string()).unwrap();
+        fs::write(&persistent, persistent_payload.to_string()).unwrap();
+
+        primary_payload["session_ids"] = serde_json::json!(["primary-old", "archived"]);
+        for _ in 0..2 {
+            ensure_decommissioned_session_id_at(&primary, Some(&persistent), "archived").unwrap();
+            let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(&primary), primary_payload);
+            assert_eq!(read(&persistent), persistent_payload);
+        }
+    }
+
+    #[test]
+    fn ensure_decommissioned_session_id_seeds_a_missing_primary() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("runtime/primary.json");
+        let persistent = tmp.path().join("persistent.json");
+        fs::write(
+            &persistent,
+            r#"{"session_ids":["older"],"retired_personas":["ada"],"metadata":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        ensure_decommissioned_session_id_at(&primary, Some(&persistent), "archived").unwrap();
+        let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(read(&primary), read(&persistent));
+        assert_eq!(
+            read(&primary),
+            serde_json::json!({
+                "session_ids": ["older", "archived"],
+                "retired_personas": ["ada"],
+                "metadata": {"keep": true},
+            }),
+        );
+    }
+
+    #[test]
+    fn ordinary_tombstone_update_writes_primary_when_fallback_lock_cannot_open() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let fallback = tmp.path().join("fallback.json");
+        let previous_fallback = r#"{"session_ids":["older"]}"#;
+        fs::write(&fallback, previous_fallback).unwrap();
+        fs::create_dir(fallback.with_added_extension("lock")).unwrap();
+
+        update_decommissioned_session_ids_at(
+            &primary,
+            Some(&fallback),
+            &BTreeSet::from(["ada".into()]),
+            |ids| {
+                ids.insert("new".into());
+            },
+        )
+        .unwrap();
+        let previous_primary = fs::read(&primary).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&previous_primary).unwrap(),
+            serde_json::json!({"session_ids": ["new", "older"], "retired_personas": ["ada"]})
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&primary).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        assert!(
+            ensure_decommissioned_session_id_at(&primary, Some(&fallback), "archived").is_err()
+        );
+        assert_eq!(fs::read(&primary).unwrap(), previous_primary);
+        assert_eq!(fs::read_to_string(&fallback).unwrap(), previous_fallback);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decommission_sidecar_lock_aliases_share_one_acquired_inode() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("real");
+        let alias = tmp.path().join("alias");
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let primary = dir.join(DECOMMISSIONED_SESSIONS_FILE);
+        let fallback = alias.join(DECOMMISSIONED_SESSIONS_FILE);
+        let (id, _) = open_decommissioned_sidecar_lock(&primary).unwrap();
+        let (alias_id, alias_lock) = open_decommissioned_sidecar_lock(&fallback).unwrap();
+        assert_eq!(id, alias_id);
+
+        let (locks, locked_fallback) =
+            lock_decommissioned_sidecars(&primary, Some(&fallback), true).unwrap();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locked_fallback, Some(fallback.as_path()));
+        assert!(matches!(
+            alias_lock.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn durable_decommission_tombstone_below_search_only_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ancestor = tmp.path().join("search-only");
+        let home = ancestor.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o300)).unwrap();
+
+        // First create both directories below the unreadable home, then retry with
+        // all directory entries already present and still no read permission.
+        let first = ensure_decommissioned_session_id(Some(&home), "archived");
+        let retry = ensure_decommissioned_session_id(Some(&home), "archived");
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        first.unwrap();
+        retry.unwrap();
+        assert_eq!(
+            load_decommissioned_session_ids(Some(&home)),
+            BTreeSet::from(["archived".into()])
+        );
+    }
+
+    #[test]
+    fn durable_decommission_tombstone_waits_for_rebuild_and_keeps_its_changes() {
+        let home = TempDir::new().unwrap();
+        let home = Some(home.path());
+        save_decommissioned_session_ids(home, &BTreeSet::from(["restored".into()])).unwrap();
+
+        let (start, started) = std::sync::mpsc::sync_channel(0);
+        let (complete, completed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                started.recv().unwrap();
+                complete
+                    .send(ensure_decommissioned_session_id(home, "archived"))
+                    .unwrap();
+            });
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(decommissioned_sessions_path(home).with_added_extension("lock"))
+                .unwrap();
+            let completion = &completed;
+            update_decommissioned_session_ids(
+                home,
+                &BTreeSet::from(["  Ada  ".into()]),
+                move |ids| {
+                    assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                    start.send(()).unwrap();
+                    assert!(matches!(
+                        completion.recv_timeout(Duration::from_millis(100)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ));
+                    assert!(ids.remove("restored"));
+                    ids.insert("decommissioned".into());
+                },
+            )
+            .unwrap();
+        });
+        completed.recv().unwrap().unwrap();
+        assert_eq!(
+            load_decommissioned_session_ids(home),
+            BTreeSet::from(["archived".into(), "decommissioned".into()])
+        );
+        assert_eq!(load_retired_personas(home), BTreeSet::from(["ada".into()]));
     }
 
     #[test]
