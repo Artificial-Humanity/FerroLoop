@@ -30,6 +30,9 @@ Clone the repository and build from its root.
 ```console
 $ git clone https://github.com/FerroLoop/Agent-Orchestration-Platform.git
 $ cd Agent-Orchestration-Platform
+```
+
+```
 $ cargo build --release
    Compiling fl-cli v0.1.0 (/path/to/Agent-Orchestration-Platform/crates/cli)
     Finished `release` profile [optimized] target(s) in 0.82s
