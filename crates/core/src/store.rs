@@ -1380,6 +1380,29 @@ pub trait MessageStore {
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
 
+    /// Accept inline mail and its publication intent in one transaction. Direct
+    /// mail also gets the same hosted-only recovery guard as send_wire_recover_hosted.
+    /// Consuming either marker must leave the other intact.
+    fn send_wire_for_publication(
+        &self,
+        _args: SendWireArgs,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        Err(StoreError::Backend(
+            "atomic Wire publication is unsupported".into(),
+        ))
+    }
+
+    /// Local envelopes the daemon has yet to announce. This grants no transport claim.
+    fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn clear_wire_publication(&self, _id: &MessageId) -> Result<(), StoreError> {
+        Err(StoreError::Backend(
+            "Wire publication is unsupported".into(),
+        ))
+    }
+
     /// Accept a direct message atomically with a marker for possible hosted recovery.
     /// A live inline caller may claim the marker for an external recipient; restarted
     /// daemons may consume it only while Store owns the recipient's hosted binding.

@@ -2719,6 +2719,22 @@ impl RouteTable {
             .unwrap_or_default())
     }
 
+    /// Run a short admission check against the effective table, ordered with
+    /// registration and external rebind. Return the selected route to the
+    /// caller and release both sidecars before any vendor I/O.
+    pub fn with_admission_snapshot<T>(
+        path: &Path,
+        admit: impl FnOnce(&Self) -> T,
+    ) -> io::Result<T> {
+        let (_guards, routes) = Self::lock_snapshot_for_deferred_admission(
+            Some(path),
+            #[cfg(test)]
+            None,
+            Instant::now() + Duration::from_secs(2),
+        )?;
+        Ok(admit(&routes))
+    }
+
     /// Keep the selected snapshot locked through deferred admission. Missing primary
     /// files need both locks so a new primary cannot supersede the legacy snapshot.
     pub(crate) fn lock_snapshot_for_deferred_admission(

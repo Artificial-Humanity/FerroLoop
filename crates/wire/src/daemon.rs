@@ -5508,16 +5508,7 @@ where
                             self.reset_composer_occupied_reprobe(&rcpt.recipient_name, &now);
                         }
                         self.admit_pending_receipts(&msg, &receipts);
-                        self.notify_subscribers_message(&msg, &receipts);
-                        self.broadcast_to_peers(
-                            None,
-                            &PeerFrame::Publish {
-                                group_offer: false,
-                                message: msg.clone(),
-                                receipts: receipts.clone(),
-                                direct_delivery_proof: self.direct_publish_proof(&msg),
-                            },
-                        );
+                        self.publish_accepted(&msg, &receipts, self.direct_publish_proof(&msg));
                         if let Err(message) =
                             self.schedule_dispatch(&msg, &receipts, now, &mut first_holds)
                         {
@@ -6379,16 +6370,43 @@ where
         );
     }
 
+    fn publish_accepted(
+        &self,
+        msg: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        direct_delivery_proof: Option<DirectDeliveryProof>,
+    ) {
+        self.notify_subscribers_message(msg, receipts);
+        self.broadcast_to_peers(
+            None,
+            &PeerFrame::Publish {
+                message: msg.clone(),
+                receipts: receipts.to_vec(),
+                direct_delivery_proof,
+            },
+        );
+    }
+
     fn direct_publish_proof(&self, message: &WireMessage) -> Option<DirectDeliveryProof> {
-        message.to.is_direct().then(|| {
+        self.try_direct_publish_proof(message)
+            .unwrap_or(Some(DirectDeliveryProof::Ambiguous))
+    }
+
+    fn try_direct_publish_proof(
+        &self,
+        message: &WireMessage,
+    ) -> Result<Option<DirectDeliveryProof>, StoreError> {
+        if !message.to.is_direct() {
+            return Ok(None);
+        }
+        Ok(Some(
             self.store
-                .wire_unattempted_delivery_proofs(&[&message.id])
-                .unwrap_or_default()
+                .wire_unattempted_delivery_proofs(&[&message.id])?
                 .pop()
                 .map_or(DirectDeliveryProof::Ambiguous, |receipt| {
                     DirectDeliveryProof::Unattempted(Box::new(receipt))
-                })
-        })
+                }),
+        ))
     }
 
     /// Proofs are current snapshots, independent of journal offsets. Accept them
@@ -6889,6 +6907,21 @@ where
         }
     }
 
+    /// Serialized by awaiting_daemon_drain. Publication is independent of
+    /// transport admission: an inline claim, ACK or missing local route must
+    /// not suppress the envelope. Replays after a crash use the original ID.
+    fn publish_inline_mail(&self, id: &MessageId) -> Result<(), StoreError> {
+        if let Some(msg) = self.store.get_wire_message(id)? {
+            let receipts = self.store.list_wire_receipts(id)?;
+            let _order = lock(&self.enqueue_gate);
+            // A failed proof read is retryable here. Sending an ambiguous
+            // first frame would permanently limit this peer to inbox history.
+            let proof = self.try_direct_publish_proof(&msg)?;
+            self.publish_accepted(&msg, &receipts, proof);
+        }
+        self.store.clear_wire_publication(id)
+    }
+
     fn drain_awaiting_daemon_messages_inner(
         self: &Arc<Self>,
         recheck_unrouted: bool,
@@ -6914,6 +6947,15 @@ where
         // sends that install their durable marker after the read begins.
         lock(&self.awaiting_daemon_state).retain(|_, entry| !entry.transport_started);
         let awaiting = self.store.list_wire_delivery_admissions()?;
+        let mut published = BTreeSet::new();
+        for id in self.store.list_wire_publications()? {
+            match self.publish_inline_mail(&id) {
+                Ok(()) => {
+                    published.insert(id);
+                }
+                Err(error) => warn(&format!("Wire publication {id} remains pending: {error}")),
+            }
+        }
         if awaiting.is_empty() {
             return Ok(());
         }
@@ -7055,7 +7097,7 @@ where
                 entry.locally_delegated_receipt = locally_delegated_receipt;
                 entry.require_hosted &= initially_requires_hosted;
                 entry.queued_at.get_or_insert_with(|| queued_at.clone());
-                let should_notify = !entry.notified;
+                let should_notify = !entry.notified && !published.contains(mid);
                 entry.notified = true;
                 let mut to_schedule = Vec::new();
                 let mut all_routed = true;
@@ -7083,16 +7125,7 @@ where
                 self.admit_pending_receipts(&msg, &pending_receipts);
 
                 if should_notify {
-                    self.notify_subscribers_message(&msg, &pending_receipts);
-                    self.broadcast_to_peers(
-                        None,
-                        &PeerFrame::Publish {
-                            group_offer: false,
-                            message: msg.clone(),
-                            receipts: pending_receipts.clone(),
-                            direct_delivery_proof: self.direct_publish_proof(&msg),
-                        },
-                    );
+                    self.publish_accepted(&msg, &pending_receipts, self.direct_publish_proof(&msg));
                 }
 
                 let mut schedule_ok = true;
@@ -14258,6 +14291,95 @@ mod tests {
             drain.join().unwrap();
             assert!(lock(&inner.awaiting_daemon_state).contains_key(&message.id));
         });
+    }
+
+    #[test]
+    fn inline_publication_survives_restart_and_is_independent_of_delivery_claims() {
+        use fl_store::{BackendKind, StoreOptions, open_store_with};
+        for backend in [BackendKind::Ferro, BackendKind::Redb] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join(match backend {
+                BackendKind::Ferro => "mail.fls",
+                BackendKind::Redb => "mail.redb",
+            });
+            let open = || {
+                Arc::new(
+                    open_store_with(
+                        &path,
+                        &StoreOptions {
+                            backend: Some(backend),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                )
+            };
+            let store = open();
+            let accept = |to| {
+                let mut args = mail(to, "before daemon publication");
+                args.at = now_at();
+                store.send_wire_for_publication(args).unwrap()
+            };
+            let (remote, pending) = accept("remote");
+            let (uncertain, claimed) = accept("local");
+            assert!(store.claim_wire_delivery(&claimed[0]).unwrap());
+            let (queued, accepted) = accept("queued");
+            assert!(store.claim_wire_delivery(&accepted[0]).unwrap());
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &queued.id,
+                    &accepted[0].recipient_id,
+                    DeliveryStatus::Delivered,
+                    true,
+                    now_at(),
+                )
+                .unwrap();
+            drop(store);
+
+            let inner = rig_inner(
+                &tmp,
+                open(),
+                hosted_reference::<AnyStore>,
+                crate::hosted_recovery_notice::attach_to_local_inbox,
+            );
+            let (tx, frames) = mpsc::channel();
+            inner.register_peer("online".into(), tx, 0);
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            inner.drain_awaiting_daemon_messages_inner(false).unwrap();
+            let mut seen = BTreeSet::new();
+            for frame in frames.try_iter() {
+                let PeerFrame::Publish {
+                    message,
+                    receipts,
+                    direct_delivery_proof,
+                } = frame
+                else {
+                    panic!("unexpected frame");
+                };
+                assert!(seen.insert(message.id.clone()), "duplicate publication");
+                assert_eq!(
+                    receipts,
+                    inner.store.list_wire_receipts(&message.id).unwrap()
+                );
+                if message == remote {
+                    assert_eq!(
+                        direct_delivery_proof,
+                        Some(DirectDeliveryProof::Unattempted(Box::new(
+                            pending[0].clone()
+                        )))
+                    );
+                } else {
+                    assert_eq!(direct_delivery_proof, Some(DirectDeliveryProof::Ambiguous));
+                }
+            }
+            assert_eq!(seen, BTreeSet::from([remote.id, uncertain.id, queued.id]));
+            assert!(lock(&inner.dispatch_queues).is_empty());
+            assert!(!inner.store.claim_wire_delivery(&claimed[0]).unwrap());
+            drop(inner);
+            let store = open();
+            assert!(store.list_wire_publications().unwrap().is_empty());
+            assert_eq!(store.list_wire_delivery_admissions().unwrap().len(), 1);
+        }
     }
 
     #[test]

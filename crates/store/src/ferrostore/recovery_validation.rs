@@ -696,6 +696,7 @@ fn known_collection(c: &str) -> bool {
             | doc::WIRE_THREADS
             | doc::WIRE_REPLIES
             | doc::WIRE_AWAITING_DAEMON
+            | doc::WIRE_PENDING_PUBLICATION
             | doc::WIRE_AWAITING_HOSTED
             | doc::WIRE_CLAIMED_HOSTED
             | doc::WIRE_PEER_INBOX_ONLY
@@ -1057,7 +1058,7 @@ fn validate_domain(
             let _ = parse!(fl_core::At);
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
         }
-        doc::WIRE_CLAIMED_HOSTED => {
+        doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PENDING_PUBLICATION => {
             if !value.is_null() {
                 return Err(l.verification());
             }

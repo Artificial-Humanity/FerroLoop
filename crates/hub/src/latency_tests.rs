@@ -4037,6 +4037,362 @@ mod wire_send {
     }
 
     #[test]
+    fn inline_mail_uses_the_discovered_agy_conversation_and_acks_once() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let (body, costs) = send(&state, "ferris");
+        assert_eq!(costs.route_scans, 1);
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".local/bin/agy.calls")).unwrap(),
+            "conv-ferris-1\n"
+        );
+    }
+
+    #[test]
+    fn direct_mail_captures_the_route_published_before_admission() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let prior = tmp.path().join("prior.sock");
+        let next = tmp.path().join("next.sock");
+        let old = UnixListener::bind(&prior).unwrap();
+        let current = UnixListener::bind(&next).unwrap();
+        save_webhook(&state, "ada", &prior);
+        super::route_lookup::scanned_just_now(tmp.path());
+        let path = route_table_path(Some(tmp.path())).unwrap();
+        crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(move |_, _| {
+            let _lock = RouteTable::lock_registration_file(&path).unwrap();
+            let mut routes = RouteTable::load_for_write(Some(&path)).unwrap();
+            routes.upsert_explicit(
+                "ada",
+                VendorRoute::Webhook { socket_path: next },
+                fl_exec::stamp::now(),
+            );
+            routes.save(Some(&path)).unwrap();
+        })));
+        let (body, _) = send(&state, "ada");
+        assert!(super::route_lookup::connections(&old).is_empty());
+        let calls = super::route_lookup::connections(&current);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0]).unwrap()["id"],
+            body["message"]["id"]
+        );
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
+    }
+
+    #[test]
+    fn inline_codex_mail_stays_unread_until_ack_and_never_retries_uncertainty() {
+        use fl_core::ferrowire::WireFilter;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        const CHILD: &str = "FL_TEST_INLINE_CODEX_MAIL_CALLS";
+        const PRIOR: &str = "01900000-0000-7000-8000-000000000011";
+        const QUEUED: &str = "01900000-0000-7000-8000-000000000012";
+        let Some(calls) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let home = TempDir::new().unwrap();
+            let bin = home.path().join("codex");
+            std::fs::write(
+                &bin,
+                r#"#!/bin/sh
+set -eu
+test "$1" = queue
+test "$2" = --thread
+printf '%s\n' "$3" >> "$0.calls"
+test "$3" != uncertain
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "latency_tests::wire_send::inline_codex_mail_stays_unread_until_ack_and_never_retries_uncertainty", "--nocapture"])
+                .env_clear()
+                .env(CHILD, home.path().join("codex.calls"))
+                .env("HOME", home.path())
+                .env("PATH", home.path())
+                .env("FL_WIRE_CODEX_BIN", &bin)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("codex.calls")).unwrap(),
+                format!("{QUEUED}\nuncertain\n")
+            );
+            return;
+        };
+        for (thread, expected) in [(PRIOR, "delivered"), ("uncertain", "pending")] {
+            let tmp = TempDir::new().unwrap();
+            let state = hub_with_ferris(&tmp, 1);
+            let path = route_table_path(Some(tmp.path())).unwrap();
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit(
+                "ada",
+                VendorRoute::codex(thread.into(), None),
+                fl_exec::stamp::now(),
+            );
+            routes.save(Some(&path)).unwrap();
+            super::route_lookup::scanned_just_now(tmp.path());
+            if thread == PRIOR {
+                let cwd = tmp.path().to_owned();
+                crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(move |_, _| {
+                    let _lock = RouteTable::lock_registration_file(&path).unwrap();
+                    routes.upsert_external_rebind(
+                        "ada",
+                        PRIOR.parse().unwrap(),
+                        QUEUED.parse().unwrap(),
+                        cwd,
+                        fl_exec::stamp::now(),
+                    );
+                    routes.save(Some(&path)).unwrap();
+                })));
+            }
+            let socket = tmp.path().join("replacement.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            crate::api::BEFORE_WIRE_DELIVERY_PUSH.set(Some(Box::new(move |state, _| {
+                let path = state.route_files().primary();
+                let mut routes = RouteTable::load_for_write(Some(&path)).unwrap();
+                routes.upsert_explicit(
+                    "ada",
+                    VendorRoute::Webhook {
+                        socket_path: socket,
+                    },
+                    fl_exec::stamp::now(),
+                );
+                routes.save(Some(&path)).unwrap();
+            })));
+            let (body, _) = send(&state, "ada");
+            assert!(calls.exists());
+            assert_eq!(body["receipts"][0]["status"], expected);
+            assert_eq!(body["receipts"][0]["attempts"], 1);
+            assert!(super::route_lookup::connections(&listener).is_empty());
+            let store = state.open_store().unwrap();
+            let filter = WireFilter {
+                recipient: Some("ada".into()),
+                unread_only: true,
+                ..Default::default()
+            };
+            let unread = store.list_wire_inbox(&filter).unwrap();
+            assert_eq!(unread.len(), 1);
+            let id: MessageId = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+            assert_eq!(unread[0].message.id, id);
+            assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+            if thread == PRIOR {
+                drop(store);
+                state.set_wire_socket(Some(tmp.path().join("offline.sock")));
+                let ack = handle_http_request(
+                    &state,
+                    &HttpRequest::new("POST", "/api/v1/wire/ack")
+                        .with_header("Authorization", OWNER)
+                        .with_json_body(&json!({"id": id, "by": "ada"})),
+                );
+                assert_eq!(ack.status, 200);
+                assert_eq!(ack.json_value().unwrap()["receipt"]["status"], "acked");
+                assert!(
+                    state
+                        .open_store()
+                        .unwrap()
+                        .list_wire_inbox(&filter)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_mail_reselects_after_codex_preflight_refuses_before_submission() {
+        use std::path::PathBuf;
+        const CHILD: &str = "FL_TEST_INLINE_MAIL_CONTROL";
+        let Some(socket) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let tmp = TempDir::new().unwrap();
+            let socket = tmp.path().join("control.sock");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "latency_tests::wire_send::inline_mail_reselects_after_codex_preflight_refuses_before_submission", "--nocapture"])
+                .env_clear()
+                .env(CHILD, &socket)
+                .env("HOME", tmp.path())
+                .env("PATH", tmp.path())
+                .env("FL_WIRE_CODEX_CONTROL_SOCK", socket)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let path = state.route_files().primary();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("first".into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&path)).unwrap();
+        // Even if the first lookup scanned, an adapter refusal can reveal a later rebind.
+        let next = tmp.path().join("next.sock");
+        let listener = UnixListener::bind(&next).unwrap();
+        let control = UnixListener::bind(socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = control.accept().unwrap();
+            crate::tests::serve_mock_codex_control(stream, |request| {
+                match request["method"].as_str().unwrap() {
+                    "initialize" => Some(json!({})),
+                    "thread/read" => {
+                        assert_eq!(request["params"]["threadId"], "first");
+                        let _lock = RouteTable::lock_registration_file(&path).unwrap();
+                        routes.upsert_explicit(
+                            "ada",
+                            VendorRoute::Webhook {
+                                socket_path: next.clone(),
+                            },
+                            fl_exec::stamp::now(),
+                        );
+                        routes.save(Some(&path)).unwrap();
+                        None
+                    }
+                    method => panic!("unexpected method {method}"),
+                }
+            })
+        });
+        let (body, costs) = send(&state, "ada");
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
+        assert_eq!(costs.route_scans, 1);
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        assert_eq!(super::route_lookup::connections(&listener).len(), 1);
+    }
+
+    #[test]
+    fn remote_only_mail_reaches_an_already_connected_peer_once() {
+        use fl_wire::daemon::{
+            DaemonConfig, LocalClient, LocalRequest, LocalResponse, spawn_workspace_daemon,
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let home = TempDir::new().unwrap();
+        let mut state = hub_with_ferris(&home, 1);
+        state.store_backend = Some(fl_store::BackendKind::Ferro);
+        let options = fl_store::StoreOptions {
+            backend: state.store_backend,
+            ..Default::default()
+        };
+        let local =
+            Arc::new(fl_store::open_store_with(&state.config.store_path, &options).unwrap());
+        let remote_home = TempDir::new().unwrap();
+        let remote = Arc::new(
+            fl_store::open_store_with(&remote_home.path().join("remote.fls"), &options).unwrap(),
+        );
+        let config = |tmp: &TempDir, node: &str| DaemonConfig {
+            node_id: node.into(),
+            host: node.into(),
+            socket_path: tmp.path().join("wire.sock"),
+            routes_path: route_table_path(Some(tmp.path())),
+            home_override: Some(tmp.path().to_path_buf()),
+            listen_addr: None,
+            peers: vec![],
+            psk: b"mail-test".to_vec(),
+        };
+        let mut a = config(&home, "a");
+        a.listen_addr = Some("127.0.0.1:0".into());
+        let local_socket = home.path().join("shared.sock");
+        let local_listener = UnixListener::bind(&local_socket).unwrap();
+        let _local_fixture = fl_wire::test_isolation::register_unix_socket(&local_socket).unwrap();
+        save_webhook(&state, "shared", &local_socket);
+        let da = spawn_workspace_daemon(Arc::clone(&local), a).unwrap();
+        let mut b = config(&remote_home, "b");
+        b.peers = vec![format!("ws://{}/wire", da.listen_addr().unwrap())];
+        let endpoint = remote_home.path().join("recipient.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let _socket = fl_wire::test_isolation::register_unix_socket(&endpoint).unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "shared",
+            VendorRoute::Webhook {
+                socket_path: endpoint.clone(),
+            },
+            fl_exec::stamp::now(),
+        );
+        routes.upsert_explicit(
+            "remote",
+            VendorRoute::Webhook {
+                socket_path: endpoint,
+            },
+            fl_exec::stamp::now(),
+        );
+        routes.save(b.routes_path.as_deref()).unwrap();
+        let _db = spawn_workspace_daemon(Arc::clone(&remote), b).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = LocalClient::connect(da.socket_path(), Duration::from_secs(1))
+                .unwrap()
+                .request(&LocalRequest::Status {
+                    include_codex_queues: false,
+                })
+                .unwrap();
+            if matches!(status, LocalResponse::Status(s) if !s.connected_peers.is_empty()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "peer failed to connect");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (body, _) = send(&state, "remote");
+        let id: MessageId = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while local.list_wire_receipts(&id).unwrap()[0].status != DeliveryStatus::Acked {
+            assert!(
+                Instant::now() < deadline,
+                "missing live ACK, remote envelope: {:?}",
+                remote.get_wire_message(&id)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            remote.get_wire_message(&id).unwrap(),
+            local.get_wire_message(&id).unwrap()
+        );
+        let calls = super::route_lookup::connections(&listener);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0]).unwrap()["id"],
+            body["message"]["id"]
+        );
+
+        // Pause after the local claim but before submission. Even with a
+        // matching route on both nodes, this still-Pending envelope is history
+        // on the peer. Only the live inline caller owns the native attempt.
+        crate::api::BEFORE_WIRE_DELIVERY_PUSH.set(Some(Box::new(move |_, receipt| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while remote
+                .get_wire_message(&receipt.message_id)
+                .unwrap()
+                .is_none()
+            {
+                assert!(Instant::now() < deadline, "missing claimed envelope");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                remote
+                    .wire_peer_inbox_only_messages(&[&receipt.message_id])
+                    .unwrap()
+                    .contains(&receipt.message_id)
+            );
+        })));
+        let (shared, _) = send(&state, "shared");
+        assert_eq!(shared["receipts"][0]["status"], "acked");
+        assert_eq!(shared["receipts"][0]["attempts"], 1);
+        assert_eq!(super::route_lookup::connections(&local_listener).len(), 1);
+        assert!(super::route_lookup::connections(&listener).is_empty());
+    }
+
+    #[test]
     fn hosted_codex_direct_mail_waits_for_wire_during_registration() {
         let tmp = TempDir::new().unwrap();
         let state = hub_with_ferris(&tmp, 1);

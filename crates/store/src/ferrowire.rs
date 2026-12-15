@@ -28,6 +28,28 @@ use crate::{
     backend, check_format, decode, locate_in, mint, raise_format,
 };
 
+/// Local delivery authority and publication intent are distinct. In particular
+/// inline sends never delegate external transport to the daemon.
+#[derive(Clone, Copy)]
+pub(crate) enum WireSendMode<'a> {
+    Mailbox,
+    Daemon,
+    RecoverHosted(&'a At),
+    Inline,
+}
+
+impl<'a> WireSendMode<'a> {
+    pub(crate) fn direct_queued_at(self, message: &'a WireMessage) -> Option<&'a At> {
+        match self {
+            Self::Mailbox => None,
+            Self::Daemon | Self::Inline => Some(&message.created_at),
+            Self::RecoverHosted(at) => Some(at),
+        }
+    }
+}
+
+pub(crate) const WIRE_PENDING_PUBLICATION: TableDefinition<&str, ()> =
+    TableDefinition::new("wire_pending_publication");
 pub(crate) const WIRE_MESSAGES: TableDefinition<&str, &str> = TableDefinition::new("wire_messages");
 pub(crate) const WIRE_MSG_LOG: TableDefinition<u64, &str> = TableDefinition::new("wire_msg_log");
 pub(crate) const WIRE_MSG_SEQ: TableDefinition<&str, u64> = TableDefinition::new("wire_msg_seq");
@@ -960,7 +982,11 @@ impl RedbStore {
             }
         }
 
-        for definition in [WIRE_CLAIMED_HOSTED, WIRE_PEER_INBOX_ONLY] {
+        for definition in [
+            WIRE_CLAIMED_HOSTED,
+            WIRE_PEER_INBOX_ONLY,
+            WIRE_PENDING_PUBLICATION,
+        ] {
             match tx.open_table(definition) {
                 Ok(markers) => {
                     for row in markers.iter().map_err(backend)? {
@@ -1015,8 +1041,7 @@ impl RedbStore {
     fn send_wire_inner(
         &self,
         args: SendWireArgs,
-        awaiting_daemon: bool,
-        hosted_queued_at: Option<At>,
+        mode: WireSendMode<'_>,
         once: bool,
         enrollment: Option<&RevisionId>,
     ) -> Result<Option<WireSendEnrollment>, StoreError> {
@@ -1182,11 +1207,14 @@ impl RedbStore {
                 receipts.push(rcpt);
             }
         }
-        let direct_queued_at = if awaiting_daemon {
-            Some(&msg.created_at)
-        } else {
-            hosted_queued_at.as_ref()
-        };
+        if matches!(mode, WireSendMode::Inline) {
+            tx.open_table(WIRE_PENDING_PUBLICATION)
+                .map_err(backend)?
+                .insert(msg.id.as_str(), ())
+                .map_err(backend)?;
+        }
+        let awaiting_daemon = matches!(mode, WireSendMode::Daemon);
+        let direct_queued_at = mode.direct_queued_at(&msg);
         let marker = if let Some(queued_at) = direct_queued_at
             && msg.to.is_direct()
             && let [receipt] = receipts.as_slice()
@@ -1271,7 +1299,11 @@ impl RedbStore {
                 return Err(StoreError::AlreadyExists(id.iri().clone()));
             }
         }
-        for table in [WIRE_CLAIMED_HOSTED, WIRE_PEER_INBOX_ONLY] {
+        for table in [
+            WIRE_CLAIMED_HOSTED,
+            WIRE_PEER_INBOX_ONLY,
+            WIRE_PENDING_PUBLICATION,
+        ] {
             if Self::wtx_has_table(tx, table.name())?
                 && tx
                     .open_table(table)
@@ -1372,7 +1404,7 @@ impl MessageStore for RedbStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, None, false, None)
+        self.send_wire_inner(args, WireSendMode::Mailbox, false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1382,15 +1414,28 @@ impl MessageStore for RedbStore {
         term: &RevisionId,
         queued_at: At,
     ) -> Result<WireSendEnrollment, StoreError> {
-        self.send_wire_inner(args, false, Some(queued_at), false, Some(term))
-            .map(|value| value.expect("enrolled send always inserts"))
+        self.send_wire_inner(
+            args,
+            WireSendMode::RecoverHosted(&queued_at),
+            false,
+            Some(term),
+        )
+        .map(|value| value.expect("enrolled send always inserts"))
     }
 
     fn send_wire_awaiting_daemon(
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, true, None, false, None)
+        self.send_wire_inner(args, WireSendMode::Daemon, false, None)
+            .map(|value| value.expect("ordinary send always inserts").into_send())
+    }
+
+    fn send_wire_for_publication(
+        &self,
+        args: SendWireArgs,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_inner(args, WireSendMode::Inline, false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1399,7 +1444,7 @@ impl MessageStore for RedbStore {
         args: SendWireArgs,
         queued_at: At,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, Some(queued_at), false, None)
+        self.send_wire_inner(args, WireSendMode::RecoverHosted(&queued_at), false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1407,8 +1452,34 @@ impl MessageStore for RedbStore {
         &self,
         args: SendWireArgs,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
-        self.send_wire_inner(args, true, None, true, None)
+        self.send_wire_inner(args, WireSendMode::Daemon, true, None)
             .map(|value| value.map(WireSendEnrollment::into_send))
+    }
+
+    fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError> {
+        let tx = self.db.begin_read().map_err(backend)?;
+        let table = match tx.open_table(WIRE_PENDING_PUBLICATION) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(backend(error)),
+        };
+        table
+            .iter()
+            .map_err(backend)?
+            .map(|row| {
+                let (id, _) = row.map_err(backend)?;
+                Ok(MessageId(Iri::parse(id.value()).map_err(decode)?))
+            })
+            .collect()
+    }
+
+    fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        tx.open_table(WIRE_PENDING_PUBLICATION)
+            .map_err(backend)?
+            .remove(id.as_str())
+            .map_err(backend)?;
+        tx.commit().map_err(backend)
     }
 
     fn mark_wire_awaiting_daemon(
@@ -2442,7 +2513,11 @@ impl MessageStore for RedbStore {
                 .remove(msg.id.as_str())
                 .map_err(backend)?;
             Self::remove_wire_delivery_markers(&tx, &msg.id)?;
-            for definition in [WIRE_CLAIMED_HOSTED, WIRE_PEER_INBOX_ONLY] {
+            for definition in [
+                WIRE_CLAIMED_HOSTED,
+                WIRE_PEER_INBOX_ONLY,
+                WIRE_PENDING_PUBLICATION,
+            ] {
                 if Self::wtx_has_table(&tx, definition.name())? {
                     tx.open_table(definition)
                         .map_err(backend)?

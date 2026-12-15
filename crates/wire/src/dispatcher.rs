@@ -442,14 +442,21 @@ pub fn push_to_route_for_recipient(
     }
 }
 
-/// Receipt-backed bridge for inline Wire sends that own their own receipt updates.
-/// `None` leaves the exact receipt pending without charging or trying another route.
+/// A pending receipt alone cannot distinguish these two outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineWireFailure {
+    NotSubmitted,
+    Unconfirmed,
+}
+
+/// Receipt-backed bridge for inline Wire sends. Keep vendor queue acceptance
+/// distinct from acknowledgement. A guard refusal leaves the receipt untouched.
 pub fn push_to_route_for_receipt<T>(
     open_store: impl Fn() -> Result<T, StoreError>,
     route: &VendorRoute,
     receipt: &DeliveryReceipt,
     msg: &WireMessage,
-) -> Option<Result<(), PushError>>
+) -> Option<Result<DeliveryStatus, InlineWireFailure>>
 where
     T: std::ops::Deref,
     T::Target: MessageStore,
@@ -459,20 +466,65 @@ where
     }
     let store = ScopedQueueGuardStore(open_store);
     let guard = ReceiptQueueGuard::new(&store, receipt, queue_guard_format_raise_enabled());
-    guard.check().ok()?;
+    guard.recheck_unwritten().ok()?;
+    let mut preflight_refused = false;
     let result = dispatch_to_route_observing_steer_error(
         route,
         Some(receipt.recipient_name.as_str()),
         msg,
         Some(&guard),
-        |_| {},
+        |err| {
+            preflight_refused = matches!(err, CodexSteerError::Refused { stage, .. } if *stage != CodexSteerStage::Steer);
+        },
     );
     match result {
-        Ok(_) => Some(Ok(())),
+        Ok(status) => Some(Ok(status)),
         Err(error) if error.queue_gate_refused() => None,
-        Err(WirePushError::Push(error)) => Some(Err(error)),
-        Err(error) => Some(Err(PushError::Failed(error.into()))),
+        Err(
+            WirePushError::Push(PushError::NotConnected(_))
+            | WirePushError::CodexQueueNotSpawned { .. }
+            | WirePushError::ClaudeDirectInput {
+                may_have_written: false,
+                ..
+            },
+        ) => Some(Err(InlineWireFailure::NotSubmitted)),
+        Err(_) if preflight_refused => Some(Err(InlineWireFailure::NotSubmitted)),
+        Err(_) => Some(Err(InlineWireFailure::Unconfirmed)),
     }
+}
+
+/// One logical attempt. Only a proven non-submission permits selecting a
+/// different route. Do not hold a Store handle across discovery or transport.
+pub fn deliver_inline_mail<T>(
+    open_store: impl Fn() -> Result<T, StoreError>,
+    route: &VendorRoute,
+    receipt: &DeliveryReceipt,
+    msg: &WireMessage,
+    at: At,
+    reselect: impl FnOnce() -> Option<VendorRoute>,
+) -> Result<Option<DeliveryReceipt>, StoreError>
+where
+    T: std::ops::Deref,
+    T::Target: MessageStore,
+{
+    let push = |target: &VendorRoute| push_to_route_for_receipt(&open_store, target, receipt, msg);
+    let mut outcome = push(route);
+    if matches!(outcome, Some(Err(InlineWireFailure::NotSubmitted)))
+        && let Some(next) = reselect().filter(|next| next != route)
+    {
+        outcome = push(&next);
+    }
+    let Some(result) = outcome else {
+        return Ok(None);
+    };
+    write_dispatch_receipt(
+        &*open_store()?,
+        receipt,
+        true,
+        result.unwrap_or(DeliveryStatus::Pending),
+        true,
+        at,
+    )
 }
 
 /// [`dispatch_operator_prompt_to_route`], with a typed error: [`PushError::NotConnected`] when a
@@ -7959,7 +8011,7 @@ pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(
     + 'a;
 
 pub(crate) fn write_dispatch_receipt(
-    store: &impl MessageStore,
+    store: &(impl MessageStore + ?Sized),
     receipt: &DeliveryReceipt,
     exact: bool,
     status: DeliveryStatus,

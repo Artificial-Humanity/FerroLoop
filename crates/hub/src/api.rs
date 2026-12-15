@@ -67,9 +67,9 @@ use fl_wire::daemon::WorkspaceReceiptAck;
 use fl_wire::dispatcher::{
     ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, MAX_DELIVER,
     OperatorPromptError as WireOperatorPromptError, OperatorPromptIntent, OperatorPromptOutcome,
-    PushError, SessionResetMode, clear_or_reforge_session, deliver_to_live_grok_pane,
-    preflight_session_reset, push_operator_prompt_to_route, push_operator_prompt_with_receipt,
-    push_to_route_for_receipt,
+    PushError, SessionResetMode, clear_or_reforge_session, deliver_inline_mail,
+    deliver_to_live_grok_pane, preflight_session_reset, push_operator_prompt_to_route,
+    push_operator_prompt_with_receipt,
 };
 use fl_wire::identity::{
     RouteTable, hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
@@ -2471,16 +2471,65 @@ fn handle_get_wire_status(state: &HubState) -> HttpResponse {
     )
 }
 
-/// Scan the host into `routes` unless this request already did; `started` records when.
-fn scan_routes_once(
-    routes: &mut RouteTable,
-    home_override: Option<&Path>,
-    started: &mut Option<Instant>,
-) {
-    if started.is_none() {
-        *started = Some(Instant::now());
-        crate::discovery::discover_routes_into(routes, home_override);
+/// Save before selecting any recipient. A newer registration may have won the
+/// merge, so the scan's private copy is never authority to submit.
+fn scan_routes_once(files: crate::discovery::RouteFiles<'_>, scanned: &mut bool) {
+    if !*scanned {
+        *scanned = true;
+        crate::discovery::scan_and_save_route_table(files);
     }
+}
+
+/// The Store guard precedes the route sidecars, as in hosted handback. Select
+/// the direct recipient's route in the same critical section as the claim.
+/// A retry retains that claim and has to recheck external ownership.
+fn admit_inline_mail(
+    state: &HubState,
+    msg: &fl_core::ferrowire::WireMessage,
+    receipt: &DeliveryReceipt,
+    retry: bool,
+) -> Option<fl_wire::identity::VendorRoute> {
+    let name = &receipt.recipient_name;
+    let path = state.route_files().primary();
+    if !msg.to.is_direct() {
+        return RouteTable::load(Some(&path))
+            .get(name)
+            .map(|entry| entry.route.clone());
+    }
+    let store = state.open_store().ok()?;
+    if retry {
+        return RouteTable::with_admission_snapshot(&path, |live| {
+            let entry = live.get(name)?;
+            hosted_codex_assistant_binding(&*store, name)
+                .ok()?
+                .is_none()
+                .then(|| entry.route.clone())
+        })
+        .ok()?;
+    }
+    for _ in 0..2 {
+        let (None, runtime) = hosted_codex_delivery_binding(&*store, name).ok()? else {
+            return None;
+        };
+        #[cfg(test)]
+        if let Some(before) = BEFORE_WIRE_DELIVERY_CLAIM.take() {
+            before(&store, msg);
+        }
+        let (route, claim) = RouteTable::with_admission_snapshot(&path, |live| {
+            let route = live.get(name)?.route.clone();
+            let claim = store
+                .claim_wire_delivery_if_runtime(receipt, runtime.as_ref())
+                .ok()?;
+            Some((route, claim))
+        })
+        .ok()??;
+        match claim {
+            WireDeliveryClaim::Claimed => return Some(route),
+            WireDeliveryClaim::RuntimeChanged => continue,
+            WireDeliveryClaim::Lost => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2598,10 +2647,8 @@ fn handle_post_wire_send(
     // marker together so delivery can continue after a service restart.
     let stored = if queue_for_daemon {
         store.send_wire_awaiting_daemon(args)
-    } else if args.to.is_direct() {
-        store.send_wire_recover_hosted(args, now.clone())
     } else {
-        store.send_wire(args)
+        store.send_wire_for_publication(args)
     };
     let (msg, mut receipts) = match stored {
         Ok(res) => res,
@@ -2617,138 +2664,57 @@ fn handle_post_wire_send(
         return respond(msg, receipts);
     }
 
-    // The saved route table first, as fl-wire's dispatcher does. The host is scanned at most once
-    // per send, and the scan saved, only when a recipient is still to deliver (fl-wire's rule:
-    // not acked or expired, under `MAX_DELIVER` attempts, a valid persona) and the saved table is
-    // older than fl-wire's `ROUTE_REDISCOVERY_INTERVAL`, a recipient has no route there, or a
-    // saved route fails the pre-delivery check or never reaches its receiver. Each recipient is
-    // delivered at most once: a push that fails stays `Pending` and is never repeated here,
-    // since part of it may have landed. The one exception is a push to a saved route that never
-    // reached its receiver (`PushError::NotConnected`): nothing was delivered, so it goes to the
-    // route a scan finds instead, when that route is different.
-    let home = state.config.home_override.as_deref();
     let files = state.route_files();
-    let saved = files.load();
-    let mut routes = saved.clone();
-    let mut scan_started: Option<Instant> = None;
+    let routes = files.load();
+    let mut scanned = false;
     let deliverable = |rcpt: &DeliveryReceipt| {
-        !matches!(rcpt.status, DeliveryStatus::Acked | DeliveryStatus::Expired)
+        rcpt.status == DeliveryStatus::Pending
             && rcpt.attempts < MAX_DELIVER
+            && normalize_persona(&rcpt.recipient_name).is_some()
     };
-    let to_deliver: Vec<&DeliveryReceipt> = receipts
-        .iter()
-        .filter(|rcpt| deliverable(rcpt) && normalize_persona(&rcpt.recipient_name).is_some())
-        .collect();
-    let missing_route = to_deliver
-        .iter()
-        .any(|rcpt| routes.get(&rcpt.recipient_name).is_none());
-    if !to_deliver.is_empty()
-        && (missing_route || !crate::discovery::saved_routes_fresh(files, Instant::now()))
-    {
-        scan_routes_once(&mut routes, home, &mut scan_started);
+    if receipts.iter().any(|rcpt| {
+        deliverable(rcpt)
+            && (routes.get(&rcpt.recipient_name).is_none()
+                || !crate::discovery::saved_routes_fresh(files, Instant::now()))
+    }) {
+        scan_routes_once(files, &mut scanned);
     }
-    let external_at_delivery = |store: &AnyStore, receipt: &DeliveryReceipt| {
-        matches!(
-            hosted_codex_assistant_binding(store, &receipt.recipient_name),
-            Ok(None)
-        )
-    };
-    let mut any_updated = false;
-    for rcpt in &receipts {
-        if !deliverable(rcpt) {
-            continue;
+    for rcpt in receipts.iter_mut().filter(|r| deliverable(r)) {
+        if !scanned
+            && routes
+                .get(&rcpt.recipient_name)
+                .is_some_and(|entry| crate::lifecycle::undeliverable(&entry.route).is_some())
+        {
+            scan_routes_once(files, &mut scanned);
         }
-        let Some(mut entry) = routes.get(&rcpt.recipient_name).cloned() else {
+        let Some(route) = admit_inline_mail(state, &msg, rcpt, false) else {
             continue;
         };
-        if scan_started.is_none() && crate::lifecycle::undeliverable(&entry.route).is_some() {
-            // Nothing was sent on the saved route: the session may have been replaced since it
-            // was saved, so scan once and push on the route the scan found, if any.
-            scan_routes_once(&mut routes, home, &mut scan_started);
-            if let Some(fresh) = routes.get(&rcpt.recipient_name).cloned() {
-                entry = fresh;
-            }
-        }
-        if msg.to.is_direct() {
-            let Ok(store) = state.open_store() else {
-                continue;
-            };
-            let claim_external = || {
-                let Ok((None, runtime)) =
-                    hosted_codex_delivery_binding(&*store, &rcpt.recipient_name)
-                else {
-                    return None;
-                };
-                #[cfg(test)]
-                if let Some(change_ownership) = BEFORE_WIRE_DELIVERY_CLAIM.take() {
-                    change_ownership(&store, &msg);
-                }
-                store
-                    .claim_wire_delivery_if_runtime(rcpt, runtime.as_ref())
-                    .ok()
-            };
-            let claim = match claim_external() {
-                Some(WireDeliveryClaim::RuntimeChanged) => claim_external(),
-                result => result,
-            };
-            if claim != Some(WireDeliveryClaim::Claimed) {
-                continue;
-            }
-        }
         #[cfg(test)]
         if let Some(before_push) = BEFORE_WIRE_DELIVERY_PUSH.take() {
             before_push(state, rcpt);
         }
-        let Some(mut pushed) =
-            push_to_route_for_receipt(|| state.open_store(), &entry.route, rcpt, &msg)
-        else {
-            continue;
-        };
-        if scan_started.is_none() && matches!(pushed, Err(PushError::NotConnected(_))) {
-            // The saved route's receiver was never reached, so nothing was delivered: scan once
-            // and push on the route the scan found, when it is a different one.
-            scan_routes_once(&mut routes, home, &mut scan_started);
-            if let Some(fresh) = routes
-                .get(&rcpt.recipient_name)
-                .filter(|fresh| fresh.route != entry.route)
-                && (!msg.to.is_direct()
-                    || state
-                        .open_store()
-                        .is_ok_and(|store| external_at_delivery(&store, rcpt)))
-            {
-                let Some(retried) =
-                    push_to_route_for_receipt(|| state.open_store(), &fresh.route, rcpt, &msg)
-                else {
-                    continue;
-                };
-                pushed = retried;
-            }
-        }
-        let target_status = match pushed {
-            Ok(()) => DeliveryStatus::Acked,
-            Err(_) => DeliveryStatus::Pending,
-        };
-        if let Ok(store) = state.open_store()
-            && store
-                .update_wire_receipt_for_recipient_id(
-                    &msg.id,
-                    &rcpt.recipient_id,
-                    target_status,
-                    true,
-                    now.clone(),
-                )
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            any_updated = true;
+        match deliver_inline_mail(
+            || state.open_store(),
+            &route,
+            rcpt,
+            &msg,
+            now.clone(),
+            || {
+                scan_routes_once(files, &mut scanned);
+                admit_inline_mail(state, &msg, rcpt, true)
+            },
+        ) {
+            Ok(Some(updated)) => *rcpt = updated,
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "hub: could not record inline Wire delivery for {}: {error}",
+                msg.id
+            ),
         }
     }
-    if let Some(started) = scan_started {
-        crate::discovery::save_route_scan(files, &saved, &routes, started);
-    }
-    if any_updated
-        && let Ok(store) = state.open_store()
+    // A concurrent acknowledgement or hosted claim can also change the reply.
+    if let Ok(store) = state.open_store()
         && let Ok(fresh) = store.list_wire_receipts(&msg.id)
     {
         receipts = fresh;

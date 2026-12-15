@@ -231,7 +231,7 @@ fn populate(redb: &RedbStore) -> Populated {
     )
     .unwrap();
     let (first, _) = redb
-        .send_wire(SendWireArgs {
+        .send_wire_for_publication(SendWireArgs {
             id: None,
             sender_id: None,
             sender_name: "carol".into(),
@@ -247,8 +247,6 @@ fn populate(redb: &RedbStore) -> Populated {
             deadline_at: None,
             at: At::from_unix_millis(10),
         })
-        .unwrap();
-    redb.mark_wire_awaiting_daemon(&first.id, At::from_unix_millis(10))
         .unwrap();
     let reply = SendWireArgs {
         id: None,
@@ -266,7 +264,9 @@ fn populate(redb: &RedbStore) -> Populated {
         deadline_at: None,
         at: At::from_unix_millis(11),
     };
-    redb.send_wire_awaiting_daemon(reply.clone()).unwrap();
+    let (waiting, _) = redb.send_wire(reply.clone()).unwrap();
+    redb.mark_wire_awaiting_daemon(&waiting.id, At::from_unix_millis(11))
+        .unwrap();
     let (_, claimed) = redb
         .send_wire_awaiting_daemon(SendWireArgs {
             subject: "claimed reply".into(),
@@ -485,6 +485,7 @@ fn parity_is_clean_on_a_migrated_populated_store() {
         "wire_threads",
         "wire_replies",
         "wire_awaiting_daemon",
+        "wire_pending_publication",
         "wire_awaiting_hosted",
         "wire_claimed_hosted",
         "wire_peer_inbox_only",

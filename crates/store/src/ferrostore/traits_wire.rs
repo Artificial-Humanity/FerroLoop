@@ -12,6 +12,7 @@ use super::doc::{
 };
 use super::traits_state::{state_by_key, state_key};
 use super::{FerroStore, Inner};
+use crate::ferrowire::WireSendMode;
 use crate::{FORMAT_WITH_WIRE, FORMAT_WITH_WIRE_QUEUE_GUARD, backend, check_format, decode, mint};
 use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
@@ -139,6 +140,7 @@ fn require_new_wire_message(txn: &super::Txn, id: &MessageId) -> Result<(), Stor
         WIRE_AWAITING_HOSTED,
         WIRE_CLAIMED_HOSTED,
         WIRE_PEER_INBOX_ONLY,
+        doc::WIRE_PENDING_PUBLICATION,
     ]
     .into_iter()
     .any(|collection| txn.get(collection, id.as_str()).is_some());
@@ -317,8 +319,7 @@ impl<'a> PreparedWireSend<'a> {
     fn stage(
         &self,
         txn: &mut super::Txn,
-        awaiting_daemon: bool,
-        hosted_queued_at: Option<&At>,
+        mode: WireSendMode<'_>,
         once: bool,
         enrollment: Option<&RevisionId>,
     ) -> Result<Option<WireSendEnrollment>, StoreError> {
@@ -480,11 +481,11 @@ impl<'a> PreparedWireSend<'a> {
             append_wire_receipt_with_check(txn, &rcpt, enrollment.is_some())?;
             receipts.push(rcpt);
         }
-        let direct_queued_at = if awaiting_daemon {
-            Some(&msg.created_at)
-        } else {
-            hosted_queued_at
-        };
+        if matches!(mode, WireSendMode::Inline) {
+            doc::put_unit(txn, doc::WIRE_PENDING_PUBLICATION, msg.id.as_str());
+        }
+        let awaiting_daemon = matches!(mode, WireSendMode::Daemon);
+        let direct_queued_at = mode.direct_queued_at(&msg);
         if let Some(queued_at) = direct_queued_at
             && msg.to.is_direct()
             && let [receipt] = receipts.as_slice()
@@ -511,21 +512,12 @@ impl FerroStore {
     fn send_wire_inner(
         &self,
         args: SendWireArgs,
-        awaiting_daemon: bool,
-        hosted_queued_at: Option<At>,
+        mode: WireSendMode<'_>,
         once: bool,
         enrollment: Option<&RevisionId>,
     ) -> Result<Option<WireSendEnrollment>, StoreError> {
         let prepared = PreparedWireSend::new(&args, once)?;
-        self.with_write(|txn| {
-            prepared.stage(
-                txn,
-                awaiting_daemon,
-                hosted_queued_at.as_ref(),
-                once,
-                enrollment,
-            )
-        })
+        self.with_write(|txn| prepared.stage(txn, mode, once, enrollment))
     }
 }
 
@@ -565,7 +557,12 @@ impl SchedulerEnrolledSend {
             ));
         }
         let enrollment = PreparedWireSend::new(args, false)?
-            .stage(txn, false, Some(queued_at), false, Some(term))?
+            .stage(
+                txn,
+                WireSendMode::RecoverHosted(queued_at),
+                false,
+                Some(term),
+            )?
             .ok_or_else(|| backend("scheduler send was not enrolled"))?;
         let [receipt] = enrollment.receipts.as_slice() else {
             return Err(backend("scheduler send requires one exact receipt"));
@@ -1388,7 +1385,7 @@ impl MessageStore for FerroStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, None, false, None)
+        self.send_wire_inner(args, WireSendMode::Mailbox, false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1409,15 +1406,28 @@ impl MessageStore for FerroStore {
                 "Wire send enrollment is unavailable with a SyncAdapter".into(),
             ));
         };
-        self.send_wire_inner(args, false, Some(queued_at), false, Some(term))
-            .map(|value| value.expect("enrolled send always inserts"))
+        self.send_wire_inner(
+            args,
+            WireSendMode::RecoverHosted(&queued_at),
+            false,
+            Some(term),
+        )
+        .map(|value| value.expect("enrolled send always inserts"))
     }
 
     fn send_wire_awaiting_daemon(
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, true, None, false, None)
+        self.send_wire_inner(args, WireSendMode::Daemon, false, None)
+            .map(|value| value.expect("ordinary send always inserts").into_send())
+    }
+
+    fn send_wire_for_publication(
+        &self,
+        args: SendWireArgs,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_inner(args, WireSendMode::Inline, false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1426,7 +1436,7 @@ impl MessageStore for FerroStore {
         args: SendWireArgs,
         queued_at: At,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, Some(queued_at), false, None)
+        self.send_wire_inner(args, WireSendMode::RecoverHosted(&queued_at), false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1434,8 +1444,24 @@ impl MessageStore for FerroStore {
         &self,
         args: SendWireArgs,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
-        self.send_wire_inner(args, true, None, true, None)
+        self.send_wire_inner(args, WireSendMode::Daemon, true, None)
             .map(|value| value.map(WireSendEnrollment::into_send))
+    }
+
+    fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError> {
+        self.with_read(|txn| {
+            txn.scan(doc::WIRE_PENDING_PUBLICATION)
+                .into_iter()
+                .map(|(id, _)| Ok(MessageId(Iri::parse(&id).map_err(decode)?)))
+                .collect()
+        })
+    }
+
+    fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError> {
+        self.with_write(|txn| {
+            txn.delete(doc::WIRE_PENDING_PUBLICATION, id.as_str());
+            Ok(())
+        })
     }
 
     fn mark_wire_awaiting_daemon(
@@ -2216,6 +2242,7 @@ impl MessageStore for FerroStore {
                 remove_wire_delivery_markers(txn, msg.id.as_str());
                 txn.delete(WIRE_CLAIMED_HOSTED, msg.id.as_str());
                 txn.delete(WIRE_PEER_INBOX_ONLY, msg.id.as_str());
+                txn.delete(doc::WIRE_PENDING_PUBLICATION, msg.id.as_str());
                 txn.delete(
                     WIRE_THREADS,
                     doc::pair(msg.thread_id.as_str(), msg.id.as_str()),
