@@ -681,7 +681,15 @@ async fn handle_websocket_session(
                         Ok(frame) => {
                             write_ws_json(&mut writer, &frame).await?;
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            // Only this subscriber lost events. Ask it to refresh its snapshots
+                            // before forwarding the remaining stream.
+                            write_ws_json(&mut writer, &HubWsFrame {
+                                channel: "system".into(),
+                                event: "resync_required".into(),
+                                data: json!({ "missed": missed }),
+                            }).await?;
+                        }
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
                 }

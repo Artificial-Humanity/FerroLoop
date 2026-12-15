@@ -5019,6 +5019,45 @@ mod tests {
         assert_eq!(trav_resp.status, 400);
     }
 
+    #[tokio::test]
+    async fn websocket_lag_requests_resync_before_retained_events() {
+        let tmp = TempDir::new().unwrap();
+        let server = HubServer::bind(test_hub_state(&tmp).config).await.unwrap();
+        let state = server.state().clone();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let task = tokio::spawn(server.serve());
+        let mut ws = tokio::task::spawn_blocking(move || {
+            let mut ws = HubWsClient::connect(
+                &format!("ws://{addr}/ws/v1"),
+                &[("Authorization", "Bearer owner-tok-secret")],
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(ws.recv_frame().unwrap().event, "connected");
+            ws
+        })
+        .await
+        .unwrap();
+        // No yield on this single-thread runtime until the subscriber is behind.
+        state.broadcast("workflow", "completed", json!({}));
+        for _ in 0..256 {
+            state.broadcast("sessions", "updated", json!({}));
+        }
+        tokio::task::spawn_blocking(move || {
+            let signal = ws.recv_frame().unwrap();
+            assert_eq!(signal.channel, "system");
+            assert_eq!(signal.event, "resync_required");
+            assert_eq!(signal.data["missed"], 1);
+            assert_eq!(ws.recv_frame().unwrap().event, "updated");
+            ws.close().unwrap();
+        })
+        .await
+        .unwrap();
+        shutdown.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_broadcast_and_owner_only_terminal_session() {
         let tmp = TempDir::new().unwrap();
