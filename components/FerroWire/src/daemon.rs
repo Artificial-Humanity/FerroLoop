@@ -339,6 +339,8 @@ struct DaemonInner<S> {
     config: DaemonConfig,
     routes: Mutex<RouteTable>,
     dispatch_gate: Mutex<()>,
+    /// Orders recipient snapshots, peer imports, and group message announcements.
+    group_mail_gate: Mutex<()>,
     peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
     peer_sync_cursors: Mutex<BTreeMap<String, PeerJournalPositions>>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -395,9 +397,14 @@ where
                 .as_ref()
                 .is_none_or(|cid| msg.correlation_id.as_ref() == Some(cid));
             let matches_rcpt = match &sub.recipient {
-                Some(recipient) => receipts
-                    .iter()
-                    .any(|receipt| receipt.recipient_name.eq_ignore_ascii_case(recipient)),
+                Some(recipient) => receipts.iter().any(|receipt| {
+                    let name = if msg.to.is_group() {
+                        receipt.recipient_name.trim()
+                    } else {
+                        &receipt.recipient_name
+                    };
+                    name.eq_ignore_ascii_case(recipient)
+                }),
                 None => !recipients_only,
             };
             if matches_corr && matches_rcpt {
@@ -458,8 +465,8 @@ where
         message: &WireMessage,
         receipts: &[DeliveryReceipt],
         offered: &[DeliveryReceipt],
+        group_mail: MutexGuard<'_, ()>,
     ) {
-        let _one_at_a_time = lock(&self.dispatch_gate);
         let now = now_at();
         let eligible = group_offer_receipts(message, receipts, offered, &now);
         let mut local_routes = BTreeMap::new();
@@ -538,6 +545,11 @@ where
                 self.broadcast_to_peers(from_peer_id, &PeerFrame::ReceiptUpdate { receipt });
             }
         }
+        drop(group_mail);
+        if claimed.is_empty() {
+            return;
+        }
+        let _one_at_a_time = lock(&self.dispatch_gate);
         for receipt in claimed {
             let Some(route) = local_routes.get(&receipt.recipient_id) else {
                 continue;
@@ -616,6 +628,7 @@ where
                 if args.sender_host.is_none() {
                     args.sender_host = Some(self.config.host.clone());
                 }
+                let group_mail = args.to.is_group().then(|| lock(&self.group_mail_gate));
                 let accepted = if args.to.is_direct() {
                     self.store.send_wire_awaiting_daemon(args)
                 } else {
@@ -623,8 +636,8 @@ where
                 };
                 match accepted {
                     Ok((msg, receipts)) => {
-                        if msg.to.is_group() {
-                            self.publish_live_group(None, &msg, &receipts, &receipts);
+                        if let Some(group_mail) = group_mail {
+                            self.publish_live_group(None, &msg, &receipts, &receipts, group_mail);
                         } else {
                             self.notify_subscribers_message(&msg, &receipts);
                             self.broadcast_to_peers(None, &self.publish_frame(&msg, &receipts));
@@ -1069,6 +1082,31 @@ where
         }
     }
 
+    fn announce_new_group_recipients(
+        &self,
+        message: &WireMessage,
+        previous: &[DeliveryReceipt],
+        report: &WireImportReport,
+    ) {
+        let added: Vec<_> = report
+            .legacy_receipt_changes
+            .values()
+            .filter(|receipt| {
+                receipt.message_id == message.id
+                    && !previous.iter().any(|prior| {
+                        prior
+                            .recipient_name
+                            .trim()
+                            .eq_ignore_ascii_case(receipt.recipient_name.trim())
+                    })
+            })
+            .cloned()
+            .collect();
+        if !added.is_empty() {
+            self.notify_subscribers_message_matching(message, &added, true);
+        }
+    }
+
     fn import_peer_sync_batch(
         &self,
         from_peer_id: u64,
@@ -1108,6 +1146,24 @@ where
                 );
             }
         }
+        let group_mail = lock(&self.group_mail_gate);
+        // Receipts can complete a group envelope imported by an earlier batch
+        // or by a simultaneous live link. Capture each existing recipient set
+        // before the store merges the split rows.
+        let previous_groups: Vec<_> = receipts
+            .iter()
+            .map(|receipt| &receipt.message_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|id| {
+                let message = self.store.get_wire_message(id).ok().flatten()?;
+                if !message.to.is_group() {
+                    return None;
+                }
+                let previous = self.store.list_wire_receipts(id).ok()?;
+                Some((message, previous))
+            })
+            .collect();
         let imported = self.store.import_peer_wire_batch(
             &messages,
             &receipts,
@@ -1132,6 +1188,10 @@ where
             self.confirm_peer_sync_position(from_peer_id, position.through);
         }
         let dispatches = self.announce_imported_messages(from_peer_id, &messages, &report);
+        for (message, previous) in previous_groups {
+            self.announce_new_group_recipients(&message, &previous, &report);
+        }
+        drop(group_mail);
         if position.is_some() {
             for receipt in report.legacy_receipt_changes.values().chain(
                 report
@@ -1185,6 +1245,10 @@ where
                 receipts,
                 direct_delivery_proof,
             } => {
+                let mut group_mail = message.to.is_group().then(|| lock(&self.group_mail_gate));
+                let previous_group = group_mail
+                    .as_ref()
+                    .and_then(|_| self.store.list_wire_receipts(&message.id).ok());
                 let proof = match &direct_delivery_proof {
                     Some(DirectDeliveryProof::Unattempted(receipt)) => {
                         std::slice::from_ref(receipt.as_ref())
@@ -1198,52 +1262,57 @@ where
                 self.warn_on_import(from_peer_id, "Publish", &imported);
                 if let Ok(report) = imported {
                     if group_offer
-                        && message.to.is_group()
                         && report.new_legacy.contains(&message.id)
                         && !report.rejects_message(&message.id)
+                        && let Some(group_mail) = group_mail.take()
                     {
                         let current = self
                             .store
                             .list_wire_receipts(&message.id)
                             .unwrap_or_default();
-                        self.publish_live_group(Some(from_peer_id), &message, &current, &receipts);
+                        self.publish_live_group(
+                            Some(from_peer_id),
+                            &message,
+                            &current,
+                            &receipts,
+                            group_mail,
+                        );
                         return Ok(());
                     }
                     let dispatches =
                         self.announce_imported_messages(from_peer_id, messages, &report);
+                    if let Some(previous) = previous_group
+                        && !report.new_legacy.contains(&message.id)
+                        && !report.rejects_message(&message.id)
+                    {
+                        self.announce_new_group_recipients(&message, &previous, &report);
+                    }
+                    drop(group_mail);
                     self.relay_existing_tree_receipts(from_peer_id, &report, &now);
                     self.dispatch_imported_messages(dispatches, &report, &now);
                 }
             }
             PeerFrame::ReceiptUpdate { receipt } => {
-                let prev_rank = self
-                    .store
-                    .list_wire_receipts(&receipt.message_id)
-                    .ok()
-                    .and_then(|list| {
-                        list.into_iter()
-                            .find(|r| {
-                                r.recipient_id == receipt.recipient_id
-                                    || r.recipient_name == receipt.recipient_name
-                            })
-                            .map(|r| r.status.rank())
-                    })
-                    .unwrap_or(0);
+                let group_mail = lock(&self.group_mail_gate);
+                let previous = self.store.list_wire_receipts(&receipt.message_id);
                 let imported = self
                     .store
                     .import_wire_batch(&[], std::slice::from_ref(&receipt));
                 self.warn_on_import(from_peer_id, "ReceiptUpdate", &imported);
                 if let Ok(report) = imported {
                     if let Some(tree) = report.tree.get(&receipt.message_id) {
+                        drop(group_mail);
                         for change in tree.receipts.values() {
                             self.notify_subscribers_receipt(&change.committed);
                         }
                         self.relay_existing_tree_receipts(from_peer_id, &report, &now);
-                    } else if self
-                        .store
-                        .get_wire_message(&receipt.message_id)
-                        .is_ok_and(|message| message.is_some_and(|message| message.to.is_group()))
+                    } else if let Ok(Some(message)) =
+                        self.store.get_wire_message(&receipt.message_id)
+                        && message.to.is_group()
                     {
+                        if let Ok(previous) = &previous {
+                            self.announce_new_group_recipients(&message, previous, &report);
+                        }
                         for receipt in report.legacy_receipt_changes.into_values() {
                             self.notify_subscribers_receipt(&receipt);
                             self.broadcast_to_peers(
@@ -1251,12 +1320,26 @@ where
                                 &PeerFrame::ReceiptUpdate { receipt },
                             );
                         }
-                    } else if report.is_clean() && receipt.status.rank() > prev_rank {
-                        self.notify_subscribers_receipt(&receipt);
-                        self.broadcast_to_peers(
-                            Some(from_peer_id),
-                            &PeerFrame::ReceiptUpdate { receipt },
-                        );
+                    } else {
+                        drop(group_mail);
+                        let prev_rank = previous
+                            .ok()
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|r| {
+                                        r.recipient_id == receipt.recipient_id
+                                            || r.recipient_name == receipt.recipient_name
+                                    })
+                                    .map(|r| r.status.rank())
+                            })
+                            .unwrap_or(0);
+                        if report.is_clean() && receipt.status.rank() > prev_rank {
+                            self.notify_subscribers_receipt(&receipt);
+                            self.broadcast_to_peers(
+                                Some(from_peer_id),
+                                &PeerFrame::ReceiptUpdate { receipt },
+                            );
+                        }
                     }
                 }
             }
@@ -1375,6 +1458,7 @@ where
         config: config.clone(),
         routes: Mutex::new(initial_routes),
         dispatch_gate: Mutex::new(()),
+        group_mail_gate: Mutex::new(()),
         peers: Mutex::new(BTreeMap::new()),
         peer_sync_cursors: Mutex::new(BTreeMap::new()),
         subscribers: Mutex::new(Vec::new()),
@@ -1572,6 +1656,7 @@ mod tests {
             },
             routes: Mutex::new(RouteTable::load(Some(&tmp.path().join("routes-b.json")))),
             dispatch_gate: Mutex::new(()),
+            group_mail_gate: Mutex::new(()),
             peers: Mutex::new(BTreeMap::new()),
             peer_sync_cursors: Mutex::new(BTreeMap::new()),
             subscribers: Mutex::new(Vec::new()),
@@ -1893,6 +1978,100 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn split_group_receipt_notifies_a_correlated_recipient_once() {
+        for positioned_first in [false, true] {
+            let rig = rig();
+            group_agent(&rig.source, "offered");
+            group_agent(&rig.source, "mailbox");
+            let listener = group_webhook(&rig, "mailbox");
+            let (mut message, receipts) = group_mail(&rig, "split subscriber");
+            let correlation = MessageId(Iri::parse("urn:fl:message:group-correlation").unwrap());
+            message.correlation_id = Some(correlation.clone());
+            let subscribe = |recipient| {
+                let (response, events) = rig.inner.handle_local_request(LocalRequest::Subscribe {
+                    recipient,
+                    correlation_id: Some(correlation.clone()),
+                });
+                assert!(matches!(response, LocalResponse::Subscribed));
+                events.unwrap()
+            };
+            let mailbox = subscribe(Some("MAILBOX".into()));
+            let correlated = subscribe(None);
+            let all = subscribe_all(&rig);
+
+            let offered = receipts
+                .iter()
+                .find(|row| row.recipient_name == "offered")
+                .unwrap();
+            let reserved = receipts
+                .iter()
+                .find(|row| row.recipient_name == "mailbox")
+                .unwrap()
+                .with_status_update(DeliveryStatus::Pending, true, At::from_unix_millis(11));
+            receive(
+                &rig,
+                group_publish(&message, std::slice::from_ref(offered), true),
+            );
+            assert!(mailbox.try_recv().is_err());
+            assert_eq!(message_events(&correlated), 1);
+            assert_eq!(message_events(&all), 1);
+
+            let (other_peer, _other_frames) =
+                register_incoming_sync(&rig.inner, PeerJournalPositions::default());
+            let update = PeerFrame::ReceiptUpdate {
+                receipt: reserved.clone(),
+            };
+            if positioned_first {
+                rig.inner
+                    .process_incoming_peer_frame(
+                        other_peer,
+                        PeerFrame::PositionedSyncBatch {
+                            position: PeerSyncPosition {
+                                after: PeerJournalPositions::default(),
+                                through: (0, 1, 0).into(),
+                                receipt_message_through: 0,
+                            },
+                            batch: PeerSyncBatch {
+                                receipts: vec![reserved.clone()],
+                                ..Default::default()
+                            },
+                        },
+                    )
+                    .unwrap();
+            } else {
+                rig.inner
+                    .process_incoming_peer_frame(other_peer, update.clone())
+                    .unwrap();
+            }
+            receive(&rig, update);
+            let mut alternate = reserved.clone();
+            alternate.recipient_id = Iri::parse("urn:fl:agent:other-mailbox-identity").unwrap();
+            alternate.recipient_name = " MAILBOX ".into();
+            receive(&rig, PeerFrame::ReceiptUpdate { receipt: alternate });
+
+            assert!(matches!(
+                mailbox.try_recv(),
+                Ok(LocalEvent::Message { message: heard }) if heard == message
+            ));
+            assert!(mailbox.try_recv().is_err());
+            assert_eq!(message_events(&correlated), 0);
+            assert_eq!(message_events(&all), 0);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                rig.inner
+                    .store
+                    .list_wire_receipts(&message.id)
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
     }
 
     #[test]
