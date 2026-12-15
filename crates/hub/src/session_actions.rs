@@ -8,7 +8,7 @@ pub use ferrohost_claude_terminal::{effort_command, model_command};
 pub use ferrohost_grok_terminal::context_window_command;
 use fl_core::TurnDeliveryOutcome;
 use fl_wire::dispatcher::{plan_interrupt, run_interrupt};
-use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute};
+use fl_wire::identity::{RouteEntry, VendorRoute};
 
 use crate::discovery::DiscoveredSessionSummary;
 use crate::lifecycle::LifecycleEnv;
@@ -17,8 +17,9 @@ use crate::lifecycle::LifecycleEnv;
 pub const MAX_MODEL_CHARS: usize = 128;
 /// `method` reported when the interrupt was planned but real dispatch is switched off.
 pub const METHOD_NOOP_TEST: &str = "noop-test";
-/// Native transport for an already validated external thread. The optional home is hermetic.
-pub type CodexInterrupt = fn(Option<&std::path::Path>, &str) -> TurnDeliveryOutcome;
+/// Native Stop must call admission after initialization, just before submitting once.
+pub type CodexInterrupt =
+    fn(Option<&std::path::Path>, &str, &dyn Fn() -> Result<(), String>) -> TurnDeliveryOutcome;
 /// `method` reported when the model was recorded and the vendor CLI was sent `/model <id>`.
 pub const METHOD_OPERATOR_PROMPT: &str = "operator-prompt";
 /// `method` reported when the model was recorded but nothing reached a CLI.
@@ -247,6 +248,76 @@ pub fn route_vendor(route: &VendorRoute) -> &'static str {
     }
 }
 
+/// The locked snapshot is Stop's admission point relative to Wire registration writers.
+/// The persona fence orders lifecycle changes. The sidecars are gone before any RPC.
+fn admit_codex_stop(state: &crate::HubState, selected: &RouteEntry) -> Result<(), String> {
+    let current = state
+        .route_files()
+        .locked_snapshot()
+        .map_err(|_| "cannot verify Codex registration".to_string())?;
+    if current.get(&selected.persona).is_some_and(|entry| {
+        entry.persona == selected.persona && entry.same_registration_identity(selected)
+    }) {
+        Ok(())
+    } else {
+        Err("Codex thread registration changed".into())
+    }
+}
+
+/// An explicit external registration cannot identify a hosted pane, even when
+/// a legacy hosted record has no native id with which to detect the mismatch.
+pub(crate) fn interrupt_hosted_codex(
+    state: &crate::HubState,
+    env: &LifecycleEnv<'_>,
+    selected: Option<&RouteEntry>,
+    route: &VendorRoute,
+    hosted: &crate::lifecycle::HostedSessionRecord,
+    thread: &str,
+) -> Result<&'static str, String> {
+    use crate::lifecycle::{self, LifecycleError};
+    let selected = selected
+        .filter(|entry| {
+            entry.persona == hosted.persona
+                && &entry.route == route
+                && entry.external_codex_thread_id().is_none()
+                && entry
+                    .registered_hosted_native_id
+                    .as_deref()
+                    .is_none_or(|id| id == thread)
+                && hosted
+                    .vendor_session_id
+                    .as_deref()
+                    .is_none_or(|id| id == thread)
+                && lifecycle::route_entry_matches_unit_provenance(
+                    entry,
+                    &hosted.session_id,
+                    hosted.hydration_generation.as_deref(),
+                )
+        })
+        .ok_or_else(|| "hosted Codex thread registration conflicts with Stop target".to_string())?;
+    lifecycle::with_lifecycle_fence(env, &hosted.persona, "interrupt", |env| {
+        {
+            let store = state.try_open_lifecycle_store()?;
+            let current = lifecycle::get_hosted_session_by_id(&*store, &hosted.session_id)?;
+            if !current.is_some_and(|record| {
+                record.hosted
+                    && lifecycle::is_live_hosted(&record)
+                    && record.persona == hosted.persona
+                    && record.hydration_generation == hosted.hydration_generation
+                    && record.vendor_session_id == hosted.vendor_session_id
+                    && record.tmux_target == hosted.tmux_target
+            }) {
+                return Err(LifecycleError::Conflict(
+                    "hosted Codex thread changed".into(),
+                ));
+            }
+        }
+        admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?;
+        Ok(interrupt_route(env, route, hosted.tmux_target.as_deref()))
+    })
+    .map_err(|err| err.to_string())?
+}
+
 /// A native Stop cannot follow a replacement registration, fall back to a pane, or retry
 /// a possibly submitted RPC. Serialize admission with external rebind for this persona.
 pub(crate) fn interrupt_external_codex(
@@ -286,9 +357,11 @@ pub(crate) fn interrupt_external_codex(
                 ));
             }
         }
-        let current = RouteTable::load_for_write(Some(&state.route_files().primary()))
-            .map_err(|_| LifecycleError::Conflict("cannot verify Codex registration".into()))?;
-        if !current
+        // Avoid opening a connection for a known stale selection. Only the post-initialize
+        // callback can admit the write, since Wire may register during connection setup.
+        if !state
+            .route_files()
+            .load()
             .get(persona)
             .is_some_and(|entry| entry.same_registration_identity(selected))
         {
@@ -296,7 +369,9 @@ pub(crate) fn interrupt_external_codex(
                 "Codex thread registration changed".into(),
             ));
         }
-        Ok(interrupt(env.home_override, thread))
+        Ok(interrupt(env.home_override, thread, &|| {
+            admit_codex_stop(state, selected)
+        }))
     })
     .unwrap_or_else(|e| rejected(&e.to_string()))
 }

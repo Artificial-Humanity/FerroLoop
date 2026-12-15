@@ -970,7 +970,7 @@ pub(crate) fn claude_pid_is_alive(pid: u32) -> bool {
 
 /// `true` when `entry`'s typed provenance (`hosted_id`, `hydration_generation`) is compatible with
 /// `(hosted_id, expected_generation)`.
-fn route_entry_matches_unit_provenance(
+pub(crate) fn route_entry_matches_unit_provenance(
     entry: &fl_wire::identity::RouteEntry,
     hosted_id: &str,
     expected_generation: Option<&str>,

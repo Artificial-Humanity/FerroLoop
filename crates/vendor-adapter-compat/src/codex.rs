@@ -24,8 +24,23 @@ pub fn interrupt_external_turn(
     home: Option<&Path>,
     thread_id: &str,
 ) -> fl_core::TurnDeliveryOutcome {
+    interrupt_external_turn_with_admission(home, thread_id, &|| Ok(()))
+}
+
+/// Ask the caller to admit the selected registration after native initialization.
+pub fn interrupt_external_turn_with_admission(
+    home: Option<&Path>,
+    thread_id: &str,
+    admit: &dyn Fn() -> Result<(), String>,
+) -> fl_core::TurnDeliveryOutcome {
     match resolve_hosted_control_socket(None, home) {
-        Ok(socket) => interrupt_codex_turn(&socket, thread_id, None, CODEX_RPC_TIMEOUT),
+        Ok(socket) => ferrohost_adapter_codex::interrupt_codex_turn_with_admission(
+            &socket,
+            thread_id,
+            None,
+            CODEX_RPC_TIMEOUT,
+            admit,
+        ),
         Err(reason) => fl_core::TurnDeliveryOutcome::Rejected { reason },
     }
 }

@@ -9506,7 +9506,7 @@ fn optional_reason(req: &HttpRequest) -> Result<Option<String>, HttpResponse> {
 
 /// `POST /api/v1/sessions/:id/interrupt` (Record 47): stop the turn the session is running.
 /// Owner only (403 for a Peer, checked before anything else): it cancels another actor's
-/// work. 404 when the session has no live route; 502 when the
+/// work. 404 when the session has no live route, 409 during dispatch, 502 when the
 /// interrupt cannot be delivered. See [`session_actions::interrupt_route`] for the per-vendor
 /// mechanism and the test-mode no-op.
 fn handle_post_session_interrupt(
@@ -9525,6 +9525,7 @@ fn handle_post_session_interrupt(
         Ok(reason) => reason,
         Err(resp) => return resp,
     };
+    // Pin provenance and native identity from the same discovery snapshot.
     let snap = load_discovery_snapshot(state);
     let routes = crate::discovery::discovered_route_table(state.route_files());
     let sessions = crate::discovery::discover_sessions_from_routes(
@@ -9554,10 +9555,25 @@ fn handle_post_session_interrupt(
             && record.vendor == codex_route::VENDOR_ID
             && lifecycle::is_live_hosted(record)
     });
-    let external = persona
+    let selected = persona
         .as_deref()
-        .filter(|_| codex && hosted_codex.is_none())
-        .and_then(|name| load_hub_wire_route_table(state).get(name).cloned());
+        .filter(|_| codex)
+        .and_then(|name| routes.get(name));
+    let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
+    // A prefixed request is an alias only if the queue lookup verified it. Another
+    // vendor can own that spelling even when native discovery resolves the UUID.
+    let requested = session_id.trim();
+    let key = if codex && persona.as_deref() != Some(requested) {
+        &canonical_id
+    } else {
+        requested
+    };
+    let Some(claim) = state.claim_interrupt(&canonical_id, key, legacy.as_deref()) else {
+        return HttpResponse::json(
+            409,
+            json!({ "error": "session dispatch already in progress" }),
+        );
+    };
     let env = lifecycle_env(state);
     let interrupted =
         dispatch_to_session_route(state, query, |route| {
@@ -9569,23 +9585,25 @@ fn handle_post_session_interrupt(
                     ));
                 }
                 if let Some(record) = hosted_codex {
-                    if record
-                        .vendor_session_id
-                        .as_deref()
-                        .is_some_and(|id| id != canonical_id)
-                    {
-                        return Err(PushError::Failed("hosted Codex thread changed".into()));
-                    }
-                } else {
-                    let receipt = session_actions::interrupt_external_codex(
+                    return session_actions::interrupt_hosted_codex(
                         state,
                         &env,
-                        external.as_ref(),
+                        selected,
                         route,
+                        record,
                         &canonical_id,
-                    );
-                    return Ok(("codex-app-server", route_vendor(route), Some(receipt)));
+                    )
+                    .map(|method| (method, route_vendor(route), None))
+                    .map_err(PushError::Failed);
                 }
+                let receipt = session_actions::interrupt_external_codex(
+                    state,
+                    &env,
+                    selected,
+                    route,
+                    &canonical_id,
+                );
+                return Ok(("codex-app-server", route_vendor(route), Some(receipt)));
             }
         let current = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref());
         if hosted != current
@@ -9634,10 +9652,7 @@ fn handle_post_session_interrupt(
         }
     }
     // Refused and uncertain interrupts must not unblock the queue or emit success.
-    state.clear_session_in_flight(&canonical_id);
-    if session_id != canonical_id {
-        state.clear_session_in_flight(session_id);
-    }
+    claim.accept();
     let mut event = data.clone();
     event["persona"] = json!(persona);
     event["reason"] = json!(reason);

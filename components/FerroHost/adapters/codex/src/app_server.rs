@@ -403,12 +403,22 @@ pub fn steer_codex_turn(
 }
 
 /// Interrupt an active turn on `thread_id` via `turn/interrupt` over the Codex app-server control socket.
-#[cfg(not(unix))]
 pub fn interrupt_codex_turn(
+    sock: &Path,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    timeout: Duration,
+) -> TurnDeliveryOutcome {
+    interrupt_codex_turn_with_admission(sock, thread_id, turn_id, timeout, || Ok(()))
+}
+
+#[cfg(not(unix))]
+pub fn interrupt_codex_turn_with_admission(
     _sock: &Path,
     _thread_id: &str,
     _turn_id: Option<&str>,
     _timeout: Duration,
+    _admit: impl FnOnce() -> Result<(), String>,
 ) -> TurnDeliveryOutcome {
     TurnDeliveryOutcome::Rejected {
         reason: NON_UNIX_CONTROL_SOCKET_REASON.to_string(),
@@ -952,13 +962,15 @@ pub fn steer_codex_turn(
     outcome
 }
 
-/// Interrupt an active turn on `thread_id` via `turn/interrupt` over the Codex app-server control socket.
+/// Invoke admission once after initialization, immediately before the first interrupt
+/// write. Refusal here guarantees zero submission. No admission lock spans native I/O.
 #[cfg(unix)]
-pub fn interrupt_codex_turn(
+pub fn interrupt_codex_turn_with_admission(
     sock: &Path,
     thread_id: &str,
     turn_id: Option<&str>,
     timeout: Duration,
+    admit: impl FnOnce() -> Result<(), String>,
 ) -> TurnDeliveryOutcome {
     if thread_id.trim().is_empty() {
         return TurnDeliveryOutcome::Rejected {
@@ -973,6 +985,10 @@ pub fn interrupt_codex_turn(
     let mut params = json!({ "threadId": thread_id });
     if let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) {
         params["turnId"] = json!(tid);
+    }
+    if let Err(reason) = admit() {
+        let _ = conn.send(OP_CLOSE, &1000u16.to_be_bytes());
+        return TurnDeliveryOutcome::Rejected { reason };
     }
     if let Err(message) = conn.send_json(&json!({
         "id": 2,

@@ -282,6 +282,8 @@ pub enum QueuedPromptFailureStage {
 
 #[derive(Debug, Clone)]
 struct InFlightPrompt {
+    /// Identity for Stop receipts, independent of timestamps and transcript observations.
+    admission_seq: u64,
     baseline_turn_count: Option<usize>,
     baseline_busy: bool,
     codex_completion: Option<Arc<prompt_completion::Completion>>,
@@ -521,6 +523,42 @@ struct PromptQueueState {
     composer_hold_probes: BTreeMap<String, (u32, i64, bool)>,
 }
 
+/// Stop owns the same keys as a prompt dispatch, but a refused or unwound Stop
+/// leaves the existing flights alone. No queue mutex is held over transport I/O.
+struct InterruptClaim<'a> {
+    state: &'a HubState,
+    keys: [Option<&'a str>; 3],
+    watermark: u64,
+    accepted: bool,
+}
+
+impl InterruptClaim<'_> {
+    fn accept(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for InterruptClaim<'_> {
+    fn drop(&mut self) {
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in self.keys.into_iter().flatten() {
+            if self.accepted
+                && queues
+                    .in_flight
+                    .get(key)
+                    .is_some_and(|flight| flight.admission_seq <= self.watermark)
+            {
+                queues.in_flight.remove(key);
+            }
+            queues.active_queue_sends.remove(key);
+        }
+    }
+}
+
 /// A logical dispatch claim, held across I/O without holding the queue mutex.
 /// Drop releases it even if the dispatch path unwinds.
 pub(crate) struct SessionDispatchGuard<'a> {
@@ -689,9 +727,11 @@ impl Drop for SessionDispatchGuard<'_> {
                     }
                 }
             }
+            let admission_seq = queues.next_admission_seq();
             queues.in_flight.insert(
                 self.canonical.clone(),
                 InFlightPrompt {
+                    admission_seq,
                     baseline_turn_count: None,
                     baseline_busy: false,
                     codex_completion: None,
@@ -1403,6 +1443,32 @@ impl HubState {
             return Err(());
         }
         Ok(first)
+    }
+
+    fn claim_interrupt<'a>(
+        &'a self,
+        canonical: &'a str,
+        requested: &'a str,
+        codex_legacy: Option<&'a str>,
+    ) -> Option<InterruptClaim<'a>> {
+        let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [Some(canonical), Some(requested), codex_legacy];
+        if keys
+            .into_iter()
+            .flatten()
+            .any(|key| queues.active_queue_sends.contains(key))
+        {
+            return None;
+        }
+        queues
+            .active_queue_sends
+            .extend(keys.into_iter().flatten().map(str::to_owned));
+        Some(InterruptClaim {
+            state: self,
+            keys,
+            watermark: queues.next_seq,
+            accepted: false,
+        })
     }
 
     /// Forget the in-flight marker for `session_key`, so the session no longer reads as busy
@@ -2853,6 +2919,7 @@ impl HubState {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let codex_dispatch_unconfirmed = dispatch == ObservedPromptDispatch::CodexUnconfirmed;
+        let admission_seq = guard.next_admission_seq();
         let mut unknown_overridden = false;
         if let Some(flight) = guard.in_flight.get_mut(session_key) {
             if codex_dispatch_unconfirmed {
@@ -2867,6 +2934,7 @@ impl HubState {
                     || (dispatch == ObservedPromptDispatch::CodexAccepted
                         && flight.require_observed_completion)
                 {
+                    flight.admission_seq = admission_seq;
                     flight.unknown_overridden = true;
                     return;
                 }
@@ -2875,6 +2943,7 @@ impl HubState {
         guard.in_flight.insert(
             session_key.to_string(),
             InFlightPrompt {
+                admission_seq,
                 baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
                 baseline_busy: observation.is_some_and(is_transcript_busy),
                 codex_completion: None,
@@ -2894,11 +2963,13 @@ impl HubState {
         mut completion: prompt_completion::Completion,
     ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let admission_seq = guard.next_admission_seq();
         if let Some(flight) = guard.in_flight.get_mut(session_key)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
         {
             // An explicit override may be accepted while a previous write remains unknown.
+            flight.admission_seq = admission_seq;
             flight.unknown_overridden = true;
             return;
         }
@@ -2916,6 +2987,7 @@ impl HubState {
         guard.in_flight.insert(
             session_key.to_owned(),
             InFlightPrompt {
+                admission_seq,
                 baseline_turn_count: None,
                 baseline_busy: false,
                 codex_completion: Some(Arc::new(completion)),
@@ -9584,21 +9656,101 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_endpoint_refuses_external_registration_over_unbound_hosted_codex() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _, _| panic!("conflicting binding reached native Stop"));
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!("codex");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        let hosted = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert!(hosted.vendor_session_id.is_none());
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("external".into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.mark_session_in_flight_from_turns("external", &[]);
+        let mut events = state.subscribe();
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/external/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        // A hosted pane dispatch in the test runtime would return 200 / noop-test.
+        assert_eq!(response.status, 502, "{:?}", response.json_value());
+        assert!(state.is_session_busy_from_turns("external", &[]));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn interrupt_endpoint_cannot_overtake_legacy_codex_send_now() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _, _| panic!("Stop overtook Send Now"));
+        let thread = "019d9000-0000-7000-8000-000000000888";
+        let legacy = format!("codex-{thread}");
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex(thread.into(), None),
+            fl_exec::stamp::now(),
+        );
+        table.save(Some(&state.route_files().primary())).unwrap();
+        let (item, _) = state.enqueue_session_prompt(
+            &legacy,
+            Some("ada".into()),
+            "next".into(),
+            "next".into(),
+            "owner".into(),
+            vec![],
+        );
+        let (_, sending) = state
+            .claim_queued_for_dispatch(&legacy, &legacy, &item.id, false)
+            .unwrap();
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 409);
+        sending.finish();
+    }
+
+    #[test]
     fn interrupt_endpoint_keeps_hosted_codex_on_its_pane() {
         let tmp = TempDir::new().unwrap();
         let mut state = test_hub_state(&tmp);
-        state.codex_interrupt = Some(|_, _| panic!("hosted Stop must use its own pane"));
+        state.codex_interrupt = Some(|_, _, _| panic!("hosted Stop must use its own pane"));
         let mut body = spin_up_body("ada");
         body["vendor"] = json!("codex");
         let started = spin_up(&state, &body).json_value().unwrap();
         let thread = started["vendor_session_id"]
             .as_str()
-            .unwrap_or("hosted-thread");
+            .unwrap_or("019d9000-0000-7000-8000-000000000888");
         install_route(
             tmp.path(),
             "ada",
             fl_wire::identity::VendorRoute::codex(thread.into(), None),
         );
+        let unrelated = format!("codex-{thread}");
+        install_route(
+            tmp.path(),
+            &unrelated,
+            muse_route("other", Some("muse:other")),
+        );
+        state.mark_session_in_flight_from_turns(&unrelated, &[]);
+        state.mark_session_in_flight_from_turns(thread, &[]);
         let resp = call(
             &state,
             "POST",
@@ -9608,94 +9760,180 @@ mod tests {
         );
         assert_eq!(resp.status, 200, "{:?}", resp.json_value());
         assert_eq!(resp.json_value().unwrap()["method"], "noop-test");
+        assert!(!state.is_session_busy_from_turns(thread, &[]));
+        assert!(state.is_session_busy_from_turns(&unrelated, &[]));
     }
 
     #[tokio::test]
     async fn interrupt_endpoint_uses_the_exact_external_codex_thread_and_reports_native_outcomes() {
+        for outcome in ["accepted", "rejected", "outcome_unknown"] {
+            check_external_codex_stop(outcome).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_endpoint_rechecks_registration_after_native_initialization() {
+        check_external_codex_stop("replaced").await;
+        check_external_codex_stop("writer_busy").await;
+    }
+
+    #[tokio::test]
+    async fn interrupt_endpoint_holds_send_now_claim_and_preserves_newer_flight() {
+        check_external_codex_stop("superseded").await;
+    }
+
+    async fn check_external_codex_stop(outcome: &'static str) {
         use fl_wire::identity::{RouteTable, VendorRoute};
         use std::os::unix::net::UnixListener;
         const THREAD: &str = "019d9000-0000-7000-8000-000000000888";
-        for outcome in ["accepted", "rejected", "outcome_unknown"] {
-            let tmp = TempDir::new().unwrap();
-            let server = HubServer::bind(test_hub_state(&tmp).config)
-                .await
-                .unwrap()
-                .with_codex_interrupt(fl_vendor_adapter_compat::codex::interrupt_external_turn);
-            let state = server.state();
-            let path = state.route_files().primary();
-            let mut table = RouteTable::default();
-            table.upsert_explicit(
-                "ada",
-                VendorRoute::codex(THREAD.into(), None),
-                fl_exec::stamp::now(),
+        let tmp = TempDir::new().unwrap();
+        let server = HubServer::bind(test_hub_state(&tmp).config)
+            .await
+            .unwrap()
+            .with_codex_interrupt(
+                fl_vendor_adapter_compat::codex::interrupt_external_turn_with_admission,
             );
-            table.save(Some(&path)).unwrap();
-            let socket = tmp
-                .path()
-                .join(".codex")
-                .join(fl_vendor_adapter_compat::codex::CODEX_CONTROL_SOCKET_REL);
-            fs::create_dir_all(socket.parent().unwrap()).unwrap();
-            let listener = UnixListener::bind(&socket).unwrap();
-            let probe = listener.try_clone().unwrap();
-            let check = state.clone();
-            let native = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                serve_mock_codex_control_raw(stream, |request| {
-                    let id = &request["id"];
-                    let reply = match request["method"].as_str().unwrap() {
-                        "initialize" => json!({"id":id, "result":{}}),
-                        "turn/interrupt" => {
-                            assert!(check.store_lock.try_lock().is_ok());
-                            assert_eq!(request["params"], json!({"threadId":THREAD}));
-                            match outcome {
-                                "accepted" => json!({"id":id, "result":{}}),
-                                "rejected" => {
-                                    json!({"id":id, "error":{"code":-32602, "message":"turn gone"}})
-                                }
-                                _ => return None,
-                            }
+        let state = server.state();
+        let path = state.route_files().primary();
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex(THREAD.into(), None),
+            fl_exec::stamp::now(),
+        );
+        table.save(Some(&path)).unwrap();
+        let socket = tmp
+            .path()
+            .join(".codex")
+            .join(fl_vendor_adapter_compat::codex::CODEX_CONTROL_SOCKET_REL);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let probe = listener.try_clone().unwrap();
+        let check = state.clone();
+        let native = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut pending_writer = None;
+            serve_mock_codex_control_raw(stream, |request| {
+                let id = &request["id"];
+                let reply = match request["method"].as_str().unwrap() {
+                    "initialize" => {
+                        assert!(check.store_lock.try_lock().is_ok());
+                        if outcome == "replaced" {
+                            // Wire commits a successor during connection setup.
+                            let _writer = RouteTable::lock_registration_file(&path).unwrap();
+                            table.upsert_explicit(
+                                "ada",
+                                VendorRoute::codex("successor".into(), None),
+                                fl_exec::stamp::now(),
+                            );
+                            table.save(Some(&path)).unwrap();
+                        } else if outcome == "writer_busy" {
+                            pending_writer =
+                                Some(RouteTable::lock_registration_file(&path).unwrap());
                         }
-                        other => panic!("unexpected method {other}"),
-                    };
-                    Some(serde_json::to_vec(&reply).unwrap())
-                })
-            });
-            let url = format!("/api/v1/sessions/codex-{THREAD}/interrupt");
-            assert_eq!(call(state, "POST", &url, PEER, &json!({})).status, 403);
-            state.mark_session_in_flight_from_turns(THREAD, &[]);
-            let mut events = state.subscribe();
-            let response = call(state, "POST", &url, OWNER, &json!({}));
-            let receipt = response.json_value().unwrap();
-            assert_eq!(receipt["outcome"], outcome, "{receipt}");
-            assert_eq!(receipt["session_id"], THREAD);
-            assert_eq!(receipt["method"], "codex-app-server");
-            assert_eq!(
-                native.join().unwrap(),
-                ["initialize", "initialized", "turn/interrupt"]
-            );
-            probe.set_nonblocking(true).unwrap();
-            assert_eq!(
-                probe.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            let accepted = outcome == "accepted";
-            assert_eq!(receipt["interrupted"], accepted);
-            assert_eq!(state.is_session_busy_from_turns(THREAD, &[]), !accepted);
-            if accepted {
-                assert_eq!(response.status, 200);
-                let event = events.try_recv().unwrap();
-                assert_eq!(event.event, "session.interrupted");
-                assert_eq!(event.data["outcome"], "accepted");
+                        json!({"id":id, "result":{}})
+                    }
+                    "turn/interrupt" => {
+                        assert!(check.store_lock.try_lock().is_ok());
+                        assert!(RouteTable::lock_registration_file(&path).is_ok());
+                        assert_eq!(request["params"], json!({"threadId":THREAD}));
+                        match outcome {
+                            "accepted" => json!({"id":id, "result":{}}),
+                            "superseded" => {
+                                let key = format!("codex-{THREAD}");
+                                let (item, _) = check.enqueue_session_prompt(
+                                    &key,
+                                    Some("ada".into()),
+                                    "next".into(),
+                                    "next".into(),
+                                    "owner".into(),
+                                    vec![],
+                                );
+                                assert!(
+                                    check
+                                        .claim_queued_for_dispatch(&key, &key, &item.id, false)
+                                        .is_none()
+                                );
+                                // Even a late observation replacing the marker in the same
+                                // millisecond must survive the older interrupt receipt.
+                                check.mark_session_in_flight_from_turns(THREAD, &[]);
+                                json!({"id":id, "result":{}})
+                            }
+                            "rejected" => {
+                                json!({"id":id, "error":{"code":-32602, "message":"turn gone"}})
+                            }
+                            _ => return None,
+                        }
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                Some(serde_json::to_vec(&reply).unwrap())
+            })
+        });
+        let legacy = format!("codex-{THREAD}");
+        let target = if outcome == "rejected" {
+            legacy.as_str()
+        } else {
+            THREAD
+        };
+        let url = format!("/api/v1/sessions/{target}/interrupt");
+        assert_eq!(call(state, "POST", &url, PEER, &json!({})).status, 403);
+        state.mark_session_in_flight_from_turns(THREAD, &[]);
+        state.mark_session_in_flight_from_turns(&legacy, &[]);
+        let mut events = state.subscribe();
+        let response = call(state, "POST", &url, OWNER, &json!({}));
+        let receipt = response.json_value().unwrap();
+        if matches!(outcome, "replaced" | "writer_busy") {
+            assert_eq!(native.join().unwrap(), ["initialize", "initialized"]);
+            assert_eq!(response.status, 502);
+            assert_eq!(receipt["outcome"], "rejected");
+            assert!(state.is_session_busy_from_turns(THREAD, &[]));
+            assert!(events.try_recv().is_err());
+            return;
+        }
+        let superseded = outcome == "superseded";
+        let outcome = if superseded { "accepted" } else { outcome };
+        assert_eq!(receipt["outcome"], outcome, "{receipt}");
+        assert_eq!(receipt["session_id"], THREAD);
+        assert_eq!(receipt["method"], "codex-app-server");
+        assert_eq!(
+            native.join().unwrap(),
+            ["initialize", "initialized", "turn/interrupt"]
+        );
+        probe.set_nonblocking(true).unwrap();
+        assert_eq!(
+            probe.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let accepted = outcome == "accepted";
+        assert_eq!(receipt["interrupted"], accepted);
+        assert_eq!(
+            state.is_session_busy_from_turns(THREAD, &[]),
+            !accepted || superseded
+        );
+        assert_eq!(state.is_session_busy_from_turns(&legacy, &[]), !accepted);
+        if superseded {
+            let item = &state.session_queue(&legacy)[0];
+            state
+                .claim_queued_for_dispatch(&legacy, &legacy, &item.id, false)
+                .unwrap()
+                .1
+                .finish();
+        }
+        if accepted {
+            assert_eq!(response.status, 200);
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.event, "session.interrupted");
+            assert_eq!(event.data["outcome"], "accepted");
+        } else {
+            assert_eq!(response.status, 502);
+            assert!(receipt["error"].is_string());
+            if outcome == "outcome_unknown" {
+                assert_eq!(receipt["stage"], "turn/interrupt");
             } else {
-                assert_eq!(response.status, 502);
-                assert!(receipt["error"].is_string());
-                if outcome == "outcome_unknown" {
-                    assert_eq!(receipt["stage"], "turn/interrupt");
-                } else {
-                    assert!(receipt["reason"].as_str().unwrap().contains("turn gone"));
-                }
-                assert!(events.try_recv().is_err());
+                assert!(receipt["reason"].as_str().unwrap().contains("turn gone"));
             }
+            assert!(events.try_recv().is_err());
         }
     }
 
@@ -9704,7 +9942,7 @@ mod tests {
         use fl_wire::identity::{RouteTable, VendorRoute};
         let tmp = TempDir::new().unwrap();
         let mut state = test_hub_state(&tmp);
-        state.codex_interrupt = Some(|_, _| panic!("unverified thread reached the transport"));
+        state.codex_interrupt = Some(|_, _, _| panic!("unverified thread reached the transport"));
         let route = VendorRoute::codex("selected".into(), None);
         install_route(tmp.path(), "ada", route.clone());
         let response = call(
