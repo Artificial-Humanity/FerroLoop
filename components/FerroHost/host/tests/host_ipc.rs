@@ -743,6 +743,89 @@ fn stale_epoch_cannot_write_to_respawn() {
 }
 
 #[test]
+fn exact_raw_capture_cannot_read_a_same_name_replacement() {
+    let daemon = Daemon::start(DaemonOpts { chunk: None });
+    let mut rpc = daemon.rpc();
+    let mut capture = daemon.rpc().inner;
+    let name = "same-name-capture";
+    let wait_for_capture = |client: &mut BlockingHostClient, stream: &StreamId, marker: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = client.capture_stream_output(stream.clone(), 256).unwrap();
+            if output.contains(marker) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {marker}: {output:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let old_epoch = epoch_of(&rpc.spawn(name, &["echo"]));
+    let old = capture.list_sessions().unwrap().remove(0).stream;
+    assert_eq!(old.epoch, SessionEpoch(old_epoch));
+    let old_lease = rpc.claim(name, old_epoch).unwrap();
+    assert_eq!(
+        rpc.send(name, old_epoch, old_lease, "old marker"),
+        SendOutcome::Written
+    );
+    wait_for_capture(&mut capture, &old, "old marker");
+
+    let events = EventLog::subscribe(&daemon.paths.endpoint, Some(name));
+    rpc.kill(name, old_epoch, Some(old_lease)).unwrap();
+    events.wait_until(Duration::from_secs(5), |events| {
+        controls(events)
+            .iter()
+            .any(|event| matches!(event, ControlEvent::CleanupComplete { .. }))
+    });
+
+    let new_epoch = epoch_of(&rpc.spawn(name, &["echo"]));
+    let new = capture
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|session| session.stream.epoch == SessionEpoch(new_epoch))
+        .unwrap()
+        .stream;
+    assert_ne!(old.epoch, new.epoch);
+    let new_lease = rpc.claim(name, new_epoch).unwrap();
+    assert_eq!(
+        rpc.send(name, new_epoch, new_lease, "new marker"),
+        SendOutcome::Written
+    );
+    wait_for_capture(&mut capture, &new, "new marker");
+
+    assert!(
+        capture
+            .capture_output(sid(name), 256)
+            .unwrap()
+            .contains("new marker")
+    );
+    match capture.capture_stream_output(old, 256) {
+        Ok(output) => {
+            assert!(output.contains("old marker"), "{output:?}");
+            assert!(!output.contains("new marker"), "{output:?}");
+        }
+        Err(HostError::CaptureRefused {
+            code: Refuse::StaleEpoch,
+            ..
+        }) => {}
+        other => panic!("unexpected old stream capture: {other:?}"),
+    }
+    let mut foreign = new;
+    foreign.host = fl_host_proto::HostInstance::new([0; 16]);
+    assert!(matches!(
+        capture.capture_stream_output(foreign, 256),
+        Err(HostError::CaptureRefused {
+            code: Refuse::WrongInstance,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn daemon_restart_never_reuses_session_epoch() {
     let mut daemon = Daemon::start(DaemonOpts { chunk: None });
     let endpoint = daemon.paths.endpoint.clone();
@@ -5204,7 +5287,7 @@ fn unattended_pty_retention_survives_more_than_sixty_four_epochs() {
                 assert!(records.iter().all(|r| r.acked == 0));
                 let tail = rpc
                     .inner
-                    .capture_output(stream.session.clone(), 65536)
+                    .capture_stream_output(stream.clone(), 65536)
                     .unwrap();
                 if n == 0 {
                     assert_eq!(tail.len(), 65536);

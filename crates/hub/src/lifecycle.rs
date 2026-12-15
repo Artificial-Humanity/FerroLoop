@@ -20846,7 +20846,7 @@ mod tests {
                                     host: HostInstance::new([2u8; 16]),
                                     limits: fl_host_proto::ExtensionLimits::default(),
                                     features: if fail_srv.load(Ordering::Relaxed) {
-                                        0
+                                        fl_host_proto::EXACT_RAW_CAPTURE_FEATURE
                                     } else {
                                         fl_host_proto::RENDERED_PTY_FEATURE
                                     },
@@ -20868,7 +20868,9 @@ mod tests {
                                         },
                                     }
                                 }
-                                ExtensionRequest::CaptureOutput { .. } => {
+                                ExtensionRequest::CaptureStreamOutput { stream, max_bytes } => {
+                                    assert_eq!(stream, summary.stream);
+                                    assert_eq!(max_bytes, 16_384);
                                     ExtensionResponse::CapturedOutput {
                                         text: "fallback raw output".into(),
                                     }

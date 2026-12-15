@@ -96,6 +96,11 @@ pub enum HostError {
     PtyEpochEvicted { stream: crate::StreamId },
     #[error("stale epoch (possibly evicted; no recent eviction proof): {stream}")]
     StaleEpoch { stream: crate::StreamId },
+    #[error("capture refused for {stream}: {code}")]
+    CaptureRefused {
+        stream: crate::StreamId,
+        code: crate::ExtensionRefusal,
+    },
     #[error("host io: {0}")]
     Io(String),
 }

@@ -547,6 +547,7 @@ pub(super) async fn extended(
                 | fl_host_proto::HOST_STATUS_FEATURE
                 | fl_host_proto::SESSION_OWNER_FEATURE
                 | fl_host_proto::WRITABLE_SESSION_OWNER_FEATURE
+                | fl_host_proto::EXACT_RAW_CAPTURE_FEATURE
                 | fl_host_proto::PTY_RETENTION_FEATURE
                 | fl_host_proto::HOSTED_EXIT_EVIDENCE_FEATURE,
             #[cfg(not(unix))]
@@ -554,6 +555,7 @@ pub(super) async fn extended(
                 | fl_host_proto::HOST_STATUS_FEATURE
                 | fl_host_proto::SESSION_OWNER_FEATURE
                 | fl_host_proto::WRITABLE_SESSION_OWNER_FEATURE
+                | fl_host_proto::EXACT_RAW_CAPTURE_FEATURE
                 | fl_host_proto::PTY_RETENTION_FEATURE,
             limits: fl_host_proto::ExtensionLimits::default(),
         }),
@@ -839,6 +841,25 @@ pub(super) async fn extended(
                 cols,
                 rows,
                 projection_revision: revision,
+            })
+        }
+        XReq::CaptureStreamOutput { stream, max_bytes } => {
+            if !host.authority.connection_live(conn) {
+                return Err(Refusal::WrongConnection);
+            }
+            if &stream.host != host.authority.instance() {
+                return Err(Refusal::WrongInstance);
+            }
+            // The inventory's output map includes legacy pipes and completed epochs.
+            let output = host
+                .outputs
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&(stream.session.as_str().to_owned(), stream.epoch.0))
+                .cloned()
+                .ok_or(Refusal::StaleEpoch)?;
+            Ok(XResp::CapturedOutput {
+                text: output.session().stdout_tail(max_bytes as usize),
             })
         }
         XReq::CaptureOutput { session, max_bytes } => {
@@ -1359,7 +1380,7 @@ fn admit_extension(
             2 * fl_host_proto::MAX_FRAME_PAYLOAD + 5 + 4096
         }
         XReq::ListSessions => list_response_storage_bound().ok_or(Refusal::ResourceLimit)?,
-        XReq::CaptureOutput { max_bytes, .. } => {
+        XReq::CaptureOutput { max_bytes, .. } | XReq::CaptureStreamOutput { max_bytes, .. } => {
             (*max_bytes as usize).min(fl_host_proto::MAX_RAW_INPUT) + 4096
         }
         _ => 4096,

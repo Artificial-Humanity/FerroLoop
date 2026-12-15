@@ -24,10 +24,11 @@ use fl_core::vendor_adapter::{
     AdapterIdentityBinding, AdapterReadiness, RuntimePort, TeardownOutcome, VendorAdapterError,
 };
 use fl_host_proto::{
-    ChildRecord, ChildState, ControllerLease, ExtensionLimits, ExtensionRefusal, ExtensionRequest,
-    ExtensionResponse, HostConfig, HostEndpoint, HostInstance, HostListener, HostRequest,
-    HostResponse, InputState, MAX_RAW_INPUT, RENDERED_PTY_FEATURE, RenderedScreen, SendBlock,
-    SendOutcome, SessionEpoch, SessionId, SessionMode, SessionSummary, SpawnKind, StreamId,
+    ChildRecord, ChildState, ControllerLease, EXACT_RAW_CAPTURE_FEATURE, ExtensionLimits,
+    ExtensionRefusal, ExtensionRequest, ExtensionResponse, HostConfig, HostEndpoint, HostInstance,
+    HostListener, HostRequest, HostResponse, InputState, MAX_RAW_INPUT, RENDERED_PTY_FEATURE,
+    RenderedScreen, SendBlock, SendOutcome, SessionEpoch, SessionId, SessionMode, SessionSummary,
+    SpawnKind, StreamId,
 };
 use fl_wire::vendor_adapter::HostRuntimePort;
 
@@ -374,12 +375,12 @@ fn capabilities(features: u64) -> Step {
     })
 }
 
-fn raw_capture(limit: u32, text: &'static str) -> Step {
+fn raw_capture(stream: StreamId, limit: u32, text: &'static str) -> Step {
     Box::new(move |request| {
         assert_eq!(
             request,
-            ExtensionRequest::CaptureOutput {
-                session: SessionId::new("ada.claude").unwrap(),
+            ExtensionRequest::CaptureStreamOutput {
+                stream,
                 max_bytes: limit
             }
         );
@@ -390,31 +391,9 @@ fn raw_capture(limit: u32, text: &'static str) -> Step {
 #[test]
 fn pty_capture_prefers_rendered_screen_contents() {
     let session = summary("ada.claude", 5, SessionMode::Pty, 0);
-    let stream = session.stream.clone();
-    let steps: Vec<Step> = vec![
+    let steps = vec![
         capabilities(RENDERED_PTY_FEATURE),
-        Box::new(move |request| {
-            assert_eq!(
-                request,
-                ExtensionRequest::CaptureRendered {
-                    stream: stream.clone()
-                }
-            );
-            ExtensionResponse::RenderedCapture {
-                screen: RenderedScreen {
-                    schema: 1,
-                    stream,
-                    contents: "visible screen".into(),
-                    cursor_row: 0,
-                    cursor_col: 0,
-                    rows: 24,
-                    cols: 80,
-                    generation: 6,
-                    output_seq: 12,
-                    output_bytes: 300,
-                },
-            }
-        }),
+        rendered_capture(session.stream.clone(), session.stream.clone()),
     ];
     with_host(vec![session], steps, |port| {
         assert_eq!(
@@ -424,32 +403,88 @@ fn pty_capture_prefers_rendered_screen_contents() {
     });
 }
 
+fn rendered_capture(requested: StreamId, returned: StreamId) -> Step {
+    Box::new(move |request| {
+        assert_eq!(
+            request,
+            ExtensionRequest::CaptureRendered { stream: requested }
+        );
+        ExtensionResponse::RenderedCapture {
+            screen: RenderedScreen {
+                schema: 1,
+                stream: returned,
+                contents: "visible screen".into(),
+                cursor_row: 0,
+                cursor_col: 0,
+                rows: 24,
+                cols: 80,
+                generation: 6,
+                output_seq: 12,
+                output_bytes: 300,
+            },
+        }
+    })
+}
+
 #[test]
-fn pty_capture_falls_back_for_unsupported_and_any_rendered_refusal() {
+fn pty_capture_rejects_rendered_output_tagged_with_a_replacement_epoch() {
+    let session = summary("ada.claude", 5, SessionMode::Pty, 0);
+    let stream = session.stream.clone();
+    let replacement = summary("ada.claude", 6, SessionMode::Pty, 0).stream;
+    let steps = vec![
+        capabilities(RENDERED_PTY_FEATURE | EXACT_RAW_CAPTURE_FEATURE),
+        rendered_capture(stream, replacement),
+    ];
+    with_host(vec![session], steps, |port| {
+        let error = port.capture_output(&binding("ada.claude"), 80).unwrap_err();
+        assert!(error.to_string().contains("stale epoch"), "{error}");
+    });
+}
+
+#[test]
+fn pty_capture_preserves_host_instance_refusal() {
+    let session = summary("ada.claude", 5, SessionMode::Pty, 0);
+    let stream = session.stream.clone();
+    let steps: Vec<Step> = vec![
+        capabilities(RENDERED_PTY_FEATURE | EXACT_RAW_CAPTURE_FEATURE),
+        Box::new(move |request| {
+            assert_eq!(request, ExtensionRequest::CaptureRendered { stream });
+            ExtensionResponse::Refused {
+                code: ExtensionRefusal::WrongInstance,
+            }
+        }),
+    ];
+    with_host(vec![session], steps, |port| {
+        let error = port.capture_output(&binding("ada.claude"), 80).unwrap_err();
+        assert!(error.to_string().contains("WrongInstance"), "{error}");
+    });
+}
+
+#[test]
+fn pty_capture_falls_back_to_the_same_stream_when_rendering_is_unavailable() {
     let session = summary("ada.claude", 5, SessionMode::Pty, 0);
     with_host(
         vec![session.clone()],
-        vec![capabilities(0), raw_capture(80, "raw unsupported")],
+        vec![
+            capabilities(EXACT_RAW_CAPTURE_FEATURE),
+            raw_capture(session.stream.clone(), 80, "raw without rendering"),
+        ],
         |port| {
             assert_eq!(
                 port.capture_output(&binding("ada.claude"), 80).unwrap(),
-                "raw unsupported"
+                "raw without rendering"
             );
         },
     );
-    for code in [
-        ExtensionRefusal::SnapshotNotReady,
-        ExtensionRefusal::Io,
-        ExtensionRefusal::WrongInstance,
-    ] {
+    for code in [ExtensionRefusal::SnapshotNotReady, ExtensionRefusal::Io] {
         let stream = session.stream.clone();
         let steps: Vec<Step> = vec![
-            capabilities(RENDERED_PTY_FEATURE),
+            capabilities(RENDERED_PTY_FEATURE | EXACT_RAW_CAPTURE_FEATURE),
             Box::new(move |request| {
                 assert_eq!(request, ExtensionRequest::CaptureRendered { stream });
                 ExtensionResponse::Refused { code }
             }),
-            raw_capture(81, "raw fallback"),
+            raw_capture(session.stream.clone(), 81, "raw fallback"),
         ];
         with_host(vec![session.clone()], steps, |port| {
             assert_eq!(
@@ -458,6 +493,41 @@ fn pty_capture_falls_back_for_unsupported_and_any_rendered_refusal() {
             );
         });
     }
+}
+
+#[test]
+fn older_host_refuses_bound_capture_without_exact_evidence() {
+    for mode in [
+        SessionMode::Pty,
+        SessionMode::ReliablePipe,
+        SessionMode::LegacyPipe,
+    ] {
+        let session = summary("ada.claude", 5, mode, 0);
+        with_host(vec![session], vec![capabilities(0)], |port| {
+            assert!(matches!(
+                port.capture_output(&binding("ada.claude"), 81),
+                Err(VendorAdapterError::Unsupported { reason, .. }) if reason.contains("exact raw capture")
+            ));
+        });
+    }
+
+    let session = summary("ada.claude", 5, SessionMode::Pty, 0);
+    let stream = session.stream.clone();
+    let steps: Vec<Step> = vec![
+        capabilities(RENDERED_PTY_FEATURE),
+        Box::new(move |request| {
+            assert_eq!(request, ExtensionRequest::CaptureRendered { stream });
+            ExtensionResponse::Refused {
+                code: ExtensionRefusal::ProjectionUnavailable,
+            }
+        }),
+    ];
+    with_host(vec![session], steps, |port| {
+        assert!(matches!(
+            port.capture_output(&binding("ada.claude"), 81),
+            Err(VendorAdapterError::Unsupported { reason, .. }) if reason.contains("exact raw capture")
+        ));
+    });
 }
 
 #[test]
@@ -470,9 +540,13 @@ fn pipe_capture_skips_rendering_and_caps_raw_limit_without_overflow() {
             (usize::MAX, MAX_RAW_INPUT as u32),
         ] {
             let session = summary("ada.claude", 5, mode, 0);
+            let stream = session.stream.clone();
             with_host(
                 vec![session],
-                vec![raw_capture(expected, "pipe bytes")],
+                vec![
+                    capabilities(EXACT_RAW_CAPTURE_FEATURE),
+                    raw_capture(stream, expected, "pipe bytes"),
+                ],
                 |port| {
                     let mut bound = binding("ada:claude");
                     bound.pid_birth = None;
@@ -579,9 +653,14 @@ fn invalid_paths_return_errors_and_unreachable_host_is_transport() {
 #[test]
 fn capture_can_read_retained_exit_output_and_reports_raw_refusals() {
     for state in [1, 2] {
+        let session = summary("ada.claude", 5, SessionMode::ReliablePipe, state);
+        let stream = session.stream.clone();
         with_host(
-            vec![summary("ada.claude", 5, SessionMode::ReliablePipe, state)],
-            vec![raw_capture(100, "final output")],
+            vec![session],
+            vec![
+                capabilities(EXACT_RAW_CAPTURE_FEATURE),
+                raw_capture(stream, 100, "final output"),
+            ],
             |port| {
                 assert_eq!(
                     port.capture_output(&binding("ada.claude"), 100).unwrap(),
@@ -592,10 +671,16 @@ fn capture_can_read_retained_exit_output_and_reports_raw_refusals() {
     }
     with_host(
         vec![summary("ada.claude", 5, SessionMode::ReliablePipe, 0)],
-        vec![Box::new(|request| {
-            assert!(matches!(request, ExtensionRequest::CaptureOutput { .. }));
-            refused()
-        })],
+        vec![
+            capabilities(EXACT_RAW_CAPTURE_FEATURE),
+            Box::new(|request| {
+                assert!(matches!(
+                    request,
+                    ExtensionRequest::CaptureStreamOutput { .. }
+                ));
+                refused()
+            }),
+        ],
         |port| assert_transport(port.capture_output(&binding("ada.claude"), 100)),
     );
 }

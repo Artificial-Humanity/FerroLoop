@@ -809,20 +809,33 @@ impl AsyncHostClient {
         let features = self.require_rendered_pty().await?;
         let styled = include_cursor_style && features & crate::RENDERED_CURSOR_STYLE_FEATURE != 0;
         let request = if styled {
-            crate::ExtensionRequest::CaptureRenderedCursorStyle { stream }
+            crate::ExtensionRequest::CaptureRenderedCursorStyle {
+                stream: stream.clone(),
+            }
         } else {
-            crate::ExtensionRequest::CaptureRendered { stream }
+            crate::ExtensionRequest::CaptureRendered {
+                stream: stream.clone(),
+            }
         };
-        match self.diagnosed_extension_request(request).await? {
-            crate::ExtensionResponse::RenderedCapture { screen } if !styled => Ok((screen, None)),
+        let (screen, dim_suffix_line) = match self.diagnosed_extension_request(request).await? {
+            crate::ExtensionResponse::RenderedCapture { screen } if !styled => (screen, None),
             crate::ExtensionResponse::RenderedCursorStyleCapture {
                 screen,
                 dim_suffix_line,
-            } if styled => Ok((screen, dim_suffix_line)),
-            other => Err(HostError::Protocol(format!(
-                "capture_rendered refused: {other:?}"
-            ))),
+            } if styled => (screen, dim_suffix_line),
+            crate::ExtensionResponse::Refused { code } => {
+                return Err(HostError::CaptureRefused { stream, code });
+            }
+            _ => {
+                return Err(HostError::Protocol(
+                    "rendered capture response required".into(),
+                ));
+            }
+        };
+        if screen.stream != stream {
+            return Err(HostError::StaleEpoch { stream });
         }
+        Ok((screen, dim_suffix_line))
     }
 
     pub async fn resize_session(
@@ -852,6 +865,33 @@ impl AsyncHostClient {
         }
     }
 
+    /// Capture raw output from this exact launch, including retained output.
+    pub async fn capture_stream_output(
+        &mut self,
+        stream: crate::StreamId,
+        max_bytes: u32,
+    ) -> Result<String, HostError> {
+        if self.extension_features().await? & crate::EXACT_RAW_CAPTURE_FEATURE == 0 {
+            return Err(HostError::Unsupported {
+                subject: "exact raw capture",
+            });
+        }
+        match self
+            .extension_request(crate::ExtensionRequest::CaptureStreamOutput {
+                stream: stream.clone(),
+                max_bytes,
+            })
+            .await?
+        {
+            crate::ExtensionResponse::CapturedOutput { text } => Ok(text),
+            crate::ExtensionResponse::Refused { code } => {
+                Err(HostError::CaptureRefused { stream, code })
+            }
+            _ => Err(HostError::Protocol("raw capture response required".into())),
+        }
+    }
+
+    /// Capture raw output from whichever launch is current for this name.
     pub async fn capture_output(
         &mut self,
         session: crate::SessionId,
@@ -1140,22 +1180,64 @@ impl BlockingHostClient {
             .block_on(self.inner.resize_session(stream, lease, cols, rows))
     }
 
-    /// Capture the selected PTY's rendered screen when available.
-    /// If there is no PTY stream or rendering fails, return raw output with the caller's byte cap.
+    /// Capture a selected PTY, or explicitly read the current launch by name
+    /// when no stream is supplied.
     pub fn capture_rendered_or_raw(
         &mut self,
         pty_stream: Option<crate::StreamId>,
         session: crate::SessionId,
         max_bytes: u32,
     ) -> Result<String, HostError> {
-        if let Some(stream) = pty_stream
-            && let Ok(screen) = self.capture_rendered(stream)
-        {
-            return Ok(screen.contents);
+        match pty_stream {
+            Some(stream) if stream.session == session => {
+                self.capture_stream_rendered_or_raw(stream, max_bytes)
+            }
+            Some(_) => Err(HostError::Protocol(
+                "capture stream and session did not match".into(),
+            )),
+            None => self.capture_output(session, max_bytes),
         }
-        self.capture_output(session, max_bytes)
     }
 
+    /// Prefer an exact rendered PTY snapshot. If rendering is unavailable,
+    /// capture raw output from the same stream.
+    pub fn capture_stream_rendered_or_raw(
+        &mut self,
+        stream: crate::StreamId,
+        max_bytes: u32,
+    ) -> Result<String, HostError> {
+        use crate::ExtensionRefusal as F;
+        match self.capture_rendered(stream.clone()) {
+            Ok(screen) => Ok(screen.contents),
+            Err(
+                HostError::Unsupported { .. }
+                | HostError::CaptureRefused {
+                    code:
+                        F::Unsupported
+                        | F::UnsupportedSchema
+                        | F::WrongMode
+                        | F::SnapshotNotReady
+                        | F::ProjectionUnavailable
+                        | F::ResourceLimit
+                        | F::Io,
+                    ..
+                },
+            ) => self.capture_stream_output(stream, max_bytes),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Blocking counterpart of `AsyncHostClient::capture_stream_output`.
+    pub fn capture_stream_output(
+        &mut self,
+        stream: crate::StreamId,
+        max_bytes: u32,
+    ) -> Result<String, HostError> {
+        self.runtime
+            .block_on(self.inner.capture_stream_output(stream, max_bytes))
+    }
+
+    /// Capture raw output from whichever launch is current for this name.
     pub fn capture_output(
         &mut self,
         session: crate::SessionId,
@@ -1411,7 +1493,8 @@ mod tests {
 
         let (mut inner, mut server) = memory_rpc();
         inner.minor = 1;
-        inner.extension_features = Some(crate::RENDERED_PTY_FEATURE);
+        inner.extension_features =
+            Some(crate::RENDERED_PTY_FEATURE | crate::EXACT_RAW_CAPTURE_FEATURE);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1453,8 +1536,8 @@ mod tests {
                 },
             ),
             (
-                ExtensionRequest::CaptureOutput {
-                    session: session.clone(),
+                ExtensionRequest::CaptureStreamOutput {
+                    stream: stream.clone(),
                     max_bytes: 19,
                 },
                 ExtensionResponse::CapturedOutput {

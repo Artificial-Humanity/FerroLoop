@@ -6,8 +6,8 @@ use fl_core::vendor_adapter::{
     AdapterIdentityBinding, AdapterReadiness, RuntimePort, TeardownOutcome, VendorAdapterError,
 };
 use fl_host_proto::{
-    BlockingHostClient, ChildState, HostEndpoint, HostError, MAX_RAW_INPUT, SendOutcome,
-    SessionMode, SessionSummary,
+    BlockingHostClient, ChildState, ExtensionRefusal, HostEndpoint, HostError, MAX_RAW_INPUT,
+    SendOutcome, SessionMode, SessionSummary,
 };
 
 use crate::vendor_adapter::unit_to_host_session_id;
@@ -166,13 +166,27 @@ impl RuntimePort for HostRuntimePort {
     ) -> Result<String, VendorAdapterError> {
         let (mut client, session) = self.lookup(binding)?;
         let summary = require_bound_session(binding, session)?;
-        let pty_stream = (summary.mode == SessionMode::Pty).then(|| summary.stream.clone());
         let limit = u32::try_from(max_bytes)
             .unwrap_or(u32::MAX)
             .min(MAX_RAW_INPUT as u32);
-        client
-            .capture_rendered_or_raw(pty_stream, summary.stream.session, limit)
-            .map_err(|err| transport(binding, "capture raw output", err))
+        let result = match summary.mode {
+            SessionMode::Pty => client.capture_stream_rendered_or_raw(summary.stream, limit),
+            SessionMode::LegacyPipe | SessionMode::ReliablePipe => {
+                client.capture_stream_output(summary.stream, limit)
+            }
+        };
+        result.map_err(|error| match error {
+            HostError::Unsupported { .. }
+            | HostError::CaptureRefused {
+                code: ExtensionRefusal::Unsupported | ExtensionRefusal::UnsupportedSchema,
+                ..
+            } => VendorAdapterError::Unsupported {
+                vendor: binding.host_session.clone(),
+                operation: "capture output".into(),
+                reason: error.to_string(),
+            },
+            _ => transport(binding, "capture output", error),
+        })
     }
 
     fn stop_session(
