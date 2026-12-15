@@ -98,7 +98,7 @@ use crate::session_actions::{
 };
 use crate::settings;
 pub use crate::{HubState, QueuedOperatorPrompt, SavedPromptAttachment};
-use crate::{HubStoreGuard, PromptRoute, PromptTarget, QueueSnapshot};
+use crate::{HubStoreGuard, PromptRoute, PromptTarget, PromptTranscript, QueueSnapshot};
 use crate::{
     PromptAcceptance, PromptDelivery, PromptDeliveryError, QueueChange, QueueMutationError,
 };
@@ -3888,7 +3888,8 @@ fn handle_dynamic_api_routes(
                 let home = state.config.home_override.as_deref();
                 let target = resolve_prompt_target(state, &snap, &session_id);
                 let canonical_id = &target.canonical;
-                let all_turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
+                let all_turns = target.turns(&snap, home);
+                let is_busy = state.prompt_busy(&target, &all_turns);
                 let total_turns = all_turns.len();
                 let limit_opt = match req.query.get("limit").map(|s| s.trim()) {
                     Some("all" | "0") => None,
@@ -3899,12 +3900,10 @@ fn handle_dynamic_api_routes(
                     Some(limit) if total_turns > limit => all_turns[total_turns - limit..].to_vec(),
                     _ => all_turns,
                 };
-                let busy_turns = read_session_transcript_from_snapshot(canonical_id, &snap, home);
-                let is_busy = state.is_session_busy_from_turns(canonical_id, &busy_turns);
-                let QueueSnapshot { queue, unconfirmed } =
-                    state.queue_snapshot(canonical_id, target.alias());
-                let context_usage =
-                    read_session_context_usage_from_snapshot(&session_id, &snap, home);
+                let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
+                let context_usage = target
+                    .transcript_id()
+                    .and_then(|id| read_session_context_usage_from_snapshot(id, &snap, home));
                 let quota_usage =
                     read_session_quota_usage_with_home(canonical_id, home).or_else(|| {
                         if canonical_id == &session_id {
@@ -3929,12 +3928,11 @@ fn handle_dynamic_api_routes(
             }
             ("GET", "queue") => {
                 drain_ready_session_queues(state);
-                let target =
-                    resolve_prompt_target(state, &load_discovery_snapshot(state), &session_id);
+                let snap = load_discovery_snapshot(state);
+                let target = resolve_prompt_target(state, &snap, &session_id);
                 let canonical_id = &target.canonical;
-                let is_busy = state.is_session_busy_released(canonical_id);
-                let QueueSnapshot { queue, unconfirmed } =
-                    state.queue_snapshot(canonical_id, target.alias());
+                let is_busy = prompt_target_busy(state, &snap, &target);
+                let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
                 return HttpResponse::json(
                     200,
                     json!({
@@ -4167,38 +4165,65 @@ pub(crate) fn resolve_prompt_target(
 ) -> PromptTarget {
     let (sessions, routes) =
         discover_sessions_with_routes(snap, state.config.home_override.as_deref(), false);
-    prompt_target(&sessions, &routes, raw)
+    prompt_target(&sessions, &routes, &state.physical_prompt_keys(), raw)
+}
+
+// A native ID owns its exact spelling, including when another session uses it
+// as a persona or a vendor-qualified link. Never break an alias tie by order.
+fn prompt_session<'a>(
+    sessions: &'a [crate::DiscoveredSessionSummary],
+    routes: &RouteTable,
+    id: &str,
+) -> Option<&'a crate::DiscoveredSessionSummary> {
+    if let Some(exact) = sessions.iter().find(|s| s.id == id) {
+        return Some(exact);
+    }
+    let alias = fl_wire::identity::normalize_persona(id);
+    // Provisional Grok and Muse routes can have an empty native ID. A bare
+    // vendor prefix is never a qualified session ID.
+    let qualified = id
+        .split_once('-')
+        .is_some_and(|(_, native)| !native.trim().is_empty());
+    let mut matches = sessions.iter().filter(|s| {
+        s.persona.as_deref().is_some_and(|name| {
+            alias.as_deref() == Some(name)
+                || (qualified
+                    && routes
+                        .get(name)
+                        .is_some_and(|entry| route_matches_session_id(&entry.route, id)))
+        })
+    });
+    let session = matches.next()?;
+    matches.next().is_none().then_some(session)
 }
 
 fn prompt_target(
     sessions: &[crate::DiscoveredSessionSummary],
     routes: &RouteTable,
+    physical_keys: &BTreeSet<String>,
     raw: &str,
 ) -> PromptTarget {
     let id = raw.trim();
-    let session = sessions
-        .iter()
-        .find(|s| s.id == id)
-        .or_else(|| {
-            let alias = fl_wire::identity::normalize_persona(id)?;
-            sessions.iter().find(|s| s.persona.as_ref() == Some(&alias))
-        })
-        .or_else(|| {
-            // Older links qualify a native ID with its vendor prefix.
-            sessions.iter().find(|s| {
-                s.persona
-                    .as_deref()
-                    .and_then(|name| routes.get(name))
-                    .is_some_and(|entry| route_matches_session_id(&entry.route, id))
-            })
-        });
+    let session = prompt_session(sessions, routes, id);
+    let canonical = session.map_or(id, |s| s.id.as_str());
+    // The readers also accept personas. Never use a different session's file.
+    // Only hold auto-drain if we cannot distinguish two actual transcripts.
+    let transcript = if sessions.iter().any(|s| {
+        s.id != canonical && s.persona.as_deref() == Some(canonical) && s.transcript_path.is_some()
+    }) {
+        if session.is_some_and(|s| s.transcript_path.is_some()) {
+            PromptTranscript::Ambiguous
+        } else {
+            PromptTranscript::Absent
+        }
+    } else {
+        PromptTranscript::Canonical
+    };
     let Some(session) = session else {
-        // Preserve the display label without granting an offline row permission
-        // to use a registration first seen after admission.
+        // Offline or ambiguous keys remain individually recoverable by the owner.
         return PromptTarget {
-            canonical: id.to_owned(),
-            persona: Some(id.to_ascii_lowercase()),
-            route: None,
+            transcript,
+            ..PromptTarget::unresolved(id)
         };
     };
     let persona = session.persona.clone();
@@ -4206,10 +4231,42 @@ fn prompt_target(
         .as_deref()
         .and_then(|name| routes.get(name))
         .map(|entry| PromptRoute(std::sync::Arc::new(entry.route.clone())));
+    let mut keys = BTreeSet::from([session.id.clone(), id.to_owned()]);
+    for key in physical_keys.iter().chain(&persona) {
+        // Include legacy spellings only when they resolve back to this target.
+        if (persona
+            .as_ref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(key))
+            || route
+                .as_ref()
+                .is_some_and(|r| route_matches_session_id(r, key)))
+            && prompt_session(sessions, routes, key).is_some_and(|s| s.id == session.id)
+        {
+            keys.insert(key.clone());
+        }
+    }
     PromptTarget {
         canonical: session.id.clone(),
         persona,
         route,
+        keys,
+        transcript,
+    }
+}
+
+impl PromptTarget {
+    fn transcript_id(&self) -> Option<&str> {
+        matches!(self.transcript, PromptTranscript::Canonical).then_some(&self.canonical)
+    }
+
+    fn turns(
+        &self,
+        snap: &DiscoveryStoreSnapshot,
+        home: Option<&Path>,
+    ) -> Vec<crate::TranscriptTurn> {
+        self.transcript_id()
+            .map(|id| read_session_transcript_from_snapshot(id, snap, home))
+            .unwrap_or_default()
     }
 }
 
@@ -4434,34 +4491,39 @@ fn queue_error(error: QueueMutationError) -> HttpResponse {
     HttpResponse::json(status, json!({ "error": message }))
 }
 
-/// Send Now and auto-drain finish the same reservation. Keep the row and both
+/// Send Now and auto-drain finish the same reservation. Keep the row and all
 /// alias fences until the outcome (including any in-flight marker) is recorded.
 fn dispatch_claimed_prompt(
     mut claim: crate::PromptClaim<'_>,
-    target_persona: Option<&str>,
     turns: &[crate::TranscriptTurn],
 ) -> Value {
     let state = claim.state;
+    let target = claim.target;
     let item = claim.item.as_ref().expect("queued dispatch");
-    let persona = item.persona.as_deref().or(target_persona);
+    let persona = target.persona.as_deref().or(item.persona.as_deref());
     let accepted_at = stamp::now().to_string();
     let result = dispatch_operator_prompt_for_session(
         state,
-        item.route.as_deref(),
+        item.route.as_deref().filter(|saved| {
+            target
+                .route
+                .as_deref()
+                .is_some_and(|found| same_registration(saved, found))
+        }),
         persona,
-        &claim.canonical,
+        &target.canonical,
         &item.by,
         &item.effective_body,
     );
     let busy = if result.is_ok() {
-        state.mark_session_in_flight_from_turns(&claim.canonical, turns);
+        state.mark_session_in_flight_from_turns(&target.canonical, turns);
         true
     } else {
-        state.is_session_busy_from_turns(&claim.canonical, turns)
+        state.prompt_busy(target, turns)
     };
     let mut data = with_operator_delivery(
         json!({
-            "session_id": claim.canonical,
+            "session_id": target.canonical,
             "persona": persona,
             "queued": result.is_err(),
             "is_busy": busy,
@@ -4482,7 +4544,7 @@ fn dispatch_claimed_prompt(
         state.broadcast("session", "prompt_sent", data.clone());
     }
     let update = json!({
-        "session_id": claim.canonical,
+        "session_id": target.canonical,
         "persona": data["persona"],
         "queue": data["queue"],
         "is_busy": busy,
@@ -4511,17 +4573,18 @@ pub fn drain_ready_session_queues(state: &HubState) {
     };
     let home = state.config.home_override.as_deref();
     let (sessions, routes) = discover_sessions_with_routes(&snap, home, false);
+    let physical_keys = state.physical_prompt_keys();
     let mut seen = BTreeSet::new();
     for session_id in keys {
-        let target = prompt_target(&sessions, &routes, &session_id);
+        let target = prompt_target(&sessions, &routes, &physical_keys, &session_id);
         if !seen.insert(target.canonical.clone()) {
             continue;
         }
-        let turns = read_session_transcript_from_snapshot(&target.canonical, &snap, home);
-        if !state.is_session_busy_from_turns(&target.canonical, &turns)
-            && let Ok(claim) = state.claim_queued_prompt(&target.canonical, target.alias(), None)
+        let turns = target.turns(&snap, home);
+        if !state.prompt_busy(&target, &turns)
+            && let Ok(claim) = state.claim_queued_prompt(&target, None)
         {
-            dispatch_claimed_prompt(claim, target.persona.as_deref(), &turns);
+            dispatch_claimed_prompt(claim, &turns);
         }
     }
 }
@@ -4534,23 +4597,21 @@ fn handle_post_queued_prompt_send_now(
 ) -> HttpResponse {
     let snap = load_discovery_snapshot(state);
     let target = resolve_prompt_target(state, &snap, raw_session_id);
-    let claim = match state.claim_queued_prompt(
-        &target.canonical,
-        target.alias(),
-        Some((authority, prompt_id)),
-    ) {
+    let claim = match state.claim_queued_prompt(&target, Some((authority, prompt_id))) {
         Ok(claim) => claim,
         Err(error) => return queue_error(error),
     };
-    let turns = read_session_transcript_from_snapshot(
-        &target.canonical,
-        &snap,
-        state.config.home_override.as_deref(),
-    );
-    HttpResponse::json(
-        200,
-        dispatch_claimed_prompt(claim, target.persona.as_deref(), &turns),
-    )
+    let turns = target.turns(&snap, state.config.home_override.as_deref());
+    HttpResponse::json(200, dispatch_claimed_prompt(claim, &turns))
+}
+
+fn prompt_target_busy(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    target: &PromptTarget,
+) -> bool {
+    let turns = target.turns(snap, state.config.home_override.as_deref());
+    state.prompt_busy(target, &turns)
 }
 
 fn handle_patch_queued_prompt(
@@ -4575,26 +4636,23 @@ fn handle_patch_queued_prompt(
         return HttpResponse::json(400, json!({ "error": "prompt must not be empty" }));
     }
 
-    let target = resolve_prompt_target(state, &load_discovery_snapshot(state), raw_session_id);
+    let snap = load_discovery_snapshot(state);
+    let target = resolve_prompt_target(state, &snap, raw_session_id);
     let canonical_id = &target.canonical;
-    let (item, QueueSnapshot { queue, unconfirmed }) = match state.change_queued_prompt(
-        authority,
-        canonical_id,
-        target.alias(),
-        prompt_id,
-        QueueChange::Edit(trimmed),
-    ) {
-        Ok(updated) => updated,
-        Err(error) => return queue_error(error),
-    };
+    let (item, QueueSnapshot { queue, unconfirmed }) =
+        match state.change_queued_prompt(authority, &target, prompt_id, QueueChange::Edit(trimmed))
+        {
+            Ok(updated) => updated,
+            Err(error) => return queue_error(error),
+        };
 
-    let is_busy = state.is_session_busy_released(canonical_id);
+    let is_busy = prompt_target_busy(state, &snap, &target);
     state.broadcast(
         "session",
         "queue_updated",
         json!({
             "session_id": canonical_id,
-            "persona": item.persona.clone().or(target.persona),
+            "persona": target.persona.or(item.persona.clone()),
             "is_busy": is_busy,
             "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
@@ -4620,26 +4678,22 @@ fn handle_delete_queued_prompt(
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
-    let target = resolve_prompt_target(state, &load_discovery_snapshot(state), raw_session_id);
+    let snap = load_discovery_snapshot(state);
+    let target = resolve_prompt_target(state, &snap, raw_session_id);
     let canonical_id = &target.canonical;
-    let (item, QueueSnapshot { queue, unconfirmed }) = match state.change_queued_prompt(
-        authority,
-        canonical_id,
-        target.alias(),
-        prompt_id,
-        QueueChange::Remove,
-    ) {
-        Ok(removed) => removed,
-        Err(error) => return queue_error(error),
-    };
+    let (item, QueueSnapshot { queue, unconfirmed }) =
+        match state.change_queued_prompt(authority, &target, prompt_id, QueueChange::Remove) {
+            Ok(removed) => removed,
+            Err(error) => return queue_error(error),
+        };
 
-    let is_busy = state.is_session_busy_released(canonical_id);
+    let is_busy = prompt_target_busy(state, &snap, &target);
     state.broadcast(
         "session",
         "queue_updated",
         json!({
             "session_id": canonical_id,
-            "persona": item.persona.or(target.persona),
+            "persona": target.persona.or(item.persona),
             "is_busy": is_busy,
             "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
@@ -4696,28 +4750,44 @@ fn handle_post_session_prompt(
         );
     }
 
+    // Reject the whole batch before draining ready prompts or writing any files.
+    let mut attachments = Vec::with_capacity(payload.attachments.len());
+    for att in payload.attachments {
+        let raw_b64 = match att.data_base64.find(";base64,") {
+            Some(pos) if att.data_base64.trim_start().starts_with("data:") => {
+                &att.data_base64[pos + ";base64,".len()..]
+            }
+            _ => att.data_base64.as_str(),
+        };
+        match base64::engine::general_purpose::STANDARD.decode(raw_b64.trim()) {
+            Ok(bytes) => attachments.push((att.name, att.media_type, bytes)),
+            Err(e) => {
+                return HttpResponse::json(
+                    400,
+                    json!({ "error": format!("invalid base64 in attachment `{}`: {e}", att.name) }),
+                );
+            }
+        }
+    }
+
     let snap = load_discovery_snapshot(state);
     let target = resolve_prompt_target(state, &snap, session_id);
     drain_ready_session_queues(state);
     let canonical_session_id = &target.canonical;
     let target_persona = &target.persona;
-    let turns = read_session_transcript_from_snapshot(
-        canonical_session_id,
-        &snap,
-        state.config.home_override.as_deref(),
-    );
-    let busy = state.is_session_busy_from_turns(canonical_session_id, &turns);
+    let turns = target.turns(&snap, state.config.home_override.as_deref());
+    let busy = state.prompt_busy(&target, &turns);
     let claim = if !payload.send_now && busy {
         None
     } else {
-        match state.claim_direct_prompt(canonical_session_id, target.alias(), payload.send_now) {
+        match state.claim_direct_prompt(&target, payload.send_now) {
             Ok(claim) => claim,
             Err(error) => return queue_error(error),
         }
     };
 
-    let mut saved_attachments = Vec::with_capacity(payload.attachments.len());
-    if !payload.attachments.is_empty() {
+    let mut saved_attachments = Vec::with_capacity(attachments.len());
+    if !attachments.is_empty() {
         let dir = attachments_dir(state);
         if let Err(e) = fs::create_dir_all(&dir) {
             return HttpResponse::json(
@@ -4726,24 +4796,8 @@ fn handle_post_session_prompt(
             );
         }
         let now_ms = stamp::now().unix_millis();
-        for (idx, att) in payload.attachments.iter().enumerate() {
-            let raw_b64 = match att.data_base64.find(";base64,") {
-                Some(pos) if att.data_base64.trim_start().starts_with("data:") => {
-                    &att.data_base64[pos + ";base64,".len()..]
-                }
-                _ => att.data_base64.as_str(),
-            };
-            let decoded = match base64::engine::general_purpose::STANDARD.decode(raw_b64.trim()) {
-                Ok(b) => b,
-                Err(e) => {
-                    return HttpResponse::json(
-                        400,
-                        json!({ "error": format!("invalid base64 in attachment `{}`: {e}", att.name) }),
-                    );
-                }
-            };
-            let mut sanitized: String = att
-                .name
+        for (idx, (name, media_type, decoded)) in attachments.into_iter().enumerate() {
+            let mut sanitized: String = name
                 .chars()
                 .map(|c| {
                     if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
@@ -4765,10 +4819,10 @@ fn handle_post_session_prompt(
                     json!({ "error": format!("failed to write attachment: {e}") }),
                 );
             }
-            let media_type = if att.media_type.trim().is_empty() {
+            let media_type = if media_type.trim().is_empty() {
                 mime_type_for_path(&saved_path).to_string()
             } else {
-                att.media_type.trim().to_string()
+                media_type.trim().to_string()
             };
             saved_attachments.push(SavedPromptAttachment {
                 name: sanitized,
@@ -4842,8 +4896,7 @@ fn handle_post_session_prompt(
             &effective_body,
         )
     });
-    let QueueSnapshot { queue, unconfirmed } =
-        state.queue_snapshot(canonical_session_id, target.alias());
+    let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
     let data = with_operator_delivery(
         json!({
             "session_id": canonical_session_id,
