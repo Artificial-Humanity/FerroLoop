@@ -519,6 +519,27 @@ impl fmt::Display for WireImportRejectReason {
     }
 }
 
+/// Decide delivery ownership before a Hub envelope becomes visible to Wire.
+/// A group reserves only recipients with a local route in the admission snapshot.
+#[derive(Debug, Clone)]
+pub enum WireHubDelivery {
+    Inline,
+    Hosted,
+    Peer,
+    Group(BTreeSet<String>),
+}
+
+impl WireHubDelivery {
+    pub fn validate(&self, address: &WireAddress) -> Result<(), crate::store::StoreError> {
+        if address.is_direct() == matches!(self, Self::Group(_)) {
+            return Err(crate::store::StoreError::InvalidState(
+                "Wire delivery admission does not match the recipient address".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Durable proof of the recipient selected when direct mail was first accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

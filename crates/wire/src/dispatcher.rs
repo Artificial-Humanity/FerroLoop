@@ -522,7 +522,8 @@ where
         receipt,
         true,
         result.unwrap_or(DeliveryStatus::Pending),
-        true,
+        // A local group receipt was reserved before publication.
+        msg.to.is_direct(),
         at,
     )
 }

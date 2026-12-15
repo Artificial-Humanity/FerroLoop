@@ -19,9 +19,9 @@ use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
     WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard,
-    WireDeliveryRuntime, WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport,
-    WireInboxItem, WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
-    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
+    WireDeliveryRuntime, WireFilter, WireHubDelivery, WireImportBatch, WireImportRejectReason,
+    WireImportReport, WireInboxItem, WireMessage, WireQueueGuardArm, WireQueueGuardEvidence,
+    WireQueueGuardHeads, WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
     resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
     wire_import_hosted_recipient,
 };
@@ -141,6 +141,8 @@ fn require_new_wire_message(txn: &super::Txn, id: &MessageId) -> Result<(), Stor
         WIRE_CLAIMED_HOSTED,
         WIRE_PEER_INBOX_ONLY,
         doc::WIRE_PENDING_PUBLICATION,
+        doc::WIRE_PENDING_RECEIPTS,
+        doc::WIRE_HUB_LOCAL,
     ]
     .into_iter()
     .any(|collection| txn.get(collection, id.as_str()).is_some());
@@ -165,7 +167,14 @@ fn put_wire_receipt(
 ) -> Result<(), StoreError> {
     doc::raise_format(txn, FORMAT_WITH_WIRE)?;
     doc::put_json(txn, WIRE_INBOX, key, receipt)?;
-    append_wire_receipt(txn, receipt)
+    append_wire_receipt(txn, receipt)?;
+    let id = receipt.message_id.as_str();
+    if txn.get(doc::WIRE_HUB_LOCAL, id).is_some() {
+        let revision = doc::get_json::<u64>(txn, doc::META, NEXT_WIRE_RCPT_SEQ)?
+            .ok_or_else(|| decode("missing Wire receipt sequence"))?;
+        doc::put_json(txn, doc::WIRE_PENDING_RECEIPTS, id, &revision)?;
+    }
+    Ok(())
 }
 
 fn recipient_candidates(
@@ -460,9 +469,9 @@ impl<'a> PreparedWireSend<'a> {
             let rcpt = DeliveryReceipt {
                 message_id: msg.id.clone(),
                 recipient_id: recipient_id.clone(),
+                attempts: mode.group_attempts(&recipient_name),
                 recipient_name,
                 status: DeliveryStatus::Pending,
-                attempts: 0,
                 updated_at: args.at.clone(),
                 acked_at: None,
             };
@@ -481,10 +490,19 @@ impl<'a> PreparedWireSend<'a> {
             append_wire_receipt_with_check(txn, &rcpt, enrollment.is_some())?;
             receipts.push(rcpt);
         }
-        if matches!(mode, WireSendMode::Inline) {
+        if let WireSendMode::Hub(delivery) = mode {
+            doc::put_json(
+                txn,
+                doc::WIRE_HUB_LOCAL,
+                msg.id.as_str(),
+                &!matches!(delivery, WireHubDelivery::Peer),
+            )?;
             doc::put_unit(txn, doc::WIRE_PENDING_PUBLICATION, msg.id.as_str());
         }
-        let awaiting_daemon = matches!(mode, WireSendMode::Daemon);
+        let awaiting_daemon = matches!(
+            mode,
+            WireSendMode::Daemon | WireSendMode::Hub(WireHubDelivery::Hosted)
+        );
         let direct_queued_at = mode.direct_queued_at(&msg);
         if let Some(queued_at) = direct_queued_at
             && msg.to.is_direct()
@@ -1291,6 +1309,8 @@ fn stage_wire_delivery_claim(
     let legacy_claim = guard.legacy_external_claim();
     let key = doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str());
     if !receipt.is_unattempted()
+        || doc::get_json::<bool>(txn, doc::WIRE_HUB_LOCAL, receipt.message_id.as_str())?
+            == Some(false)
         || txn.get(WIRE_QUEUE_GUARD, &key).is_some()
         || !doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)?.is_some_and(|current| {
             current.recipient_id == receipt.recipient_id
@@ -1423,11 +1443,13 @@ impl MessageStore for FerroStore {
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
-    fn send_wire_for_publication(
+    fn send_wire_from_hub(
         &self,
         args: SendWireArgs,
+        delivery: &WireHubDelivery,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, WireSendMode::Inline, false, None)
+        delivery.validate(&args.to)?;
+        self.send_wire_inner(args, WireSendMode::Hub(delivery), false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1454,6 +1476,34 @@ impl MessageStore for FerroStore {
                 .into_iter()
                 .map(|(id, _)| Ok(MessageId(Iri::parse(&id).map_err(decode)?)))
                 .collect()
+        })
+    }
+
+    fn list_wire_receipt_publications(&self) -> Result<Vec<(MessageId, u64)>, StoreError> {
+        self.with_read(|txn| {
+            txn.scan(doc::WIRE_PENDING_RECEIPTS)
+                .into_iter()
+                .map(|(id, value)| {
+                    Ok((
+                        MessageId(Iri::parse(&id).map_err(decode)?),
+                        serde_json::from_value(value).map_err(decode)?,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    fn clear_wire_receipt_publication(
+        &self,
+        id: &MessageId,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.with_write(|txn| {
+            if doc::get_json::<u64>(txn, doc::WIRE_PENDING_RECEIPTS, id.as_str())? == Some(revision)
+            {
+                txn.delete(doc::WIRE_PENDING_RECEIPTS, id.as_str());
+            }
+            Ok(())
         })
     }
 
@@ -1497,6 +1547,9 @@ impl MessageStore for FerroStore {
                 [(WIRE_AWAITING_DAEMON, false), (WIRE_AWAITING_HOSTED, true)]
             {
                 for (id, value) in txn.scan(table) {
+                    if doc::get_json::<bool>(txn, doc::WIRE_HUB_LOCAL, &id)? == Some(false) {
+                        continue;
+                    }
                     let iri = Iri::parse(&id).map_err(decode)?;
                     let (queued_at, hosted) = if hosted_only {
                         let proof: HostedDeliveryAdmission =
@@ -1524,7 +1577,9 @@ impl MessageStore for FerroStore {
         self.with_read(|txn| {
             let mut proved = BTreeMap::new();
             for id in messages {
-                if txn.get(WIRE_PEER_INBOX_ONLY, id.as_str()).is_some() {
+                if doc::get_json::<bool>(txn, doc::WIRE_HUB_LOCAL, id.as_str())? == Some(true)
+                    || txn.get(WIRE_PEER_INBOX_ONLY, id.as_str()).is_some()
+                {
                     continue;
                 }
                 let Some(proof) = doc::get_json::<HostedDeliveryAdmission>(
@@ -2219,6 +2274,13 @@ impl MessageStore for FerroStore {
             let to_prune: Vec<WireMessage> = all_messages
                 .into_iter()
                 .filter(|msg| !protected.contains(&msg.id))
+                .filter(|msg| {
+                    txn.get(doc::WIRE_PENDING_PUBLICATION, msg.id.as_str())
+                        .is_none()
+                        && txn
+                            .get(doc::WIRE_PENDING_RECEIPTS, msg.id.as_str())
+                            .is_none()
+                })
                 .filter(|msg| fl_core::ferrowire::wire_message_prune_eligible(msg, &before))
                 .filter(|msg| {
                     all_receipts
@@ -2243,6 +2305,8 @@ impl MessageStore for FerroStore {
                 txn.delete(WIRE_CLAIMED_HOSTED, msg.id.as_str());
                 txn.delete(WIRE_PEER_INBOX_ONLY, msg.id.as_str());
                 txn.delete(doc::WIRE_PENDING_PUBLICATION, msg.id.as_str());
+                txn.delete(doc::WIRE_HUB_LOCAL, msg.id.as_str());
+                txn.delete(doc::WIRE_PENDING_RECEIPTS, msg.id.as_str());
                 txn.delete(
                     WIRE_THREADS,
                     doc::pair(msg.thread_id.as_str(), msg.id.as_str()),

@@ -5,11 +5,10 @@ use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
     WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
-    WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
-    WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
-    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
-    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
-    wire_import_hosted_recipient,
+    WireFilter, WireHubDelivery, WireImportBatch, WireImportRejectReason, WireImportReport,
+    WireInboxItem, WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
+    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts, resolve_recipients,
+    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
@@ -35,19 +34,31 @@ pub(crate) enum WireSendMode<'a> {
     Mailbox,
     Daemon,
     RecoverHosted(&'a At),
-    Inline,
+    Hub(&'a WireHubDelivery),
 }
 
 impl<'a> WireSendMode<'a> {
+    // Group delivery has no singleton claim. Reserve the attempt for each
+    // local recipient before a peer can observe its first journal row.
+    pub(crate) fn group_attempts(self, name: &str) -> u32 {
+        u32::from(matches!(self, Self::Hub(WireHubDelivery::Group(local)) if local.contains(name)))
+    }
+
     pub(crate) fn direct_queued_at(self, message: &'a WireMessage) -> Option<&'a At> {
         match self {
             Self::Mailbox => None,
-            Self::Daemon | Self::Inline => Some(&message.created_at),
+            Self::Daemon | Self::Hub(_) => Some(&message.created_at),
             Self::RecoverHosted(at) => Some(at),
         }
     }
 }
 
+// Presence identifies Hub mail. The ownership decision and envelope become
+// visible together and stay together until prune, including after publication.
+pub(crate) const WIRE_HUB_LOCAL: TableDefinition<&str, bool> =
+    TableDefinition::new("wire_hub_local");
+pub(crate) const WIRE_PENDING_RECEIPTS: TableDefinition<&str, u64> =
+    TableDefinition::new("wire_pending_receipts");
 pub(crate) const WIRE_PENDING_PUBLICATION: TableDefinition<&str, ()> =
     TableDefinition::new("wire_pending_publication");
 pub(crate) const WIRE_MESSAGES: TableDefinition<&str, &str> = TableDefinition::new("wire_messages");
@@ -128,7 +139,21 @@ fn put_wire_receipt_in(
         .map_err(backend)?
         .insert(key, json.as_str())
         .map_err(backend)?;
-    append_wire_receipt_in(tx, receipt)
+    append_wire_receipt_in(tx, receipt)?;
+    if RedbStore::hub_local_in(tx, key.1)?.is_some() {
+        let revision = tx
+            .open_table(META)
+            .map_err(backend)?
+            .get(NEXT_WIRE_RCPT_SEQ)
+            .map_err(backend)?
+            .ok_or_else(|| decode("missing Wire receipt sequence"))?
+            .value();
+        tx.open_table(WIRE_PENDING_RECEIPTS)
+            .map_err(backend)?
+            .insert(key.1, revision)
+            .map_err(backend)?;
+    }
+    Ok(())
 }
 
 fn read_guarded_wire_receipt(
@@ -168,6 +193,26 @@ fn guarded_wire_heads(
 }
 
 impl RedbStore {
+    fn hub_local_in(tx: &redb::WriteTransaction, id: &str) -> Result<Option<bool>, StoreError> {
+        if !Self::wtx_has_table(tx, WIRE_HUB_LOCAL.name())? {
+            return Ok(None);
+        }
+        Ok(tx
+            .open_table(WIRE_HUB_LOCAL)
+            .map_err(backend)?
+            .get(id)
+            .map_err(backend)?
+            .map(|value| value.value()))
+    }
+
+    fn hub_local(tx: &redb::ReadTransaction, id: &str) -> Result<Option<bool>, StoreError> {
+        match tx.open_table(WIRE_HUB_LOCAL) {
+            Ok(table) => Ok(table.get(id).map_err(backend)?.map(|value| value.value())),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(error) => Err(backend(error)),
+        }
+    }
+
     fn claim_wire_delivery_with_dependency(
         &self,
         receipt: &DeliveryReceipt,
@@ -178,6 +223,7 @@ impl RedbStore {
         let legacy_claim = guard.legacy_external_claim();
         let tx = self.db.begin_write().map_err(backend)?;
         if !receipt.is_unattempted()
+            || Self::hub_local_in(&tx, receipt.message_id.as_str())? == Some(false)
             || Self::wire_peer_inbox_only_in(&tx, receipt.message_id.as_str())?
             || Self::wire_queue_guarded_in(
                 &tx,
@@ -1189,9 +1235,9 @@ impl RedbStore {
                 let rcpt = DeliveryReceipt {
                     message_id: msg.id.clone(),
                     recipient_id: recipient_id.clone(),
+                    attempts: mode.group_attempts(&recipient_name),
                     recipient_name,
                     status: DeliveryStatus::Pending,
-                    attempts: 0,
                     updated_at: args.at.clone(),
                     acked_at: None,
                 };
@@ -1207,13 +1253,20 @@ impl RedbStore {
                 receipts.push(rcpt);
             }
         }
-        if matches!(mode, WireSendMode::Inline) {
+        if let WireSendMode::Hub(delivery) = mode {
+            tx.open_table(WIRE_HUB_LOCAL)
+                .map_err(backend)?
+                .insert(msg.id.as_str(), !matches!(delivery, WireHubDelivery::Peer))
+                .map_err(backend)?;
             tx.open_table(WIRE_PENDING_PUBLICATION)
                 .map_err(backend)?
                 .insert(msg.id.as_str(), ())
                 .map_err(backend)?;
         }
-        let awaiting_daemon = matches!(mode, WireSendMode::Daemon);
+        let awaiting_daemon = matches!(
+            mode,
+            WireSendMode::Daemon | WireSendMode::Hub(WireHubDelivery::Hosted)
+        );
         let direct_queued_at = mode.direct_queued_at(&msg);
         let marker = if let Some(queued_at) = direct_queued_at
             && msg.to.is_direct()
@@ -1282,6 +1335,17 @@ impl RedbStore {
         tx: &redb::WriteTransaction,
         id: &MessageId,
     ) -> Result<(), StoreError> {
+        if Self::hub_local_in(tx, id.as_str())?.is_some()
+            || (Self::wtx_has_table(tx, WIRE_PENDING_RECEIPTS.name())?
+                && tx
+                    .open_table(WIRE_PENDING_RECEIPTS)
+                    .map_err(backend)?
+                    .get(id.as_str())
+                    .map_err(backend)?
+                    .is_some())
+        {
+            return Err(StoreError::AlreadyExists(id.iri().clone()));
+        }
         for table in [
             IDS,
             WIRE_MESSAGES,
@@ -1431,11 +1495,13 @@ impl MessageStore for RedbStore {
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
-    fn send_wire_for_publication(
+    fn send_wire_from_hub(
         &self,
         args: SendWireArgs,
+        delivery: &WireHubDelivery,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, WireSendMode::Inline, false, None)
+        delivery.validate(&args.to)?;
+        self.send_wire_inner(args, WireSendMode::Hub(delivery), false, None)
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
@@ -1471,6 +1537,45 @@ impl MessageStore for RedbStore {
                 Ok(MessageId(Iri::parse(id.value()).map_err(decode)?))
             })
             .collect()
+    }
+
+    fn list_wire_receipt_publications(&self) -> Result<Vec<(MessageId, u64)>, StoreError> {
+        let tx = self.db.begin_read().map_err(backend)?;
+        let table = match tx.open_table(WIRE_PENDING_RECEIPTS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(backend(error)),
+        };
+        table
+            .iter()
+            .map_err(backend)?
+            .map(|row| {
+                let (key, revision) = row.map_err(backend)?;
+                Ok((
+                    MessageId(Iri::parse(key.value()).map_err(decode)?),
+                    revision.value(),
+                ))
+            })
+            .collect()
+    }
+
+    fn clear_wire_receipt_publication(
+        &self,
+        id: &MessageId,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        {
+            let mut table = tx.open_table(WIRE_PENDING_RECEIPTS).map_err(backend)?;
+            if table
+                .get(id.as_str())
+                .map_err(backend)?
+                .is_some_and(|row| row.value() == revision)
+            {
+                table.remove(id.as_str()).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)
     }
 
     fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError> {
@@ -1540,6 +1645,9 @@ impl MessageStore for RedbStore {
             };
             for row in table.iter().map_err(backend)? {
                 let (k, v) = row.map_err(backend)?;
+                if Self::hub_local(&tx, k.value())? == Some(false) {
+                    continue;
+                }
                 let iri = Iri::parse(k.value()).map_err(decode)?;
                 let (queued_at, hosted) = if hosted_only {
                     let proof: HostedDeliveryAdmission =
@@ -1582,6 +1690,9 @@ impl MessageStore for RedbStore {
         let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
         let mut proved = BTreeMap::new();
         for id in messages {
+            if Self::hub_local(&tx, id.as_str())? == Some(true) {
+                continue;
+            }
             if let Some(markers) = &inbox_only
                 && markers.get(id.as_str()).map_err(backend)?.is_some()
             {
@@ -2452,7 +2563,7 @@ impl MessageStore for RedbStore {
 
     fn prune_wire(&self, before: At) -> Result<usize, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
-        let protected = match Self::wire_retention_in(&tx)?.0 {
+        let mut protected = match Self::wire_retention_in(&tx)?.0 {
             Some(state) => state.protected_messages(|pin| Self::retained_wire_receipt(&tx, pin))?,
             None => BTreeSet::new(),
         };
@@ -2483,6 +2594,30 @@ impl MessageStore for RedbStore {
             Vec::new()
         };
 
+        if Self::wtx_has_table(&tx, WIRE_PENDING_PUBLICATION.name())? {
+            for row in tx
+                .open_table(WIRE_PENDING_PUBLICATION)
+                .map_err(backend)?
+                .iter()
+                .map_err(backend)?
+            {
+                protected.insert(MessageId(
+                    Iri::parse(row.map_err(backend)?.0.value()).map_err(decode)?,
+                ));
+            }
+        }
+        if Self::wtx_has_table(&tx, WIRE_PENDING_RECEIPTS.name())? {
+            for row in tx
+                .open_table(WIRE_PENDING_RECEIPTS)
+                .map_err(backend)?
+                .iter()
+                .map_err(backend)?
+            {
+                protected.insert(MessageId(
+                    Iri::parse(row.map_err(backend)?.0.value()).map_err(decode)?,
+                ));
+            }
+        }
         let to_prune: Vec<WireMessage> = all_messages
             .into_iter()
             .filter(|msg| !protected.contains(&msg.id))
@@ -2513,6 +2648,16 @@ impl MessageStore for RedbStore {
                 .remove(msg.id.as_str())
                 .map_err(backend)?;
             Self::remove_wire_delivery_markers(&tx, &msg.id)?;
+            if Self::hub_local_in(&tx, msg.id.as_str())?.is_some() {
+                tx.open_table(WIRE_HUB_LOCAL)
+                    .map_err(backend)?
+                    .remove(msg.id.as_str())
+                    .map_err(backend)?;
+                tx.open_table(WIRE_PENDING_RECEIPTS)
+                    .map_err(backend)?
+                    .remove(msg.id.as_str())
+                    .map_err(backend)?;
+            }
             for definition in [
                 WIRE_CLAIMED_HOSTED,
                 WIRE_PEER_INBOX_ONLY,

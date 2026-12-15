@@ -65,7 +65,7 @@ use fl_store::registry_authority::RegistryAuthorityIdentity;
 use fl_wire::CodexThreadUnavailable;
 use fl_wire::daemon::WorkspaceReceiptAck;
 use fl_wire::dispatcher::{
-    ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, MAX_DELIVER,
+    ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError,
     OperatorPromptError as WireOperatorPromptError, OperatorPromptIntent, OperatorPromptOutcome,
     PushError, SessionResetMode, clear_or_reforge_session, deliver_inline_mail,
     deliver_to_live_grok_pane, preflight_session_reset, push_operator_prompt_to_route,
@@ -2491,13 +2491,9 @@ fn admit_inline_mail(
 ) -> Option<fl_wire::identity::VendorRoute> {
     let name = &receipt.recipient_name;
     let path = state.route_files().primary();
-    if !msg.to.is_direct() {
-        return RouteTable::load(Some(&path))
-            .get(name)
-            .map(|entry| entry.route.clone());
-    }
     let store = state.open_store().ok()?;
-    if retry {
+    // A group reserves each local recipient in the acceptance transaction.
+    if retry || !msg.to.is_direct() {
         return RouteTable::with_admission_snapshot(&path, |live| {
             let entry = live.get(name)?;
             hosted_codex_assistant_binding(&*store, name)
@@ -2635,22 +2631,90 @@ fn handle_post_wire_send(
     let Ok(recipient) = recipient else {
         return store_open_failure();
     };
-    let queue_for_daemon = if let Some(persona) = recipient {
-        let Ok(binding) = hosted_codex_assistant_binding(&*store, &persona) else {
+    use fl_core::ferrowire::WireHubDelivery;
+    let files = state.route_files();
+    let mut scanned = false;
+    let hosted = |store: &AnyStore| -> Result<bool, fl_core::store::StoreError> {
+        match recipient.as_deref() {
+            Some(name) => Ok(hosted_codex_assistant_binding(store, name)?.is_some()),
+            None => Ok(false),
+        }
+    };
+    let Ok(owned) = hosted(&store) else {
+        return store_open_failure();
+    };
+    // This preview only decides whether discovery is worth doing. Store
+    // resolves the actual membership in the acceptance transaction.
+    let candidates = if args.to.is_direct() {
+        recipient.iter().cloned().collect::<Vec<_>>()
+    } else {
+        let (Ok(agents), Ok(areas)) = (store.list_agents(None, false), store.list_areas()) else {
             return store_open_failure();
         };
-        binding.is_some()
-    } else {
-        false
+        fl_core::ferrowire::resolve_recipients(
+            &args.to,
+            args.sender_id.as_ref(),
+            &args.sender_name,
+            &agents,
+            &areas,
+        )
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
     };
-    // Wire revalidates the launch before transport. Commit the message and its
-    // marker together so delivery can continue after a service restart.
-    let stored = if queue_for_daemon {
-        store.send_wire_awaiting_daemon(args)
-    } else {
-        store.send_wire_for_publication(args)
+    // Release the Store across discovery and then re-read the winner.
+    drop(store);
+    if !owned && !candidates.is_empty() {
+        let routes = files.load();
+        if !crate::discovery::saved_routes_fresh(files, Instant::now())
+            || candidates.iter().any(|name| {
+                routes
+                    .get(name)
+                    .is_none_or(|entry| crate::lifecycle::undeliverable(&entry.route).is_some())
+            })
+        {
+            scan_routes_once(files, &mut scanned);
+        }
+    }
+    let Ok(store) = open_store_response(state) else {
+        return store_open_failure();
     };
-    let (msg, mut receipts) = match stored {
+    let Ok(owned) = hosted(&store) else {
+        return store_open_failure();
+    };
+    let direct = args.to.is_direct();
+    let accept = |delivery: WireHubDelivery| {
+        let inline = matches!(
+            delivery,
+            WireHubDelivery::Inline | WireHubDelivery::Group(_)
+        );
+        store
+            .send_wire_from_hub(args, &delivery)
+            .map(|pair| (pair, inline))
+    };
+    let stored = if owned {
+        accept(WireHubDelivery::Hosted)
+    } else {
+        // Publish only after the Store has made the ownership decision durable.
+        // A later registration cannot reclaim a receipt already offered to peers.
+        match RouteTable::with_admission_snapshot(&files.primary(), |live| {
+            let delivery = if !direct {
+                WireHubDelivery::Group(live.entries.keys().cloned().collect())
+            } else if recipient
+                .as_deref()
+                .is_some_and(|name| live.get(name).is_some())
+            {
+                WireHubDelivery::Inline
+            } else {
+                WireHubDelivery::Peer
+            };
+            accept(delivery)
+        }) {
+            Ok(stored) => stored,
+            Err(error) => return HttpResponse::json(503, json!({ "error": error.to_string() })),
+        }
+    };
+    let ((msg, mut receipts), inline) = match stored {
         Ok(res) => res,
         Err(e) => return HttpResponse::json(400, json!({ "error": e.to_string() })),
     };
@@ -2660,33 +2724,16 @@ fn handle_post_wire_send(
         state.broadcast("wire", "message_sent", event_data.clone());
         HttpResponse::json(200, event_data)
     };
-    if queue_for_daemon {
+    if !inline {
         return respond(msg, receipts);
     }
 
-    let files = state.route_files();
-    let routes = files.load();
-    let mut scanned = false;
     let deliverable = |rcpt: &DeliveryReceipt| {
         rcpt.status == DeliveryStatus::Pending
-            && rcpt.attempts < MAX_DELIVER
+            && rcpt.attempts == u32::from(!msg.to.is_direct())
             && normalize_persona(&rcpt.recipient_name).is_some()
     };
-    if receipts.iter().any(|rcpt| {
-        deliverable(rcpt)
-            && (routes.get(&rcpt.recipient_name).is_none()
-                || !crate::discovery::saved_routes_fresh(files, Instant::now()))
-    }) {
-        scan_routes_once(files, &mut scanned);
-    }
     for rcpt in receipts.iter_mut().filter(|r| deliverable(r)) {
-        if !scanned
-            && routes
-                .get(&rcpt.recipient_name)
-                .is_some_and(|entry| crate::lifecycle::undeliverable(&entry.route).is_some())
-        {
-            scan_routes_once(files, &mut scanned);
-        }
         let Some(route) = admit_inline_mail(state, &msg, rcpt, false) else {
             continue;
         };

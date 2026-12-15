@@ -2726,11 +2726,13 @@ impl RouteTable {
         path: &Path,
         admit: impl FnOnce(&Self) -> T,
     ) -> io::Result<T> {
-        let (_guards, routes) = Self::lock_snapshot_for_deferred_admission(
-            Some(path),
-            #[cfg(test)]
-            None,
-            Instant::now() + Duration::from_secs(2),
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let legacy = Self::durable_fallback_path(path);
+        let (_guards, routes) = Self::lock_deferred_route_files(
+            path,
+            legacy.as_deref(),
+            |path| Self::lock_registration_file_until(path, deadline),
+            |path| Self::read_snapshot(path, true),
         )?;
         Ok(admit(&routes))
     }
@@ -2752,21 +2754,25 @@ impl RouteTable {
         let legacy = Self::durable_fallback_path(&primary);
         #[cfg(test)]
         let legacy = legacy_override.map(Path::to_path_buf).or(legacy);
-        Self::lock_deferred_route_files(&primary, legacy.as_deref(), |path| {
-            Self::lock_registration_file_until(path, deadline)
-        })
+        Self::lock_deferred_route_files(
+            &primary,
+            legacy.as_deref(),
+            |path| Self::lock_registration_file_until(path, deadline),
+            Self::read_writer_file,
+        )
     }
 
     fn lock_deferred_route_files(
         primary: &Path,
         legacy: Option<&Path>,
         mut lock: impl FnMut(&Path) -> io::Result<fs::File>,
+        read: impl Fn(&Path) -> io::Result<Option<Self>>,
     ) -> io::Result<(LockedRouteSnapshot, Self)> {
         let mut guards = LockedRouteSnapshot {
             _primary: lock(primary)?,
             _legacy: None,
         };
-        if let Some(table) = Self::read_writer_file(primary)? {
+        if let Some(table) = read(primary)? {
             return Ok((guards, table));
         }
         let Some(legacy) = legacy.filter(|path| *path != primary) else {
@@ -2782,19 +2788,23 @@ impl RouteTable {
                 _primary: lock(primary)?,
                 _legacy: Some(legacy_guard),
             };
-            if let Some(table) = Self::read_writer_file(primary)? {
+            if let Some(table) = read(primary)? {
                 guards._legacy = None;
                 return Ok((guards, table));
             }
         } else {
             guards._legacy = Some(lock(legacy)?);
         }
-        let table = Self::read_writer_file(legacy)?.unwrap_or_default();
+        let table = read(legacy)?.unwrap_or_default();
         Ok((guards, table))
     }
 
     /// Read exactly this snapshot. Missing files never select a fallback here.
     pub fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
+        Self::read_snapshot(path, false)
+    }
+
+    fn read_snapshot(path: &Path, admission: bool) -> io::Result<Option<Self>> {
         let read_error = |error: io::Error| {
             io::Error::new(
                 error.kind(),
@@ -2827,7 +2837,11 @@ impl RouteTable {
                 if persisted::is_versioned_route_snapshot(&value) {
                     persisted::decode_versioned_route_snapshot(value)
                 } else {
-                    Self::decode_writer_table(&value)
+                    Self::decode_writer_table(&value).or_else(|| {
+                        admission
+                            .then(|| Self::legacy_admission_rows(&value))
+                            .flatten()
+                    })
                 }
             })
             .ok_or_else(|| {
@@ -2840,6 +2854,35 @@ impl RouteTable {
                 )
             })?;
         Ok(Some(table))
+    }
+
+    // A read-only admission may ignore an unrelated unknown legacy adapter.
+    // Check the names on *all* rows before discarding any. A second spelling
+    // or an embedded persona can otherwise hide a conflicting registration.
+    fn legacy_admission_rows(value: &Value) -> Option<Self> {
+        let mut seen = BTreeSet::new();
+        let mut entries = BTreeMap::new();
+        for (key, row) in value.as_object()? {
+            let alias = normalize_persona(key)?;
+            if !seen.insert(alias.clone())
+                || row.get("persona").is_some_and(|p| {
+                    p.as_str().and_then(normalize_persona).as_ref() != Some(&alias)
+                })
+            {
+                return None;
+            }
+            if let Some((persona, route)) = checked_legacy_route_item(&alias, row) {
+                entries.insert(alias, Self::legacy_entry_from_route(persona, route, row));
+            } else if row.get("vendor").and_then(Value::as_str).is_none()
+                || parse_legacy_route_item(row).is_some()
+            {
+                return None;
+            }
+        }
+        (!entries.is_empty()).then_some(Self {
+            entries,
+            ..Self::default()
+        })
     }
 
     fn decode_writer_table(value: &Value) -> Option<Self> {
@@ -7527,8 +7570,10 @@ mod tests {
             .unwrap();
             let mut hub_legacy = Some(RouteTable::lock_registration_file(&legacy).unwrap());
 
-            let (guards, table) =
-                RouteTable::lock_deferred_route_files(&primary, Some(&legacy), |path| {
+            let (guards, table) = RouteTable::lock_deferred_route_files(
+                &primary,
+                Some(&legacy),
+                |path| {
                     if path == legacy.as_path() {
                         // Reproduce Hub holding the first sorted lock. Wire must
                         // yield primary before it can wait for the held legacy lock.
@@ -7549,8 +7594,10 @@ mod tests {
                         drop(hub_legacy.take().unwrap());
                     }
                     RouteTable::lock_registration_file(path)
-                })
-                .unwrap();
+                },
+                RouteTable::read_writer_file,
+            )
+            .unwrap();
 
             assert!(hub_legacy.is_none());
             let expected = if publish_primary { "primary" } else { "legacy" };
@@ -7559,6 +7606,35 @@ mod tests {
                 Some(("codex", expected))
             );
             assert_eq!(guards._legacy.is_none(), publish_primary);
+        }
+    }
+
+    #[test]
+    fn admission_keeps_unambiguous_legacy_rows_under_the_registration_lock() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let mixed = r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"vendor":"unknown"}}"#;
+        fs::write(&path, mixed).unwrap();
+        RouteTable::with_admission_snapshot(&path, |routes| {
+            assert_eq!(
+                routes.get("ada").unwrap().route,
+                VendorRoute::codex("id".into(), None)
+            );
+            assert!(routes.get("other").is_none());
+        })
+        .unwrap();
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), mixed);
+        for ambiguous in [
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"Ada":{"vendor":"unknown"}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"persona":"ada","vendor":"unknown"}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"ada":{"vendor":"unknown"}}"#,
+        ] {
+            fs::write(&path, ambiguous).unwrap();
+            assert!(
+                !RouteTable::with_admission_snapshot(&path, |r| r.get("ada").is_some())
+                    .unwrap_or(false)
+            );
         }
     }
 

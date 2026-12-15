@@ -1380,12 +1380,26 @@ pub trait MessageStore {
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
 
-    /// Accept inline mail and its publication intent in one transaction. Direct
-    /// mail also gets the same hosted-only recovery guard as send_wire_recover_hosted.
-    /// Consuming either marker must leave the other intact.
+    /// Accept inline mail without delegating a direct attempt to a peer.
     fn send_wire_for_publication(
         &self,
+        args: SendWireArgs,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        use crate::ferrowire::WireHubDelivery;
+        let delivery = if args.to.is_direct() {
+            WireHubDelivery::Inline
+        } else {
+            WireHubDelivery::Group(BTreeSet::new())
+        };
+        self.send_wire_from_hub(args, &delivery)
+    }
+
+    /// Commit the delivery owner, exact receipts and independent publication
+    /// intent with the envelope. A direct peer grant excludes a local claim.
+    fn send_wire_from_hub(
+        &self,
         _args: SendWireArgs,
+        _delivery: &crate::ferrowire::WireHubDelivery,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
         Err(StoreError::Backend(
             "atomic Wire publication is unsupported".into(),
@@ -1400,6 +1414,22 @@ pub trait MessageStore {
     fn clear_wire_publication(&self, _id: &MessageId) -> Result<(), StoreError> {
         Err(StoreError::Backend(
             "Wire publication is unsupported".into(),
+        ))
+    }
+
+    /// Hub receipt updates awaiting live relay, keyed by the last local journal
+    /// write. A newer write must survive completion of an earlier relay.
+    fn list_wire_receipt_publications(&self) -> Result<Vec<(MessageId, u64)>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn clear_wire_receipt_publication(
+        &self,
+        _id: &MessageId,
+        _revision: u64,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend(
+            "Wire receipt publication is unsupported".into(),
         ))
     }
 

@@ -4368,6 +4368,7 @@ test "$3" != uncertain
         // Pause after the local claim but before submission. Even with a
         // matching route on both nodes, this still-Pending envelope is history
         // on the peer. Only the live inline caller owns the native attempt.
+        let peer = Arc::clone(&remote);
         crate::api::BEFORE_WIRE_DELIVERY_PUSH.set(Some(Box::new(move |_, receipt| {
             let deadline = Instant::now() + Duration::from_secs(6);
             while remote
@@ -4388,8 +4389,102 @@ test "$3" != uncertain
         let (shared, _) = send(&state, "shared");
         assert_eq!(shared["receipts"][0]["status"], "acked");
         assert_eq!(shared["receipts"][0]["attempts"], 1);
+        let assert_converged = |body: &Value| {
+            let id: MessageId = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let expected = local.list_wire_receipts(&id).unwrap();
+            while peer.list_wire_receipts(&id).unwrap() != expected {
+                assert!(Instant::now() < deadline, "missing final receipt for {id}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_converged(&shared);
         assert_eq!(super::route_lookup::connections(&local_listener).len(), 1);
         assert!(super::route_lookup::connections(&listener).is_empty());
+
+        // Stop before the Store claim, while a reconnect or a live drain
+        // could otherwise issue an Unattempted proof to the other node.
+        let observing = Arc::clone(&peer);
+        crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(move |store, msg| {
+            assert!(
+                store
+                    .wire_unattempted_delivery_proofs(&[&msg.id])
+                    .unwrap()
+                    .is_empty()
+            );
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while observing.get_wire_message(&msg.id).unwrap().is_none() {
+                assert!(Instant::now() < deadline, "missing pre-claim envelope");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                observing
+                    .wire_peer_inbox_only_messages(&[&msg.id])
+                    .unwrap()
+                    .contains(&msg.id)
+            );
+        })));
+        let (shared, _) = send(&state, "shared");
+        assert_eq!(shared["receipts"][0]["status"], "acked");
+        assert_converged(&shared);
+        assert_eq!(super::route_lookup::connections(&local_listener).len(), 1);
+        assert!(super::route_lookup::connections(&listener).is_empty());
+    }
+
+    #[test]
+    fn group_send_reserves_only_local_recipients_before_inline_transport() {
+        let home = TempDir::new().unwrap();
+        let state = hub_with_ferris(&home, 1);
+        register_ada(&state);
+        state
+            .open_store()
+            .unwrap()
+            .register_agent(RegisterAgentArgs {
+                display_name: "Remote".into(),
+                email: None,
+                project: "FerroLoop".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: fl_exec::stamp::now(),
+                by: "test".into(),
+            })
+            .unwrap();
+        let path = home.path().join("ada.sock");
+        let local = UnixListener::bind(&path).unwrap();
+        save_webhook(&state, "ada", &path);
+        crate::api::BEFORE_WIRE_DELIVERY_PUSH.set(Some(Box::new(|state, receipt| {
+            let store = state.open_store().unwrap();
+            let rows = store.list_wire_receipts(&receipt.message_id).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|r| r.recipient_name == "ada" && r.attempts == 1)
+            );
+            assert!(
+                rows.iter()
+                    .any(|r| r.recipient_name == "remote" && r.is_unattempted())
+            );
+            assert!(
+                store
+                    .list_wire_publications()
+                    .unwrap()
+                    .contains(&receipt.message_id)
+            );
+        })));
+        let (body, _) = send(&state, "@all");
+        assert_eq!(super::route_lookup::connections(&local).len(), 1);
+        let rows = body["receipts"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|r| r["recipient_name"] == "ada"
+                && r["status"] == "acked"
+                && r["attempts"] == 1)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["recipient_name"] == "remote" && r["attempts"] == 0)
+        );
     }
 
     #[test]
@@ -4441,6 +4536,13 @@ test "$3" != uncertain
         );
         for id in queued {
             assert!(markers.iter().any(|(marked, _)| marked == &id));
+            assert!(store.list_wire_publications().unwrap().contains(&id));
+            assert!(
+                store
+                    .wire_unattempted_delivery_proofs(&[&id])
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 

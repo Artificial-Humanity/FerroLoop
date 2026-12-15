@@ -1494,7 +1494,9 @@ delegate! {
         fn import_wire_batch(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt]) -> Result<WireImportReport, StoreError>;
         fn import_wire_batch_with_delivery(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt], queued_at: Option<At>, proved: &std::collections::BTreeSet<MessageId>) -> Result<WireImportReport, StoreError>;
         fn send_wire_recover_hosted(&self, args: SendWireArgs, queued_at: At) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
-        fn send_wire_for_publication(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn list_wire_receipt_publications(&self) -> Result<Vec<(MessageId, u64)>, StoreError>;
+        fn clear_wire_receipt_publication(&self, id: &MessageId, revision: u64) -> Result<(), StoreError>;
+        fn send_wire_from_hub(&self, args: SendWireArgs, delivery: &fl_core::ferrowire::WireHubDelivery) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
         fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError>;
         fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError>;
         fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError>;

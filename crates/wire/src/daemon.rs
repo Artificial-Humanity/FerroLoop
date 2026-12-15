@@ -4336,7 +4336,8 @@ where
             return None;
         }
         if !item.message.to.is_direct() {
-            return Some(DirectDispatch::Existing);
+            return (item.message.to.is_tree() || item.receipt.is_unattempted())
+                .then_some(DirectDispatch::Existing);
         }
         if !guarded.contains(&item.message.id) {
             // An inbox sweep cannot establish that historical direct mail was
@@ -6357,17 +6358,64 @@ where
         message: &WireMessage,
         receipts: &[DeliveryReceipt],
     ) {
+        // A journal suffix can end before a later attempt for this recipient.
+        // Preserve its mailbox rows without promoting any to live group offers.
+        self.announce_imported_offers(from_peer_id, message, receipts, &[]);
+    }
+
+    fn announce_imported_offers(
+        &self,
+        from_peer_id: u64,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        offered: &[DeliveryReceipt],
+    ) -> Vec<DeliveryReceipt> {
         self.admit_pending_receipts(message, receipts);
         self.notify_subscribers_message(message, receipts);
+        // A group import can synthesize additional Pending rows from the
+        // receiver's registry. Neither those rows nor a split journal suffix
+        // establish a first attempt. Relay only the original live offers.
+        let mut eligible = Vec::new();
+        let mut relay = Vec::new();
+        let mut history = Vec::new();
+        for receipt in receipts {
+            if message.to.is_direct() {
+                eligible.push(receipt.clone());
+                relay.push(receipt.clone());
+            } else if !receipt.is_unattempted() {
+                relay.push(receipt.clone());
+            } else if offered.contains(receipt)
+                && receipts.iter().all(|other| {
+                    other.recipient_id == receipt.recipient_id
+                        || !other
+                            .recipient_name
+                            .eq_ignore_ascii_case(&receipt.recipient_name)
+                })
+            {
+                eligible.push(receipt.clone());
+                relay.push(receipt.clone());
+            } else {
+                history.push(receipt);
+            }
+        }
         self.broadcast_to_peers(
             Some(from_peer_id),
             &PeerFrame::Publish {
                 group_offer: false,
                 message: message.clone(),
-                receipts: receipts.to_vec(),
+                receipts: relay,
                 direct_delivery_proof: self.direct_publish_proof(message),
             },
         );
+        for receipt in history {
+            self.broadcast_to_peers(
+                Some(from_peer_id),
+                &PeerFrame::ReceiptUpdate {
+                    receipt: receipt.clone(),
+                },
+            );
+        }
+        eligible
     }
 
     fn publish_accepted(
@@ -6439,10 +6487,12 @@ where
         first_holds: &mut Vec<FenceDiagnostic>,
         admitted: bool,
     ) {
+        // Trees already have a committed per-recipient admission. Legacy
+        // groups require a live offer, and direct mail requires a Store proof.
+        if !message.to.is_tree() && !admitted {
+            return;
+        }
         if message.to.is_direct() {
-            if !admitted {
-                return;
-            }
             lock(&self.awaiting_daemon_state).insert(
                 message.id.clone(),
                 AwaitingDaemonEntry {
@@ -6792,17 +6842,19 @@ where
                         {
                             let committed = self.store.list_wire_receipts(&message.id);
                             let committed = committed.as_deref().unwrap_or(&receipts);
-                            self.announce_imported_legacy_message(
+                            let eligible = self.announce_imported_offers(
                                 from_peer_id,
                                 &message,
                                 committed,
+                                &receipts,
                             );
                             self.schedule_imported_delivery(
                                 &message,
-                                committed,
+                                &eligible,
                                 &now,
                                 &mut first_holds,
-                                report.hosted_delivery.contains(&message.id),
+                                !message.to.is_direct()
+                                    || report.hosted_delivery.contains(&message.id),
                             );
                         } else {
                             for receipt in &receipts {
@@ -6947,14 +6999,40 @@ where
         // sends that install their durable marker after the read begins.
         lock(&self.awaiting_daemon_state).retain(|_, entry| !entry.transport_started);
         let awaiting = self.store.list_wire_delivery_admissions()?;
+        // Snapshot updates first. A later write either appears in the envelope
+        // or remains marked for the next drain. Never retire a newer revision.
+        let updates = self.store.list_wire_receipt_publications()?;
         let mut published = BTreeSet::new();
+        let mut failed = BTreeSet::new();
         for id in self.store.list_wire_publications()? {
             match self.publish_inline_mail(&id) {
                 Ok(()) => {
                     published.insert(id);
                 }
-                Err(error) => warn(&format!("Wire publication {id} remains pending: {error}")),
+                Err(error) => {
+                    warn(&format!("Wire publication {id} remains pending: {error}"));
+                    failed.insert(id);
+                }
             }
+        }
+        for (id, revision) in updates {
+            if failed.contains(&id) {
+                continue;
+            }
+            if !published.contains(&id) {
+                let _order = lock(&self.enqueue_gate);
+                for receipt in self.store.list_wire_receipts(&id)? {
+                    if matches!(
+                        receipt.status,
+                        DeliveryStatus::Acked | DeliveryStatus::Expired
+                    ) {
+                        self.clear_pending_receipt(&receipt.recipient_name, &id);
+                    }
+                    self.notify_subscribers_receipt(&receipt);
+                    self.broadcast_to_peers(None, &PeerFrame::ReceiptUpdate { receipt });
+                }
+            }
+            self.store.clear_wire_receipt_publication(&id, revision)?;
         }
         if awaiting.is_empty() {
             return Ok(());
@@ -7097,7 +7175,8 @@ where
                 entry.locally_delegated_receipt = locally_delegated_receipt;
                 entry.require_hosted &= initially_requires_hosted;
                 entry.queued_at.get_or_insert_with(|| queued_at.clone());
-                let should_notify = !entry.notified && !published.contains(mid);
+                let should_notify =
+                    !entry.notified && !published.contains(mid) && !failed.contains(mid);
                 entry.notified = true;
                 let mut to_schedule = Vec::new();
                 let mut all_routed = true;
@@ -12898,6 +12977,92 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_all_routes_hold_uncertain_mail_but_dispatch_the_other_recipient() {
+        let rig = rig();
+        let mut args = mail("shared", "group evidence");
+        args.to = WireAddress::All;
+        let mut receipts = Vec::new();
+        let mut sockets = Vec::new();
+        for persona in ["shared", "remote"] {
+            let socket = rig._tmp.path().join(format!("{persona}.sock"));
+            let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            sockets.push(listener);
+            assert!(matches!(
+                rig.inner
+                    .handle_local_request(LocalRequest::register(
+                        persona,
+                        VendorRoute::Webhook {
+                            socket_path: socket
+                        },
+                        true
+                    ))
+                    .0,
+                LocalResponse::RouteRegistered
+            ));
+            rig.source
+                .register_agent(RegisterAgentArgs {
+                    display_name: persona.into(),
+                    email: None,
+                    project: "test".into(),
+                    role: fl_core::agent::AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: now_at(),
+                    by: "test".into(),
+                })
+                .unwrap();
+        }
+        let (history, historical) = rig.source.send_wire(args.clone()).unwrap();
+        rig.inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::SyncBatch {
+                    messages: vec![history],
+                    receipts: historical,
+                    registry_events: vec![],
+                    direct_delivery_proofs: Some(vec![]),
+                },
+            )
+            .unwrap();
+        wait_on_recovery(|| Arc::strong_count(&rig.inner) == 1);
+        for socket in &sockets {
+            assert_eq!(
+                socket.accept().err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        let (message, initial) = rig.source.send_wire(args).unwrap();
+        for mut receipt in initial {
+            if receipt.recipient_name == "shared" {
+                receipt.attempts = 1;
+            }
+            receipts.push(receipt);
+        }
+        rig.inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::Publish {
+                    message: message.clone(),
+                    receipts,
+                    direct_delivery_proof: None,
+                },
+            )
+            .unwrap();
+        wait_on_recovery(|| Arc::strong_count(&rig.inner) == 1);
+        assert!(sockets[1].accept().is_ok());
+        assert_eq!(
+            sockets[0].accept().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let committed = rig.inner.store.list_wire_receipts(&message.id).unwrap();
+        assert!(committed.iter().any(|r| r.recipient_name == "shared"
+            && r.attempts == 1
+            && r.status == DeliveryStatus::Pending));
+    }
+
+    #[test]
     fn hosted_codex_peer_admission_marks_only_new_unattempted_direct_mail() {
         let rig = rig();
         let inner = &rig.inner;
@@ -14318,9 +14483,34 @@ mod tests {
             let accept = |to| {
                 let mut args = mail(to, "before daemon publication");
                 args.at = now_at();
-                store.send_wire_for_publication(args).unwrap()
+                use fl_core::ferrowire::WireHubDelivery;
+                let delivery = match to {
+                    "remote" => WireHubDelivery::Peer,
+                    "hosted" => WireHubDelivery::Hosted,
+                    _ => WireHubDelivery::Inline,
+                };
+                store.send_wire_from_hub(args, &delivery).unwrap()
             };
             let (remote, pending) = accept("remote");
+            assert!(!store.claim_wire_delivery(&pending[0]).unwrap());
+            let (hosted, deferred) = accept("hosted");
+            assert!(
+                store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.message_id == hosted.id
+                        && row.hosted.as_ref().unwrap().allow_external)
+            );
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &hosted.id,
+                    &deferred[0].recipient_id,
+                    DeliveryStatus::Acked,
+                    false,
+                    now_at(),
+                )
+                .unwrap();
             let (uncertain, claimed) = accept("local");
             assert!(store.claim_wire_delivery(&claimed[0]).unwrap());
             let (queued, accepted) = accept("queued");
@@ -14343,7 +14533,7 @@ mod tests {
                 crate::hosted_recovery_notice::attach_to_local_inbox,
             );
             let (tx, frames) = mpsc::channel();
-            inner.register_peer("online".into(), tx, 0);
+            inner.register_peer("online".into(), tx, Default::default());
             inner.drain_awaiting_daemon_messages_inner(true).unwrap();
             inner.drain_awaiting_daemon_messages_inner(false).unwrap();
             let mut seen = BTreeSet::new();
@@ -14372,13 +14562,76 @@ mod tests {
                     assert_eq!(direct_delivery_proof, Some(DirectDeliveryProof::Ambiguous));
                 }
             }
-            assert_eq!(seen, BTreeSet::from([remote.id, uncertain.id, queued.id]));
+            assert_eq!(
+                seen,
+                BTreeSet::from([remote.id, uncertain.id, queued.id, hosted.id])
+            );
             assert!(lock(&inner.dispatch_queues).is_empty());
             assert!(!inner.store.claim_wire_delivery(&claimed[0]).unwrap());
             drop(inner);
             let store = open();
             assert!(store.list_wire_publications().unwrap().is_empty());
-            assert_eq!(store.list_wire_delivery_admissions().unwrap().len(), 1);
+            assert!(store.list_wire_receipt_publications().unwrap().is_empty());
+            assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+            assert_eq!(
+                store
+                    .wire_unattempted_delivery_proofs(&[&pending[0].message_id])
+                    .unwrap(),
+                pending
+            );
+            assert!(!store.claim_wire_delivery(&pending[0]).unwrap());
+
+            // A slow publisher may finish an older drain after an ACK. The
+            // final update must survive that clear and a service restart.
+            let receipt = &claimed[0];
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &receipt.message_id,
+                    &receipt.recipient_id,
+                    DeliveryStatus::Delivered,
+                    true,
+                    now_at(),
+                )
+                .unwrap();
+            let (id, revision) = store
+                .list_wire_receipt_publications()
+                .unwrap()
+                .pop()
+                .unwrap();
+            let ack = store
+                .update_wire_receipt(
+                    &id,
+                    &receipt.recipient_name,
+                    DeliveryStatus::Acked,
+                    false,
+                    now_at(),
+                )
+                .unwrap()
+                .unwrap();
+            store.clear_wire_receipt_publication(&id, revision).unwrap();
+            drop(store);
+            let restarted = rig_inner(
+                &tmp,
+                open(),
+                hosted_reference::<AnyStore>,
+                crate::hosted_recovery_notice::attach_to_local_inbox,
+            );
+            let (tx, frames) = mpsc::channel();
+            restarted.register_peer("online".into(), tx, Default::default());
+            restarted
+                .drain_awaiting_daemon_messages_inner(true)
+                .unwrap();
+            assert_eq!(
+                frames.try_iter().collect::<Vec<_>>(),
+                [PeerFrame::ReceiptUpdate { receipt: ack }]
+            );
+            assert!(
+                restarted
+                    .store
+                    .list_wire_receipt_publications()
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 

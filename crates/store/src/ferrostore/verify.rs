@@ -822,6 +822,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
         | doc::CANDIDATE_ATTEMPTS
         | doc::STATE_REVISION_IDS
         | doc::AGENT_EVENT_IDS
+        | doc::WIRE_PENDING_RECEIPTS
         | doc::WIRE_MSG_SEQ => {
             redb_rows!(tx, name, &str, u64, |k, v| Ok((
                 k.to_string(),
@@ -847,6 +848,12 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
             pair(k.0, k.1),
             Value::Bool(v)
         ))),
+        doc::WIRE_HUB_LOCAL => {
+            redb_rows!(tx, name, &str, bool, |k, v| Ok((
+                k.to_string(),
+                Value::Bool(v)
+            )))
+        }
         doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PEER_INBOX_ONLY | doc::WIRE_PENDING_PUBLICATION => {
             redb_rows!(tx, name, &str, (), |k, _v| Ok((k.to_string(), Value::Null)))
         }
@@ -878,7 +885,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
 }
 
 /// Every redb table `migrate.rs` copies, in its order.
-const COPIED: [&str; 51] = [
+const COPIED: [&str; 53] = [
     doc::META,
     doc::IDS,
     doc::ALIASES,
@@ -923,6 +930,8 @@ const COPIED: [&str; 51] = [
     doc::WIRE_REPLIES,
     doc::WIRE_AWAITING_DAEMON,
     doc::WIRE_PENDING_PUBLICATION,
+    doc::WIRE_PENDING_RECEIPTS,
+    doc::WIRE_HUB_LOCAL,
     doc::WIRE_AWAITING_HOSTED,
     doc::WIRE_CLAIMED_HOSTED,
     doc::WIRE_PEER_INBOX_ONLY,
