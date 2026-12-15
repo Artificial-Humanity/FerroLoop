@@ -101,18 +101,38 @@ pub fn spin_up_vendor_ids() -> Vec<String> {
         .collect()
 }
 
-/// Whether a vendor runs as an interactive CLI process in a hosted runtime window. An HTTP API
-/// vendor without a CLI adapter has no CLI to host; an id with a registered CLI adapter or an id
-/// the registry does not know is treated as a CLI.
+/// Core admits the vendor and describes its transport. A registered vendor can still
+/// accept spin-up without an adapter launch (API registration or prompt delivery).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpinUpSupport {
+    AdapterLaunch,
+    PromptDelivery,
+    Api,
+}
+
+fn spin_up_support(vendor: &str) -> Option<SpinUpSupport> {
+    let descriptor = lookup_vendor(vendor)?;
+    Some(if lookup_cli_vendor_adapter(vendor).is_some() {
+        SpinUpSupport::AdapterLaunch
+    } else if matches!(descriptor.transport, VendorTransport::HttpApi { .. }) {
+        SpinUpSupport::Api
+    } else if lookup_host_vendor_adapter(vendor).is_some() {
+        SpinUpSupport::AdapterLaunch
+    } else {
+        SpinUpSupport::PromptDelivery
+    })
+}
+
+/// Advertise launch only if even the shortest valid persona can be persisted.
+/// Collisions and request-specific constraints are checked for the actual persona.
+pub(crate) fn supports_adapter_launch(vendor: &str) -> bool {
+    spin_up_support(vendor) == Some(SpinUpSupport::AdapterLaunch)
+        && check_hosted_slug_shape(vendor, "a").is_ok()
+}
+
+/// Preserve runtime handling for existing records whose vendor is no longer registered.
 fn vendor_has_runtime(vendor: &str) -> bool {
-    fl_wire::vendor_adapter::lookup_vendor_cli_adapter(vendor).is_some()
-        || !matches!(
-            lookup_vendor(vendor),
-            Some(VendorDescriptor {
-                transport: VendorTransport::HttpApi { .. },
-                ..
-            })
-        )
+    spin_up_support(vendor) != Some(SpinUpSupport::Api)
 }
 /// Node a session lands on when the request names none.
 pub const DEFAULT_NODE_ID: &str = "ai-lab-0";
@@ -283,6 +303,20 @@ pub(crate) fn lookup_host_vendor_adapter(
         .and_then(|reg| reg.lookup(vendor))
 }
 
+fn lookup_cli_vendor_adapter(
+    vendor: &str,
+) -> Option<std::sync::Arc<dyn fl_wire::vendor_adapter::VendorCliAdapter>> {
+    #[cfg(test)]
+    if let Some(adapter) = TEST_WIRE_ADAPTER_REGISTRY.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|registry| registry.lookup(vendor))
+    }) {
+        return Some(adapter);
+    }
+    fl_wire::vendor_adapter::lookup_vendor_cli_adapter(vendor)
+}
+
 impl<'a> LifecycleEnv<'a> {
     fn route_files(&self) -> RouteFiles<'a> {
         self.hub_route_files
@@ -350,15 +384,7 @@ impl<'a> LifecycleEnv<'a> {
         &self,
         vendor: &str,
     ) -> Option<std::sync::Arc<dyn fl_wire::vendor_adapter::VendorCliAdapter>> {
-        #[cfg(test)]
-        if let Some(adapter) = TEST_WIRE_ADAPTER_REGISTRY.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .and_then(|registry| registry.lookup(vendor))
-        }) {
-            return Some(adapter);
-        }
-        fl_wire::vendor_adapter::HostVendorAdapterRegistry::global().lookup(vendor)
+        lookup_cli_vendor_adapter(vendor)
     }
 
     /// Adapter-layer launch options (including `remote_control`, enabled by default unless
@@ -4237,7 +4263,7 @@ fn max_persona_len(vendor: &str) -> usize {
 
 /// Refuse (400) a persona whose hosted-session slug would not fit this vendor, or a vendor id
 /// that cannot appear in a state slug at all, before the record is written.
-fn check_persona_fits_slug(vendor: &str, persona: &str) -> Result<(), LifecycleError> {
+fn check_hosted_slug_shape(vendor: &str, persona: &str) -> Result<(), LifecycleError> {
     let max = max_persona_len(vendor);
     if max == 0 {
         return Err(invalid_field(
@@ -4264,6 +4290,11 @@ fn check_persona_fits_slug(vendor: &str, persona: &str) -> Result<(), LifecycleE
             ),
         ));
     }
+    Ok(())
+}
+
+fn check_persona_fits_slug(vendor: &str, persona: &str) -> Result<(), LifecycleError> {
+    check_hosted_slug_shape(vendor, persona)?;
     if let Some(other) = colliding_session_id(vendor, persona, &spin_up_vendor_ids()) {
         return Err(LifecycleError::Invalid(format!(
             "session `{vendor}:{persona}` would share its hosted-session state slug `{}` with \
@@ -4416,7 +4447,7 @@ impl SpinUpRequest {
         validate_slug(slug)
             .map_err(|_| invalid_field("role", "must be an executable role or catalog slug"))?;
         let vendor = self.vendor.trim().to_ascii_lowercase();
-        if lookup_vendor(&vendor).is_none() {
+        if spin_up_support(&vendor).is_none() {
             return Err(LifecycleError::Invalid(format!(
                 "vendor must be one of: {}",
                 spin_up_vendor_ids().join(", ")
@@ -4446,7 +4477,7 @@ impl SpinUpRequest {
             }
             // The adapter owns what its CLI can apply; no adapter (a prompt-delivery vendor)
             // means nothing applies the level.
-            match fl_wire::vendor_adapter::lookup_vendor_cli_adapter(&vendor) {
+            match lookup_cli_vendor_adapter(&vendor) {
                 Some(adapter) => adapter
                     .check_thinking_level(model.as_deref(), level)
                     .map_err(|msg| LifecycleError::Invalid(format!("thinking_level: {msg}")))?,

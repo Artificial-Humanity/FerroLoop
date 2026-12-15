@@ -9,7 +9,7 @@
 //!
 //! `{"vendors":[{"id","label","colour","capabilities":[...]}]}`, ordered by id. The Hub
 //! computes `capabilities` from the registries that hold the id, in this order: `catalog`
-//! (always), `doctor` (the version registry) and `launch` (the host or CLI adapter registry).
+//! (always), `doctor` (the version registry) and `launch` (spin-up admits an adapter launch).
 //! When an adapter's `descriptor()` panics, the list leaves that vendor out and the Hub logs it.
 //!
 //! # `GET /api/v1/vendors/{id}/catalog[?refresh=1]`
@@ -200,7 +200,11 @@ pub(crate) fn route(
         return Some(HttpResponse::json(
             200,
             with_catalog_registry(|registry| {
-                list_body(registry, launch_registered, doctor_registered)
+                list_body(
+                    registry,
+                    crate::lifecycle::supports_adapter_launch,
+                    doctor_registered,
+                )
             }),
         ));
     };
@@ -249,11 +253,6 @@ fn list_body(
         })
         .collect();
     json!({ "vendors": vendors })
-}
-
-fn launch_registered(vendor: &str) -> bool {
-    crate::lifecycle::lookup_host_vendor_adapter(vendor).is_some()
-        || fl_wire::vendor_adapter::lookup_vendor_cli_adapter(vendor).is_some()
 }
 
 fn doctor_registered(vendor: &str) -> bool {

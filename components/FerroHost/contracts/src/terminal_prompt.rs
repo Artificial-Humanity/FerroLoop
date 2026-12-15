@@ -1,9 +1,29 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{Adapter, RouteEnvelope};
+
+/// Raw hints for a terminal prompt. The adapter chooses their meaning and order.
+/// This projection is in-memory only. Wire retains the admitted working directory.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalPromptBindings<'a> {
+    pub tmux_target: Option<&'a str>,
+    pub tmux_pane: Option<&'a str>,
+}
+
+impl TerminalPromptBindings<'_> {
+    pub fn envelope(self, vendor: &str, session_id: &str) -> RouteEnvelope<Value> {
+        RouteEnvelope {
+            vendor: vendor.trim().to_ascii_lowercase(),
+            native_id: (!session_id.trim().is_empty()).then(|| session_id.to_owned()),
+            payload: serde_json::to_value(self).expect("terminal bindings are strings"),
+        }
+    }
+}
 
 /// Whether the caller allows a prompt to run outside the existing terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

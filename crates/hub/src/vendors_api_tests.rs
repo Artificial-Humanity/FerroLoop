@@ -291,6 +291,132 @@ fn list_orders_vendors_by_id_with_descriptor_and_catalog_capability() {
 }
 
 #[test]
+fn advertised_launch_requires_core_admission_and_reaches_the_composed_adapter() {
+    use crate::lifecycle::{
+        Caller, FakeRuntime, SpinUpRequest, TEST_HOST_ADAPTER_REGISTRY, spin_up,
+    };
+    use fl_core::{MemStore, VendorHostAdapterRegistry, VendorLaunchPlan, VendorLaunchRequest};
+
+    #[derive(Debug)]
+    struct FixtureHost(&'static str);
+
+    impl Adapter for FixtureHost {
+        fn vendor_id(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    impl fl_core::Launch for FixtureHost {
+        fn default_binary(&self) -> &str {
+            "fixture-executable"
+        }
+
+        fn prepare_launch(
+            &self,
+            req: &VendorLaunchRequest,
+        ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+            Ok(VendorLaunchPlan {
+                vendor_id: self.vendor_id().into(),
+                binary: self.default_binary().into(),
+                argv: vec![self.default_binary().into(), req.persona.clone()],
+                env: Vec::new(),
+                cwd: req.cwd.clone(),
+                remote_control: false,
+                permission_args: Vec::new(),
+            })
+        }
+    }
+
+    impl fl_core::Session for FixtureHost {}
+
+    impl fl_core::VendorHostAdapter for FixtureHost {
+        fn validate_config(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<fl_core::VendorConfigSpec, VendorAdapterError> {
+            unreachable!("spin-up does not change a running session")
+        }
+    }
+
+    struct Reset(Option<VendorHostAdapterRegistry>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HOST_ADAPTER_REGISTRY.set(self.0.take());
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let ids = ["quill-host", "quill.host"];
+    let _installed = install(&ids.map(|id| fake(id, |_, _| Err(transport_error()))));
+    let hosts = VendorHostAdapterRegistry::new();
+    for id in ids {
+        hosts.register(Arc::new(FixtureHost(id)));
+    }
+    let reset = Reset(TEST_HOST_ADAPTER_REGISTRY.replace(Some(hosts)));
+    let capabilities = |id: &str| {
+        let (status, body) = get(&state, "/api/v1/vendors", PEER);
+        assert_eq!(status, 200, "{body}");
+        body["vendors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == id)
+            .unwrap()["capabilities"]
+            .clone()
+    };
+    let runtime = FakeRuntime::default();
+    let store = MemStore::default();
+    let launch = |id: &str| {
+        spin_up(
+            &store,
+            &runtime.env(tmp.path()),
+            &SpinUpRequest {
+                persona: "ada".into(),
+                project: "FerroLoop".into(),
+                role: "assistant".into(),
+                vendor: id.into(),
+                ..SpinUpRequest::default()
+            },
+            "owner",
+            Caller::Owner,
+        )
+    };
+    let [id, unusable] = ids;
+    assert_eq!(capabilities(id), json!(["catalog"]));
+    assert_eq!(launch(id).unwrap_err().status(), 400);
+    assert!(runtime.calls.borrow().is_empty());
+
+    for id in ids {
+        fl_core::ensure_vendor_registered(fl_core::VendorDescriptor {
+            id: id.into(),
+            display_name: "Fixture".into(),
+            transport: fl_core::VendorTransport::SubscriptionCli {
+                default_binary: "quill".into(),
+            },
+            default_model: String::new(),
+            default_context_window: 0,
+            default_rate_card: Default::default(),
+            mcp_config_rel_path: None,
+            slice_bounds: Vec::new(),
+        })
+        .unwrap();
+    }
+    // Core allows dots, but no hosted session slug can contain one.
+    assert_eq!(launch(unusable).unwrap_err().status(), 400);
+    assert_eq!(capabilities(unusable), json!(["catalog"]));
+    assert_eq!(capabilities(id), json!(["catalog", "launch"]));
+    assert!(launch(id).unwrap().runtime_spawned);
+    assert_eq!(
+        runtime.launches.borrow()[0].1.as_ref().unwrap().argv,
+        ["fixture-executable", "ada"]
+    );
+    drop(reset);
+    assert_eq!(capabilities(id), json!(["catalog"]));
+}
+
+#[test]
 fn list_is_empty_without_catalog_adapters() {
     let tmp = TempDir::new().unwrap();
     let state = hub(&tmp);

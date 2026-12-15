@@ -39,9 +39,9 @@ use ferrohost_codex_terminal::{
 use ferrohost_contracts::{
     ComposerGeometry, HeadlessWireDialect, ReadinessEvidence, RouteEnvelope,
     ScreenActivityEvidence, ScreenBlockerEvidence, TerminalPromptFallback,
-    TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptSubmission,
-    ansi_stream_styles_ghost_text, cursor_at_ruled_prompt_start, is_horizontal_rule_line,
-    normalize_terminal_screen, strip_dialog_box_prefix,
+    TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptRoute,
+    TerminalPromptSubmission, ansi_stream_styles_ghost_text, cursor_at_ruled_prompt_start,
+    is_horizontal_rule_line, normalize_terminal_screen, strip_dialog_box_prefix,
 };
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_grok_terminal as grok_terminal;
@@ -254,26 +254,11 @@ fn dispatch_to_route_observing_steer_error(
                 observe_steer_error,
             );
         }
-        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
-            route,
-            TerminalPromptMode::Prompt,
-            &format_push_message(msg),
-        )
-        .map(|()| DeliveryStatus::Acked),
-        VendorRoute::HostCli {
-            vendor,
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        } => {
-            let formatted = format_push_message(msg);
-            deliver_to_host_cli_route(
-                vendor,
-                session_id,
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
-                &formatted,
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
+            deliver_legacy_terminal_prompt(
+                route,
+                TerminalPromptMode::Prompt,
+                &format_push_message(msg),
             )
             .map(|()| DeliveryStatus::Acked)
         }
@@ -1703,6 +1688,33 @@ fn deliver_legacy_terminal_prompt(
     mode: TerminalPromptMode,
     text: &str,
 ) -> Result<(), String> {
+    let vendor_id = route.canonical_vendor();
+    let planner = HostVendorAdapterRegistry::global().terminal_prompt_route(vendor_id);
+    let mode = if let VendorRoute::HostCli {
+        vendor,
+        session_id,
+        tmux_target,
+        tmux_pane,
+        ..
+    } = route
+    {
+        // Only an absent planner permits generic paste. A refusal must be final.
+        if planner.is_none() {
+            return deliver_to_host_cli_route(
+                vendor,
+                session_id,
+                tmux_target.as_deref(),
+                tmux_pane.as_deref(),
+                text,
+            );
+        }
+        // Discovery can store a pane id here. It does not authorize a headless resume.
+        TerminalPromptMode::LiveOnly
+    } else {
+        mode
+    };
+    let planner =
+        planner.ok_or_else(|| format!("{vendor_id} terminal prompt route is not configured"))?;
     let (binding, cwd) = route
         .terminal_prompt_binding()
         .ok_or_else(|| "route has no terminal prompt binding".to_owned())?;
@@ -1710,29 +1722,19 @@ fn deliver_legacy_terminal_prompt(
         VendorRoute::Muse { .. } => LegacyPromptTranscript::Muse,
         _ => LegacyPromptTranscript::InferFromTarget,
     };
-    deliver_terminal_prompt(
-        HostVendorAdapterRegistry::global(),
-        &binding,
-        cwd,
-        transcript,
-        mode,
-        text,
-    )
+    deliver_terminal_prompt(planner, &binding, cwd, transcript, mode, text)
 }
 
 /// The caller has admitted the route. Wire selects a live endpoint and enforces the requested
 /// transport limit before running a native fallback.
 fn deliver_terminal_prompt(
-    registry: &HostVendorAdapterRegistry,
+    adapter: &dyn TerminalPromptRoute,
     route: &RouteEnvelope<serde_json::Value>,
     cwd: Option<&Path>,
     transcript: LegacyPromptTranscript,
     mode: TerminalPromptMode,
     text: &str,
 ) -> Result<(), String> {
-    let adapter = registry
-        .terminal_prompt_route(&route.vendor)
-        .ok_or_else(|| format!("{} terminal prompt route is not configured", route.vendor))?;
     let headless_override = if mode == TerminalPromptMode::Prompt {
         adapter
             .headless_override_variable()
@@ -7736,17 +7738,9 @@ pub fn dispatch_operator_prompt_to_route(
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
             deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
         }
-        VendorRoute::HostCli {
-            vendor,
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        } => deliver_to_host_cli_route(
-            vendor,
-            session_id,
-            tmux_target.as_deref(),
-            tmux_pane.as_deref(),
+        VendorRoute::HostCli { .. } => deliver_legacy_terminal_prompt(
+            route,
+            TerminalPromptMode::LiveOnly,
             &prefixed_operator_body(sender_name, body),
         ),
         VendorRoute::Webhook { socket_path } => {
@@ -10737,9 +10731,8 @@ mod tests {
 
     #[test]
     fn injected_prompt_route_uses_the_shared_executor_and_live_only_fence() {
-        use ferrohost_contracts::{TerminalPromptPlan, TerminalPromptRoute};
+        use ferrohost_contracts::TerminalPromptPlan;
         use std::ffi::OsStr;
-        use std::sync::Arc;
 
         #[derive(Debug)]
         struct FixtureRoute(PathBuf);
@@ -10793,9 +10786,7 @@ mod tests {
             "fixture-terminal.sh",
             &format!("printf '%s\\n' \"$@\" > \"{}\"", marker.display()),
         );
-        let adapter = Arc::new(FixtureRoute(command));
-        let registry = HostVendorAdapterRegistry::default()
-            .with_terminal_prompt_routes([adapter as Arc<dyn TerminalPromptRoute>]);
+        let adapter = FixtureRoute(command);
         let route = RouteEnvelope {
             vendor: "terminal-fixture".into(),
             native_id: Some("native-id".into()),
@@ -10805,7 +10796,7 @@ mod tests {
         {
             let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &live_tmux);
             deliver_terminal_prompt(
-                &registry,
+                &adapter,
                 &route,
                 None,
                 LegacyPromptTranscript::InferFromTarget,
@@ -10824,7 +10815,7 @@ mod tests {
 
         let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &dead_tmux);
         let error = deliver_terminal_prompt(
-            &registry,
+            &adapter,
             &route,
             None,
             LegacyPromptTranscript::InferFromTarget,
@@ -10835,7 +10826,7 @@ mod tests {
         assert_eq!(error, "the route has no live terminal");
         assert!(!marker.exists());
         deliver_terminal_prompt(
-            &registry,
+            &adapter,
             &route,
             None,
             LegacyPromptTranscript::InferFromTarget,
@@ -25021,7 +25012,7 @@ exit 1"#,
     }
 
     #[test]
-    fn hosted_readiness_dispatch_prefers_composed_evidence_and_keeps_stock_fallback() {
+    fn hosted_readiness_dispatch_distinguishes_unsupported_and_empty_evidence() {
         use crate::vendor_adapter::{Adapter, Launch, LaunchSpec, Screen, TerminalLaunch};
         use FenceRecoveryOutcome::{BlankScreen, DialogWaiting, SeatBusy, UnsupportedRoute};
         use std::sync::Arc;
@@ -25101,10 +25092,8 @@ exit 1"#,
         };
 
         let codex_onboarding = "Welcome to Codex\n> 1. Sign in with ChatGPT";
-        assert_eq!(
-            status("codex", codex_onboarding),
-            Some(HostedScreenBlocker::VendorSignIn)
-        );
+        assert_eq!(status("codex", codex_onboarding), None);
+        assert_eq!(gate("codex", codex_onboarding), Err(UnsupportedRoute));
         assert_eq!(status("codex-fixture", codex_onboarding), None);
         assert_eq!(gate("grok", "Thinking…"), Ok(()));
         assert_eq!(
@@ -25121,6 +25110,22 @@ exit 1"#,
             Some(HostedScreenBlocker::BlockingDialog)
         );
         assert_eq!(gate("screen-fixture", corroborated), Err(DialogWaiting));
+
+        // A replacement can explicitly retain stock readiness without replacing its launch.
+        let inherited =
+            registry.with_readiness_screens([Arc::new(CodexTerminalAdapter) as Arc<dyn Screen>]);
+        assert_eq!(
+            classify_hosted_screen_blocker_with_registry(
+                Some(&inherited),
+                "codex",
+                codex_onboarding
+            ),
+            Some(HostedScreenBlocker::VendorSignIn)
+        );
+        assert_eq!(
+            retained_fence_screen_gate_with_registry(Some(&inherited), "codex", codex_onboarding),
+            Err(FenceRecoveryOutcome::VendorSignIn)
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ use ferrohost_codex_route_evidence::{
 };
 use ferrohost_codex_terminal::CODEX_BINARY;
 use ferrohost_codex_transcript_evidence::{ResponseItem, is_tool_output_kind};
-use ferrohost_contracts::RouteEnvelope;
+use ferrohost_contracts::{RouteEnvelope, TerminalPromptBindings};
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_lemonade_terminal as lemonade_terminal;
 use ferrohost_muse_route_evidence::{self as muse_route, transcripts as muse_transcripts};
@@ -215,36 +215,36 @@ impl VendorRoute {
 
     /// Adapt the old typed route without changing the route API or its persisted representation.
     pub(crate) fn terminal_prompt_binding(&self) -> Option<(RouteEnvelope<Value>, Option<&Path>)> {
-        let (binding, cwd) = match self {
-            Self::Grok {
-                session_id,
-                cwd,
-                tmux_target,
-                tmux_pane,
-            } => (
-                grok_route::terminal_prompt_envelope(
-                    session_id,
-                    tmux_target.as_deref(),
-                    tmux_pane.as_deref(),
-                ),
-                cwd,
-            ),
-            Self::Muse {
-                session_id,
-                cwd,
-                tmux_target,
-                tmux_pane,
-            } => (
-                muse_route::terminal_prompt_envelope(
-                    session_id,
-                    tmux_target.as_deref(),
-                    tmux_pane.as_deref(),
-                ),
-                cwd,
-            ),
-            _ => return None,
+        let (Self::Grok {
+            session_id,
+            cwd,
+            tmux_target,
+            tmux_pane,
+        }
+        | Self::Muse {
+            session_id,
+            cwd,
+            tmux_target,
+            tmux_pane,
+        }
+        | Self::HostCli {
+            session_id,
+            cwd,
+            tmux_target,
+            tmux_pane,
+            ..
+        }) = self
+        else {
+            return None;
         };
-        Some((binding, cwd.as_deref()))
+        let hints = TerminalPromptBindings {
+            tmux_target: tmux_target.as_deref(),
+            tmux_pane: tmux_pane.as_deref(),
+        };
+        Some((
+            hints.envelope(self.canonical_vendor(), session_id),
+            cwd.as_deref(),
+        ))
     }
 
     pub fn canonical_vendor(&self) -> &str {
