@@ -39,11 +39,6 @@ pub const SPIN_UP_VENDORS: [&str; 5] = ["claude", "antigravity", "codex", "grok"
 /// Node a session lands on when the request names none.
 pub const DEFAULT_NODE_ID: &str = "ai-lab-0";
 
-/// The same admission rule backs the standalone vendor list and spin-up.
-pub(crate) fn supports_spin_up(vendor: &str) -> bool {
-    SPIN_UP_VENDORS.contains(&vendor)
-}
-
 /// `session_id` prefix of every hosted-session runtime entry.
 const HOSTED_SLUG_PREFIX: &str = "hosted-session-";
 /// Longest persona that still fits `hosted-session-<vendor>-<persona>` in the 64-char state slug.
@@ -193,7 +188,7 @@ impl SpinUpRequest {
             thinking_level: Option<String>,
         }
         let body: Body = req.json()?;
-        if body.thinking_level.is_some() {
+        if trimmed_opt(&body.thinking_level).is_some() {
             return Err("thinking_level is not supported by standalone spin-up".into());
         }
         Ok(body.request)
@@ -234,7 +229,7 @@ impl SpinUpRequest {
             )));
         }
         let vendor = self.vendor.trim().to_ascii_lowercase();
-        if !supports_spin_up(&vendor) {
+        if !SPIN_UP_VENDORS.contains(&vendor.as_str()) {
             return Err(LifecycleError::Invalid(format!(
                 "vendor must be one of: {}",
                 SPIN_UP_VENDORS.join(", ")

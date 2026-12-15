@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
@@ -479,40 +479,72 @@ pub(crate) struct CachedModel {
     pub context_window: Option<u64>,
 }
 
-pub(crate) struct ModelCache {
-    pub models: Vec<CachedModel>,
-    pub modified: Option<std::time::SystemTime>,
+impl CachedModel {
+    pub(crate) fn from_id(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            label: None,
+            context_window: None,
+        }
+    }
 }
 
-/// Share the same capped reads and visibility rules with the vendor catalog.
+pub(crate) struct ModelCache {
+    pub models: Vec<CachedModel>,
+    pub observed_at: Option<SystemTime>,
+    pub source: ModelSource,
+}
+
+pub(crate) enum ModelSource {
+    File,
+    Live { max_age: Duration },
+}
+
+type ParseModels = fn(&Value) -> Option<Vec<CachedModel>>;
+
+/// Share the same cached discoveries and visibility rules with the vendor catalog.
 /// A valid empty cache is distinct from a missing or unreadable file.
 pub(crate) fn model_cache(
     kind: AdapterKind,
     home: Option<&Path>,
 ) -> std::io::Result<Option<ModelCache>> {
     use std::io::ErrorKind;
-    let Some(home) = home else { return Ok(None) };
-    type ParseModels = fn(&Value) -> Option<Vec<CachedModel>>;
     let (dir, parse): (_, ParseModels) = match kind {
+        AdapterKind::Antigravity => return Ok(agy_model_cache(home)),
         AdapterKind::Codex => (".codex", codex_listed_models),
         AdapterKind::Grok => (".grok", grok_visible_models),
         _ => return Ok(None),
     };
+    let Some(home) = home else { return Ok(None) };
     let path = home.join(dir).join("models_cache.json");
-    let meta = match fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => meta,
-        Ok(_) => return Err(ErrorKind::InvalidData.into()),
+    let mut options = fs::File::options();
+    options.read(true);
+    // Opening a FIFO must not block the Hub before we can check the file type.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let models = read_json_file(&path)
-        .as_ref()
-        .and_then(parse)
-        .ok_or(ErrorKind::InvalidData)?;
-    Ok(Some(ModelCache {
+    read_model_cache(file, parse).map(Some)
+}
+
+// A vendor can replace the path between the metadata lookup and the capped read.
+fn read_model_cache(file: fs::File, parse: ParseModels) -> std::io::Result<ModelCache> {
+    use std::io::ErrorKind;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let text = read_capped_file(file, MODEL_FILE_MAX_BYTES)?;
+    let json = serde_json::from_str(&text).map_err(|_| ErrorKind::InvalidData)?;
+    let models = parse(&json).ok_or(ErrorKind::InvalidData)?;
+    Ok(ModelCache {
         models,
-        modified: meta.modified().ok(),
-    }))
+        observed_at: meta.modified().ok(),
+        source: ModelSource::File,
+    })
 }
 
 /// Session summaries historically fall back even when a cache lists no visible ids.
@@ -577,6 +609,7 @@ fn session_model_info(
             agy_csrf_token,
             session_id,
             transcript_path,
+            home,
             agy_env_fallback,
         ),
         "claude" => claude_model_info(transcript_path, home),
@@ -606,13 +639,18 @@ const MODEL_FILE_MAX_BYTES: u64 = 1024 * 1024;
 /// A whole file as UTF-8, or `None` when it is unreadable, not UTF-8, or longer than
 /// `max_bytes`. Never reads more than `max_bytes + 1` bytes, even from a special file.
 fn read_capped_string(path: &Path, max_bytes: u64) -> Option<String> {
+    read_capped_file(fs::File::open(path).ok()?, max_bytes).ok()
+}
+
+fn read_capped_file(file: fs::File, max_bytes: u64) -> std::io::Result<String> {
     use std::io::Read;
-    let file = fs::File::open(path).ok()?;
     let mut text = String::new();
     file.take(max_bytes.saturating_add(1))
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() as u64 <= max_bytes).then_some(text)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > max_bytes {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(text)
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
@@ -647,6 +685,7 @@ struct AgyConfiguredModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgyModelConfig {
     models: Vec<AgyConfiguredModel>,
+    available_models: Vec<String>,
     default_placeholder: Option<String>,
 }
 
@@ -667,8 +706,16 @@ fn parse_agy_model_config(body: &str) -> Option<AgyModelConfig> {
     if models.is_empty() {
         return None;
     }
+    // Both session discovery and the catalog use base ids once, in config order.
+    let mut seen = BTreeSet::new();
+    let available_models = models
+        .iter()
+        .map(|entry| split_agy_thinking_suffix(&entry.model_id).0)
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
     Some(AgyModelConfig {
         models,
+        available_models,
         default_placeholder: non_empty_str(
             val.pointer("/defaultOverrideModelConfig/modelOrAlias/model"),
         ),
@@ -731,13 +778,6 @@ fn split_agy_thinking_suffix(model_id: &str) -> (String, Option<String>) {
 /// Match a trajectory placeholder (then the config's default placeholder) against the
 /// configured models. `available_models` lists each base id once, in config order.
 fn resolve_agy_model_info(config: &AgyModelConfig, placeholder: Option<&str>) -> SessionModelInfo {
-    let mut available_models: Vec<String> = Vec::new();
-    for entry in &config.models {
-        let (base, _) = split_agy_thinking_suffix(&entry.model_id);
-        if !available_models.contains(&base) {
-            available_models.push(base);
-        }
-    }
     let matched = [placeholder, config.default_placeholder.as_deref()]
         .into_iter()
         .flatten()
@@ -757,7 +797,7 @@ fn resolve_agy_model_info(config: &AgyModelConfig, placeholder: Option<&str>) ->
     SessionModelInfo {
         model,
         thinking_level,
-        available_models,
+        available_models: config.available_models.clone(),
     }
 }
 
@@ -771,8 +811,35 @@ fn offline_agy_model_info() -> SessionModelInfo {
 
 type AgyCache<K, V> = Mutex<BTreeMap<K, (Instant, Option<V>)>>;
 
-static AGY_CONFIG_CACHE: AgyCache<u16, AgyModelConfig> = Mutex::new(BTreeMap::new());
+type AgyConfigKey = (u16, Option<PathBuf>);
+static AGY_CONFIG_CACHE: AgyCache<AgyConfigKey, (SystemTime, Arc<AgyModelConfig>)> =
+    Mutex::new(BTreeMap::new());
 static AGY_PLACEHOLDER_CACHE: AgyCache<(u16, String), String> = Mutex::new(BTreeMap::new());
+
+/// Read the newest unexpired discovery for this home. Catalog requests never scan
+/// for routes, connect to a language server, or refresh the discovery TTL.
+fn agy_model_cache(home: Option<&Path>) -> Option<ModelCache> {
+    let (observed, config) = AGY_CONFIG_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .filter(|((_, scope), (at, _))| scope.as_deref() == home && at.elapsed() < AGY_CACHE_TTL)
+        .filter_map(|(_, (at, value))| Some((at, value.as_ref()?)))
+        .max_by_key(|(at, _)| *at)?
+        .1
+        .clone();
+    Some(ModelCache {
+        models: config
+            .available_models
+            .iter()
+            .map(|id| CachedModel::from_id(id))
+            .collect(),
+        observed_at: Some(observed),
+        source: ModelSource::Live {
+            max_age: AGY_CACHE_TTL,
+        },
+    })
+}
 
 /// `Some(entry)` while `key` has a live cache entry. A cached miss lives for the shorter
 /// negative TTL.
@@ -800,7 +867,7 @@ fn forget_agy_port_caches(port: u16) {
     AGY_CONFIG_CACHE
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .remove(&port);
+        .retain(|(cached_port, _), _| *cached_port != port);
     AGY_PLACEHOLDER_CACHE
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -829,13 +896,18 @@ fn agy_rpc(port: u16, csrf: &str, method: &str, body: &str, max_bytes: usize) ->
     (code == 200).then_some(resp)
 }
 
-fn agy_cached_model_config(port: u16, csrf: &str) -> Option<AgyModelConfig> {
-    if let Some(hit) = agy_cache_get(&AGY_CONFIG_CACHE, &port) {
-        return hit;
+fn agy_cached_model_config(key: AgyConfigKey, csrf: &str) -> Option<Arc<AgyModelConfig>> {
+    if let Some(hit) = agy_cache_get(&AGY_CONFIG_CACHE, &key) {
+        return hit.map(|(_, config)| config);
     }
-    let config = agy_rpc(port, csrf, "GetCascadeModelConfigData", "{}", 1024 * 1024)
-        .and_then(|body| parse_agy_model_config(&body));
-    agy_cache_put(&AGY_CONFIG_CACHE, port, config.clone());
+    let config = agy_rpc(key.0, csrf, "GetCascadeModelConfigData", "{}", 1024 * 1024)
+        .and_then(|body| parse_agy_model_config(&body))
+        .map(Arc::new);
+    agy_cache_put(
+        &AGY_CONFIG_CACHE,
+        key,
+        config.clone().map(|c| (SystemTime::now(), c)),
+    );
     config
 }
 
@@ -921,6 +993,7 @@ fn agy_live_model_info_for_transcript(
     route_csrf: Option<&str>,
     session_id: &str,
     transcript_path: Option<&str>,
+    home: Option<&Path>,
     env_fallback: bool,
 ) -> SessionModelInfo {
     let from_env = |name: &str| {
@@ -946,15 +1019,17 @@ fn agy_live_model_info_for_transcript(
     if session_id.is_empty() || csrf.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return offline_agy_model_info();
     }
-    let port = addresses.iter().find_map(|addr| {
+    let key = addresses.iter().find_map(|addr| {
         let port = fl_wire::identity::agy_ls_port(addr)?;
-        let cached = agy_cache_get(&AGY_CONFIG_CACHE, &port).is_some();
-        (cached || fl_wire::identity::agy_ls_address_listening(addr)).then_some(port)
+        let key = (port, home.map(Path::to_owned));
+        let cached = agy_cache_get(&AGY_CONFIG_CACHE, &key).is_some();
+        (cached || fl_wire::identity::agy_ls_address_listening(addr)).then_some(key)
     });
-    let Some(port) = port else {
+    let Some(key) = key else {
         return offline_agy_model_info();
     };
-    let Some(config) = agy_cached_model_config(port, &csrf) else {
+    let port = key.0;
+    let Some(config) = agy_cached_model_config(key, &csrf) else {
         return offline_agy_model_info();
     };
     let placeholder = agy_cached_generator_model(port, &csrf, session_id, transcript_path);
@@ -969,7 +1044,14 @@ fn agy_live_model_info(
     session_id: &str,
     env_fallback: bool,
 ) -> SessionModelInfo {
-    agy_live_model_info_for_transcript(route_address, route_csrf, session_id, None, env_fallback)
+    agy_live_model_info_for_transcript(
+        route_address,
+        route_csrf,
+        session_id,
+        None,
+        None,
+        env_fallback,
+    )
 }
 
 // --- Claude -----------------------------------------------------------------
@@ -4231,8 +4313,20 @@ mod tests {
         let stub = spawn_agy_stub(AGY_CONFIG_FIXTURE, AGY_TRAJECTORY_FIXTURE);
         let seen = std::sync::Arc::clone(&stub.seen);
         let addr = format!("127.0.0.1:{}", stub.port);
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let poll = || {
+            agy_live_model_info_for_transcript(
+                Some(&addr),
+                Some("stub-csrf"),
+                "agy-live-1",
+                None,
+                Some(home),
+                false,
+            )
+        };
 
-        let info = agy_live_model_info(Some(&addr), Some("stub-csrf"), "agy-live-1", false);
+        let info = poll();
         assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
         assert_eq!(info.thinking_level.as_deref(), Some("high"));
         assert_eq!(
@@ -4258,13 +4352,11 @@ mod tests {
         );
 
         // The second poll is served from the cache: no new request reaches the server.
-        let again = agy_live_model_info(Some(&addr), Some("stub-csrf"), "agy-live-1", false);
+        let again = poll();
         assert_eq!(again, info);
         assert_eq!(seen.lock().unwrap().len(), 2);
 
         // A full discovery pass through a route that names the stub resolves the same model.
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
         write_routes(
             home,
             &[(
@@ -4373,6 +4465,74 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_catalog_reuses_discovered_choices_without_probing() {
+        use crate::{HttpRequest, HubServerConfig, HubState, handle_http_request};
+
+        let home = TempDir::new().unwrap();
+        let stub = spawn_agy_stub(AGY_CONFIG_FIXTURE, AGY_TRAJECTORY_FIXTURE);
+        let route = |conversation: &str| {
+            let entry = serde_json::json!({
+                "kind": "agy", "conversation_id": conversation,
+                "ls_address": format!("127.0.0.1:{}", stub.port), "csrf_token": "stub-csrf"
+            });
+            write_routes(home.path(), &[("ferris", &entry.to_string())]);
+        };
+        route("agy-live-1");
+        let state = HubState::new(HubServerConfig {
+            home_override: Some(home.path().into()),
+            repo_root: home.path().into(),
+            store_path: home.path().join("store.redb"),
+            owner_token: Some("fixture-owner".into()),
+            ..Default::default()
+        });
+        let get = |path: &str| {
+            let req =
+                HttpRequest::new("GET", path).with_header("Authorization", "Bearer fixture-owner");
+            let response = handle_http_request(&state, &req);
+            assert_eq!(response.status, 200, "{path}");
+            response.json_value().unwrap()
+        };
+        let path = "/api/v1/vendors/antigravity/catalog";
+        assert_eq!(get(path)["models_source"]["source"], "built_in");
+        assert!(stub_paths(&stub).is_empty());
+
+        let sessions = get("/api/v1/sessions");
+        let choices = sessions["sessions"][0]["available_models"]
+            .as_array()
+            .unwrap();
+        assert!(choices.iter().any(|id| id == "bare-model"));
+        let probes = stub_paths(&stub);
+        assert_eq!(
+            probes,
+            ["GetCascadeModelConfigData", "GetCascadeTrajectory"]
+        );
+        // A second discovery pass would have to ask about this new conversation.
+        route("another");
+        for catalog in [get(path), get(&format!("{path}?refresh=1"))] {
+            let models = catalog["models"].as_array().unwrap();
+            assert!(models.iter().map(|model| &model["id"]).eq(choices));
+            assert_eq!(catalog["models_source"]["source"], "live");
+            assert!(catalog["models_source"]["observed_at_ms"].is_u64());
+            assert_eq!(
+                catalog["models_source"]["max_age_ms"],
+                AGY_CACHE_TTL.as_millis() as u64
+            );
+            assert!(
+                models
+                    .iter()
+                    .all(|m| m["efforts"].as_array().unwrap().is_empty())
+            );
+        }
+        let other = TempDir::new().unwrap();
+        assert!(agy_model_cache(Some(other.path())).is_none());
+        let key = (stub.port, Some(home.path().to_owned()));
+        AGY_CONFIG_CACHE.lock().unwrap().get_mut(&key).unwrap().0 -= AGY_CACHE_TTL;
+        assert_eq!(get(path)["models_source"]["source"], "built_in");
+        assert_eq!(stub_paths(&stub), probes);
+        stub.shutdown();
+    }
+
+    #[test]
     fn agy_live_model_uses_the_tail_steps_call_and_skips_the_full_trajectory() {
         let tmp = TempDir::new().unwrap();
         let transcript =
@@ -4390,6 +4550,7 @@ mod tests {
             Some("stub-csrf"),
             "agy-steps-1",
             Some(&transcript),
+            None,
             false,
         );
         assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
@@ -4412,6 +4573,7 @@ mod tests {
             Some("stub-csrf"),
             "agy-steps-1",
             Some(&transcript),
+            None,
             false,
         );
         assert_eq!(again, info);
@@ -4445,6 +4607,7 @@ mod tests {
                 Some("stub-csrf"),
                 cascade,
                 Some(&transcript),
+                None,
                 false,
             );
             assert_eq!(info.model.as_deref(), Some("gemini-4-argon"), "{cascade}");
@@ -4492,6 +4655,7 @@ mod tests {
                 Some("stub-csrf"),
                 cascade,
                 transcript,
+                None,
                 false,
             );
             assert_eq!(info.model.as_deref(), Some("gemini-4-argon"), "{cascade}");
@@ -4675,11 +4839,11 @@ mod tests {
     #[test]
     fn agy_stub_ports_start_with_no_cached_answers() {
         // A cached answer for a port is dropped when a stub takes the port.
-        agy_cache_put(&AGY_CONFIG_CACHE, 4242, None);
+        agy_cache_put(&AGY_CONFIG_CACHE, (4242, None), None);
         agy_cache_put(&AGY_PLACEHOLDER_CACHE, (4242, "c".to_string()), None);
         agy_cache_put(&AGY_PLACEHOLDER_CACHE, (4243, "c".to_string()), None);
         forget_agy_port_caches(4242);
-        assert!(agy_cache_get(&AGY_CONFIG_CACHE, &4242).is_none());
+        assert!(agy_cache_get(&AGY_CONFIG_CACHE, &(4242, None)).is_none());
         assert!(agy_cache_get(&AGY_PLACEHOLDER_CACHE, &(4242, "c".to_string())).is_none());
         assert!(agy_cache_get(&AGY_PLACEHOLDER_CACHE, &(4243, "c".to_string())).is_some());
         forget_agy_port_caches(4243);
@@ -4880,6 +5044,36 @@ mod tests {
             claude_model_info(Some("/definitely/missing.jsonl"), None).available_models,
             strings(&CLAUDE_MODELS)
         );
+    }
+
+    #[test]
+    fn model_cache_replacement_keeps_models_and_timestamp_together() {
+        let home = TempDir::new().unwrap();
+        let dir = home.path().join(".codex");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("models_cache.json");
+        let replacement = dir.join("replacement.json");
+        let write = |path: &Path, slug: &str, seconds| {
+            let body = serde_json::json!({"models": [{"slug": slug, "visibility": "list"}]});
+            let file = fs::File::create(path).unwrap();
+            serde_json::to_writer(&file, &body).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            file.set_modified(time).unwrap();
+            time
+        };
+        let old_time = write(&path, "old", 1000);
+        let new_time = write(&replacement, "new", 2000);
+        let opened = fs::File::open(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let old = read_model_cache(opened, codex_listed_models).unwrap();
+        assert_eq!(old.observed_at, Some(old_time));
+        assert_eq!(old.models[0].id, "old");
+        let new = model_cache(AdapterKind::Codex, Some(home.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(new.observed_at, Some(new_time));
+        assert_eq!(new.models[0].id, "new");
     }
 
     #[test]

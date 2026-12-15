@@ -1,5 +1,5 @@
 //! The standalone pin predates the Catalog and CLI launch registries. Use its adapter
-//! ids, the Hub's own spin-up admission rule, and discovery's local model sources.
+//! ids and discovery's model sources. Legacy spin-up only opens a tmux shell.
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
@@ -7,8 +7,8 @@ use std::time::SystemTime;
 use fl_core::telemetry::AdapterKind;
 use serde_json::{Value, json};
 
-use crate::discovery::{CachedModel, built_in_models, model_cache};
-use crate::{HttpRequest, HttpResponse, HubAuthority, HubState, api, lifecycle, session_actions};
+use crate::discovery::{CachedModel, ModelSource, built_in_models, model_cache};
+use crate::{HttpRequest, HttpResponse, HubAuthority, HubState, api, session_actions};
 
 // Wire limits of the integrated VendorCatalog and FerroDeck's reader.
 const MAX_ID_BYTES: usize = 128;
@@ -41,7 +41,7 @@ pub(crate) fn route(
     else {
         return Some(HttpResponse::json(404, json!({"error": "not found"})));
     };
-    // Each call reads the current file. Keep the same refresh contract as the integrated Hub.
+    // Keep the integrated refresh contract. Only session discovery probes live vendors.
     match req.query.get("refresh").map(String::as_str) {
         None | Some("0" | "false") => {}
         Some("1" | "true") if authority.is_owner() => {}
@@ -86,11 +86,7 @@ fn vendor_list() -> Value {
                 AdapterKind::Grok => ("xAI Grok", "amber"),
                 AdapterKind::Muse => ("Muse Code", "cyan"),
             };
-            let mut capabilities = vec!["catalog"];
-            if lifecycle::supports_spin_up(id) {
-                capabilities.push("launch");
-            }
-            json!({"id": id, "label": label, "colour": colour, "capabilities": capabilities})
+            json!({"id": id, "label": label, "colour": colour, "capabilities": ["catalog"]})
         })
         .collect();
     json!({"vendors": vendors})
@@ -108,11 +104,15 @@ fn catalog(state: &HubState, kind: AdapterKind) -> Value {
     let models = match model_cache(kind, home.as_deref()) {
         Ok(Some(cache)) => {
             let observed = cache
-                .modified
+                .observed_at
                 .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
                 .map(|age| age.as_millis())
                 .filter(|&ms| ms <= u128::from(MAX_SAFE_INTEGER));
-            source = json!({"source": "cache", "observed_at_ms": observed, "max_age_ms": null});
+            let (name, max_age) = match cache.source {
+                ModelSource::File => ("cache", None),
+                ModelSource::Live { max_age } => ("live", Some(max_age.as_millis())),
+            };
+            source = json!({"source": name, "observed_at_ms": observed, "max_age_ms": max_age});
             cache.models
         }
         missing => {
@@ -126,11 +126,7 @@ fn catalog(state: &HubState, kind: AdapterKind) -> Value {
             }
             built_in_models(kind)
                 .iter()
-                .map(|id| CachedModel {
-                    id: (*id).to_owned(),
-                    label: None,
-                    context_window: None,
-                })
+                .map(|id| CachedModel::from_id(id))
                 .collect()
         }
     };
@@ -165,8 +161,8 @@ fn catalog(state: &HubState, kind: AdapterKind) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use crate::lifecycle::SPIN_UP_VENDORS;
     use crate::{HttpRequest, HttpResponse, HubServerConfig, HubState, handle_http_request};
+    use fl_core::telemetry::AdapterKind;
     use serde_json::{Value, json};
     use std::fs;
     use tempfile::TempDir;
@@ -202,34 +198,36 @@ mod tests {
     }
 
     #[test]
-    fn advertised_launches_reach_standalone_spin_up() {
+    fn standalone_vendors_offer_catalogs_without_launch_controls() {
         let home = TempDir::new().unwrap();
         let state = hub(&home);
         let response = get(&state, "/api/v1/vendors");
         assert_eq!(response.status, 200);
         let body = response.json_value().unwrap();
         let vendors = body["vendors"].as_array().unwrap();
-        let mut expected = SPIN_UP_VENDORS;
+        let mut expected: Vec<_> = AdapterKind::ALL.iter().map(|kind| kind.as_wire()).collect();
         expected.sort_unstable();
         assert_eq!(vendors.len(), expected.len());
         for (vendor, id) in vendors.iter().zip(expected) {
             assert_eq!(vendor["id"], id);
             assert!(vendor["label"].is_string());
             assert!(vendor["colour"].is_string());
-            assert_eq!(vendor["capabilities"], json!(["catalog", "launch"]));
+            assert_eq!(vendor["capabilities"], json!(["catalog"]));
             let catalog = get(&state, &format!("/api/v1/vendors/{id}/catalog"));
             assert_eq!(catalog.status, 200);
             let catalog = catalog.json_value().unwrap();
             assert_eq!(catalog["vendor"], id);
             assert_eq!(catalog["models_source"]["source"], "built_in");
-            let model = &catalog["models"][0]["id"];
-            assert!(model.is_string(), "{catalog}");
-            let launched = spin_up(&state, id, model);
-            assert_eq!(launched.status, 200, "{id}");
-            let launched = launched.json_value().unwrap();
-            assert_eq!(launched["session_id"], format!("{id}:fixture-{id}"));
-            assert_eq!(launched["model"], *model);
-            assert_eq!(launched["tmux_target"], format!("Fixture-{id}:{id}"));
+            assert_eq!(catalog["permission_modes"], json!([]));
+            assert_eq!(catalog["permission_presets"], json!([]));
+            let models = catalog["models"].as_array().unwrap();
+            assert!(!models.is_empty(), "{id}");
+            for model in models {
+                assert!(model["id"].is_string());
+                assert_eq!(model["efforts"], json!([]));
+                assert_eq!(model["effort_required"], false);
+                assert_eq!(model["selectable_windows"], json!([]));
+            }
         }
     }
 
@@ -363,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_refuses_effort_instead_of_silently_dropping_it() {
+    fn legacy_spin_up_accepts_blank_effort_but_refuses_a_supplied_level() {
         let home = TempDir::new().unwrap();
         let state = hub(&home);
         // The pinned CLI constructs this public type with an exhaustive literal.
@@ -389,11 +387,11 @@ mod tests {
                 .unwrap()
                 .contains("thinking_level")
         );
-        body["thinking_level"] = Value::Null;
-        assert_eq!(
-            handle_http_request(&state, &req.with_json_body(&body)).status,
-            200
-        );
+        for level in [Value::Null, json!(""), json!("  \t\n")] {
+            body["thinking_level"] = level;
+            let response = handle_http_request(&state, &req.clone().with_json_body(&body));
+            assert_eq!(response.status, 200, "{body}");
+        }
     }
 
     #[test]
