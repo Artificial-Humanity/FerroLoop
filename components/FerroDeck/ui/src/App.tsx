@@ -736,6 +736,8 @@ export const App: React.FC<AppProps> = ({
   }, [ownsSelection]);
   // Cookie-backed sign-in can change the principal without changing the token.
   const authGenerationRef = useRef(0);
+  const startupClientRef = useRef<HubApiClient | null>(null);
+  const [startupAttempt, setStartupAttempt] = useState(0);
   const explicitAuthClientRef = useRef<HubApiClient | null>(null);
   const urlPairRef = useRef<{
     client: HubApiClient;
@@ -1297,6 +1299,7 @@ export const App: React.FC<AppProps> = ({
       const isCurrent = () => !cancelled && isCurrentAuthOperation(generation) &&
         !loggedOutRef.current && explicitAuthClientRef.current !== apiClient;
       if (!isCurrent()) return;
+      startupClientRef.current = apiClient;
       if (typeof window !== "undefined" && window.location) {
         const params = new URLSearchParams(window.location.search);
         const pairCode = params.get("pair") || params.get("code");
@@ -1369,7 +1372,11 @@ export const App: React.FC<AppProps> = ({
       }
 
       if (isCurrent()) {
-        await loadAllInitialState(isCurrent);
+        try {
+          await loadAllInitialState(isCurrent);
+        } finally {
+          if (isCurrent()) startupClientRef.current = null;
+        }
       }
     };
 
@@ -1378,7 +1385,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, wsClient, isCurrentAuthOperation, loadAllInitialState, setAuthority]);
+  }, [apiClient, wsClient, isCurrentAuthOperation, loadAllInitialState, setAuthority, startupAttempt]);
 
   // Connect WebSocket and subscribe to wire, session, and workflow channels
   useEffect(() => {
@@ -1737,6 +1744,7 @@ export const App: React.FC<AppProps> = ({
       complete: (next?: HubAuthority) => {
         if (!isCurrentAuthOperation(generation)) return null;
         explicitAuthClientRef.current = null;
+        startupClientRef.current = null;
         loggedOutRef.current = false;
         setAuthority(next ?? null);
         wsClient.setToken(apiClient.getToken());
@@ -1747,7 +1755,12 @@ export const App: React.FC<AppProps> = ({
       finish: () => {
         if (isCurrentAuthOperation(generation) && explicitAuthClientRef.current === apiClient) {
           explicitAuthClientRef.current = null;
-          void refreshWorkflows();
+          if (startupClientRef.current === apiClient && !loggedOutRef.current) {
+            // The failed sign-in superseded startup. Check the current session again.
+            setStartupAttempt((attempt) => attempt + 1);
+          } else {
+            void refreshWorkflows();
+          }
         }
       },
     };
@@ -1766,6 +1779,7 @@ export const App: React.FC<AppProps> = ({
   const handleLogout = async () => {
     const generation = ++authGenerationRef.current;
     explicitAuthClientRef.current = null;
+    startupClientRef.current = null;
     urlPairRef.current = null;
     loggedOutRef.current = true;
     setLoading(false);

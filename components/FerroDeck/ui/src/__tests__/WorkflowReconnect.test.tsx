@@ -206,6 +206,47 @@ it("skips the startup load when its auth check finishes while pairing is pending
   expect(hub.runs).toHaveBeenCalledTimes(1);
 });
 
+it.each(["invalid pairing code", "password MFA challenge"])(
+  "recovers the existing cookie session after an explicit %s interrupts startup",
+  async (mode) => {
+    const hub = makeFixture();
+    let finishStartup: (result: AuthSessionResponse) => void = () => {};
+    const auth = vi.spyOn(hub.api, "getAuthSession").mockImplementationOnce(
+      () => new Promise((resolve) => { finishStartup = resolve; }),
+    );
+    vi.spyOn(hub.api, "pair").mockRejectedValue(new HubApiError(401, "Pairing code rejected"));
+    vi.spyOn(hub.api, "loginWithPassword").mockResolvedValue({ ok: false, requires_totp: true });
+    render(<App apiClient={hub.api} wsClient={hub.ws} />);
+    await waitFor(() => expect(auth).toHaveBeenCalledTimes(1));
+
+    const authority = screen.getByTestId("authority-status-btn");
+    fireEvent.click(authority);
+    if (mode === "invalid pairing code") {
+      fireEvent.change(screen.getByRole("textbox", { name: "1-Hour Pairing Code" }), {
+        target: { value: "FL-123456" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Pair with Code" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Pairing code rejected");
+    } else {
+      fireEvent.click(screen.getByRole("tab", { name: "Password & MFA" }));
+      fireEvent.change(screen.getByLabelText("Operator Username"), { target: { value: "operator" } });
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: "fixture-password" } });
+      fireEvent.click(screen.getByRole("button", { name: "Sign In with Password" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Multi-factor authentication required");
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "Close Pairing Modal" }));
+    expect((await openWorkflowList()).getByText("running")).toBeInTheDocument();
+    expect(auth).toHaveBeenCalledTimes(2);
+    expect(authority).toHaveTextContent("Owner: operator");
+
+    await act(async () => finishStartup({ authenticated: false }));
+    expect(authority).toHaveTextContent("Owner: operator");
+    expect(hub.runs).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog", { name: "Pair with FerroLoop Hub" })).not.toBeInTheDocument();
+  },
+);
+
 it("discards a startup load already in flight when a newer owner pairs", async () => {
   const hub = makeFixture();
   let finishStartup: (result: { runs: WorkflowRun[] }) => void = () => {};
