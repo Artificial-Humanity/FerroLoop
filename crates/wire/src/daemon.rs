@@ -29,6 +29,7 @@ use fl_core::agent::{AgentRecord, AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::ferrowire::peer_sync::{
     PeerJournalPositions, PeerSyncBatch, PeerSyncJournal, PeerSyncPosition, PeerSyncProgress,
+    positioned_terminal_warning, sanitize_for_warning,
 };
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryClaim,
@@ -99,30 +100,8 @@ fn warn(line: &str) {
     eprintln!("fl-wire: warning: {line}");
 }
 
-/// The longest a peer-supplied string may be in a warning line, in characters.
-const WARN_FIELD_MAX_CHARS: usize = 80;
-
-/// How many skipped items one warning line lists before it says "and N more".
+/// How many skipped items one legacy warning line lists before it says "and N more".
 const WARN_MAX_LISTED_SKIPS: usize = 10;
-
-/// Render a peer-controlled string for a warning line: control characters are escaped, so a peer
-/// cannot inject terminal escapes or new lines, and the text is cut to `WARN_FIELD_MAX_CHARS`
-/// characters with an ellipsis, so a peer cannot make one line unbounded.
-fn sanitize_for_warning(text: &str) -> String {
-    let mut out = String::new();
-    for (count, c) in text.chars().enumerate() {
-        if count == WARN_FIELD_MAX_CHARS {
-            out.push('\u{2026}');
-            break;
-        }
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
 
 /// The warning for one peer import that skipped something or failed, or `None` for a clean one.
 /// Lists message ids and the reason for each skip, never a message body or its validation text.
@@ -6561,6 +6540,16 @@ where
         }
     }
 
+    fn announce_imported_legacy_receipt(&self, receipt: &DeliveryReceipt) {
+        if matches!(
+            receipt.status,
+            DeliveryStatus::Acked | DeliveryStatus::Expired
+        ) {
+            self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
+        }
+        self.notify_subscribers_receipt(receipt);
+    }
+
     fn import_peer_sync_batch(
         self: &Arc<Self>,
         from_peer_id: u64,
@@ -6610,14 +6599,20 @@ where
         );
         // The report records terminal row rejections. Missing receipt envelopes
         // have a proved message prefix on positioned batches and are terminal.
-        let frame = match (position.is_some(), imported.is_ok()) {
-            (true, true) => "PositionedSyncBatch terminal dispositions",
-            (true, false) => "PositionedSyncBatch",
-            (false, _) => "SyncBatch",
-        };
-        self.warn_on_import(from_peer_id, frame, &imported);
+        if position.is_none() || imported.is_err() {
+            let frame = if position.is_some() {
+                "PositionedSyncBatch"
+            } else {
+                "SyncBatch"
+            };
+            self.warn_on_import(from_peer_id, frame, &imported);
+        }
         let report = imported?;
         if let Some(position) = position {
+            let peer = self.peer_label(from_peer_id);
+            for rejection in &report.rejected {
+                warn(&positioned_terminal_warning(&peer, rejection));
+            }
             self.confirm_peer_sync_position(from_peer_id, position.through);
         }
         #[cfg(test)]
@@ -6638,7 +6633,7 @@ where
                     .list_wire_receipts(&message.id)
                     .unwrap_or_default();
                 self.announce_imported_legacy_message(from_peer_id, message, &committed);
-                if report.tree_receipt_appends.is_empty() {
+                if position.is_none() && report.tree_receipt_appends.is_empty() {
                     self.schedule_imported_delivery(
                         message,
                         &committed,
@@ -6653,6 +6648,11 @@ where
         }
         // Workers can append new receipts. Enqueue every tree relay first.
         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
+        if position.is_some() {
+            for receipt in report.legacy_receipt_changes.values() {
+                self.announce_imported_legacy_receipt(receipt);
+            }
+        }
         for (message, committed) in deferred_legacy {
             self.schedule_imported_delivery(
                 message,
@@ -6663,17 +6663,13 @@ where
             );
         }
         self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
-        for receipt in &receipts {
-            if !report.tree.contains_key(&receipt.message_id)
-                && !report.rejects(&receipt.message_id)
-            {
-                if matches!(
-                    receipt.status,
-                    DeliveryStatus::Acked | DeliveryStatus::Expired
-                ) {
-                    self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
+        if position.is_none() {
+            for receipt in &receipts {
+                if !report.tree.contains_key(&receipt.message_id)
+                    && !report.rejects(&receipt.message_id)
+                {
+                    self.announce_imported_legacy_receipt(receipt);
                 }
-                self.notify_subscribers_receipt(receipt);
             }
         }
         drop(_order);
@@ -7569,7 +7565,7 @@ mod tests {
     use fl_store::registry_authority::RegistryAuthorityError;
 
     use super::*;
-    use crate::peer::{handshake_peer, handshake_peer_with_cursors};
+    use crate::peer::handshake_peer;
     use crate::ws::MAX_FRAME_PAYLOAD;
     use fl_core::agent::RegistryEvent;
     use fl_core::ferrowire::peer_sync::MAX_SYNC_BATCH_ITEMS;
@@ -18124,14 +18120,27 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(store.prune_wire(At::from_unix_millis(15)).unwrap(), 1);
         assert!(store.get_wire_message(&message.id).unwrap().is_none());
 
+        let rejected_receipts: Vec<_> = (0..WARN_MAX_LISTED_SKIPS + 3)
+            .map(|index| {
+                let mut row = receipt.clone();
+                let name = if index > WARN_MAX_LISTED_SKIPS {
+                    "x".repeat(100)
+                } else {
+                    "missing".to_owned()
+                };
+                row.recipient_id = Iri::parse(&format!("urn:fl:agent:{name}-{index}")).unwrap();
+                row
+            })
+            .collect();
+        let through_receipts = rejected_receipts.len() as u64;
         let receipt_only = |receipt_message_through| PeerFrame::PositionedSyncBatch {
             position: PeerSyncPosition {
                 after: prefix,
-                through: (1, 1, 0).into(),
+                through: (1, through_receipts, 0).into(),
                 receipt_message_through,
             },
             batch: PeerSyncBatch {
-                receipts: vec![receipt.clone()],
+                receipts: rejected_receipts.clone(),
                 ..Default::default()
             },
         };
@@ -18150,12 +18159,73 @@ printf '%s\n' "$3" >> '{}'
             .unwrap();
         assert_eq!(
             lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
-            (1, 1, 0)
+            (1, through_receipts, 0)
         );
-        let warning = take_warnings().pop().unwrap();
-        assert!(warning.contains("terminal dispositions"));
-        assert!(warning.contains("receipt for an unknown message"));
-        assert!(warning.contains(message.id.as_str()));
+        let warnings = take_warnings();
+        assert_eq!(warnings.len(), rejected_receipts.len());
+        for (warning, receipt) in warnings.iter().zip(&rejected_receipts) {
+            assert!(warning.contains("terminal disposition"));
+            assert!(warning.contains("receipt for an unknown message"));
+            assert!(warning.contains(message.id.as_str()));
+            if receipt.recipient_id.as_str().len() < 80 {
+                assert!(warning.contains(receipt.recipient_id.as_str()));
+            } else {
+                assert!(warning.contains("sha256:"));
+                assert!(warning.len() < 320);
+            }
+        }
+        assert_ne!(warnings[warnings.len() - 2], warnings[warnings.len() - 1]);
+    }
+
+    #[test]
+    fn overlapping_positioned_direct_receipts_notify_only_the_committed_change() {
+        let rig = rig();
+        let events = subscribe_all(&rig);
+        let (message, receipts) = rig
+            .source
+            .send_wire(send_args("direct", "body", 10))
+            .unwrap();
+        let delivered = receipts[0].with_status_update(
+            DeliveryStatus::Delivered,
+            true,
+            At::from_unix_millis(11),
+        );
+        let acked =
+            delivered.with_status_update(DeliveryStatus::Acked, false, At::from_unix_millis(12));
+        let (first, _first_incoming) =
+            register_incoming_sync(&rig.inner, PeerJournalPositions::default());
+        let (overlap, _overlap_incoming) =
+            register_incoming_sync(&rig.inner, PeerJournalPositions::default());
+        let send = |link, receipts: Vec<DeliveryReceipt>| {
+            rig.inner
+                .process_incoming_peer_frame(
+                    link,
+                    PeerFrame::PositionedSyncBatch {
+                        position: PeerSyncPosition {
+                            after: PeerJournalPositions::default(),
+                            through: (1, receipts.len() as u64, 0).into(),
+                            receipt_message_through: 1,
+                        },
+                        batch: PeerSyncBatch {
+                            messages: vec![message.clone()],
+                            receipts,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .unwrap();
+        };
+
+        send(first, vec![delivered.clone(), acked.clone()]);
+        send(overlap, vec![delivered, acked.clone()]);
+        let announced: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                LocalEvent::Receipt { receipt } => Some(receipt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(announced, [acked]);
     }
 
     #[test]
@@ -18347,14 +18417,12 @@ printf '%s\n' "$3" >> '{}'
                 let mut ws =
                     WsStream::connect(&format!("ws://{address}/wire"), Duration::from_secs(5))
                         .unwrap();
-                let remote = handshake_peer_with_cursors(
-                    &mut ws,
-                    "peer-a",
-                    "host",
-                    &inner.config.psk,
-                    |_| (0, 0, 0),
-                )
-                .unwrap();
+                let (remote, local_prefix) =
+                    negotiate_peer_sync(&mut ws, "peer-a", "host", &inner.config.psk, |_| {
+                        (0, 0, 0)
+                    })
+                    .unwrap();
+                assert_eq!(local_prefix, Some(PeerJournalPositions::default()));
                 assert_eq!(
                     (
                         remote.remote_last_msg_seq,
@@ -18990,6 +19058,7 @@ printf '%s\n' "$3" >> '{}'
                     id(format!("urn:m:msg-{i}\u{1b}[2J"))
                 },
                 is_receipt: i % 2 == 1,
+                recipient_id: None,
                 reason: WireImportRejectReason::InvalidMessage,
                 detail: "SECRET body text".into(),
             })

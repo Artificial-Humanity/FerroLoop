@@ -1,5 +1,6 @@
 //! Native vendor push dispatcher for Claude Code, Antigravity, Codex, and Webhook routes (spec §3.2).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use fl_core::at::At;
 use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage};
+use fl_core::iri::Iri;
 use fl_core::store::MessageStore;
 
 use crate::identity::{RouteTable, VendorRoute, resolve_agy_exe, resolve_claude_key_path};
@@ -1581,6 +1583,17 @@ pub fn dispatch_message_for_store<S: MessageStore>(
     msg: &WireMessage,
     now: At,
 ) -> Vec<DeliveryReceipt> {
+    dispatch_selected_receipts(store, routes, home_override, msg, now, None)
+}
+
+pub(crate) fn dispatch_selected_receipts<S: MessageStore>(
+    store: &S,
+    routes: &mut RouteTable,
+    home_override: Option<&Path>,
+    msg: &WireMessage,
+    now: At,
+    selected: Option<&BTreeSet<Iri>>,
+) -> Vec<DeliveryReceipt> {
     routes.discover_routes(home_override, now.clone());
     let Ok(receipts) = store.list_wire_receipts(&msg.id) else {
         return Vec::new();
@@ -1588,6 +1601,9 @@ pub fn dispatch_message_for_store<S: MessageStore>(
     let direct = msg.to.is_direct();
     let mut updated = Vec::new();
     for rcpt in receipts {
+        if selected.is_some_and(|selected| !selected.contains(&rcpt.recipient_id)) {
+            continue;
+        }
         if matches!(rcpt.status, DeliveryStatus::Acked | DeliveryStatus::Expired) {
             continue;
         }
@@ -1604,7 +1620,7 @@ pub fn dispatch_message_for_store<S: MessageStore>(
             Ok(()) => DeliveryStatus::Acked,
             Err(_) => DeliveryStatus::Pending,
         };
-        let result = if direct {
+        let result = if direct || selected.is_some() {
             store.update_wire_receipt_for_recipient_id(
                 &msg.id,
                 &rcpt.recipient_id,

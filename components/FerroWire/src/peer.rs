@@ -83,8 +83,12 @@ impl PeerFrame {
 struct PeerHello {
     #[serde(flatten)]
     frame: PeerFrame,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     positioned_catchup: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,8 +206,15 @@ pub fn handshake_peer_with_cursors(
     psk: &[u8],
     cursors_for_remote: impl FnOnce(&str) -> (u64, u64, u64),
 ) -> Result<PeerHandshakeOutcome, WsError> {
-    negotiate_peer_sync(ws, local_node_id, local_host, psk, cursors_for_remote)
-        .map(|(peer, _)| peer)
+    handshake_with_mode(
+        ws,
+        local_node_id,
+        local_host,
+        psk,
+        cursors_for_remote,
+        false,
+    )
+    .map(|(peer, _)| peer)
 }
 
 /// The optional prefix is present only when both peers can track sender positions.
@@ -213,6 +224,17 @@ pub(crate) fn negotiate_peer_sync(
     local_host: &str,
     psk: &[u8],
     cursors_for_remote: impl FnOnce(&str) -> (u64, u64, u64),
+) -> Result<(PeerHandshakeOutcome, Option<PeerJournalPositions>), WsError> {
+    handshake_with_mode(ws, local_node_id, local_host, psk, cursors_for_remote, true)
+}
+
+fn handshake_with_mode(
+    ws: &mut WsStream,
+    local_node_id: &str,
+    local_host: &str,
+    psk: &[u8],
+    cursors_for_remote: impl FnOnce(&str) -> (u64, u64, u64),
+    offer_positions: bool,
 ) -> Result<(PeerHandshakeOutcome, Option<PeerJournalPositions>), WsError> {
     ws.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     ws.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -230,7 +252,7 @@ pub(crate) fn negotiate_peer_sync(
             host: local_host.to_string(),
             nonce: local_nonce_b64,
         },
-        positioned_catchup: true,
+        positioned_catchup: offer_positions,
     })?;
 
     let hello: PeerHello = ws.recv_json()?;
@@ -264,13 +286,15 @@ pub(crate) fn negotiate_peer_sync(
     } else {
         PeerRole::Server
     };
-    // A legacy sender can only replay unpositioned history. Start it at zero
-    // even when an earlier upgraded connection established a confirmed prefix.
-    let local_prefix = hello
-        .positioned_catchup
-        .then(|| PeerJournalPositions::from(cursors_for_remote(&remote_node_id)));
-    let (last_msg_seq, last_rcpt_seq, last_agent_seq) =
-        local_prefix.unwrap_or_default().into_cursors();
+    // Daemon peers replay unpositioned history from zero. Public legacy
+    // callers still control the Auth offsets on their own connection.
+    let positioned = offer_positions && hello.positioned_catchup;
+    let (last_msg_seq, last_rcpt_seq, last_agent_seq) = if positioned || !offer_positions {
+        cursors_for_remote(&remote_node_id)
+    } else {
+        (0, 0, 0)
+    };
+    let local_prefix = positioned.then(|| (last_msg_seq, last_rcpt_seq, last_agent_seq).into());
     let local_mac = compute_psk_mac(psk, local_role, &remote_nonce, &local_nonce, local_host);
     ws.send_json(&PeerFrame::Auth {
         mac: local_mac,

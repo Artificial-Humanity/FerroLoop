@@ -3,14 +3,62 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use super::{DeliveryReceipt, WireMessage};
+use super::{DeliveryReceipt, WireImportRejection, WireMessage};
 use crate::agent::RegistryEvent;
 use crate::store::{AgentRegistry, MessageStore, StoreError, WireReceiptSnapshot};
 
 pub const MAX_SYNC_BATCH_ITEMS: usize = 256;
 const MAX_SYNC_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const BATCH_OVERHEAD: usize = 512;
+
+const WARN_FIELD_MAX_CHARS: usize = 80;
+
+/// Escape peer-controlled warning text and limit the number of characters taken from it.
+pub fn sanitize_for_warning(text: &str) -> String {
+    let mut out = String::new();
+    for (count, c) in text.chars().enumerate() {
+        if count == WARN_FIELD_MAX_CHARS {
+            out.push('\u{2026}');
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A terminal disposition for one committed catch-up row, without validation detail or content.
+pub fn positioned_terminal_warning(peer: &str, rejection: &WireImportRejection) -> String {
+    let peer = sanitize_for_warning(peer);
+    let message = warning_row_key(rejection.message_id.as_str());
+    let row = match &rejection.recipient_id {
+        Some(recipient) => format!(
+            "receipt for {message} and {}",
+            warning_row_key(recipient.as_str())
+        ),
+        None if rejection.is_receipt => format!("receipt for {message}"),
+        None => format!("message {message}"),
+    };
+    format!(
+        "PositionedSyncBatch terminal disposition from {peer}: {row} ({})",
+        rejection.reason,
+    )
+}
+
+fn warning_row_key(key: &str) -> String {
+    let readable = sanitize_for_warning(key);
+    if key.chars().nth(WARN_FIELD_MAX_CHARS).is_some() {
+        // Preserve a stable discriminator when different identities share the displayed prefix.
+        format!("{readable} [sha256:{:x}]", Sha256::digest(key))
+    } else {
+        readable
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerJournalPositions {

@@ -769,6 +769,8 @@ pub struct WireImportRejection {
     pub message_id: MessageId,
     /// `true` for a receipt, `false` for a message.
     pub is_receipt: bool,
+    /// Exact recipient key when a receipt was available at rejection time.
+    pub recipient_id: Option<Iri>,
     pub reason: WireImportRejectReason,
     pub detail: String,
 }
@@ -791,6 +793,8 @@ pub struct WireImportReport {
     pub tree: BTreeMap<MessageId, TreeWireImport>,
     /// Every appended tree receipt in journal order, including repeated changes to a key.
     pub tree_receipt_appends: Vec<DeliveryReceipt>,
+    /// Final committed values for changed legacy receipts, keyed by exact Inbox identity.
+    pub legacy_receipt_changes: BTreeMap<(MessageId, Iri), DeliveryReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -880,6 +884,22 @@ impl WireImportReport {
         self.rejected.push(WireImportRejection {
             message_id: message_id.clone(),
             is_receipt,
+            recipient_id: None,
+            reason,
+            detail: detail.into(),
+        });
+    }
+
+    fn reject_receipt(
+        &mut self,
+        receipt: &DeliveryReceipt,
+        reason: WireImportRejectReason,
+        detail: impl Into<String>,
+    ) {
+        self.rejected.push(WireImportRejection {
+            message_id: receipt.message_id.clone(),
+            is_receipt: true,
+            recipient_id: Some(receipt.recipient_id.clone()),
             reason,
             detail: detail.into(),
         });
@@ -964,9 +984,8 @@ impl WireImportBatch {
             }),
         };
         if matches!(target, ReceiptTarget::Missing) {
-            self.report.reject(
-                id,
-                true,
+            self.report.reject_receipt(
+                receipt,
                 WireImportRejectReason::UnknownMessage,
                 "no such wire message",
             );
@@ -977,9 +996,8 @@ impl WireImportBatch {
             .get(id)
             .is_some_and(|tree_copy| *tree_copy || matches!(target, ReceiptTarget::Tree))
         {
-            self.report.reject(
-                id,
-                true,
+            self.report.reject_receipt(
+                receipt,
                 WireImportRejectReason::ConflictingMessage,
                 "receipt accompanied by a rejected tree message copy",
             );
@@ -998,9 +1016,8 @@ impl WireImportBatch {
             && (prior.recipient_id != incoming.recipient_id
                 || prior.message_id != incoming.message_id)
         {
-            self.report.reject(
-                &incoming.message_id,
-                true,
+            self.report.reject_receipt(
+                incoming,
                 WireImportRejectReason::MismatchedReceipt,
                 "receipt does not match the exact stored Inbox identity",
             );
@@ -1024,6 +1041,11 @@ impl WireImportBatch {
                     });
                 }
             }
+        } else {
+            self.report.legacy_receipt_changes.insert(
+                (incoming.message_id.clone(), incoming.recipient_id.clone()),
+                merged.clone(),
+            );
         }
         Some(merged)
     }
