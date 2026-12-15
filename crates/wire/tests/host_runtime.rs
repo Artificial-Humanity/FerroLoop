@@ -26,9 +26,9 @@ use fl_core::vendor_adapter::{
 use fl_host_proto::{
     ChildRecord, ChildState, ControllerLease, EXACT_RAW_CAPTURE_FEATURE, ExtensionLimits,
     ExtensionRefusal, ExtensionRequest, ExtensionResponse, HostConfig, HostEndpoint, HostInstance,
-    HostListener, HostRequest, HostResponse, InputState, MAX_RAW_INPUT, RENDERED_PTY_FEATURE,
-    RenderedScreen, SendBlock, SendOutcome, SessionEpoch, SessionId, SessionMode, SessionSummary,
-    SpawnKind, StreamId,
+    HostListener, HostRequest, HostResponse, InputState, MAX_RAW_INPUT, PROTO_MINOR,
+    RENDERED_PTY_FEATURE, RenderedScreen, SendBlock, SendOutcome, SessionEpoch, SessionId,
+    SessionMode, SessionSummary, SpawnKind, StreamId,
 };
 use fl_wire::vendor_adapter::HostRuntimePort;
 
@@ -46,6 +46,15 @@ fn with_endpoint_host(
     steps: Vec<Step>,
     test: impl FnOnce(HostEndpoint),
 ) {
+    with_endpoint_host_minor(PROTO_MINOR, sessions, steps, test);
+}
+
+fn with_endpoint_host_minor(
+    minor: u16,
+    sessions: Vec<SessionSummary>,
+    steps: Vec<Step>,
+    test: impl FnOnce(HostEndpoint),
+) {
     let dir = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -59,6 +68,7 @@ fn with_endpoint_host(
             .unwrap();
         runtime.block_on(async move {
             let mut config = HostConfig::new(endpoint);
+            config.minor = minor;
             config.frame_timeout = Duration::from_secs(2);
             let mut listener = HostListener::bind(config).await.unwrap();
             let _fixture =
@@ -69,11 +79,13 @@ fn with_endpoint_host(
                 .await
                 .expect("runtime port did not connect")
                 .unwrap();
-            let list: Step = Box::new(move |request| {
-                assert_eq!(request, ExtensionRequest::ListSessions);
-                ExtensionResponse::Sessions { records: sessions }
+            let list = (minor > 0).then(|| -> Step {
+                Box::new(move |request| {
+                    assert_eq!(request, ExtensionRequest::ListSessions);
+                    ExtensionResponse::Sessions { records: sessions }
+                })
             });
-            for step in std::iter::once(list).chain(steps) {
+            for step in list.into_iter().chain(steps) {
                 let request = tokio::time::timeout(Duration::from_secs(3), conn.recv())
                     .await
                     .expect("runtime port omitted a request")
@@ -386,6 +398,17 @@ fn raw_capture(stream: StreamId, limit: u32, text: &'static str) -> Step {
         );
         ExtensionResponse::CapturedOutput { text: text.into() }
     })
+}
+
+#[test]
+fn minor_zero_refuses_bound_capture_without_inventory_or_raw_requests() {
+    with_endpoint_host_minor(0, vec![], vec![], |endpoint| {
+        let port = HostRuntimePort::with_endpoint(endpoint);
+        assert!(matches!(
+            port.capture_output(&binding("ada.claude"), 256),
+            Err(VendorAdapterError::Unsupported { operation, .. }) if operation == "capture output"
+        ));
+    });
 }
 
 #[test]

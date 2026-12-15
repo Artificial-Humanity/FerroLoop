@@ -88,6 +88,20 @@ fn main() {
             out.flush().expect("tail flush");
             park();
         }
+        "raw-capture-output" => {
+            let byte = if rest.first().is_some_and(|mode| mode == "escaped") {
+                0
+            } else {
+                b'x'
+            };
+            let mut out = io::stdout().lock();
+            out.write_all(&[byte; fl_host_proto::MAX_RAW_INPUT])
+                .unwrap();
+            out.write_all(b"!\n").unwrap();
+            out.flush().unwrap();
+            drop(out);
+            park();
+        }
         "stdout-fragments" => {
             let mut out = io::stdout();
             if rest.first().is_some_and(|s| s == "lines") {

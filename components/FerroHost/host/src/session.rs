@@ -598,7 +598,19 @@ impl Session {
         let buf = self.stdout.lock().unwrap_or_else(|err| err.into_inner());
         let cap = max_bytes.min(fl_host_proto::MAX_RAW_INPUT);
         let start = buf.bytes.len().saturating_sub(cap);
-        let mut text = String::from_utf8_lossy(&buf.bytes[start..]).into_owned();
+        let bytes = &buf.bytes[start..];
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_owned();
+        }
+
+        // Admission for raw capture covers this worst-case allocation.
+        let mut text = String::with_capacity(bytes.len() * char::REPLACEMENT_CHARACTER.len_utf8());
+        for chunk in bytes.utf8_chunks() {
+            text.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
         if text.len() > fl_host_proto::MAX_RAW_INPUT {
             let mut trim_from = text.len() - fl_host_proto::MAX_RAW_INPUT;
             while trim_from < text.len() && !text.is_char_boundary(trim_from) {

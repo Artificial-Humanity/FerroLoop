@@ -61,13 +61,20 @@ impl HostRuntimePort {
         binding: &AdapterIdentityBinding,
     ) -> Result<(BlockingHostClient, Option<SessionSummary>), VendorAdapterError> {
         let mut client = self.connect(binding)?;
-        let sessions = client
-            .list_sessions()
-            .map_err(|err| transport(binding, "list host sessions", err))?;
-        let session = unit_to_host_session_id(&binding.host_session)
-            .and_then(|wanted| SessionSummary::latest_for_session(sessions, &wanted));
+        let session = lookup_session(&mut client, binding)?;
         Ok((client, session))
     }
+}
+
+fn lookup_session(
+    client: &mut BlockingHostClient,
+    binding: &AdapterIdentityBinding,
+) -> Result<Option<SessionSummary>, VendorAdapterError> {
+    let sessions = client
+        .list_sessions()
+        .map_err(|err| transport(binding, "list host sessions", err))?;
+    Ok(unit_to_host_session_id(&binding.host_session)
+        .and_then(|wanted| SessionSummary::latest_for_session(sessions, &wanted)))
 }
 
 fn transport(
@@ -164,8 +171,15 @@ impl RuntimePort for HostRuntimePort {
         binding: &AdapterIdentityBinding,
         max_bytes: usize,
     ) -> Result<String, VendorAdapterError> {
-        let (mut client, session) = self.lookup(binding)?;
-        let summary = require_bound_session(binding, session)?;
+        let mut client = self.connect(binding)?;
+        if !fl_host_proto::supports_message(client.negotiated().1, "extended") {
+            return Err(VendorAdapterError::Unsupported {
+                vendor: binding.host_session.clone(),
+                operation: "capture output".into(),
+                reason: "host does not support bound session inventory".into(),
+            });
+        }
+        let summary = require_bound_session(binding, lookup_session(&mut client, binding)?)?;
         let limit = u32::try_from(max_bytes)
             .unwrap_or(u32::MAX)
             .min(MAX_RAW_INPUT as u32);

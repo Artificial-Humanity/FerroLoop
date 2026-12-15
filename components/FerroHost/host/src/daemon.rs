@@ -1381,7 +1381,16 @@ fn admit_extension(
         }
         XReq::ListSessions => list_response_storage_bound().ok_or(Refusal::ResourceLimit)?,
         XReq::CaptureOutput { max_bytes, .. } | XReq::CaptureStreamOutput { max_bytes, .. } => {
-            (*max_bytes as usize).min(fl_host_proto::MAX_RAW_INPUT) + 4096
+            let raw_bytes = (*max_bytes as usize).min(fl_host_proto::MAX_RAW_INPUT);
+            let decoded_storage = raw_bytes * char::REPLACEMENT_CHARACTER.len_utf8();
+            let payload = fl_host_proto::captured_output_payload_bound(
+                decoded_storage.min(fl_host_proto::MAX_RAW_INPUT),
+            );
+            decoded_storage
+                + 2 * payload
+                + 5
+                + std::mem::size_of::<fl_host_proto::Frame>()
+                + std::mem::size_of::<Vec<u8>>()
         }
         _ => 4096,
     };
@@ -1409,7 +1418,26 @@ fn admit_extension(
 
 // Own the reply and its reservation until the socket write completes or is cancelled.
 async fn write_extended_reply(conn: &mut HostConn, reply: ExtendedReply) -> Result<(), HostError> {
-    let result = conn.respond(&reply.response).await;
+    let result = match (conn.respond(&reply.response).await, &reply.response) {
+        (
+            Err(HostError::FrameLength),
+            HostResponse::Extended {
+                id,
+                response: XResp::CapturedOutput { .. },
+            },
+        ) => {
+            // The bounded serializer found the oversized envelope before any
+            // socket write. Return a refusal for this request on the same RPC.
+            conn.respond(&HostResponse::Extended {
+                id: *id,
+                response: XResp::Refused {
+                    code: Refusal::ResourceLimit,
+                },
+            })
+            .await
+        }
+        (result, _) => result,
+    };
     drop(reply);
     result
 }
@@ -1824,6 +1852,31 @@ mod list_response_tests {
         );
         assert_eq!(count.load(Ordering::SeqCst), 0);
         assert_eq!(budget.used(ChargeKind::Metadata), METADATA - 70_000);
+    }
+
+    #[test]
+    fn raw_capture_refuses_before_uncovered_allocation_near_metadata_limit() {
+        let (_dir, host, stream) = rendered_fixture();
+        let budget = &host.inner.reliable_budget;
+        let available = 128 * 1024;
+        let used = budget.used(ChargeKind::Metadata);
+        let _filler = reserve(budget, ChargeKind::Metadata, METADATA - used - available).unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_bytes = fl_host_proto::MAX_RAW_INPUT as u32;
+        for request in [
+            XReq::CaptureOutput {
+                session: stream.session.clone(),
+                max_bytes,
+            },
+            XReq::CaptureStreamOutput { stream, max_bytes },
+        ] {
+            assert!(matches!(
+                admit_extension(&host.inner, &count, &request),
+                Err(Refusal::ResourceLimit)
+            ));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.used(ChargeKind::Metadata), METADATA - available);
     }
 
     // Catches undercharging after real serialization, early permit retirement, and cancellation leaks.

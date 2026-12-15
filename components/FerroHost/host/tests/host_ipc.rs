@@ -826,6 +826,66 @@ fn exact_raw_capture_cannot_read_a_same_name_replacement() {
 }
 
 #[test]
+fn raw_capture_bounds_encoded_output_and_keeps_the_connection_open() {
+    let daemon = Daemon::start(DaemonOpts { chunk: None });
+    let mut rpc = daemon.rpc();
+    let mut client = daemon.rpc().inner;
+    let limit = fl_host_proto::MAX_RAW_INPUT as u32;
+    let mut collected = Vec::new();
+    for mode in ["escaped", "printable"] {
+        rpc.spawn(mode, &["raw-capture-output", mode]);
+        let stream = client
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.stream.session.as_str() == mode)
+            .unwrap()
+            .stream;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.capture_stream_output(stream.clone(), 2).unwrap() != "!\n" {
+            assert!(Instant::now() < deadline, "waiting for {mode} output");
+            thread::sleep(Duration::from_millis(10));
+        }
+        collected.push(stream);
+    }
+    let escaped = &collected[0];
+    let printable = &collected[1];
+
+    assert!(matches!(
+        client.capture_stream_output(escaped.clone(), limit),
+        Err(HostError::CaptureRefused {
+            code: Refuse::ResourceLimit,
+            ..
+        })
+    ));
+    assert_eq!(
+        client
+            .extension_request(XReq::CaptureOutput {
+                session: escaped.session.clone(),
+                max_bytes: limit,
+            })
+            .unwrap(),
+        XResp::Refused {
+            code: Refuse::ResourceLimit,
+        }
+    );
+
+    let exact = client
+        .capture_stream_output(printable.clone(), limit)
+        .unwrap();
+    assert_eq!(exact.len(), limit as usize);
+    assert!(exact.ends_with("!\n"));
+    assert!(exact[..exact.len() - 2].bytes().all(|byte| byte == b'x'));
+    assert!(
+        client
+            .capture_output(printable.session.clone(), limit)
+            .unwrap()
+            == exact
+    );
+}
+
+#[test]
 fn daemon_restart_never_reuses_session_epoch() {
     let mut daemon = Daemon::start(DaemonOpts { chunk: None });
     let endpoint = daemon.paths.endpoint.clone();

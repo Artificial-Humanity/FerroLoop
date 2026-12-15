@@ -177,6 +177,16 @@ pub fn encode_response(response: &HostResponse) -> Result<Frame, HostError> {
     encode_response_for_minor(0, response)
 }
 
+/// Size limit for the fixed JSON buffer of a raw capture response.
+/// Each text byte may take six JSON bytes. The outer response and its u64
+/// request ID fit within another 128 bytes.
+pub fn captured_output_payload_bound(text_bytes: usize) -> usize {
+    text_bytes
+        .saturating_mul(6)
+        .saturating_add(128)
+        .min(MAX_FRAME_PAYLOAD)
+}
+
 pub fn encode_response_for_minor(minor: u16, response: &HostResponse) -> Result<Frame, HostError> {
     if let HostResponse::Extended { response, .. } = response {
         crate::extension::require_minor(minor)?;
@@ -194,6 +204,10 @@ pub fn encode_response_for_minor(minor: u16, response: &HostResponse) -> Result<
             response: crate::ExtensionResponse::HostedExitEvidence { .. },
             ..
         } => Some(crate::HOSTED_EXIT_EVIDENCE_FRAME_BYTES),
+        HostResponse::Extended {
+            response: crate::ExtensionResponse::CapturedOutput { text },
+            ..
+        } => Some(captured_output_payload_bound(text.len())),
         _ => None,
     };
     let payload = if let Some(capacity) = bounded {
@@ -201,8 +215,13 @@ pub fn encode_response_for_minor(minor: u16, response: &HostResponse) -> Result<
         // serialization without amortized Vec growth.
         let mut payload = vec![0u8; capacity];
         let mut remaining = payload.as_mut_slice();
-        serde_json::to_writer(&mut remaining, response)
-            .map_err(|_| HostError::Protocol("response encoding failed".into()))?;
+        serde_json::to_writer(&mut remaining, response).map_err(|error| {
+            if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+                HostError::FrameLength
+            } else {
+                HostError::Protocol("response encoding failed".into())
+            }
+        })?;
         let len = capacity - remaining.len();
         payload.truncate(len);
         payload
