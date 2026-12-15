@@ -264,6 +264,16 @@ fn discover_sessions_impl(
     home_override: Option<&Path>,
     with_model_info: bool,
 ) -> Vec<DiscoveredSessionSummary> {
+    discover_sessions_with_routes(snap, home_override, with_model_info).0
+}
+
+/// Return the effective routes that produced these summaries. A second
+/// discovery to capture dispatch evidence could observe a replacement.
+pub(crate) fn discover_sessions_with_routes(
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+    with_model_info: bool,
+) -> (Vec<DiscoveredSessionSummary>, RouteTable) {
     let mut out = Vec::new();
     let mut agy_endpoints: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
@@ -437,7 +447,7 @@ fn discover_sessions_impl(
         }
     }
 
-    out
+    (out, routes)
 }
 
 // ---------------------------------------------------------------------------

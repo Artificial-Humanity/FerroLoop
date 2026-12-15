@@ -64,11 +64,10 @@ use fl_wire::dispatcher::{
     MAX_DELIVER, SessionResetMode, clear_or_reforge_session, dispatch_operator_prompt_to_route,
     dispatch_to_route,
 };
-use fl_wire::identity::RouteTable;
+use fl_wire::identity::{RouteTable, VendorRoute};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::HubStoreGuard;
 use crate::artifacts::{self, ArtifactEntry};
 use crate::auth::{
     HubAuthority, constant_time_eq, extract_bearer_token, extract_session_cookie,
@@ -77,9 +76,10 @@ use crate::auth::{
 use crate::cloud_adapters;
 use crate::discovery::{
     DiscoveryStoreSnapshot, discover_route_sessions_without_model_info,
-    discover_sessions_from_snapshot, list_git_worktrees, read_session_context_usage_from_snapshot,
-    read_session_quota_usage_with_home, read_session_transcript_from_snapshot, read_worktree_diff,
-    scan_cargo_architecture_conformance, snapshot_discovery_store,
+    discover_sessions_from_snapshot, discover_sessions_with_routes, list_git_worktrees,
+    read_session_context_usage_from_snapshot, read_session_quota_usage_with_home,
+    read_session_transcript_from_snapshot, read_worktree_diff, scan_cargo_architecture_conformance,
+    snapshot_discovery_store,
 };
 use crate::lifecycle::{
     self, DecommissionMode, LifecycleEnv, LifecycleError, SessionTarget, SpinUpRequest,
@@ -98,6 +98,7 @@ use crate::session_actions::{
 };
 use crate::settings;
 pub use crate::{HubState, QueuedOperatorPrompt, SavedPromptAttachment};
+use crate::{HubStoreGuard, PromptRoute, PromptTarget, QueueSnapshot};
 use crate::{
     PromptAcceptance, PromptDelivery, PromptDeliveryError, QueueChange, QueueMutationError,
 };
@@ -3885,8 +3886,8 @@ fn handle_dynamic_api_routes(
                 drain_ready_session_queues(state);
                 let snap = load_discovery_snapshot(state);
                 let home = state.config.home_override.as_deref();
-                let (canonical_id, _persona) =
-                    resolve_session_target_from_snapshot(state, &snap, &session_id);
+                let target = resolve_prompt_target(state, &snap, &session_id);
+                let canonical_id = &target.canonical;
                 let all_turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
                 let total_turns = all_turns.len();
                 let limit_opt = match req.query.get("limit").map(|s| s.trim()) {
@@ -3898,14 +3899,15 @@ fn handle_dynamic_api_routes(
                     Some(limit) if total_turns > limit => all_turns[total_turns - limit..].to_vec(),
                     _ => all_turns,
                 };
-                let busy_turns = read_session_transcript_from_snapshot(&canonical_id, &snap, home);
-                let is_busy = state.is_session_busy_from_turns(&canonical_id, &busy_turns);
-                let queue = state.session_queue(&canonical_id);
+                let busy_turns = read_session_transcript_from_snapshot(canonical_id, &snap, home);
+                let is_busy = state.is_session_busy_from_turns(canonical_id, &busy_turns);
+                let QueueSnapshot { queue, unconfirmed } =
+                    state.queue_snapshot(canonical_id, target.alias());
                 let context_usage =
                     read_session_context_usage_from_snapshot(&session_id, &snap, home);
                 let quota_usage =
-                    read_session_quota_usage_with_home(&canonical_id, home).or_else(|| {
-                        if canonical_id == session_id {
+                    read_session_quota_usage_with_home(canonical_id, home).or_else(|| {
+                        if canonical_id == &session_id {
                             None
                         } else {
                             read_session_quota_usage_with_home(&session_id, home)
@@ -3919,7 +3921,7 @@ fn handle_dynamic_api_routes(
                         "total_turns": total_turns,
                         "is_busy": is_busy,
                         "queue": queue,
-                        "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
+                        "in_flight_unconfirmed": unconfirmed,
                         "context_usage": context_usage,
                         "quota_usage": quota_usage,
                     }),
@@ -3927,15 +3929,18 @@ fn handle_dynamic_api_routes(
             }
             ("GET", "queue") => {
                 drain_ready_session_queues(state);
-                let (canonical_id, _persona) = resolve_session_target(state, &session_id);
-                let is_busy = state.is_session_busy_released(&canonical_id);
-                let queue = state.session_queue(&canonical_id);
+                let target =
+                    resolve_prompt_target(state, &load_discovery_snapshot(state), &session_id);
+                let canonical_id = &target.canonical;
+                let is_busy = state.is_session_busy_released(canonical_id);
+                let QueueSnapshot { queue, unconfirmed } =
+                    state.queue_snapshot(canonical_id, target.alias());
                 return HttpResponse::json(
                     200,
                     json!({
                         "session_id": canonical_id,
                         "is_busy": is_busy,
-                        "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
+                        "in_flight_unconfirmed": unconfirmed,
                         "queue": queue,
                     }),
                 );
@@ -4155,6 +4160,59 @@ fn resolve_session_target_from_snapshot(
     (trimmed.to_string(), Some(trimmed.to_ascii_lowercase()))
 }
 
+pub(crate) fn resolve_prompt_target(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    raw: &str,
+) -> PromptTarget {
+    let (sessions, routes) =
+        discover_sessions_with_routes(snap, state.config.home_override.as_deref(), false);
+    prompt_target(&sessions, &routes, raw)
+}
+
+fn prompt_target(
+    sessions: &[crate::DiscoveredSessionSummary],
+    routes: &RouteTable,
+    raw: &str,
+) -> PromptTarget {
+    let id = raw.trim();
+    let session = sessions
+        .iter()
+        .find(|s| s.id == id)
+        .or_else(|| {
+            let alias = fl_wire::identity::normalize_persona(id)?;
+            sessions.iter().find(|s| s.persona.as_ref() == Some(&alias))
+        })
+        .or_else(|| {
+            // Older links qualify a native ID with its vendor prefix.
+            sessions.iter().find(|s| {
+                s.persona
+                    .as_deref()
+                    .and_then(|name| routes.get(name))
+                    .is_some_and(|entry| route_matches_session_id(&entry.route, id))
+            })
+        });
+    let Some(session) = session else {
+        // Preserve the display label without granting an offline row permission
+        // to use a registration first seen after admission.
+        return PromptTarget {
+            canonical: id.to_owned(),
+            persona: Some(id.to_ascii_lowercase()),
+            route: None,
+        };
+    };
+    let persona = session.persona.clone();
+    let route = persona
+        .as_deref()
+        .and_then(|name| routes.get(name))
+        .map(|entry| PromptRoute(std::sync::Arc::new(entry.route.clone())));
+    PromptTarget {
+        canonical: session.id.clone(),
+        persona,
+        route,
+    }
+}
+
 pub(crate) fn route_matches_session_id(
     route: &fl_wire::identity::VendorRoute,
     raw_id: &str,
@@ -4202,39 +4260,140 @@ fn vendor_route_for_session(
 }
 
 #[cfg(test)]
+type PromptTransport = Box<dyn FnOnce() -> Result<(), String>>;
+
+#[cfg(test)]
 thread_local! {
-    static NEXT_PROMPT_TRANSPORT: std::cell::RefCell<Option<Result<(), String>>> =
+    static NEXT_PROMPT_TRANSPORT: std::cell::RefCell<Option<PromptTransport>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_PROMPT_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
+pub(crate) fn before_prompt_lookup(f: impl FnOnce() + 'static) {
+    BEFORE_PROMPT_LOOKUP.with(|next| *next.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn stub_prompt_transport_with(f: impl FnOnce() -> Result<(), String> + 'static) {
+    NEXT_PROMPT_TRANSPORT.with(|next| *next.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
 pub(crate) fn stub_prompt_transport(result: Result<(), String>) {
-    NEXT_PROMPT_TRANSPORT.with(|next| *next.borrow_mut() = Some(result));
+    stub_prompt_transport_with(move || result);
+}
+
+fn same_registration(saved: &VendorRoute, found: &VendorRoute) -> bool {
+    saved == found
 }
 
 fn dispatch_operator_prompt_for_session(
     state: &HubState,
+    admitted: Option<&VendorRoute>,
     persona: Option<&str>,
     fallback_session_id: &str,
     sender_name: &str,
     effective_body: &str,
 ) -> PromptDelivery {
+    #[cfg(test)]
+    if let Some(f) = BEFORE_PROMPT_LOOKUP.with(|next| next.borrow_mut().take()) {
+        f();
+    }
+    let Some(saved) = admitted else {
+        return Err(PromptDeliveryError::Refused(format!(
+            "no verified route at admission for `{fallback_session_id}`"
+        )));
+    };
     let route = vendor_route_for_session(state, persona, fallback_session_id)
         .map_err(PromptDeliveryError::Refused)?;
-    let dispatch = || dispatch_operator_prompt_to_route(&route, sender_name, effective_body);
+    if !same_registration(saved, &route) {
+        return Err(PromptDeliveryError::Refused(
+            "Session registration changed since admission.".into(),
+        ));
+    }
+    let dispatch = || match &route {
+        VendorRoute::Codex { thread_id, cwd } => {
+            dispatch_codex_queue(thread_id, cwd.as_deref(), effective_body)
+        }
+        // Other pinned Wire transports expose no proof of zero submission.
+        _ => dispatch_operator_prompt_to_route(&route, sender_name, effective_body)
+            .map_err(PromptDeliveryError::Unconfirmed),
+    };
     #[cfg(test)]
     let dispatch = || {
         NEXT_PROMPT_TRANSPORT
             .with(|next| next.borrow_mut().take())
-            .unwrap_or_else(dispatch)
+            .map_or_else(dispatch, |send| {
+                send().map_err(PromptDeliveryError::Unconfirmed)
+            })
     };
-    // Compatibility Wire returns strings and cannot prove zero submission
-    // after a transport error. Never infer retry safety from error text.
-    dispatch().map_err(PromptDeliveryError::Unconfirmed)?;
+    dispatch()?;
     Ok(match route {
         fl_wire::identity::VendorRoute::Codex { .. } => PromptAcceptance::VendorQueued,
         _ => PromptAcceptance::TransportAccepted,
     })
+}
+
+/// Pinned Wire groups timeouts with spawn failures and tries the next binary.
+/// Keep its candidate order and deadline, but only a failed spawn permits fallback.
+fn dispatch_codex_queue(
+    thread_id: &str,
+    cwd: Option<&Path>,
+    body: &str,
+) -> Result<(), PromptDeliveryError> {
+    let spawn = |bin: &Path| {
+        let mut command = Command::new(bin);
+        command
+            .args(["queue", "--thread", thread_id, "--message", body])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(dir) = cwd.filter(|dir| dir.exists()) {
+            command.current_dir(dir);
+        }
+        // As in Wire, retry a just-written executable only before it starts.
+        let mut retries = 0;
+        loop {
+            match command.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 4 => {
+                    retries += 1;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => break result,
+            }
+        }
+    };
+    let mut child = if let Some(custom) = std::env::var_os("FL_WIRE_CODEX_BIN") {
+        spawn(Path::new(&custom))
+    } else {
+        spawn(Path::new("codex")).or_else(|error| {
+            let local =
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/codex"));
+            match local.filter(|path| path.is_file()) {
+                Some(bin) => spawn(&bin),
+                None => Err(error),
+            }
+        })
+    }
+    .map_err(PromptDeliveryError::QueueSpawn)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(PromptDeliveryError::Unconfirmed(format!(
+                    "codex queue exited with {status}"
+                )));
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => break "codex queue timed out".to_string(),
+            Err(error) => break format!("could not wait for codex queue: {error}"),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(PromptDeliveryError::Unconfirmed(error))
 }
 
 fn with_operator_delivery(mut data: Value, result: &PromptDelivery) -> Value {
@@ -4242,6 +4401,10 @@ fn with_operator_delivery(mut data: Value, result: &PromptDelivery) -> Value {
         Ok(accepted) => json!(accepted),
         Err(PromptDeliveryError::Refused(_)) => {
             data["refusal_reason"] = json!("target_unverified");
+            json!("refused")
+        }
+        Err(PromptDeliveryError::QueueSpawn(_)) => {
+            data["failure_stage"] = json!(crate::QueuedPromptFailureStage::QueueSpawn);
             json!("refused")
         }
         Err(PromptDeliveryError::Unconfirmed(_)) => json!("unconfirmed"),
@@ -4284,6 +4447,7 @@ fn dispatch_claimed_prompt(
     let accepted_at = stamp::now().to_string();
     let result = dispatch_operator_prompt_for_session(
         state,
+        item.route.as_deref(),
         persona,
         &claim.canonical,
         &item.by,
@@ -4311,14 +4475,9 @@ fn dispatch_claimed_prompt(
         }),
         &result,
     );
-    let queue = claim.finish_queued(&result);
+    let QueueSnapshot { queue, unconfirmed } = claim.finish_queued(&result);
     data["queue"] = json!(queue);
-    data["in_flight_unconfirmed"] = json!(
-        state.session_in_flight_unconfirmed(&claim.canonical)
-            || queue
-                .iter()
-                .any(|row| row.delivery_state == crate::QueuedDeliveryState::Unconfirmed)
-    );
+    data["in_flight_unconfirmed"] = json!(unconfirmed);
     if result.is_ok() {
         state.broadcast("session", "prompt_sent", data.clone());
     }
@@ -4351,12 +4510,18 @@ pub fn drain_ready_session_queues(state: &HubState) {
         snapshot_discovery_store(&store)
     };
     let home = state.config.home_override.as_deref();
+    let (sessions, routes) = discover_sessions_with_routes(&snap, home, false);
+    let mut seen = BTreeSet::new();
     for session_id in keys {
-        let turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
-        if !state.is_session_busy_from_turns(&session_id, &turns)
-            && let Ok(claim) = state.claim_queued_prompt(&session_id, &session_id, None)
+        let target = prompt_target(&sessions, &routes, &session_id);
+        if !seen.insert(target.canonical.clone()) {
+            continue;
+        }
+        let turns = read_session_transcript_from_snapshot(&target.canonical, &snap, home);
+        if !state.is_session_busy_from_turns(&target.canonical, &turns)
+            && let Ok(claim) = state.claim_queued_prompt(&target.canonical, target.alias(), None)
         {
-            dispatch_claimed_prompt(claim, None, &turns);
+            dispatch_claimed_prompt(claim, target.persona.as_deref(), &turns);
         }
     }
 }
@@ -4368,24 +4533,23 @@ fn handle_post_queued_prompt_send_now(
     prompt_id: &str,
 ) -> HttpResponse {
     let snap = load_discovery_snapshot(state);
-    let (canonical_id, target_persona) =
-        resolve_session_target_from_snapshot(state, &snap, raw_session_id);
+    let target = resolve_prompt_target(state, &snap, raw_session_id);
     let claim = match state.claim_queued_prompt(
-        &canonical_id,
-        raw_session_id,
+        &target.canonical,
+        target.alias(),
         Some((authority, prompt_id)),
     ) {
         Ok(claim) => claim,
         Err(error) => return queue_error(error),
     };
     let turns = read_session_transcript_from_snapshot(
-        &canonical_id,
+        &target.canonical,
         &snap,
         state.config.home_override.as_deref(),
     );
     HttpResponse::json(
         200,
-        dispatch_claimed_prompt(claim, target_persona.as_deref(), &turns),
+        dispatch_claimed_prompt(claim, target.persona.as_deref(), &turns),
     )
 }
 
@@ -4411,11 +4575,12 @@ fn handle_patch_queued_prompt(
         return HttpResponse::json(400, json!({ "error": "prompt must not be empty" }));
     }
 
-    let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let (item, queue) = match state.change_queued_prompt(
+    let target = resolve_prompt_target(state, &load_discovery_snapshot(state), raw_session_id);
+    let canonical_id = &target.canonical;
+    let (item, QueueSnapshot { queue, unconfirmed }) = match state.change_queued_prompt(
         authority,
-        &canonical_id,
-        raw_session_id,
+        canonical_id,
+        target.alias(),
         prompt_id,
         QueueChange::Edit(trimmed),
     ) {
@@ -4423,14 +4588,13 @@ fn handle_patch_queued_prompt(
         Err(error) => return queue_error(error),
     };
 
-    let is_busy = state.is_session_busy_released(&canonical_id);
-    let unconfirmed = state.session_in_flight_unconfirmed(&canonical_id);
+    let is_busy = state.is_session_busy_released(canonical_id);
     state.broadcast(
         "session",
         "queue_updated",
         json!({
             "session_id": canonical_id,
-            "persona": item.persona.clone().or(target_persona),
+            "persona": item.persona.clone().or(target.persona),
             "is_busy": is_busy,
             "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
@@ -4456,11 +4620,12 @@ fn handle_delete_queued_prompt(
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
-    let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let (item, queue) = match state.change_queued_prompt(
+    let target = resolve_prompt_target(state, &load_discovery_snapshot(state), raw_session_id);
+    let canonical_id = &target.canonical;
+    let (item, QueueSnapshot { queue, unconfirmed }) = match state.change_queued_prompt(
         authority,
-        &canonical_id,
-        raw_session_id,
+        canonical_id,
+        target.alias(),
         prompt_id,
         QueueChange::Remove,
     ) {
@@ -4468,14 +4633,13 @@ fn handle_delete_queued_prompt(
         Err(error) => return queue_error(error),
     };
 
-    let is_busy = state.is_session_busy_released(&canonical_id);
-    let unconfirmed = state.session_in_flight_unconfirmed(&canonical_id);
+    let is_busy = state.is_session_busy_released(canonical_id);
     state.broadcast(
         "session",
         "queue_updated",
         json!({
             "session_id": canonical_id,
-            "persona": item.persona.or(target_persona),
+            "persona": item.persona.or(target.persona),
             "is_busy": is_busy,
             "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
@@ -4531,6 +4695,26 @@ fn handle_post_session_prompt(
             json!({ "error": "prompt or attachments must not be empty" }),
         );
     }
+
+    let snap = load_discovery_snapshot(state);
+    let target = resolve_prompt_target(state, &snap, session_id);
+    drain_ready_session_queues(state);
+    let canonical_session_id = &target.canonical;
+    let target_persona = &target.persona;
+    let turns = read_session_transcript_from_snapshot(
+        canonical_session_id,
+        &snap,
+        state.config.home_override.as_deref(),
+    );
+    let busy = state.is_session_busy_from_turns(canonical_session_id, &turns);
+    let claim = if !payload.send_now && busy {
+        None
+    } else {
+        match state.claim_direct_prompt(canonical_session_id, target.alias(), payload.send_now) {
+            Ok(claim) => claim,
+            Err(error) => return queue_error(error),
+        }
+    };
 
     let mut saved_attachments = Vec::with_capacity(payload.attachments.len());
     if !payload.attachments.is_empty() {
@@ -4610,34 +4794,15 @@ fn handle_post_session_prompt(
 
     let sender_name = resolve_prompt_sender(authority, payload.by.as_deref());
 
-    drain_ready_session_queues(state);
-    let snap = load_discovery_snapshot(state);
-    let (canonical_session_id, target_persona) =
-        resolve_session_target_from_snapshot(state, &snap, session_id);
-    let turns = read_session_transcript_from_snapshot(
-        &canonical_session_id,
-        &snap,
-        state.config.home_override.as_deref(),
-    );
-    let busy = state.is_session_busy_from_turns(&canonical_session_id, &turns);
-    let claim = if !payload.send_now && busy {
-        None
-    } else {
-        match state.claim_direct_prompt(&canonical_session_id, session_id, payload.send_now) {
-            Ok(claim) => claim,
-            Err(error) => return queue_error(error),
-        }
-    };
-    let Some(_claim) = claim else {
-        let (item, queue) = state.enqueue_prompt(
-            &canonical_session_id,
-            target_persona.clone(),
+    let Some(mut claim) = claim else {
+        let (item, QueueSnapshot { queue, unconfirmed }) = state.enqueue_prompt(
+            canonical_session_id,
+            &target,
             prompt_text,
             effective_body,
             crate::PromptSender::authenticated(sender_name, authority),
             saved_attachments.clone(),
         );
-        let unconfirmed = state.session_in_flight_unconfirmed(&canonical_session_id);
         state.broadcast(
             "session",
             "queue_updated",
@@ -4667,17 +4832,18 @@ fn handle_post_session_prompt(
     };
 
     let accepted_at = stamp::now().to_string();
-    let result = dispatch_operator_prompt_for_session(
-        state,
-        target_persona.as_deref(),
-        &canonical_session_id,
-        &sender_name,
-        &effective_body,
-    );
-    let unconfirmed = matches!(result, Err(PromptDeliveryError::Unconfirmed(_)));
-    if result.is_ok() || unconfirmed {
-        state.record_prompt_dispatch(&canonical_session_id, &turns, unconfirmed);
-    }
+    let result = claim.dispatch_direct(&turns, || {
+        dispatch_operator_prompt_for_session(
+            state,
+            target.route.as_deref(),
+            target_persona.as_deref(),
+            canonical_session_id,
+            &sender_name,
+            &effective_body,
+        )
+    });
+    let QueueSnapshot { queue, unconfirmed } =
+        state.queue_snapshot(canonical_session_id, target.alias());
     let data = with_operator_delivery(
         json!({
             "session_id": canonical_session_id,
@@ -4686,11 +4852,11 @@ fn handle_post_session_prompt(
             "accepted_at": accepted_at,
             "prompt_id": uuid::Uuid::now_v7().to_string(),
             "is_busy": busy || result.is_ok() || unconfirmed,
-            "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_session_id),
+            "in_flight_unconfirmed": unconfirmed,
             "prompt": prompt_text,
             "effective_body": effective_body,
             "by": sender_name,
-            "queue": state.session_queue(&canonical_session_id),
+            "queue": queue,
             "attachments": saved_attachments,
         }),
         &result,
@@ -5113,18 +5279,21 @@ fn handle_post_session_bulk_action(
     }
 
     let snap = load_discovery_snapshot(state);
-    let targets: Vec<(String, Option<String>)> =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref())
-            .into_iter()
-            .filter(|s| s.source == "route")
-            .map(|s| (s.id, s.persona))
-            .collect();
+    let (sessions, routes) =
+        discover_sessions_with_routes(&snap, state.config.home_override.as_deref(), false);
     let actor = authority.actor_name();
-    let mut results = Vec::with_capacity(targets.len());
-    for (id, persona) in &targets {
+    let mut results = Vec::new();
+    for session in sessions.iter().filter(|s| s.source == "route") {
+        let id = &session.id;
+        let persona = session.persona.as_deref();
         let outcome: Result<(), String> = match action.as_str() {
-            "compact" => compact_session(state, actor, id, persona.as_deref()),
-            mode => reset_session(state, actor, id, id, persona.as_deref(), mode)
+            "compact" => {
+                let admitted = persona
+                    .and_then(|name| routes.get(name))
+                    .map(|entry| &entry.route);
+                compact_session(state, actor, id, persona, admitted)
+            }
+            mode => reset_session(state, actor, id, id, persona, mode)
                 .map(|_| ())
                 .map_err(|(_, error)| error),
         };
@@ -5150,8 +5319,9 @@ fn compact_session(
     actor: &str,
     session_id: &str,
     persona: Option<&str>,
+    admitted: Option<&VendorRoute>,
 ) -> Result<(), String> {
-    dispatch_operator_prompt_for_session(state, persona, session_id, actor, "/compact")
+    dispatch_operator_prompt_for_session(state, admitted, persona, session_id, actor, "/compact")
         .map_err(|error| error.to_string())?;
     state.mark_session_in_flight_released(session_id);
     Ok(())
@@ -6287,12 +6457,14 @@ fn handle_post_gate_bridge_webhook(
 
     match &plan.target {
         BridgeTarget::WireAgent { persona } => {
-            let (canonical_id, target_persona) = resolve_session_target(state, persona);
+            let target = resolve_prompt_target(state, &load_discovery_snapshot(state), persona);
+            let canonical_id = target.canonical;
             let sender_label =
                 bridge_prompt_sender(event.sender_name.as_deref().unwrap_or(&event.sender_id));
             let delivery_res = dispatch_operator_prompt_for_session(
                 state,
-                target_persona.as_deref(),
+                target.route.as_deref(),
+                target.persona.as_deref(),
                 &canonical_id,
                 &sender_label,
                 &plan.prompt_body,
