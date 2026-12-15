@@ -2213,8 +2213,8 @@ mod tests {
             assert_eq!(reservation.attempts, 1);
             assert!(reservation.updated_at < deadline);
             assert_eq!(
-                inner.store.list_wire_receipts(&id).unwrap(),
-                [reservation.clone()]
+                inner.store.list_wire_receipts(&id).unwrap().as_slice(),
+                std::slice::from_ref(&reservation)
             );
 
             let timeout = Instant::now() + Duration::from_secs(2);
