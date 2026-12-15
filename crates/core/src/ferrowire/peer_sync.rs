@@ -89,9 +89,88 @@ impl From<(u64, u64, u64)> for PeerJournalPositions {
     }
 }
 
+/// Identifies one running daemon and its view of a local journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerJournalIncarnation(pub [u8; 16]);
+
+/// Extend the legacy, role-bound challenge transcript for a positioned Auth.
+/// The cursor tuple refers to the verifier's journal. Length prefixes separate
+/// the variable-length legacy transcript and node identifiers.
+pub fn positioned_auth_transcript(
+    legacy: &[u8],
+    (prover_node, prover): (&str, PeerJournalIncarnation),
+    (verifier_node, verifier): (&str, PeerJournalIncarnation),
+    cursors: PeerJournalPositions,
+) -> Vec<u8> {
+    let mut input = b"fl-wire-positioned-v2:".to_vec();
+    for field in [legacy, prover_node.as_bytes(), verifier_node.as_bytes()] {
+        input.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        input.extend_from_slice(field);
+    }
+    input.extend_from_slice(&prover.0);
+    input.extend_from_slice(&verifier.0);
+    let (messages, receipts, registrations) = cursors.into_cursors();
+    for cursor in [messages, receipts, registrations] {
+        input.extend_from_slice(&cursor.to_be_bytes());
+    }
+    input
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct PeerSyncProgress {
     pub node_id: String,
+    pub incarnation: PeerJournalIncarnation,
     pub confirmed: PeerJournalPositions,
+}
+
+/// Remember one current incarnation per node. An older connection can finish
+/// its own catch-up after replacement, but its progress must stay on that link.
+#[derive(Default)]
+pub struct PeerSyncCursors {
+    current: BTreeMap<String, TrackedPeerSync>,
+}
+
+#[derive(Clone, Copy)]
+struct TrackedPeerSync {
+    incarnation: PeerJournalIncarnation,
+    confirmed: PeerJournalPositions,
+}
+
+impl PeerSyncCursors {
+    pub fn position(
+        &self,
+        node_id: &str,
+        incarnation: PeerJournalIncarnation,
+    ) -> Option<PeerJournalPositions> {
+        self.current
+            .get(node_id)
+            .filter(|progress| progress.incarnation == incarnation)
+            .map(|progress| progress.confirmed)
+    }
+
+    pub fn track(&mut self, progress: &PeerSyncProgress) {
+        let tracked = TrackedPeerSync {
+            incarnation: progress.incarnation,
+            confirmed: progress.confirmed,
+        };
+        let current = self
+            .current
+            .entry(progress.node_id.clone())
+            .or_insert(tracked);
+        if current.incarnation == progress.incarnation {
+            current.confirmed.merge_confirmed(progress.confirmed);
+        } else {
+            *current = tracked;
+        }
+    }
+
+    pub fn confirm(&mut self, progress: &PeerSyncProgress) {
+        if let Some(current) = self.current.get_mut(&progress.node_id)
+            && current.incarnation == progress.incarnation
+        {
+            current.confirmed.merge_confirmed(progress.confirmed);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +426,42 @@ mod tests {
     use crate::at::At;
     use crate::ferrowire::{DeliveryStatus, MessageKind, MessageUrgency, WireAddress};
     use crate::ids::{MessageId, seq_iri};
+
+    #[test]
+    fn peer_cursor_ignores_late_confirmations_from_a_replaced_journal() {
+        let mut cursors = PeerSyncCursors::default();
+        let progress = |incarnation, confirmed| PeerSyncProgress {
+            node_id: "same-node".into(),
+            incarnation: PeerJournalIncarnation([incarnation; 16]),
+            confirmed,
+        };
+        let old_link = progress(1, (4, 4, 4).into());
+        cursors.track(&old_link);
+        cursors.confirm(&progress(1, (5, 6, 7).into()));
+        // A concurrent reconnect selected an earlier prefix before that confirmation.
+        cursors.track(&old_link);
+        assert_eq!(
+            cursors.position(&old_link.node_id, old_link.incarnation),
+            Some((5, 6, 7).into())
+        );
+
+        let new_link = progress(2, (0, 0, 0).into());
+        assert_eq!(
+            cursors.position(&new_link.node_id, new_link.incarnation),
+            None
+        );
+        cursors.track(&new_link);
+        cursors.confirm(&progress(2, (1, 1, 1).into()));
+        cursors.confirm(&progress(1, (8, 8, 8).into()));
+        assert_eq!(
+            cursors.position(&old_link.node_id, old_link.incarnation),
+            None
+        );
+        assert_eq!(
+            cursors.position(&new_link.node_id, new_link.incarnation),
+            Some((1, 1, 1).into())
+        );
+    }
 
     #[test]
     fn positioned_batch_bounds_all_journal_rows_and_delivery_proofs() {

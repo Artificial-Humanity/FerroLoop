@@ -28,8 +28,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::ferrowire::peer_sync::{
-    PeerJournalPositions, PeerSyncBatch, PeerSyncJournal, PeerSyncPosition, PeerSyncProgress,
-    positioned_terminal_warning, sanitize_for_warning,
+    PeerJournalIncarnation, PeerJournalPositions, PeerSyncBatch, PeerSyncCursors, PeerSyncJournal,
+    PeerSyncPosition, PeerSyncProgress, positioned_terminal_warning, sanitize_for_warning,
 };
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryClaim,
@@ -65,7 +65,9 @@ use crate::identity::{
     HostedCodexAssistantBinding, LockedRouteSnapshot, RouteEntry, RouteTable, VendorRoute,
     hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
 };
-use crate::peer::{DirectDeliveryProof, PeerFrame, negotiate_peer_sync};
+use crate::peer::{
+    DirectDeliveryProof, PeerFrame, negotiate_peer_sync, new_peer_journal_incarnation,
+};
 use crate::ws::{WsError, WsOpcode, WsStream};
 
 #[cfg(test)]
@@ -1680,7 +1682,8 @@ struct DaemonInner<S> {
     #[cfg(test)]
     registration_probe_hook: Mutex<Option<RegistrationProbeHook>>,
     peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
-    peer_sync_cursors: Mutex<BTreeMap<String, PeerJournalPositions>>,
+    journal_incarnation: PeerJournalIncarnation,
+    peer_sync_cursors: Mutex<PeerSyncCursors>,
     subscribers: Mutex<Vec<Subscriber>>,
     next_peer_id: Mutex<u64>,
     inbound_peers: AtomicUsize,
@@ -1708,6 +1711,9 @@ where
         let mut id_guard = lock(&self.next_peer_id);
         *id_guard = id_guard.wrapping_add(1);
         let id = *id_guard;
+        if let Some(progress) = &sync {
+            lock(&self.peer_sync_cursors).track(progress);
+        }
         lock(&self.peers).insert(id, ConnectedPeer { label, tx, sync });
         id
     }
@@ -6157,9 +6163,9 @@ where
     fn register_peer_with_catchup(
         &self,
         hs: crate::peer::PeerHandshakeOutcome,
-        local_prefix: Option<PeerJournalPositions>,
+        sync: Option<PeerSyncProgress>,
     ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
-        let positioned = local_prefix.is_some();
+        let positioned = sync.is_some();
         let after = if positioned {
             (
                 hs.remote_last_msg_seq,
@@ -6176,10 +6182,6 @@ where
         let journal = PeerSyncJournal::capture(self.store.as_ref(), after)?;
         let (tx, rx) = mpsc::channel::<PeerFrame>();
         let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
-        let sync = local_prefix.map(|confirmed| PeerSyncProgress {
-            node_id: hs.remote_node_id,
-            confirmed,
-        });
         let peer_id = self.register_peer(peer_label, tx, sync);
         drop(order);
         let catchup = journal
@@ -6191,29 +6193,28 @@ where
     }
 
     fn handle_peer_connection(self: &Arc<Self>, mut ws: WsStream) -> Result<(), WsError> {
-        let (hs, local_prefix) = negotiate_peer_sync(
+        let (hs, sync) = negotiate_peer_sync(
             &mut ws,
             &self.config.node_id,
             &self.config.host,
             &self.config.psk,
-            |remote_node_id| {
+            self.journal_incarnation,
+            |remote_node_id, incarnation| {
                 lock(&self.peer_sync_cursors)
-                    .get(remote_node_id)
-                    .copied()
+                    .position(remote_node_id, incarnation)
                     .unwrap_or_default()
                     .into_cursors()
             },
         )?;
         ws.enter_peer_mode()?;
         let (peer_id, catchup, rx) =
-            self.register_peer_with_catchup(hs, local_prefix)
-                .map_err(|error| {
-                    warn(&format!(
-                        "peer catch-up snapshot failed: {}",
-                        sanitize_for_warning(&error.to_string())
-                    ));
-                    WsError::Io(io::Error::other(error))
-                })?;
+            self.register_peer_with_catchup(hs, sync).map_err(|error| {
+                warn(&format!(
+                    "peer catch-up snapshot failed: {}",
+                    sanitize_for_warning(&error.to_string())
+                ));
+                WsError::Io(io::Error::other(error))
+            })?;
         let mut catchup = catchup.into_iter();
         let mut last_ping = Instant::now();
         let mut pending = None;
@@ -6343,10 +6344,7 @@ where
             return;
         };
         sync.confirmed = confirmed;
-        lock(&self.peer_sync_cursors)
-            .entry(sync.node_id.clone())
-            .or_default()
-            .merge_confirmed(confirmed);
+        lock(&self.peer_sync_cursors).confirm(sync);
     }
 
     /// Warn about a peer import that skipped an item or failed.
@@ -7315,6 +7313,7 @@ where
             "a daemon that listens for or dials peers needs a non-empty pre-shared key",
         ));
     }
+    let journal_incarnation = new_peer_journal_incarnation()?;
     if let Some(parent) = config.socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -7446,7 +7445,8 @@ where
         #[cfg(test)]
         registration_probe_hook: Mutex::new(None),
         peers: Mutex::new(BTreeMap::new()),
-        peer_sync_cursors: Mutex::new(BTreeMap::new()),
+        journal_incarnation,
+        peer_sync_cursors: Mutex::new(PeerSyncCursors::default()),
         subscribers: Mutex::new(Vec::new()),
         next_peer_id: Mutex::new(0),
         inbound_peers: AtomicUsize::new(0),
@@ -7896,7 +7896,8 @@ mod tests {
             registration_locked_hook: Mutex::new(None),
             registration_probe_hook: Mutex::new(None),
             peers: Mutex::new(BTreeMap::new()),
-            peer_sync_cursors: Mutex::new(BTreeMap::new()),
+            journal_incarnation: new_peer_journal_incarnation().unwrap(),
+            peer_sync_cursors: Mutex::new(PeerSyncCursors::default()),
             subscribers: Mutex::new(Vec::new()),
             next_peer_id: Mutex::new(0),
             inbound_peers: AtomicUsize::new(0),
@@ -17583,7 +17584,7 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 2,
                     remote_last_agent_seq: 0,
                 },
-                Some(PeerJournalPositions::default()),
+                Some(fixture_sync("observer", PeerJournalPositions::default())),
             )
             .unwrap();
         let [PeerFrame::PositionedSyncBatch { batch, .. }] = catchup.as_slice() else {
@@ -17653,7 +17654,11 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(downstream.sender, frame)
                 .unwrap();
         }
-        assert!(!lock(&downstream.inner.peer_sync_cursors).contains_key("peer-a"));
+        assert!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .is_none()
+        );
         let rows = downstream.inner.store.wire_receipts_after(0).unwrap();
         assert_eq!(rows, [(1, acked.clone())]);
         assert_eq!(lock(&downstream.inner.pending_by_recipient).len(), 0);
@@ -17669,7 +17674,10 @@ printf '%s\n' "$3" >> '{}'
         );
         catch_up_relay_peer(&upstream, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (1, 2, 0)
         );
         assert_eq!(downstream.inner.store.wire_receipts_after(0).unwrap(), rows);
@@ -17781,6 +17789,16 @@ printf '%s\n' "$3" >> '{}'
             .collect()
     }
 
+    const FIXTURE_JOURNAL: PeerJournalIncarnation = PeerJournalIncarnation([42; 16]);
+
+    fn fixture_sync(node_id: &str, confirmed: PeerJournalPositions) -> PeerSyncProgress {
+        PeerSyncProgress {
+            node_id: node_id.into(),
+            incarnation: FIXTURE_JOURNAL,
+            confirmed,
+        }
+    }
+
     fn register_incoming_sync<S: AgentRegistry + MessageStore + Send + Sync + 'static>(
         inner: &DaemonInner<S>,
         confirmed: PeerJournalPositions,
@@ -17789,18 +17807,14 @@ printf '%s\n' "$3" >> '{}'
         let id = inner.register_peer(
             "peer-a@host".into(),
             tx,
-            Some(PeerSyncProgress {
-                node_id: "peer-a".into(),
-                confirmed,
-            }),
+            Some(fixture_sync("peer-a", confirmed)),
         );
         (id, incoming)
     }
 
     fn catch_up_relay_peer(relay: &Rig, downstream: &Rig) {
         let confirmed = lock(&downstream.inner.peer_sync_cursors)
-            .get("peer-a")
-            .copied()
+            .position("peer-a", FIXTURE_JOURNAL)
             .unwrap_or_default();
         let (messages, receipts, registry) = confirmed.into_cursors();
         let (peer, frames, _live) = relay
@@ -17813,7 +17827,7 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: receipts,
                     remote_last_agent_seq: registry,
                 },
-                Some(PeerJournalPositions::default()),
+                Some(fixture_sync("downstream", PeerJournalPositions::default())),
             )
             .unwrap();
         let (sender, _sender_incoming) = register_incoming_sync(&downstream.inner, confirmed);
@@ -17924,10 +17938,12 @@ printf '%s\n' "$3" >> '{}'
                 std::slice::from_ref(&legacy_receipt),
             )
             .unwrap();
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (0, 0, 0).into());
         catch_up_relay_peer(&relay, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (1, 1, 0)
         );
 
@@ -18009,7 +18025,9 @@ printf '%s\n' "$3" >> '{}'
             .import_registry_events(&[catchup_registry_event(1)])
             .unwrap();
         catch_up_relay_peer(&relay, &downstream);
-        let confirmed = lock(&downstream.inner.peer_sync_cursors)["peer-a"];
+        let confirmed = lock(&downstream.inner.peer_sync_cursors)
+            .position("peer-a", FIXTURE_JOURNAL)
+            .unwrap();
         assert_eq!(confirmed.into_cursors(), (1, 1, 1));
 
         let (message, receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 20);
@@ -18047,7 +18065,12 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(link, repeated.clone())
                 .unwrap();
         }
-        assert_eq!(lock(&downstream.inner.peer_sync_cursors)["peer-a"], through);
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap(),
+            through
+        );
         assert_eq!(
             downstream
                 .inner
@@ -18069,7 +18092,10 @@ printf '%s\n' "$3" >> '{}'
             .unwrap();
         catch_up_relay_peer(&relay, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (3, 3, 3)
         );
         assert_eq!(
@@ -18103,7 +18129,10 @@ printf '%s\n' "$3" >> '{}'
 
         catch_up_relay_peer(&relay, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (2, 2, 0)
         );
         assert_eq!(
@@ -18175,7 +18204,12 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(link, receipt_only(2))
                 .is_err()
         );
-        assert_eq!(lock(&downstream.inner.peer_sync_cursors)["peer-a"], prefix);
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap(),
+            prefix
+        );
         assert!(take_warnings()[0].contains("missing its confirmed message prefix"));
 
         downstream
@@ -18183,7 +18217,10 @@ printf '%s\n' "$3" >> '{}'
             .process_incoming_peer_frame(link, receipt_only(1))
             .unwrap();
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (1, through_receipts, 0)
         );
         let warnings = take_warnings();
@@ -18275,7 +18312,7 @@ printf '%s\n' "$3" >> '{}'
             receipt.recipient_name = format!("{side}-{index}");
             receipt
         };
-        let prepare = |peer: &DaemonInner<RedbStore>, other: &str| {
+        let prepare = |peer: &DaemonInner<RedbStore>, other: &DaemonInner<RedbStore>| {
             let receipts: Vec<_> = (0..ROWS)
                 .map(|index| make_receipt(&peer.config.node_id, index))
                 .collect();
@@ -18286,11 +18323,15 @@ printf '%s\n' "$3" >> '{}'
                 .import_wire_batch(std::slice::from_ref(&message), &receipts)
                 .unwrap();
             // Only receipts need to replay. Both peers already know the message envelope.
-            lock(&peer.peer_sync_cursors).insert(other.into(), (1, 0, 0).into());
+            lock(&peer.peer_sync_cursors).track(&PeerSyncProgress {
+                node_id: other.config.node_id.clone(),
+                incarnation: other.journal_incarnation,
+                confirmed: (1, 0, 0).into(),
+            });
             frame_bytes
         };
-        let left_bytes = prepare(&left, "right");
-        let right_bytes = prepare(&right, "left");
+        let left_bytes = prepare(&left, &right);
+        let right_bytes = prepare(&right, &left);
         let live = make_receipt("left", ROWS);
         let (events, observed) = mpsc::sync_channel(ROWS + 4);
         lock(&right.subscribers).push(Subscriber {
@@ -18338,7 +18379,11 @@ printf '%s\n' "$3" >> '{}'
                     delivered.push(receipt);
                 }
                 if delivered.last() == Some(&live)
-                    && lock(&left.peer_sync_cursors)["right"].receipts == ROWS as u64
+                    && lock(&left.peer_sync_cursors)
+                        .position("right", right.journal_incarnation)
+                        .unwrap_or_default()
+                        .receipts
+                        == ROWS as u64
                 {
                     break;
                 }
@@ -18353,16 +18398,156 @@ printf '%s\n' "$3" >> '{}'
         });
 
         assert_eq!(
-            lock(&left.peer_sync_cursors)["right"].receipts,
+            lock(&left.peer_sync_cursors)
+                .position("right", right.journal_incarnation)
+                .unwrap_or_default()
+                .receipts,
             ROWS as u64,
             "left={left_result:?}, right={right_result:?}"
         );
-        assert_eq!(lock(&right.peer_sync_cursors)["left"].receipts, ROWS as u64);
+        assert_eq!(
+            lock(&right.peer_sync_cursors)
+                .position("left", left.journal_incarnation)
+                .unwrap()
+                .receipts,
+            ROWS as u64
+        );
         assert_eq!(
             delivered,
             (0..=ROWS)
                 .map(|index| make_receipt("left", index))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn peer_catchup_replays_a_replacement_journal_for_the_same_node() {
+        use fl_core::agent::AreaRecord;
+
+        let sender = rig();
+        let replacement = rig();
+        let mut receiver = rig();
+        Arc::get_mut(&mut receiver.inner).unwrap().config.node_id = "receiving-node".into();
+        assert_eq!(
+            sender.inner.config.node_id,
+            replacement.inner.config.node_id
+        );
+        assert_ne!(
+            sender.inner.journal_incarnation,
+            replacement.inner.journal_incarnation
+        );
+        let seed = |origin: &Rig, name: &str| {
+            let at = At::from_unix_millis(10);
+            origin
+                .inner
+                .store
+                .upsert_area(AreaRecord::new(name, None, "Fixture area", at, "owner").unwrap())
+                .unwrap();
+            origin
+                .inner
+                .store
+                .send_wire(send_args(name, "Fixture mail", 11))
+                .unwrap()
+        };
+        seed(&sender, "old-first");
+        seed(&sender, "old-last");
+        let (message, receipts) = seed(&replacement, "replacement");
+
+        let reconnect = |origin: &Rig, sender_is_client, expected_after, expected_confirmed| {
+            let origin = &origin.inner;
+            let downstream = &receiver.inner;
+            let timeout = Duration::from_secs(5);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
+            let address = listener.local_addr().unwrap();
+            let send = |mut ws: WsStream| {
+                let node = &origin.config.node_id;
+                let incarnation = origin.journal_incarnation;
+                let (peer, sync) = negotiate_peer_sync(
+                    &mut ws,
+                    node,
+                    &origin.config.host,
+                    &origin.config.psk,
+                    incarnation,
+                    |_, _| (0, 0, 0),
+                )
+                .unwrap();
+                assert_eq!(
+                    (
+                        peer.remote_last_msg_seq,
+                        peer.remote_last_rcpt_seq,
+                        peer.remote_last_agent_seq
+                    ),
+                    expected_after,
+                );
+                ws.set_read_timeout(Some(timeout)).unwrap();
+                assert!(matches!(
+                    ws.recv_json::<PeerFrame>().unwrap(),
+                    PeerFrame::PositionedSyncBatch { .. }
+                ));
+                let (id, frames, _live) = origin.register_peer_with_catchup(peer, sync).unwrap();
+                for frame in frames {
+                    ws.send_json(&frame).unwrap();
+                }
+                let deadline = Instant::now() + timeout;
+                while lock(&downstream.peer_sync_cursors).position(node, incarnation)
+                    != Some(expected_confirmed)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "catch-up did not reach {expected_confirmed:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ws.close().unwrap();
+                origin.unregister_peer(id);
+            };
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (tcp, _) = listener.accept().unwrap();
+                    let ws = WsStream::accept(tcp, timeout).unwrap();
+                    if sender_is_client {
+                        downstream.handle_peer_connection(ws).unwrap();
+                    } else {
+                        send(ws);
+                    }
+                });
+                let ws = WsStream::connect(&format!("ws://{address}/wire"), timeout).unwrap();
+                if sender_is_client {
+                    send(ws);
+                } else {
+                    downstream.handle_peer_connection(ws).unwrap();
+                }
+                server.join().unwrap();
+            });
+        };
+        reconnect(&sender, true, (0, 0, 0), (2, 2, 2).into());
+        reconnect(&sender, false, (2, 2, 2), (2, 2, 2).into());
+        reconnect(&replacement, false, (0, 0, 0), (1, 1, 1).into());
+        assert_eq!(
+            receiver
+                .inner
+                .store
+                .get_wire_message(&message.id)
+                .unwrap()
+                .as_ref(),
+            Some(&message)
+        );
+        assert_eq!(
+            receiver
+                .inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap(),
+            receipts
+        );
+        assert!(
+            receiver
+                .inner
+                .store
+                .get_area("replacement")
+                .unwrap()
+                .is_some()
         );
     }
 
@@ -18442,12 +18627,16 @@ printf '%s\n' "$3" >> '{}'
                 let mut ws =
                     WsStream::connect(&format!("ws://{address}/wire"), Duration::from_secs(5))
                         .unwrap();
-                let (remote, local_prefix) =
-                    negotiate_peer_sync(&mut ws, "peer-a", "host", &inner.config.psk, |_| {
-                        (0, 0, 0)
-                    })
-                    .unwrap();
-                assert_eq!(local_prefix, Some(PeerJournalPositions::default()));
+                let (remote, sync) = negotiate_peer_sync(
+                    &mut ws,
+                    "peer-a",
+                    "host",
+                    &inner.config.psk,
+                    FIXTURE_JOURNAL,
+                    |_, _| (0, 0, 0),
+                )
+                .unwrap();
+                assert_eq!(sync.unwrap().confirmed, PeerJournalPositions::default());
                 assert_eq!(
                     (
                         remote.remote_last_msg_seq,
@@ -18467,8 +18656,7 @@ printf '%s\n' "$3" >> '{}'
                 } else {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while lock(&inner.peer_sync_cursors)
-                        .get("peer-a")
-                        .copied()
+                        .position("peer-a", FIXTURE_JOURNAL)
                         .unwrap_or_default()
                         .into_cursors()
                         != expected
@@ -18483,8 +18671,7 @@ printf '%s\n' "$3" >> '{}'
             assert!(lock(&inner.peers).is_empty());
             assert_eq!(
                 lock(&inner.peer_sync_cursors)
-                    .get("peer-a")
-                    .copied()
+                    .position("peer-a", FIXTURE_JOURNAL)
                     .unwrap_or_default()
                     .into_cursors(),
                 expected
@@ -18580,7 +18767,11 @@ printf '%s\n' "$3" >> '{}'
                 "admitted the ordinary recipient before its same-batch acknowledgment"
             );
         }
-        assert!(!lock(&downstream.inner.peer_sync_cursors).contains_key("peer-a"));
+        assert!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .is_none()
+        );
         assert_eq!(
             downstream
                 .inner
@@ -18629,7 +18820,6 @@ printf '%s\n' "$3" >> '{}'
                 )
                 .unwrap();
         }
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (2, 1, 0).into());
         let (sender, _sender_incoming) =
             register_incoming_sync(&downstream.inner, (2, 1, 0).into());
 
@@ -18691,7 +18881,7 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 1,
                     remote_last_agent_seq: 0,
                 },
-                Some(PeerJournalPositions::default()),
+                Some(fixture_sync("downstream", PeerJournalPositions::default())),
             )
             .unwrap();
         let [first, second]: [PeerFrame; 2] = catchup.try_into().unwrap();
@@ -18714,13 +18904,19 @@ printf '%s\n' "$3" >> '{}'
                 LocalEvent::Receipt { receipt },
             ] if received == &message && receipt == &acked));
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (2, 1 + MAX_SYNC_BATCH_ITEMS as u64, 0)
         );
         consume(second.clone());
         assert!(events.try_recv().is_err());
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (2, 1 + journal.len() as u64, 0)
         );
         assert_eq!(raw_receipts(), journal);
@@ -18758,7 +18954,10 @@ printf '%s\n' "$3" >> '{}'
             matches!(events.try_recv().unwrap(), LocalEvent::Receipt { receipt } if receipt == acked)
         );
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (2, 1 + journal.len() as u64, 0)
         );
         assert_eq!(
@@ -18858,7 +19057,7 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 0,
                     remote_last_agent_seq: 0,
                 },
-                Some(PeerJournalPositions::default()),
+                Some(fixture_sync("joining", PeerJournalPositions::default())),
             )
             .unwrap();
         inner.unregister_peer(peer);
