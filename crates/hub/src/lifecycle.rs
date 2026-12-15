@@ -11085,9 +11085,14 @@ where
         // Its agent is retired; restarting would mark it running with no agent behind it.
         return Err(decommissioned_conflict(&record.session_id));
     }
+    if !record.hosted || !vendor_has_runtime(&record.vendor) {
+        return Err(LifecycleError::Conflict(format!(
+            "session `{}` has no hosted runtime to restart",
+            record.session_id
+        )));
+    }
     if by == AUTO_RESPAWN_ACTOR
         && (!record.status.eq_ignore_ascii_case(STATUS_STOPPED)
-            || !record.hosted
             || !record.restart_policy.eq_ignore_ascii_case("on-failure")
             || !matches!(
                 record.stop_reason.as_deref(),
@@ -11311,26 +11316,13 @@ where
         .hydration_generation
         .clone()
         .filter(|g| is_valid_hydration_generation(g));
-    let should_check_unit = record.hosted
-        && !adopted_old_session
-        && vendor_has_runtime(&record.vendor)
-        && env.spawn_runtime
-        && (existing_gen.is_some() || record.vendor == "claude");
-    let unit_not_running = should_check_unit && !env.runtime.exists(&unit);
-    let will_spawn = record.hosted
-        && !adopted_old_session
-        && vendor_has_runtime(&record.vendor)
-        && env.spawn_runtime
-        && (existing_gen.is_none() || unit_not_running);
+    // Preparing decommission clears hydration identity without stopping the runtime.
+    // Legacy records may never have had a generation either.
+    let already_live = adopted_old_session || (env.spawn_runtime && env.runtime.exists(&unit));
+    let will_spawn = env.spawn_runtime && !already_live;
 
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
-    if record.vendor == "claude"
-        && record.hosted
-        && !adopted_old_session
-        && vendor_has_runtime(&record.vendor)
-        && env.spawn_runtime
-        && unit_not_running
-    {
+    if record.vendor == "claude" && will_spawn {
         let model = record.model.clone();
         let thinking = record.thinking_level.clone();
         let ctx_win = record.context_window;
@@ -11484,11 +11476,7 @@ where
             {
                 record.vendor_session_id = Some(uuid::Uuid::now_v7().to_string());
             }
-            if record.hosted
-                && !adopted_old_session
-                && vendor_has_runtime(&record.vendor)
-                && env.spawn_runtime
-            {
+            if will_spawn {
                 let options = launch_options_for(env, &record.vendor, &record.launch_permission())?;
                 if codex_supervisor(&record.vendor, &record.role) {
                     restart_admission = NativeSpawnAdmission::NativeOccupied;
@@ -11571,12 +11559,9 @@ where
     let mut resumed_existing = false;
     // Use this operation's runtime observations, never a saved ownership flag, to reset
     // an incident. The flag may remain true after dead-session reconciliation.
-    let mut restart_runtime_live = adopted_old_session || (should_check_unit && !unit_not_running);
+    let mut restart_runtime_live = already_live;
     let resume_launch_started_ms = now_ms();
-    let raw_spawned = record.hosted
-        && !adopted_old_session
-        && vendor_has_runtime(&record.vendor)
-        && env.spawn_runtime
+    let raw_spawned = will_spawn
         && exit_evidence::spawn_and_remember_admitted(
             store,
             env,
@@ -11908,15 +11893,15 @@ where
         return Err(err);
     }
     let runtime_live = env.spawn_runtime && restart_runtime_live && !launch_died;
-    let hydration = if will_spawn && !runtime_live {
+    let hydration = if !runtime_live {
         HydrationOutcome::from_launch(false)
     } else if resumed_existing {
         HydrationOutcome {
             dispatched: true,
             status: HydrationStatus::Confirmed,
         }
-    } else if launch_died || launched_with_prompt {
-        HydrationOutcome::from_launch(!launch_died)
+    } else if launched_with_prompt {
+        HydrationOutcome::from_launch(true)
     } else if native_supervisor {
         if will_spawn {
             HydrationOutcome::from_launch(false)
@@ -11967,7 +11952,7 @@ where
     // A returned Ok alone is insufficient: a launch can have died during survival checks.
     // Reset only after a live manual result and its record have both been persisted.
     if !automatic && runtime_live {
-        if !will_spawn && !raw_spawned {
+        if !will_spawn {
             respawn_state
                 .exit_evidence
                 .keep_live_launch(env.runtime, &record);
@@ -14905,13 +14890,18 @@ mod tests {
             };
             confirm_previous();
             env.spawn_runtime = spawn;
-            let restarted = restart_hosted_session(&store, &env, "ada", "owner").unwrap();
             let expected = if spawn { "unconfirmed" } else { "failed" };
-            assert_eq!(
-                serde_json::to_value(&restarted).unwrap()["hydration_status"],
-                expected
-            );
-            assert_eq!(restarted.record.hydration_dispatched, spawn);
+            let restart = restart_hosted_session(&store, &env, "ada", "owner");
+            if hosted {
+                let restarted = restart.unwrap();
+                assert_eq!(
+                    serde_json::to_value(&restarted).unwrap()["hydration_status"],
+                    expected
+                );
+                assert_eq!(restarted.record.hydration_dispatched, spawn);
+            } else {
+                assert!(matches!(restart, Err(LifecycleError::Conflict(_))));
+            }
             confirm_previous();
             let target = SessionTarget::resolve(&store, "ada", None).unwrap();
             let remodeled = remodel_session(
@@ -18497,6 +18487,83 @@ mod tests {
     }
 
     #[test]
+    fn restart_prepared_codex_reuses_live_runtime_without_generation() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        let mut request = req("ada", "assistant", "codex");
+        request.cwd = Some(home.path().display().to_string());
+        let started = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+        let id = &started.session_id;
+        let target = SessionTarget::resolve(&store, id, None).unwrap();
+        prepare_decommission(&store, &env, &target, "owner", Caller::Owner).unwrap();
+        let prepared = get_hosted_session_by_id(&store, id).unwrap().unwrap();
+        assert!(prepared.hydration_generation.is_none());
+        webhook_route_file(home.path(), "ada");
+        let listener =
+            std::os::unix::net::UnixListener::bind(home.path().join("none.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        runtime.calls.borrow_mut().clear();
+
+        let out = restart_hosted_session(&store, &env, id, "owner").unwrap();
+        assert!(out.runtime_live);
+        assert_eq!(out.record.status, STATUS_RUNNING);
+        assert!(out.record.decommission_prepared_at_ms.is_none());
+        assert!(out.record.hydration_generation.is_some());
+        assert!(out.record.hydration_dispatched);
+        assert!(listener.accept().is_ok());
+        assert!(
+            !runtime
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.starts_with("spawn "))
+        );
+        assert_eq!(
+            get_hosted_session_by_id(&store, id).unwrap().unwrap(),
+            out.record
+        );
+    }
+
+    #[test]
+    fn restart_rejects_unsupported_targets_before_reforge_or_record_changes() {
+        for (vendor, hosted) in [("claude", false), ("kimi-api", true)] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let runtime = FakeRuntime::default();
+            let env = runtime.env(home.path());
+            let mut record = hosted_record(vendor, "ada", STATUS_STOPPED, false);
+            record.hosted = hosted;
+            record.tmux_target = None;
+            record.host_session_id = None;
+            persist_hosted_session(&store, &record, "test").unwrap();
+            webhook_route_file(home.path(), "ada");
+            let listener =
+                std::os::unix::net::UnixListener::bind(home.path().join("none.sock")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let result = restart_hosted_session(&store, &env, &record.session_id, "owner");
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(
+                matches!(result, Err(LifecycleError::Conflict(_))),
+                "{vendor}"
+            );
+            assert!(runtime.calls.borrow().is_empty());
+            assert_eq!(
+                get_hosted_session_by_id(&store, &record.session_id)
+                    .unwrap()
+                    .unwrap(),
+                record
+            );
+        }
+    }
+
+    #[test]
     fn restart_counts_and_revives_a_prepared_record() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
@@ -18717,7 +18784,8 @@ mod tests {
     fn peer_supervisor_spin_up_requires_owner_before_any_writes() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
-        let env = env(&home);
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
         let request = req("jarvis", "lab-manager", "claude");
 
         let err = spin_up(&store, &env, &request, "owner", Caller::Peer).unwrap_err();
@@ -18734,6 +18802,7 @@ mod tests {
         assert_eq!(err.status(), 403, "{err}");
 
         let restored = restart_hosted_session(&store, &env, "claude:jarvis", "recovery").unwrap();
+        assert!(restored.runtime_live);
         assert_eq!(restored.record.status, STATUS_RUNNING);
         assert_eq!(store.agent_by_name("jarvis").unwrap().unwrap(), before);
         assert_eq!(store.registry_events_after(0).unwrap(), events);
