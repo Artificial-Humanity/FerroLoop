@@ -517,7 +517,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
         : requireKnownSettingsAdapter ? "" : inferVendorFromModel(rawSelectedModel || rawFetchedModel) ?? "";
   const effectiveAdapter = knownAdapter || rawPropAdapter || rawFetchedAdapter || null;
   const vendorId = isAntigravityAdapter(knownAdapter) ? "antigravity" : knownAdapter;
-  const { catalog, loading, error } = useVendorCatalog(isOpen ? vendorId || null : null, apiClient);
+  const { catalog, loading, error } = useVendorCatalog(isOpen ? vendorId || null : null, apiClient, settingsScope);
   const effectiveModel = rawSelectedModel || rawFetchedModel;
   const effectiveThinking = (selectedThinkingLevel || fetchedSession?.thinkingLevel || "").trim();
 

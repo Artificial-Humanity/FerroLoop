@@ -528,7 +528,7 @@ describe("vendor resolution outside the modal", () => {
 
 
 
-  it("ChatPane shows an antigravity session with a Claude or GPT-OSS model as Antigravity", () => {
+  it("ChatPane shows an antigravity session with a Claude or GPT-OSS model as Antigravity", async () => {
     for (const model of ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-oss-120b-medium"]) {
       const { unmount } = render(
         <ChatPane
@@ -543,7 +543,7 @@ describe("vendor resolution outside the modal", () => {
         />,
       );
       expect(badge()).toHaveTextContent(`antigravity · ${model}`);
-      expect(modelSelectOptions()).toContain("gemini-4-argon");
+      await waitFor(() => expect(modelSelectOptions()).toContain("gemini-4-argon"));
       expect(modelSelectOptions()).not.toContain("claude-haiku-4-5");
       unmount();
     }

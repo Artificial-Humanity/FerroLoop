@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { HubApiClient, HubApiError, subscribeToTokenChanges } from "../api/client";
 import { canonicalVendorId } from "../api/vendors";
+import type { HubAuthority } from "../types/api";
+
+export interface VendorCatalogAuthScope {
+  authEpoch?: number | null;
+  tier?: HubAuthority["tier"];
+  principal?: string | null;
+}
 
 type CatalogState<T> = {
   client: HubApiClient;
   token: string | null;
   key: string;
+  authKey: string;
   data: T | null;
   error: string | null;
   missing: boolean;
@@ -13,19 +21,22 @@ type CatalogState<T> = {
 
 function useCatalogRequest<T>(
   apiClient: HubApiClient | undefined,
-  key: string | null,
+  requestedKey: string | null,
   fetch: (client: HubApiClient, key: string, signal: AbortSignal) => Promise<T>,
+  authScope?: VendorCatalogAuthScope,
 ) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
   const readToken = useCallback(() => client.getToken?.() ?? null, [client]);
   const token = useSyncExternalStore(subscribeToTokenChanges, readToken, readToken);
+  const key = authScope?.authEpoch === null ? null : requestedKey;
+  const authKey = JSON.stringify([authScope?.authEpoch, authScope?.tier, authScope?.principal]);
   const [state, setState] = useState<CatalogState<T> | null>(null);
 
   useEffect(() => {
     setState(null);
     if (key === null) return;
     const abort = new AbortController();
-    const subject = { client, key, token };
+    const subject = { client, key, token, authKey };
     Promise.resolve()
       .then(() => fetch(client, key, abort.signal))
       .then(
@@ -46,9 +57,10 @@ function useCatalogRequest<T>(
         },
       );
     return () => abort.abort();
-  }, [client, fetch, key, readToken, token]);
+  }, [authKey, client, fetch, key, readToken, token]);
 
-  const current = state?.key === key && state.client === client && state.token === token ? state : null;
+  const current = state?.key === key && state.client === client && state.token === token &&
+    state.authKey === authKey ? state : null;
   return {
     data: current?.data ?? null,
     loading: key !== null && current === null,
@@ -63,15 +75,20 @@ const readVendors = (client: HubApiClient, _key: string, signal: AbortSignal) =>
 const readVendorCatalog = (client: HubApiClient, vendor: string, signal: AbortSignal) =>
   client.getVendorCatalog(vendor, signal);
 
-export function useVendors(isOpen: boolean, apiClient?: HubApiClient) {
-  return useCatalogRequest(apiClient, isOpen ? "vendors" : null, readVendors);
+export function useVendors(isOpen: boolean, apiClient?: HubApiClient, authScope?: VendorCatalogAuthScope) {
+  return useCatalogRequest(apiClient, isOpen ? "vendors" : null, readVendors, authScope);
 }
 
-export function useVendorCatalog(vendor: string | null, apiClient?: HubApiClient) {
+export function useVendorCatalog(
+  vendor: string | null,
+  apiClient?: HubApiClient,
+  authScope?: VendorCatalogAuthScope,
+) {
   const { data, ...request } = useCatalogRequest(
     apiClient,
     vendor ? canonicalVendorId(vendor) || null : null,
     readVendorCatalog,
+    authScope,
   );
   return { catalog: data, ...request };
 }

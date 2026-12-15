@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { HubApiClient, HubApiError, subscribeToTokenChanges } from "../api/client";
 import { canonicalVendorId } from "../api/vendors";
-import type { VendorCatalogResponse, VendorSummary } from "../types/api";
+import type { HubAuthority, VendorCatalogResponse, VendorSummary } from "../types/api";
 
 /**
  * Vendor list and vendor catalog hooks (#635). Nothing polls: a hook fetches when it mounts or
  * its vendor, Hub or principal changes, and only when the module cache has no fresh answer.
  *
- * Cache policy (module level, keyed by Hub base URL, principal and canonical vendor id, so
+ * Cache policy (module level, keyed by client, authentication scope and canonical vendor id, so
  * reopening a dialog does not fetch again at once):
- * - The principal is the session token the client sends (`HubApiClient.getPrincipalKey()`). A
- *   Peer gets a redacted catalog, so one principal never reads another's answers. A token
- *   change on any client (login, pairing, logout) drops every cached answer, and a mounted hook
- *   fetches again as the new principal.
+ * - A peer receives redacted catalog errors. Use the opaque client credential key and the
+ *   application's auth epoch and authority to partition cookie sessions and same-token
+ *   sign-ins as well. A token change on any client drops every cached answer.
  * - The vendor list is fresh for `VENDOR_LIST_TTL_MS` (5 minutes). It changes only when the Hub
  *   restarts.
  * - A catalog is fresh for `VENDOR_CATALOG_TTL_MS` (60 s), or until a provenance expires
@@ -50,6 +49,14 @@ interface Slot<T> {
 let requestSeq = 0;
 const vendorLists = new Map<string, Slot<VendorSummary[]>>();
 const catalogs = new Map<string, Slot<VendorCatalogResponse>>();
+const clientIds = new WeakMap<HubApiClient, number>();
+let nextClientId = 0;
+
+export interface VendorCatalogAuthScope {
+  authEpoch?: number | null;
+  tier?: HubAuthority["tier"];
+  principal?: string | null;
+}
 
 /** Forget every cached vendor answer. Runs on every session token change. */
 export function clearVendorCaches(): void {
@@ -130,12 +137,20 @@ function usePrincipal(client: HubApiClient): string {
   return useSyncExternalStore(subscribeToTokenChanges, read, read);
 }
 
-function listKey(client: HubApiClient, principal: string): string {
-  return JSON.stringify([client.getBaseUrl(), principal]);
-}
-
-function catalogKey(client: HubApiClient, principal: string, vendorId: string): string {
-  return JSON.stringify([client.getBaseUrl(), principal, vendorId]);
+function vendorRequestKey(
+  client: HubApiClient,
+  credential: string,
+  authScope?: VendorCatalogAuthScope,
+  vendorId?: string,
+): string {
+  let clientId = clientIds.get(client);
+  if (clientId === undefined) {
+    clientId = ++nextClientId;
+    clientIds.set(client, clientId);
+  }
+  return JSON.stringify([
+    clientId, credential, authScope?.authEpoch, authScope?.tier, authScope?.principal, vendorId,
+  ]);
 }
 
 function describe(err: unknown, fallback: string): { error: string; errorStatus: number | null } {
@@ -157,12 +172,13 @@ interface LoadState<T> {
  * The vendors the Hub serves catalogs for, in the Hub's order. While `enabled` is false the hook
  * starts no request (a closed dialog); it still shows a fresh cached list.
  */
-export function useVendors(apiClient?: HubApiClient, enabled = true) {
+export function useVendors(apiClient?: HubApiClient, enabled = true, authScope?: VendorCatalogAuthScope) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
-  const key = listKey(client, usePrincipal(client));
+  const credential = usePrincipal(client);
+  const key = authScope?.authEpoch === null ? null : vendorRequestKey(client, credential, authScope);
   const [state, setState] = useState<LoadState<VendorSummary[]>>(() => {
-    const data = freshData(vendorLists.get(key));
-    return { key, data, loading: data === null, error: null, errorStatus: null };
+    const data = key ? freshData(vendorLists.get(key)) : null;
+    return { key, data, loading: key !== null && data === null, error: null, errorStatus: null };
   });
   const session = useRef(0);
   // The key of the mounted effect; null after unmount.
@@ -170,6 +186,7 @@ export function useVendors(apiClient?: HubApiClient, enabled = true) {
 
   const run = useCallback(
     (force: boolean) => {
+      if (!key) return Promise.resolve();
       const current = ++session.current;
       const cached = freshData(vendorLists.get(key));
       if (!force && cached !== null) {
@@ -205,7 +222,7 @@ export function useVendors(apiClient?: HubApiClient, enabled = true) {
   );
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !key) return;
     activeKey.current = key;
     void run(false);
     return () => {
@@ -221,7 +238,7 @@ export function useVendors(apiClient?: HubApiClient, enabled = true) {
   const current = state.key === key;
   return {
     vendors: current ? (state.data ?? []) : [],
-    loading: current ? state.loading : true,
+    loading: current ? state.loading : key !== null,
     error: current ? state.error : null,
     errorStatus: current ? state.errorStatus : null,
     /** Fetch the list again, bypassing the cache. */
@@ -238,11 +255,15 @@ export function useVendors(apiClient?: HubApiClient, enabled = true) {
  * Owner-only on the Hub, so a Peer's refresh ends in `error` with `errorStatus` 403; the catalog
  * it had stays.
  */
-export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClient) {
+export function useVendorCatalog(
+  vendorId: string | null,
+  apiClient?: HubApiClient,
+  authScope?: VendorCatalogAuthScope,
+) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
-  const principal = usePrincipal(client);
+  const credential = usePrincipal(client);
   const id = vendorId === null ? null : canonicalVendorId(vendorId) || null;
-  const key = id ? catalogKey(client, principal, id) : null;
+  const key = id && authScope?.authEpoch !== null ? vendorRequestKey(client, credential, authScope, id) : null;
   const [state, setState] = useState<LoadState<VendorCatalogResponse>>(() => {
     const slot = key ? catalogs.get(key) : undefined;
     const fresh = freshData(slot);
@@ -365,7 +386,7 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
   return {
     catalog: current ? state.data : null,
     loading: current ? state.loading : key !== null,
-    refreshing,
+    refreshing: current && refreshing,
     error: current ? state.error : null,
     errorStatus: current ? state.errorStatus : null,
     refresh,

@@ -131,6 +131,50 @@ describe("session model catalog", () => {
     },
   );
 
+  it.each(["settled", "pending"])(
+    "reloads a %s catalog across owner-to-peer cookie pairing",
+    async (oldResponse) => {
+      const pending: Array<(response: Response) => void> = [];
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!String(input).endsWith("/vendors/codex/catalog")) return Response.json({ sessions: [] });
+        expect(new Headers(init?.headers).get("Authorization")).toBeNull();
+        return new Promise<Response>((resolve) => pending.push(resolve));
+      });
+      const fixture = `settings-auth-catalog-${++fixtureNumber}`;
+      const client = new HubApiClient({ fetchImpl, baseUrl: `https://${fixture}.invalid`, storageKey: fixture });
+      const catalog = (id: string, label: string) => Response.json({
+        vendor: "codex", stale: false, models: [{ id, label }], models_source: source, permission_source: source,
+      });
+      let epoch = 1;
+      const getSessionSettingsAuthEpoch = () => epoch;
+      const { rerender } = render(settingsElement(client, {
+        getSessionSettingsAuthEpoch, settingsAuthority: { tier: "owner", login: "fixture" },
+      }));
+      await waitFor(() => expect(pending).toHaveLength(1));
+      const ownerOption = () => within(modelSelect()).queryByRole("option", { name: "Owner model" });
+      if (oldResponse === "settled") {
+        await act(async () => pending[0](catalog("owner-choice", "Owner model")));
+        expect(ownerOption()).toBeInTheDocument();
+      }
+
+      epoch++;
+      rerender(settingsElement(client, {
+        getSessionSettingsAuthEpoch, settingsAuthority: { tier: "peer", agent: "fixture" },
+      }));
+      expect(ownerOption()).toBeNull();
+      expect(modelSelect()).toBeDisabled();
+      await waitFor(() => expect(pending).toHaveLength(2));
+      await act(async () => pending[1](catalog("peer-choice", "Peer model")));
+      expect(within(modelSelect()).getByRole("option", { name: "Peer model" })).toBeEnabled();
+
+      if (oldResponse === "pending") {
+        await act(async () => pending[0](catalog("owner-choice", "Owner model")));
+      }
+      expect(ownerOption()).toBeNull();
+      expect(within(modelSelect()).getByRole("option", { name: "Peer model" })).toBeEnabled();
+    },
+  );
+
   it("clears a pending model choice when re-pairing with the same token and session ID", async () => {
     const { client } = catalogClient([{ id: "original-model" }, { id: "next-model" }]);
     client.setToken("same-fixture-token");
@@ -152,7 +196,7 @@ describe("session model catalog", () => {
     epoch++;
     rerender(chat());
     expect(modelSelect()).toHaveValue("original-model");
-    expect(modelSelect()).toBeEnabled();
+    await waitFor(() => expect(modelSelect()).toBeEnabled());
     await act(async () => failWrite(new Error("late old model error")));
     expect(modelSelect()).toHaveValue("original-model");
     expect(screen.queryByText("late old model error")).toBeNull();

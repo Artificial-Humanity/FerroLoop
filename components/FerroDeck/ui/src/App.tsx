@@ -2773,6 +2773,7 @@ export const App: React.FC<AppProps> = ({
         nodes={nodes}
         onSpinUp={handleSpinUpSession}
         apiClient={apiClient}
+        catalogAuthScope={settingsRequest.scope}
       />
 
       <SettingsModal

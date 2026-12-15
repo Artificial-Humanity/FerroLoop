@@ -800,6 +800,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   const modelCatalog = useVendorCatalog(
     isOpen && knownAdapter && (catalogClient || !apiClient) ? canonicalAdapter(knownAdapter) : null,
     catalogClient,
+    settingsScope,
   );
   const effectiveModel = rawSelectedModel;
   const isQuotaOverridden =

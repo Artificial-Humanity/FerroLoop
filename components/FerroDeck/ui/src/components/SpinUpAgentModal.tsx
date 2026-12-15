@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { HubApiClient } from "../api/client";
-import { useVendorCatalog, useVendors } from "../hooks/useVendors";
+import { useVendorCatalog, useVendors, type VendorCatalogAuthScope } from "../hooks/useVendors";
 import type {
   EffortOption,
   EnrolledNode,
@@ -101,6 +101,7 @@ export interface SpinUpAgentModalProps {
   onSpinUp?: (req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>;
   onSpunUp?: (res: SpinUpSessionResponse) => void;
   apiClient?: HubApiClient;
+  catalogAuthScope?: VendorCatalogAuthScope;
 }
 
 export function resolveSpinUpProject(rawProject?: string | null): string {
@@ -578,6 +579,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   onSpinUp,
   onSpunUp,
   apiClient,
+  catalogAuthScope,
 }) => {
   const [persona, setPersona] = useState("");
   const [project, setProject] = useState<string>(() =>
@@ -587,7 +589,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const [vendorChoice, setVendorChoice] = useState("");
   const [modelChoice, setModelChoice] = useState<{ catalog: VendorCatalogResponse; id: string } | null>(null);
   const [effortChoice, setEffortChoice] = useState<{ model: ModelOption; id: string } | null>(null);
-  const vendorList = useVendors(isOpen, apiClient);
+  const vendorList = useVendors(isOpen, apiClient, catalogAuthScope);
   const vendorOptions = vendorList.missing
     ? LEGACY_SPIN_UP_VENDORS
     : (vendorList.data ?? []).filter((entry) => entry.capabilities.includes("launch"))
@@ -595,7 +597,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const vendor = vendorOptions.some((entry) => entry.value === vendorChoice)
     ? vendorChoice
     : (vendorOptions.find((entry) => entry.value === "claude") ?? vendorOptions[0])?.value ?? "";
-  const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
+  const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient, catalogAuthScope);
   const modelCatalog = vendorCatalog.catalog;
   const model = modelChoice?.catalog === modelCatalog ? modelChoice.id : "";
   const effectiveModel = spinUpEffectiveModel(modelCatalog, model);

@@ -4493,6 +4493,7 @@ export const App: React.FC<AppProps> = ({
         }
         onSpinUp={handleSpinUpSession}
         apiClient={apiClient}
+        catalogAuthScope={settingsRequest.scope}
       />
 
       <SettingsModal

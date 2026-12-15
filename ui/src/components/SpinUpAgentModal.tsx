@@ -3,7 +3,7 @@ import { HubApiClient } from "../api/client";
 import { effectsRecord } from "../api/ruleSets";
 import { roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
 import { useRuleSets } from "../hooks/useRuleSets";
-import { useVendorCatalog, useVendors } from "../hooks/useVendors";
+import { useVendorCatalog, useVendors, type VendorCatalogAuthScope } from "../hooks/useVendors";
 import { RECAST_ROLE_OPTIONS } from "./SettingsModal";
 import { projectLabel } from "../hooks/useProjects";
 import {
@@ -249,6 +249,7 @@ export interface SpinUpAgentModalProps {
   onSpinUp?: (req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>;
   onSpunUp?: (res: SpinUpSessionResponse) => void;
   apiClient?: HubApiClient;
+  catalogAuthScope?: VendorCatalogAuthScope;
 }
 
 export function resolveSpinUpNodeId(
@@ -998,6 +999,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   onSpinUp,
   onSpunUp,
   apiClient,
+  catalogAuthScope,
 }) => {
   const catalog = useRoles(isOpen, apiClient);
   const roles = roleOptions(RECAST_ROLE_OPTIONS.map((r) => r.value === "lab_manager" ? { ...r, value: "lab-manager" } : r), catalog.roles);
@@ -1020,12 +1022,12 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   // An effort or window choice belongs to one vendor and model; another one drops it.
   const [effortChoice, setEffortChoice] = useState<{ key: string; value: string } | null>(null);
   const [windowChoice, setWindowChoice] = useState<{ key: string; value: number } | null>(null);
-  const vendorList = useVendors(apiClient, isOpen);
+  const vendorList = useVendors(apiClient, isOpen, catalogAuthScope);
   const vendorOptions = spinUpVendorOptions(vendorList.vendors);
   const vendor = resolveSpinUpVendor(vendorOptions, vendorChoice);
   // Without a preview of how the vendor compiles a policy, spin-up sends the posture alone.
   const permissionPreviewKnown = hasPermissionPreview(vendor);
-  const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
+  const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient, catalogAuthScope);
   const modelCatalog = vendorCatalog.catalog;
   const chosenModel = modelCatalog?.models.some((m) => m.id === model) ? model : "";
   const effectiveModel = spinUpEffectiveModel(modelCatalog, chosenModel);

@@ -1047,6 +1047,7 @@ describe("SpinUpAgentModal", () => {
     expect(
       await screen.findByTestId("spin-up-agent-modal"),
     ).toBeInTheDocument();
+    await waitForSpinUpCatalog();
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
       target: { value: "felix" },
     });
@@ -1520,6 +1521,7 @@ describe("SpinUpAgentModal", () => {
     expect(
       await screen.findByTestId("spin-up-agent-modal"),
     ).toBeInTheDocument();
+    await waitForSpinUpCatalog();
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
       target: { value: "felix" },
     });
@@ -1548,6 +1550,7 @@ describe("SpinUpAgentModal", () => {
     // Spin up again with absent warnings -> banner clears
     appSpinUpWarnings = undefined;
     fireEvent.click(screen.getByTestId("spin-up-agent-btn"));
+    await waitForSpinUpCatalog();
     fireEvent.change(await screen.findByTestId("spin-up-persona-input"), {
       target: { value: "felix" },
     });
