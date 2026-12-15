@@ -1395,12 +1395,6 @@ impl TmuxLog {
         new_window_out: &str,
         failing: &[&str],
     ) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
-        let lock = crate::TMUX_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let log = dir.join("tmux-calls");
         let mut names = String::new();
         let mut full = String::new();
         for (i, w) in windows.iter().enumerate() {
@@ -1416,11 +1410,26 @@ impl TmuxLog {
             .map(|cmd| format!("  {cmd}) exit 1;;\n"))
             .collect();
         let has_session = i32::from(!session_runs);
+        Self::install_script(
+            dir,
+            &format!(
+                "case \"$1\" in\n{fail_cases}  has-session) exit {has_session};;\n  new-window|new-session) echo '{new_window_out}'; exit 0;;\n  list-windows)\n    case \"$*\" in\n    *'#{{window_id}}'*)\n{full}      exit 0;;\n    *)\n{names}      exit 0;;\n    esac;;\n  *) exit 0;;\nesac\n"
+            ),
+        )
+    }
+
+    fn install_script(dir: &Path, script: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lock = crate::TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let log = dir.join("tmux-calls");
         let bin = dir.join("fake-tmux-log.sh");
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\n[ \"$1\" = \"{EXEC_PROBE}\" ] && exit 0\n[ \"$1\" = \"-S\" ] && shift 2\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n{fail_cases}  has-session) exit {has_session};;\n  new-window|new-session) echo '{new_window_out}'; exit 0;;\n  list-windows)\n    case \"$*\" in\n    *'#{{window_id}}'*)\n{full}      exit 0;;\n    *)\n{names}      exit 0;;\n    esac;;\n  *) exit 0;;\nesac\n",
+                "#!/bin/sh\n[ \"$1\" = \"{EXEC_PROBE}\" ] && exit 0\n[ \"$1\" = \"-S\" ] && shift 2\nprintf '%s\\n' \"$*\" >> '{}'\n{script}",
                 log.display()
             ),
         )
@@ -1755,6 +1764,136 @@ fn a_spawn_that_cannot_read_the_window_id_marks_and_kills_nothing() {
         let mutations = tmux.mutations();
         assert_eq!(mutations.len(), 1, "{out:?}: {mutations:?}");
         assert!(mutations[0].starts_with("new-window "));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn legacy_spawn_rollback_targets_only_the_verified_window_when_a_sibling_appears() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let mut env = fake.env(home.path());
+    let started = spin(&store, &env, "ada", "claude");
+    let record = get_hosted_session_by_id(&store, &started.session_id)
+        .unwrap()
+        .unwrap();
+    env.runtime = &TmuxRuntime;
+    let pid = std::process::id();
+    for (created, observed, verified) in [
+        (format!("@99\t{pid}"), format!("@99\t{pid}"), true),
+        (format!("@99\t{pid}"), format!("@77\t{pid}"), false),
+        (format!("@99\t{pid}"), "@99\t4294967295".into(), false),
+        (format!("@99\t{pid}"), format!("@99\t{pid}\n@99\t1"), false),
+        (pid.to_string(), format!("@99\t{pid}"), false),
+        ("@99".into(), format!("@99\t{pid}"), false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let windows = dir.path().join("windows");
+        let tmux = TmuxLog::install_script(
+            dir.path(),
+            &format!(
+                r#"
+windows='{}'
+case "$1" in
+    new-session)
+        echo claude > "$windows"
+        case "$*" in
+            *'#{{window_id}}'*) echo '{created}' ;;
+            *) echo '{pid}' ;;
+        esac ;;
+    has-session) exit 0 ;;
+    list-windows)
+        if [ "$2" = -a ]; then printf 'Ada\tclaude\n'; else echo claude; fi ;;
+    list-panes)
+        if [ "$3" = @99 ]; then echo '{observed}'; else echo '{pid}'; fi ;;
+    kill-*)
+        # The sibling opens after the last inventory read, before the kill takes effect.
+        echo codex >> "$windows"
+        case "$*" in
+            'kill-window -t @99') echo codex > "$windows" ;;
+            kill-session*) : > "$windows" ;;
+        esac ;;
+esac
+"#,
+                windows.display()
+            ),
+        );
+        let spawn = exit_evidence::spawn_and_remember_admitted(
+            &store,
+            &env,
+            &mut HostedRespawnState::default(),
+            &record,
+            None,
+            None,
+            "owner",
+            NativeSpawnAdmission::RuntimeDefault,
+        )
+        .unwrap();
+        assert!(spawn.spawned());
+        spawn.rollback(env.runtime, "Ada:claude", &record.session_id);
+        let calls = tmux.calls();
+        assert_eq!(
+            std::fs::read_to_string(&windows).unwrap().trim(),
+            if verified { "codex" } else { "claude" },
+            "{calls:?}"
+        );
+        assert_eq!(
+            tmux.mutations().len(),
+            if verified { 2 } else { 1 },
+            "{calls:?}"
+        );
+        if verified {
+            assert_eq!(tmux.mutations()[1], "kill-window -t @99");
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn legacy_spawn_rollback_checks_the_mark_on_the_exact_shared_window() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let mut env = fake.env(home.path());
+    spin(&store, &env, "ada", "muse");
+    let record = record_of(&store);
+    env.runtime = &TmuxRuntime;
+    let pid = std::process::id();
+    for mark in ["muse:ada", "muse:mira", ""] {
+        let dir = TempDir::new().unwrap();
+        let tmux = TmuxLog::install_script(
+            dir.path(),
+            &format!(
+                r#"
+case "$1" in
+    new-window) printf '@99\t{pid}\n' ;;
+    list-windows) echo mira ;;
+    list-panes) printf '@99\t{pid}\t{mark}\n' ;;
+esac
+"#
+            ),
+        );
+        let spawn = exit_evidence::spawn_and_remember_admitted(
+            &store,
+            &env,
+            &mut HostedRespawnState::default(),
+            &record,
+            None,
+            None,
+            "owner",
+            NativeSpawnAdmission::RuntimeDefault,
+        )
+        .unwrap();
+        assert!(spawn.spawned());
+        spawn.rollback(env.runtime, "muse:ada", &record.session_id);
+        let mutations = tmux.mutations();
+        assert_eq!(mutations[1], "set-option -w -t @99 @fl_hosted muse:ada");
+        if mark == "muse:ada" {
+            assert_eq!(mutations[2..], ["kill-window -t @99"]);
+        } else {
+            assert_eq!(mutations.len(), 2);
+        }
     }
 }
 

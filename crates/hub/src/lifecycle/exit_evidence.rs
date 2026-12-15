@@ -380,7 +380,7 @@ fn capture_exact(
 pub(super) enum SpawnOutcome {
     Refused,
     Native(StreamId),
-    Window(Option<launch_versions::ProcessIdentity>),
+    Window(Option<SpawnedWindow>),
 }
 
 impl SpawnOutcome {
@@ -389,34 +389,14 @@ impl SpawnOutcome {
     }
 
     pub(super) fn rollback(&self, runtime: &dyn SessionRuntime, target: &str, id: &str) {
-        let unit = runtime.unit(target);
         match self {
-            Self::Refused => {}
+            Self::Refused | Self::Window(None) => {}
             Self::Native(stream) => {
                 if runtime.owns_host_stream(stream, id) {
-                    runtime.rollback_host_spawn(stream, unit, id);
+                    runtime.rollback_host_spawn(stream, runtime.unit(target), id);
                 }
             }
-            Self::Window(leader) => {
-                if runtime.separate_vendor_units()
-                    || !runtime.owns(unit, id)
-                    || !runtime.exists(target)
-                {
-                    return;
-                }
-                if is_muse_window_target(target) {
-                    // Marked Muse window.
-                    runtime.kill(target, id);
-                } else if leader.is_some()
-                    && runtime
-                        .recorded_leader_pid(target, id)
-                        .and_then(launch_versions::ProcessIdentity::capture)
-                        == *leader
-                {
-                    // An unmarked legacy window needs the same pane process as at spawn.
-                    runtime.kill_owner(target, id);
-                }
-            }
+            Self::Window(Some(window)) => runtime.rollback_window_spawn(window, target, id),
         }
     }
 }
@@ -477,7 +457,7 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             launch,
             &record.session_id,
         ) {
-            Some(launch) => launch,
+            Some(launch) => RuntimeSpawn::from_launch(launch),
             None => {
                 // The connection did not identify the admitted Host. No stream was created.
                 transfer.spawn_not_sent();
@@ -486,7 +466,7 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             }
         }
     } else {
-        env.runtime.spawn_with_admission(
+        env.runtime.spawn_with_ownership(
             &session,
             &window,
             record.cwd.as_deref(),
@@ -495,8 +475,12 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             admission,
         )
     };
-    let (spawned, stream, leader_pid) = launched;
-    if spawned {
+    if let Some(RuntimeSpawn {
+        stream,
+        leader_pid,
+        window_id,
+    }) = launched
+    {
         let leader = leader_pid.and_then(launch_versions::ProcessIdentity::capture);
         let startup = if codex_supervisor(&record.vendor, &record.role)
             && admission == NativeSpawnAdmission::NativeVacant
@@ -549,7 +533,7 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
         );
         return Ok(match stream {
             Some(stream) => SpawnOutcome::Native(stream),
-            None => SpawnOutcome::Window(leader),
+            None => SpawnOutcome::Window(window_id.map(|id| SpawnedWindow { id, leader })),
         });
     }
     Ok(SpawnOutcome::Refused)
