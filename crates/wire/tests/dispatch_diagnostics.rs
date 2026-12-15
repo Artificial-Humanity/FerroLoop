@@ -42,13 +42,17 @@ fn executable(path: &Path, body: &str) {
 
 #[test]
 fn host_cli_dispatch_uses_registered_prompt_policy_and_records_receipts() {
+    run_host_cli_fixture("host_cli_prompt_fixture");
+}
+
+#[test]
+fn host_cli_session_only_routes_deliver_mail_and_operator_prompts() {
+    run_host_cli_fixture("host_cli_session_fixture");
+}
+
+fn run_host_cli_fixture(name: &str) {
     let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "host_cli_prompt_fixture",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", name, "--ignored", "--nocapture"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("FL_WIRE_DISABLE_HOST_DISCOVERY", "1")
@@ -62,6 +66,79 @@ fn host_cli_dispatch_uses_registered_prompt_policy_and_records_receipts() {
     );
 }
 
+fn install_fake_tmux(home: &Path) {
+    let tmux = home.join("fake-tmux");
+    executable(
+        &tmux,
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$1" in
+  display-message) [ "$4" != "%99" ] || exit 1; echo "$4" ;;
+  capture-pane)
+    if [ -f "$HOME/busy-$5" ]; then
+      printf '❯ 1. Allow once\n  2. Deny\n'
+    else
+      printf '────────────────────────\n❯ \n────────────────────────\n'
+    fi ;;
+  load-buffer) cat >> "$HOME/input" ;;
+esac
+"#,
+    );
+    // Each subprocess runs just one fixture, with an empty inherited environment.
+    unsafe {
+        std::env::set_var("HOME", home);
+        std::env::set_var("FL_WIRE_TMUX_BIN", &tmux);
+    }
+}
+
+#[test]
+#[ignore = "only run in the explicitly isolated fixture subprocess"]
+fn host_cli_session_fixture() {
+    use fl_wire::dispatcher::{dispatch_operator_prompt_to_route, probe_route_composer_ready};
+
+    let fixture = TempDir::new().unwrap();
+    let home = fixture.path();
+    install_fake_tmux(home);
+    let store = MemStore::default();
+    for (vendor, session_id) in [("muse", "%17"), ("grok", "%18")] {
+        let route = |id: &str| VendorRoute::HostCli {
+            vendor: vendor.into(),
+            session_id: id.into(),
+            cwd: Some(home.into()),
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "diagnostic-recipient",
+            route(session_id),
+            At::from_unix_millis(10),
+        );
+        let msg = fixture_mail(&store);
+        let receipts = dispatch_message_for_store(
+            &store,
+            &mut routes,
+            Some(home),
+            &msg,
+            At::from_unix_millis(20),
+        );
+        assert_eq!(receipts[0].status, DeliveryStatus::Acked, "{vendor}");
+        assert_eq!(store.list_wire_receipts(&msg.id).unwrap(), receipts);
+        assert_eq!(probe_route_composer_ready(&route(session_id)), Some(true));
+        dispatch_operator_prompt_to_route(&route(session_id), "owner", "hello").unwrap();
+        let log = fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(
+            log.matches(&format!("send-keys -t {session_id} Enter"))
+                .count(),
+            2,
+            "{log}"
+        );
+        let err = dispatch_operator_prompt_to_route(&route("%99"), "owner", "hello").unwrap_err();
+        assert!(err.contains("not live"), "{err}");
+        assert_eq!(probe_route_composer_ready(&route("%99")), None);
+    }
+}
+
 #[test]
 #[ignore = "only run in the explicitly isolated fixture subprocess"]
 fn host_cli_prompt_fixture() {
@@ -69,7 +146,9 @@ fn host_cli_prompt_fixture() {
         Adapter, RouteEnvelope, TerminalPromptFallback, TerminalPromptMode, TerminalPromptPlan,
         TerminalPromptRoute, TerminalPromptSubmission,
     };
-    use fl_wire::dispatcher::{dispatch_operator_prompt_to_route, format_push_message};
+    use fl_wire::dispatcher::{
+        dispatch_operator_prompt_to_route, format_push_message, probe_route_composer_ready,
+    };
     use fl_wire::vendor_adapter::HostVendorAdapterRegistry;
 
     #[derive(Debug)]
@@ -93,12 +172,17 @@ fn host_cli_prompt_fixture() {
             assert_eq!(mode, TerminalPromptMode::LiveOnly);
             assert!(terminal_override_set);
             assert_eq!(route.payload["tmux_pane"], "%14");
-            if route.native_id.as_deref() != Some("native-id") {
-                return Err("fixture refused this binding".into());
-            }
-            // Both terminals are live. The generic compatibility path prefers the pane.
+            let targets = match route.native_id.as_deref() {
+                // Both hints are live. Only the named target is permitted.
+                Some("native-id") => {
+                    vec![route.payload["tmux_target"].as_str().unwrap().to_owned()]
+                }
+                // No fallback paste is permitted, even when the session itself is live.
+                Some("%16") => Vec::new(),
+                _ => return Err("fixture refused this binding".into()),
+            };
             Ok(TerminalPromptPlan {
-                targets: vec![route.payload["tmux_target"].as_str().unwrap().to_owned()],
+                targets,
                 submission: TerminalPromptSubmission::TargetDefault,
                 fallback: TerminalPromptFallback::Refuse("fixture terminal unavailable"),
             })
@@ -107,22 +191,9 @@ fn host_cli_prompt_fixture() {
 
     let fixture = TempDir::new().unwrap();
     let home = fixture.path();
-    let tmux = home.join("fake-tmux");
+    install_fake_tmux(home);
     let input = home.join("input");
     let calls = home.join("calls");
-    executable(
-        &tmux,
-        &format!(
-            "#!/bin/sh\necho \"$*\" >> {}\ncase \"$1\" in\n display-message) echo \"$4\" ;;\n load-buffer) cat >> {} ;;\nesac\n",
-            shell_quote(&calls),
-            shell_quote(&input)
-        ),
-    );
-    // This child runs only this fixture, with an empty inherited environment.
-    unsafe {
-        std::env::set_var("HOME", home);
-        std::env::set_var("FL_WIRE_TMUX_BIN", &tmux);
-    }
     HostVendorAdapterRegistry::install_global(
         HostVendorAdapterRegistry::default()
             .with_terminal_prompt_routes([Arc::new(Fixture) as Arc<dyn TerminalPromptRoute>]),
@@ -136,9 +207,18 @@ fn host_cli_prompt_fixture() {
         tmux_pane: Some("%14".into()),
     };
     let store = MemStore::default();
-    for (id, expected) in [
-        ("refused", DeliveryStatus::Pending),
-        ("native-id", DeliveryStatus::Acked),
+    for (id, expected, refusal) in [
+        (
+            "refused",
+            DeliveryStatus::Pending,
+            Some("fixture refused this binding"),
+        ),
+        (
+            "%16",
+            DeliveryStatus::Pending,
+            Some("fixture terminal unavailable"),
+        ),
+        ("native-id", DeliveryStatus::Acked, None),
     ] {
         let mut routes = RouteTable::default();
         let admitted = route("Quill", id);
@@ -159,11 +239,12 @@ fn host_cli_prompt_fixture() {
         assert_eq!(receipts[0].attempts, 1);
         assert_eq!(receipts[0].status, expected);
         assert_eq!(store.list_wire_receipts(&msg.id).unwrap(), receipts);
-        if expected == DeliveryStatus::Pending {
+        if let Some(reason) = refusal {
             assert_eq!(
                 dispatch_operator_prompt_to_route(&admitted, "owner", "hello").unwrap_err(),
-                "fixture refused this binding"
+                reason
             );
+            assert_eq!(probe_route_composer_ready(&admitted), None);
             assert!(!input.exists());
         } else {
             assert_eq!(
@@ -189,6 +270,16 @@ fn host_cli_prompt_fixture() {
             .unwrap()
             .contains("send-keys -t %14 Enter")
     );
+
+    let planned = route("Quill", "native-id");
+    fs::write(home.join("busy-%14"), "").unwrap();
+    assert_eq!(probe_route_composer_ready(&planned), Some(true));
+    assert_eq!(
+        probe_route_composer_ready(&route("unplanned", "native-id")),
+        Some(false)
+    );
+    fs::rename(home.join("busy-%14"), home.join("busy-%12")).unwrap();
+    assert_eq!(probe_route_composer_ready(&planned), Some(false));
 }
 
 #[test]

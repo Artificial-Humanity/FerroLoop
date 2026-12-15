@@ -29,6 +29,7 @@ pub fn terminal_prompt_envelope(
     TerminalPromptBindings {
         tmux_target,
         tmux_pane,
+        host_session: None,
     }
     .envelope(VENDOR_ID, session_id)
 }
@@ -69,6 +70,7 @@ impl TerminalPromptRoute for MuseTerminalPromptRoute {
             for target in ordered_terminal_targets(bindings.tmux_target, bindings.tmux_pane)
                 .into_iter()
                 .flatten()
+                .chain(bindings.host_session.filter(|_| live_only))
                 .map(str::trim)
                 .filter(|target| !target.is_empty())
             {

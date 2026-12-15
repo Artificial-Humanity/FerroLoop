@@ -348,10 +348,11 @@ fn advertised_launch_requires_core_admission_and_reaches_the_composed_adapter() 
 
     let tmp = TempDir::new().unwrap();
     let state = hub(&tmp);
-    let ids = ["quill-host", "quill.host"];
+    let ids = ["quill-host", "quill.host", "openai-api", "ollama"];
+    let [id, unusable, http_host, http_cli] = ids;
     let _installed = install(&ids.map(|id| fake(id, |_, _| Err(transport_error()))));
     let hosts = VendorHostAdapterRegistry::new();
-    for id in ids {
+    for id in [id, unusable, http_host] {
         hosts.register(Arc::new(FixtureHost(id)));
     }
     let reset = Reset(TEST_HOST_ADAPTER_REGISTRY.replace(Some(hosts)));
@@ -368,12 +369,12 @@ fn advertised_launch_requires_core_admission_and_reaches_the_composed_adapter() 
     };
     let runtime = FakeRuntime::default();
     let store = MemStore::default();
-    let launch = |id: &str| {
+    let launch = |id: &str, persona: &str| {
         spin_up(
             &store,
             &runtime.env(tmp.path()),
             &SpinUpRequest {
-                persona: "ada".into(),
+                persona: persona.into(),
                 project: "FerroLoop".into(),
                 role: "assistant".into(),
                 vendor: id.into(),
@@ -383,12 +384,11 @@ fn advertised_launch_requires_core_admission_and_reaches_the_composed_adapter() 
             Caller::Owner,
         )
     };
-    let [id, unusable] = ids;
     assert_eq!(capabilities(id), json!(["catalog"]));
-    assert_eq!(launch(id).unwrap_err().status(), 400);
+    assert_eq!(launch(id, "ada").unwrap_err().status(), 400);
     assert!(runtime.calls.borrow().is_empty());
 
-    for id in ids {
+    for id in [id, unusable] {
         fl_core::ensure_vendor_registered(fl_core::VendorDescriptor {
             id: id.into(),
             display_name: "Fixture".into(),
@@ -404,13 +404,25 @@ fn advertised_launch_requires_core_admission_and_reaches_the_composed_adapter() 
         .unwrap();
     }
     // Core allows dots, but no hosted session slug can contain one.
-    assert_eq!(launch(unusable).unwrap_err().status(), 400);
+    assert_eq!(launch(unusable, "ada").unwrap_err().status(), 400);
     assert_eq!(capabilities(unusable), json!(["catalog"]));
     assert_eq!(capabilities(id), json!(["catalog", "launch"]));
-    assert!(launch(id).unwrap().runtime_spawned);
+    assert!(launch(id, "ada").unwrap().runtime_spawned);
     assert_eq!(
         runtime.launches.borrow()[0].1.as_ref().unwrap().argv,
         ["fixture-executable", "ada"]
+    );
+    // A host adapter alone leaves an HTTP vendor on the API registration path.
+    assert_eq!(capabilities(http_host), json!(["catalog"]));
+    assert!(!launch(http_host, "bea").unwrap().runtime_spawned);
+    assert_eq!(runtime.launches.borrow().len(), 1);
+
+    // An HTTP vendor with a CLI can launch its terminal.
+    assert_eq!(capabilities(http_cli), json!(["catalog", "launch"]));
+    assert!(launch(http_cli, "cy").unwrap().runtime_spawned);
+    assert_eq!(
+        runtime.launches.borrow()[1].1.as_ref().unwrap().argv[1],
+        "run"
     );
     drop(reset);
     assert_eq!(capabilities(id), json!(["catalog"]));

@@ -1676,11 +1676,47 @@ pub fn deliver_to_live_grok_pane(route: &VendorRoute, text: &str) -> Result<(), 
     deliver_legacy_terminal_prompt(route, TerminalPromptMode::LiveOnly, text)
 }
 
-/// Wire chooses the transcript evidence allowed by the admitted legacy route.
-#[derive(Clone, Copy)]
-enum LegacyPromptTranscript {
-    InferFromTarget,
-    Muse,
+/// Delivery and passive composer checks use the same live endpoint and verification policy.
+enum TerminalPromptSelection<'a> {
+    Live(String, TmuxPasteOptions<'a>),
+    Headless {
+        adapter: &'a dyn TerminalPromptRoute,
+        executable: PathBuf,
+        native_id: String,
+        cwd: Option<&'a Path>,
+        output: TerminalPromptHeadlessOutput,
+    },
+}
+
+impl TerminalPromptSelection<'_> {
+    fn deliver(self, text: &str) -> Result<(), String> {
+        match self {
+            Self::Live(target, opts) => deliver_via_tmux_paste_with_opts(&target, text, opts),
+            Self::Headless {
+                adapter,
+                executable,
+                native_id,
+                cwd,
+                output,
+            } => {
+                let dialect = adapter.headless_dialect().ok_or_else(|| {
+                    format!(
+                        "{} headless wire dialect is not configured",
+                        adapter.vendor_id()
+                    )
+                })?;
+                run_terminal_headless(
+                    adapter.vendor_id(),
+                    dialect,
+                    &executable,
+                    &native_id,
+                    cwd,
+                    text,
+                    output,
+                )
+            }
+        }
+    }
 }
 
 fn deliver_legacy_terminal_prompt(
@@ -1688,10 +1724,16 @@ fn deliver_legacy_terminal_prompt(
     mode: TerminalPromptMode,
     text: &str,
 ) -> Result<(), String> {
+    select_legacy_terminal_prompt(route, mode)?.deliver(text)
+}
+
+fn select_legacy_terminal_prompt(
+    route: &VendorRoute,
+    mode: TerminalPromptMode,
+) -> Result<TerminalPromptSelection<'_>, String> {
     let vendor_id = route.canonical_vendor();
     let planner = HostVendorAdapterRegistry::global().terminal_prompt_route(vendor_id);
     let mode = if let VendorRoute::HostCli {
-        vendor,
         session_id,
         tmux_target,
         tmux_pane,
@@ -1700,13 +1742,12 @@ fn deliver_legacy_terminal_prompt(
     {
         // Only an absent planner permits generic paste. A refusal must be final.
         if planner.is_none() {
-            return deliver_to_host_cli_route(
-                vendor,
-                session_id,
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
-                text,
-            );
+            let target =
+                live_host_cli_target(session_id, tmux_target.as_deref(), tmux_pane.as_deref())
+                    .ok_or_else(|| "the host_cli route's session is not live".to_owned())?;
+            let mut opts = TmuxPasteOptions::verified(false);
+            opts.composer_style = ComposerStyle::for_vendor(vendor_id);
+            return Ok(TerminalPromptSelection::Live(target, opts));
         }
         // Discovery can store a pane id here. It does not authorize a headless resume.
         TerminalPromptMode::LiveOnly
@@ -1718,23 +1759,22 @@ fn deliver_legacy_terminal_prompt(
     let (binding, cwd) = route
         .terminal_prompt_binding()
         .ok_or_else(|| "route has no terminal prompt binding".to_owned())?;
-    let transcript = match route {
-        VendorRoute::Muse { .. } => LegacyPromptTranscript::Muse,
-        _ => LegacyPromptTranscript::InferFromTarget,
+    // Only a typed Muse route admits native transcript verification.
+    let muse_session = match route {
+        VendorRoute::Muse { session_id, .. } => Some(session_id.as_str()),
+        _ => None,
     };
-    deliver_terminal_prompt(planner, &binding, cwd, transcript, mode, text)
+    select_terminal_prompt(planner, binding, cwd, muse_session, mode)
 }
 
-/// The caller has admitted the route. Wire selects a live endpoint and enforces the requested
-/// transport limit before running a native fallback.
-fn deliver_terminal_prompt(
-    adapter: &dyn TerminalPromptRoute,
-    route: &RouteEnvelope<serde_json::Value>,
-    cwd: Option<&Path>,
-    transcript: LegacyPromptTranscript,
+/// Select a live endpoint and enforce the transport limit without submitting anything.
+fn select_terminal_prompt<'a>(
+    adapter: &'a dyn TerminalPromptRoute,
+    route: RouteEnvelope<serde_json::Value>,
+    cwd: Option<&'a Path>,
+    muse_session: Option<&'a str>,
     mode: TerminalPromptMode,
-    text: &str,
-) -> Result<(), String> {
+) -> Result<TerminalPromptSelection<'a>, String> {
     let headless_override = if mode == TerminalPromptMode::Prompt {
         adapter
             .headless_override_variable()
@@ -1743,7 +1783,7 @@ fn deliver_terminal_prompt(
         None
     };
     let plan = adapter.plan_prompt(
-        route,
+        &route,
         mode,
         std::env::var_os("FL_WIRE_TMUX_BIN").is_some(),
         headless_override.as_deref(),
@@ -1753,22 +1793,18 @@ fn deliver_terminal_prompt(
         .into_iter()
         .find(|target| tmux_target_alive(target))
     {
-        return match plan.submission {
-            TerminalPromptSubmission::TargetDefault => deliver_via_tmux_paste(&target, text),
-            TerminalPromptSubmission::RuledComposer => {
-                let is_muse_route = matches!(transcript, LegacyPromptTranscript::Muse);
-                deliver_via_tmux_paste_with_opts(
-                    &target,
-                    text,
-                    TmuxPasteOptions {
-                        session_id: route.native_id.as_deref().filter(|_| is_muse_route),
-                        is_muse_route,
-                        composer_style: ComposerStyle::Ruled,
-                        ..TmuxPasteOptions::verified(false)
-                    },
-                )
+        let mut opts = TmuxPasteOptions::verified(false);
+        match plan.submission {
+            TerminalPromptSubmission::TargetDefault => {
+                opts.composer_style = ComposerStyle::for_host_session(&target);
             }
-        };
+            TerminalPromptSubmission::RuledComposer => {
+                opts.composer_style = ComposerStyle::Ruled;
+                opts.is_muse_route = muse_session.is_some();
+                opts.session_id = muse_session.filter(|id| !id.trim().is_empty());
+            }
+        }
+        return Ok(TerminalPromptSelection::Live(target, opts));
     }
     let (executable, output) = match plan.fallback {
         TerminalPromptFallback::Refuse(reason) => return Err(reason.to_owned()),
@@ -1779,24 +1815,15 @@ fn deliver_terminal_prompt(
     };
     let native_id = route
         .native_id
-        .as_deref()
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| format!("{} route has no native session id", adapter.vendor_id()))?;
-    let dialect = adapter.headless_dialect().ok_or_else(|| {
-        format!(
-            "{} headless wire dialect is not configured",
-            adapter.vendor_id()
-        )
-    })?;
-    run_terminal_headless(
-        adapter.vendor_id(),
-        dialect,
-        &executable,
+    Ok(TerminalPromptSelection::Headless {
+        adapter,
+        executable,
         native_id,
         cwd,
-        text,
         output,
-    )
+    })
 }
 
 /// Wire enforces the launch ceiling and child environment. Captured stderr can permit one retry.
@@ -2010,13 +2037,11 @@ fn deliver_to_agy_route(
     Ok(())
 }
 
-fn deliver_to_host_cli_route(
-    vendor: &str,
+fn live_host_cli_target(
     session_id: &str,
     tmux_target: Option<&str>,
     tmux_pane: Option<&str>,
-    text: &str,
-) -> Result<(), String> {
+) -> Option<String> {
     let mut candidates = Vec::new();
     for raw in [tmux_pane, tmux_target, Some(session_id)] {
         if let Some(c) = raw.map(str::trim).filter(|s| !s.is_empty())
@@ -2025,16 +2050,9 @@ fn deliver_to_host_cli_route(
             candidates.push(c.to_string());
         }
     }
-    for target in &candidates {
-        if tmux_target_alive(target) {
-            return deliver_via_tmux_paste_with_style(
-                target,
-                text,
-                ComposerStyle::for_vendor(vendor),
-            );
-        }
-    }
-    Err("the host_cli route's session is not live".to_string())
+    candidates
+        .into_iter()
+        .find(|target| tmux_target_alive(target))
 }
 
 /// `Ok(true)` after `RevertToCascadeStep` and transcript truncation.
@@ -3726,6 +3744,7 @@ fn capture_host_rendered_screen(
     Some(rendered)
 }
 
+#[cfg(test)]
 fn deliver_via_tmux_paste(target: &str, text: &str) -> Result<(), String> {
     let mut opts = TmuxPasteOptions::verified(false);
     opts.composer_style = ComposerStyle::for_host_session(target);
@@ -4036,16 +4055,6 @@ impl ScreenCapture {
 fn deliver_via_tmux_paste_opts(target: &str, text: &str, bracketed: bool) -> Result<(), String> {
     let mut opts = TmuxPasteOptions::verified(bracketed);
     opts.composer_style = ComposerStyle::for_host_session(target);
-    deliver_via_tmux_paste_with_opts(target, text, opts)
-}
-
-fn deliver_via_tmux_paste_with_style(
-    target: &str,
-    text: &str,
-    composer_style: ComposerStyle,
-) -> Result<(), String> {
-    let mut opts = TmuxPasteOptions::verified(false);
-    opts.composer_style = composer_style;
     deliver_via_tmux_paste_with_opts(target, text, opts)
 }
 
@@ -6969,28 +6978,43 @@ pub enum HostedScreenBlocker {
     BlockingDialog,
 }
 
-/// Classifies a rendered screen for a canonical vendor name without sending any input.
-/// A missing result means no blocker was recognized, including for unsupported vendors.
-pub fn classify_hosted_screen_blocker(vendor: &str, contents: &str) -> Option<HostedScreenBlocker> {
-    classify_hosted_screen_blocker_with_registry(
-        HostVendorAdapterRegistry::installed(),
-        vendor,
-        contents,
-    )
+/// Only a supported observation of a nonblank screen can clear a previous blocker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostedScreenEvidence {
+    Unknown,
+    Clear,
+    Blocked(HostedScreenBlocker),
 }
 
-fn classify_hosted_screen_blocker_with_registry(
+/// Return only recognized blockers for callers that do not track previous observations.
+pub fn classify_hosted_screen_blocker(vendor: &str, contents: &str) -> Option<HostedScreenBlocker> {
+    match classify_hosted_screen(vendor, contents) {
+        HostedScreenEvidence::Blocked(blocker) => Some(blocker),
+        HostedScreenEvidence::Unknown | HostedScreenEvidence::Clear => None,
+    }
+}
+
+/// Classify a rendered screen for a canonical vendor name without sending any input.
+pub fn classify_hosted_screen(vendor: &str, contents: &str) -> HostedScreenEvidence {
+    classify_hosted_screen_with_registry(HostVendorAdapterRegistry::installed(), vendor, contents)
+}
+
+fn classify_hosted_screen_with_registry(
     registry: Option<&HostVendorAdapterRegistry>,
     vendor: &str,
     contents: &str,
-) -> Option<HostedScreenBlocker> {
+) -> HostedScreenEvidence {
     let cleaned = normalize_terminal_screen(contents);
     if cleaned.trim().is_empty() {
-        return None;
+        return HostedScreenEvidence::Unknown;
     }
-    let evidence =
-        HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)?;
+    let Some(evidence) =
+        HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)
+    else {
+        return HostedScreenEvidence::Unknown;
+    };
     classify_normalized_screen_blocker(evidence, &cleaned, false)
+        .map_or(HostedScreenEvidence::Clear, HostedScreenEvidence::Blocked)
 }
 
 fn classify_normalized_screen_blocker(
@@ -7109,31 +7133,16 @@ fn screen_with_verified_recovery_paste_masked(
 /// composer still holds non-wire input or an active dialog/menu; and `None` when the route does not
 /// use terminal composer verification or its rendered screen cannot be captured right now.
 pub fn probe_route_composer_ready(route: &VendorRoute) -> Option<bool> {
-    let target = match route {
-        VendorRoute::Muse {
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
+    let (target, style, is_muse_route) = match route {
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
+            let TerminalPromptSelection::Live(target, opts) =
+                select_legacy_terminal_prompt(route, TerminalPromptMode::Prompt).ok()?
+            else {
+                return None;
+            };
+            (target, opts.composer_style, opts.is_muse_route)
         }
-        | VendorRoute::Grok {
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        }
-        | VendorRoute::HostCli {
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        } => tmux_pane
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| tmux_target.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or(session_id.as_str())
-            .to_string(),
-        VendorRoute::Claude { .. } => claude_route_live_pane(route)?,
+        VendorRoute::Claude { .. } => (claude_route_live_pane(route)?, ComposerStyle::Ruled, false),
         VendorRoute::Codex { .. } | VendorRoute::Agy { .. } | VendorRoute::Webhook { .. } => {
             return None;
         }
@@ -7152,24 +7161,17 @@ pub fn probe_route_composer_ready(route: &VendorRoute) -> Option<bool> {
         (contents, cursor, route_keys)
     } else {
         let exact = tmux_exact_target(&target);
-        if !tmux_target_alive_passive(&exact) {
+        if matches!(route, VendorRoute::Claude { .. }) && !tmux_target_alive_passive(&exact) {
             return None;
         }
         let (contents, cursor) = capture_tmux_rendered_screen(&tmux_bin(), &exact)?.into_parts();
         let route_keys = vec![format!("tmux:{exact}"), format!("target:{target}")];
         (contents, cursor, route_keys)
     };
-    let is_muse_route = matches!(route, VendorRoute::Muse { .. });
     if matches!(route, VendorRoute::Claude { .. }) {
         return probe_claude_composer_ready_from_screen(&contents, cursor, &route_keys);
     }
-    probe_composer_ready_from_screen(
-        &contents,
-        cursor,
-        &route_keys,
-        ComposerStyle::for_route(route),
-        is_muse_route,
-    )
+    probe_composer_ready_from_screen(&contents, cursor, &route_keys, style, is_muse_route)
 }
 
 /// Claude-aware probe: a footer `esc to interrupt` (below the bottom rule,
@@ -10792,18 +10794,13 @@ mod tests {
             native_id: Some("native-id".into()),
             payload: serde_json::json!({ "destination": "%12" }),
         };
+        let deliver = |mode| {
+            select_terminal_prompt(&adapter, route.clone(), None, None, mode)?.deliver("hello")
+        };
 
         {
             let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &live_tmux);
-            deliver_terminal_prompt(
-                &adapter,
-                &route,
-                None,
-                LegacyPromptTranscript::InferFromTarget,
-                TerminalPromptMode::Prompt,
-                "hello",
-            )
-            .unwrap();
+            deliver(TerminalPromptMode::Prompt).unwrap();
         }
         assert!(
             fs::read_to_string(tmux_out)
@@ -10814,26 +10811,10 @@ mod tests {
         assert!(!marker.exists());
 
         let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &dead_tmux);
-        let error = deliver_terminal_prompt(
-            &adapter,
-            &route,
-            None,
-            LegacyPromptTranscript::InferFromTarget,
-            TerminalPromptMode::LiveOnly,
-            "hello",
-        )
-        .unwrap_err();
+        let error = deliver(TerminalPromptMode::LiveOnly).unwrap_err();
         assert_eq!(error, "the route has no live terminal");
         assert!(!marker.exists());
-        deliver_terminal_prompt(
-            &adapter,
-            &route,
-            None,
-            LegacyPromptTranscript::InferFromTarget,
-            TerminalPromptMode::Prompt,
-            "hello",
-        )
-        .unwrap();
+        deliver(TerminalPromptMode::Prompt).unwrap();
         assert_eq!(fs::read_to_string(marker).unwrap(), "native-id\nhello\n");
     }
 
@@ -25084,17 +25065,23 @@ exit 1"#,
             ]
             .map(|fixture| Arc::new(fixture) as Arc<dyn TerminalLaunch>),
         );
-        let status = |vendor, screen| {
-            classify_hosted_screen_blocker_with_registry(Some(&registry), vendor, screen)
-        };
+        let status =
+            |vendor, screen| classify_hosted_screen_with_registry(Some(&registry), vendor, screen);
         let gate = |vendor, screen| {
             retained_fence_screen_gate_with_registry(Some(&registry), vendor, screen)
         };
 
         let codex_onboarding = "Welcome to Codex\n> 1. Sign in with ChatGPT";
-        assert_eq!(status("codex", codex_onboarding), None);
+        assert_eq!(
+            status("codex", codex_onboarding),
+            HostedScreenEvidence::Unknown
+        );
         assert_eq!(gate("codex", codex_onboarding), Err(UnsupportedRoute));
-        assert_eq!(status("codex-fixture", codex_onboarding), None);
+        assert_eq!(
+            status("codex-fixture", codex_onboarding),
+            HostedScreenEvidence::Unknown
+        );
+        assert_eq!(status("grok", "Thinking…"), HostedScreenEvidence::Clear);
         assert_eq!(gate("grok", "Thinking…"), Ok(()));
         assert_eq!(
             gate("unsupported-fixture", "Sign in to continue"),
@@ -25102,12 +25089,15 @@ exit 1"#,
         );
         assert_eq!(gate("unregistered", ""), Err(UnsupportedRoute));
         assert_eq!(gate("screen-fixture", "\x1b[0m \r"), Err(BlankScreen));
-        assert_eq!(status("screen-fixture", "ordinary capture"), None);
+        assert_eq!(
+            status("screen-fixture", "ordinary capture"),
+            HostedScreenEvidence::Clear
+        );
         assert_eq!(gate("screen-fixture", "ordinary capture"), Err(SeatBusy));
         let corroborated = "\x1b[1m❯ 1. Allow once\r\n  2. Deny\x1b[0m";
         assert_eq!(
             status("screen-fixture", corroborated),
-            Some(HostedScreenBlocker::BlockingDialog)
+            HostedScreenEvidence::Blocked(HostedScreenBlocker::BlockingDialog)
         );
         assert_eq!(gate("screen-fixture", corroborated), Err(DialogWaiting));
 
@@ -25115,12 +25105,8 @@ exit 1"#,
         let inherited =
             registry.with_readiness_screens([Arc::new(CodexTerminalAdapter) as Arc<dyn Screen>]);
         assert_eq!(
-            classify_hosted_screen_blocker_with_registry(
-                Some(&inherited),
-                "codex",
-                codex_onboarding
-            ),
-            Some(HostedScreenBlocker::VendorSignIn)
+            classify_hosted_screen_with_registry(Some(&inherited), "codex", codex_onboarding),
+            HostedScreenEvidence::Blocked(HostedScreenBlocker::VendorSignIn)
         );
         assert_eq!(
             retained_fence_screen_gate_with_registry(Some(&inherited), "codex", codex_onboarding),

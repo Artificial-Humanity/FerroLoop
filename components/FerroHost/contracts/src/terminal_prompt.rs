@@ -13,6 +13,10 @@ use crate::{Adapter, RouteEnvelope};
 pub struct TerminalPromptBindings<'a> {
     pub tmux_target: Option<&'a str>,
     pub tmux_pane: Option<&'a str>,
+    /// A legacy HostCli session may itself name a live terminal. Native session IDs
+    /// on typed routes do not grant this hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_session: Option<&'a str>,
 }
 
 impl TerminalPromptBindings<'_> {

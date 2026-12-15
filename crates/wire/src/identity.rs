@@ -240,6 +240,7 @@ impl VendorRoute {
         let hints = TerminalPromptBindings {
             tmux_target: tmux_target.as_deref(),
             tmux_pane: tmux_pane.as_deref(),
+            host_session: matches!(self, Self::HostCli { .. }).then_some(session_id.as_str()),
         };
         Some((
             hints.envelope(self.canonical_vendor(), session_id),
