@@ -90,6 +90,11 @@ impl WireAddress {
         matches!(self, Self::Tree { .. })
     }
 
+    /// Group delivery using name-based routes. Tree addresses use explicit receipt keys.
+    pub fn is_group(&self) -> bool {
+        !self.is_direct() && !self.is_tree()
+    }
+
     pub fn parse(raw: &str) -> Result<Self, StateError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -342,6 +347,53 @@ pub struct DeliveryReceipt {
     pub updated_at: At,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked_at: Option<At>,
+}
+
+/// Select exact, unambiguous live group offers from the current mailbox rows.
+/// Group routes normalize names, so two different Inbox keys with the same
+/// normalized name are ambiguous even if only one of them is still Pending.
+pub fn group_offer_receipts<'a>(
+    message: &WireMessage,
+    receipts: &[DeliveryReceipt],
+    offered: &'a [DeliveryReceipt],
+    at: &At,
+) -> Vec<&'a DeliveryReceipt> {
+    if !message.to.is_group() || message.deadline_at.as_ref().is_some_and(|end| end <= at) {
+        return Vec::new();
+    }
+
+    let mut ambiguous_names = BTreeSet::new();
+    let mut ambiguous_ids = BTreeSet::new();
+    for rows in [receipts, offered] {
+        let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for row in rows.iter().filter(|row| row.message_id == message.id) {
+            if let Ok(name) = validate_slug(row.recipient_name.trim())
+                && !names.insert(name.clone())
+            {
+                ambiguous_names.insert(name);
+            }
+            if !ids.insert(&row.recipient_id) {
+                ambiguous_ids.insert(&row.recipient_id);
+            }
+        }
+    }
+    let current: BTreeMap<_, _> = receipts
+        .iter()
+        .filter(|row| row.message_id == message.id)
+        .map(|row| (&row.recipient_id, row))
+        .collect();
+    offered
+        .iter()
+        .filter(|row| {
+            row.message_id == message.id
+                && row.is_unattempted()
+                && current.get(&row.recipient_id) == Some(row)
+                && !ambiguous_ids.contains(&row.recipient_id)
+                && validate_slug(row.recipient_name.trim())
+                    .is_ok_and(|name| !ambiguous_names.contains(&name))
+        })
+        .collect()
 }
 
 /// A v2 peer's current evidence for automatic delivery of a direct envelope.

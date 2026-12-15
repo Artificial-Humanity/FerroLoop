@@ -1262,6 +1262,19 @@ pub trait MessageStore {
         ))
     }
 
+    /// Reserve the first transport attempt for exact live group offers in one
+    /// write. The returned Pending receipts already record attempt one.
+    fn claim_wire_group_deliveries(
+        &self,
+        _message: &WireMessage,
+        _offered: &[DeliveryReceipt],
+        _at: &At,
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        Err(StoreError::InvalidState(
+            "atomic Wire group delivery is unsupported".into(),
+        ))
+    }
+
     /// Export messages after `after_seq` for peer catch-up and `fl/state` sync.
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
 

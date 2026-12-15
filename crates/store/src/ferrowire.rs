@@ -7,8 +7,9 @@ use fl_core::ferrowire::{
     WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
     WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
     WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
-    WireQueueGuardQuery, check_group_address, check_local_wire_address, resolve_recipients,
-    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
+    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
+    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
+    wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
@@ -2067,6 +2068,59 @@ impl MessageStore for RedbStore {
         put_wire_receipt_in(&tx, key, &merged)?;
         tx.commit().map_err(backend)?;
         Ok(Some(merged))
+    }
+
+    fn claim_wire_group_deliveries(
+        &self,
+        message: &WireMessage,
+        offered: &[DeliveryReceipt],
+        at: &At,
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        if !Self::wtx_has_table(&tx, WIRE_MESSAGES.name())?
+            || !Self::wtx_has_table(&tx, WIRE_INBOX.name())?
+        {
+            return Ok(Vec::new());
+        }
+        let message_id = message.id.as_str();
+        {
+            let messages = tx.open_table(WIRE_MESSAGES).map_err(backend)?;
+            let Some(row) = messages.get(message_id).map_err(backend)? else {
+                return Ok(Vec::new());
+            };
+            let saved: WireMessage = serde_json::from_str(row.value()).map_err(decode)?;
+            if saved != *message {
+                return Ok(Vec::new());
+            }
+        }
+        let mut receipts = Vec::new();
+        {
+            let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
+            for row in inbox.iter().map_err(backend)? {
+                let (key, value) = row.map_err(backend)?;
+                let (recipient, id) = key.value();
+                if id == message_id {
+                    let receipt: DeliveryReceipt =
+                        serde_json::from_str(value.value()).map_err(decode)?;
+                    if receipt.recipient_id.as_str() != recipient
+                        || receipt.message_id != message.id
+                    {
+                        return Err(decode("Wire receipt does not match its Inbox key"));
+                    }
+                    receipts.push(receipt);
+                }
+            }
+        }
+        let mut claimed = Vec::new();
+        for offer in group_offer_receipts(message, &receipts, offered, at) {
+            let receipt = offer.with_status_update(DeliveryStatus::Pending, true, at.clone());
+            put_wire_receipt_in(&tx, (receipt.recipient_id.as_str(), message_id), &receipt)?;
+            claimed.push(receipt);
+        }
+        if !claimed.is_empty() {
+            tx.commit().map_err(backend)?;
+        }
+        Ok(claimed)
     }
 
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError> {

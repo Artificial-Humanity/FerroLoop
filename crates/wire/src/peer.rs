@@ -53,6 +53,9 @@ pub enum PeerFrame {
     Publish {
         message: WireMessage,
         receipts: Vec<DeliveryReceipt>,
+        /// The unattempted rows in this live group Publish were selected as offers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group_offer: bool,
         /// Absence indicates a legacy peer or an envelope outside direct delivery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direct_delivery_proof: Option<DirectDeliveryProof>,
@@ -504,6 +507,7 @@ mod tests {
         ] {
             let absent = proof.is_none();
             let frame = PeerFrame::Publish {
+                group_offer: false,
                 message: message.clone(),
                 receipts: vec![receipt.clone()],
                 direct_delivery_proof: proof,
@@ -522,6 +526,51 @@ mod tests {
                 assert_eq!(json, legacy_json);
             }
         }
+    }
+
+    #[test]
+    fn group_offer_is_an_optional_v2_publish_extension() {
+        let (mut message, receipt) = direct_mail();
+        message.to = WireAddress::All;
+        let legacy = LegacyDeliveryFrame::Publish {
+            message: Box::new(message.clone()),
+            receipts: vec![receipt.clone()],
+        };
+        let missing = serde_json::to_value(&legacy).unwrap();
+        let mut explicit_false = missing.clone();
+        explicit_false["group_offer"] = false.into();
+        let plain = PeerFrame::Publish {
+            message: message.clone(),
+            receipts: vec![receipt.clone()],
+            direct_delivery_proof: None,
+            group_offer: false,
+        };
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(missing.clone()).unwrap(),
+            plain
+        );
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(explicit_false).unwrap(),
+            plain
+        );
+        assert_eq!(serde_json::to_value(plain).unwrap(), missing);
+
+        let offer = PeerFrame::Publish {
+            message,
+            receipts: vec![receipt],
+            direct_delivery_proof: None,
+            group_offer: true,
+        };
+        let json = serde_json::to_value(&offer).unwrap();
+        assert_eq!(json["group_offer"], true);
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(json.clone()).unwrap(),
+            offer
+        );
+        assert_eq!(
+            serde_json::from_value::<LegacyDeliveryFrame>(json).unwrap(),
+            legacy
+        );
     }
 
     #[test]

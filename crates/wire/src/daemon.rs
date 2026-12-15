@@ -5506,6 +5506,7 @@ where
                         self.broadcast_to_peers(
                             None,
                             &PeerFrame::Publish {
+                                group_offer: false,
                                 message: msg.clone(),
                                 receipts: receipts.clone(),
                                 direct_delivery_proof: self.direct_publish_proof(&msg),
@@ -6372,6 +6373,7 @@ where
         self.broadcast_to_peers(
             Some(from_peer_id),
             &PeerFrame::Publish {
+                group_offer: false,
                 message: message.clone(),
                 receipts: receipts.to_vec(),
                 direct_delivery_proof: self.direct_publish_proof(message),
@@ -6447,6 +6449,7 @@ where
             self.broadcast_to_peers(
                 Some(from_peer_id),
                 &PeerFrame::Publish {
+                    group_offer: false,
                     message: message.clone(),
                     receipts: Vec::new(),
                     direct_delivery_proof: None,
@@ -6704,6 +6707,7 @@ where
                 self.import_peer_sync_batch(from_peer_id, batch, Some(position), now)?;
             }
             PeerFrame::Publish {
+                group_offer: _,
                 message,
                 mut receipts,
                 direct_delivery_proof,
@@ -7085,6 +7089,7 @@ where
                     self.broadcast_to_peers(
                         None,
                         &PeerFrame::Publish {
+                            group_offer: false,
                             message: msg.clone(),
                             receipts: pending_receipts.clone(),
                             direct_delivery_proof: self.direct_publish_proof(&msg),
@@ -12872,6 +12877,7 @@ mod tests {
         args.at = now_at();
         let (message, receipts) = rig.source.send_wire(args.clone()).unwrap();
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 receipts[0].clone(),
@@ -12909,6 +12915,7 @@ mod tests {
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: attempted,
                     receipts,
                     direct_delivery_proof: None,
@@ -13576,6 +13583,7 @@ mod tests {
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: peer.clone(),
                     direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                         receipts[0].clone(),
@@ -13658,6 +13666,7 @@ mod tests {
             .unwrap();
         assert_ne!(receipts[0].recipient_id, agent.id.0);
         let frame = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 receipts[0].clone(),
@@ -13754,6 +13763,7 @@ mod tests {
         let (message, receipts) = rig.source.send_wire_awaiting_daemon(args).unwrap();
         assert_eq!(receipts[0].recipient_id, agent.id.0);
         let frame = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 receipts[0].clone(),
@@ -13978,6 +13988,7 @@ mod tests {
                 .process_incoming_peer_frame(
                     rig.sender,
                     PeerFrame::Publish {
+                        group_offer: false,
                         message: historical.clone(),
                         receipts,
                         direct_delivery_proof: None,
@@ -16188,6 +16199,7 @@ printf '%s\n' "$3" >> '{}'
             source.send_wire(args("resident", "Publish")).unwrap();
         let (sync_msg, sync_receipts) = source.send_wire(args("resident", "SyncBatch")).unwrap();
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: publish_msg.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 publish_receipts[0].clone(),
@@ -17308,6 +17320,7 @@ printf '%s\n' "$3" >> '{}'
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: invalid.clone(),
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17381,6 +17394,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             rig.observed.try_iter().collect::<Vec<_>>(),
             [PeerFrame::Publish {
+                group_offer: false,
                 message: original.clone(),
                 receipts: vec![],
                 direct_delivery_proof: None,
@@ -17445,6 +17459,7 @@ printf '%s\n' "$3" >> '{}'
             rig.observed.try_iter().collect::<Vec<_>>(),
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: new.clone(),
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17498,6 +17513,7 @@ printf '%s\n' "$3" >> '{}'
                 [LocalEvent::Receipt { receipt }] if receipt == &acked));
 
         send(PeerFrame::Publish {
+            group_offer: false,
             message: known,
             receipts: vec![late.clone(), acked.clone()],
             direct_delivery_proof: None,
@@ -17549,6 +17565,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             rig.observed.try_recv().unwrap(),
             PeerFrame::Publish {
+                group_offer: false,
                 message: new,
                 receipts: vec![],
                 direct_delivery_proof: None,
@@ -17603,6 +17620,7 @@ printf '%s\n' "$3" >> '{}'
             .process_incoming_peer_frame(
                 upstream.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: message.clone(),
                     receipts: vec![pending.clone(), acked.clone()],
                     direct_delivery_proof: None,
@@ -17614,6 +17632,7 @@ printf '%s\n' "$3" >> '{}'
             relayed,
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: message.clone(),
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17683,6 +17702,7 @@ printf '%s\n' "$3" >> '{}'
         second.recipient_id = fl_core::iri::Iri::parse("urn:agent:second").unwrap();
         second.recipient_name = "second".into();
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             receipts: vec![first.clone(), second.clone()],
             direct_delivery_proof: None,
@@ -17691,6 +17711,7 @@ printf '%s\n' "$3" >> '{}'
             peer_frames_before_dispatch(&rig, publish, 3),
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message,
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17722,11 +17743,13 @@ printf '%s\n' "$3" >> '{}'
             peer_frames_before_dispatch(&rig, batch, 3),
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: legacy,
                     receipts: legacy_receipts,
                     direct_delivery_proof: proof,
                 },
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: tree,
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17840,6 +17863,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             legacy_publish,
             PeerFrame::Publish {
+                group_offer: false,
                 message: legacy,
                 receipts: vec![legacy_receipt],
                 direct_delivery_proof: Some(DirectDeliveryProof::Ambiguous),
@@ -17848,6 +17872,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             tree_publish,
             PeerFrame::Publish {
+                group_offer: false,
                 message: tree.clone(),
                 receipts: vec![],
                 direct_delivery_proof: None,
@@ -18765,6 +18790,7 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(
                     rig.sender,
                     PeerFrame::Publish {
+                        group_offer: false,
                         message: envelope.clone(),
                         receipts: vec![receipt.clone()],
                         direct_delivery_proof: None,
@@ -18791,6 +18817,7 @@ printf '%s\n' "$3" >> '{}'
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: tree,
                     receipts: vec![receipt.clone()],
                     direct_delivery_proof: None,
@@ -18877,6 +18904,7 @@ printf '%s\n' "$3" >> '{}'
         let source = RedbStore::open(&tmp.path().join("origin.redb")).unwrap();
         let (message, receipt) = tree_delivery(&source, DeliveryStatus::Delivered, 10);
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             receipts: vec![receipt.clone()],
             direct_delivery_proof: None,
@@ -18929,6 +18957,7 @@ printf '%s\n' "$3" >> '{}'
                     direct_delivery_proofs: Some(Vec::new()),
                 },
                 PeerFrame::Publish {
+                    group_offer: false,
                     message,
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -19017,6 +19046,7 @@ printf '%s\n' "$3" >> '{}'
         let stray = other_receipts[0].clone();
         assert_eq!(stray.message_id, other.id);
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: m.clone(),
             receipts: vec![stray],
             direct_delivery_proof: None,

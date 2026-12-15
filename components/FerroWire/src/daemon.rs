@@ -18,14 +18,14 @@ use fl_core::ferrowire::peer_sync::{
 };
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, WireFilter, WireImportReport, WireInboxItem,
-    WireMessage,
+    WireMessage, group_offer_receipts,
 };
 use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use serde::{Deserialize, Serialize};
 
-use crate::dispatcher::dispatch_selected_receipts;
+use crate::dispatcher::{dispatch_selected_receipts, dispatch_to_route};
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
 use crate::peer::{DirectDeliveryProof, PeerFrame, negotiate_peer_sync};
 use crate::ws::{WsError, WsOpcode, WsStream};
@@ -445,9 +445,117 @@ where
                 })
         });
         PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             receipts: receipts.to_vec(),
             direct_delivery_proof,
+        }
+    }
+
+    fn publish_live_group(
+        &self,
+        from_peer_id: Option<u64>,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        offered: &[DeliveryReceipt],
+    ) {
+        let _one_at_a_time = lock(&self.dispatch_gate);
+        let now = now_at();
+        let eligible = group_offer_receipts(message, receipts, offered, &now);
+        let mut local_routes = BTreeMap::new();
+        let mut local_offers = Vec::new();
+        let mut peer_offers = Vec::new();
+        if !eligible.is_empty() {
+            let base = lock(&self.routes).clone();
+            let mut working = base.clone();
+            working.discover_routes(self.config.home_override.as_deref(), now);
+            for offer in eligible {
+                if let Some(entry) = working.get(&offer.recipient_name) {
+                    local_routes.insert(offer.recipient_id.clone(), entry.route.clone());
+                    local_offers.push(offer.clone());
+                } else {
+                    peer_offers.push(offer.clone());
+                }
+            }
+            lock(&self.routes).merge_dispatch_result(&base, working);
+        }
+        // Neither a live relay nor catch-up should offer recipients already
+        // routed here. Commit their attempts before announcing any other offer.
+        let claimed = if local_offers.is_empty() {
+            Vec::new()
+        } else {
+            match self
+                .store
+                .claim_wire_group_deliveries(message, &local_offers, &now_at())
+            {
+                Ok(receipts) => receipts,
+                Err(error) => {
+                    warn(&format!(
+                        "group delivery reservation failed: {}",
+                        sanitize_for_warning(&error.to_string())
+                    ));
+                    Vec::new()
+                }
+            }
+        };
+        let current = match self.store.list_wire_receipts(&message.id) {
+            Ok(current) => current,
+            Err(_) => {
+                peer_offers.clear();
+                let claimed: BTreeMap<_, _> =
+                    claimed.iter().map(|row| (&row.recipient_id, row)).collect();
+                receipts
+                    .iter()
+                    .map(|row| {
+                        claimed
+                            .get(&row.recipient_id)
+                            .copied()
+                            .unwrap_or(row)
+                            .clone()
+                    })
+                    .collect()
+            }
+        };
+        let relay = group_offer_receipts(message, &current, &peer_offers, &now_at());
+        self.notify_subscribers_message(message, &current);
+        if relay.is_empty() {
+            self.broadcast_to_peers(from_peer_id, &self.publish_frame(message, &current));
+        } else {
+            self.broadcast_to_peers(
+                from_peer_id,
+                &PeerFrame::Publish {
+                    message: message.clone(),
+                    receipts: relay.iter().map(|row| (*row).clone()).collect(),
+                    direct_delivery_proof: None,
+                    group_offer: true,
+                },
+            );
+            let offered_ids: BTreeSet<_> = relay.iter().map(|row| &row.recipient_id).collect();
+            for receipt in current
+                .into_iter()
+                .filter(|row| !offered_ids.contains(&row.recipient_id))
+            {
+                self.broadcast_to_peers(from_peer_id, &PeerFrame::ReceiptUpdate { receipt });
+            }
+        }
+        for receipt in claimed {
+            let Some(route) = local_routes.get(&receipt.recipient_id) else {
+                continue;
+            };
+            let status = match dispatch_to_route(route, message) {
+                Ok(()) => DeliveryStatus::Acked,
+                Err(_) => DeliveryStatus::Pending,
+            };
+            let observed = self.store.update_wire_receipt_for_recipient_id(
+                &message.id,
+                &receipt.recipient_id,
+                status,
+                false,
+                now_at(),
+            );
+            let receipt = observed.ok().flatten().unwrap_or(receipt);
+            self.notify_subscribers_receipt(&receipt);
+            self.broadcast_to_peers(None, &PeerFrame::ReceiptUpdate { receipt });
         }
     }
 
@@ -515,9 +623,13 @@ where
                 };
                 match accepted {
                     Ok((msg, receipts)) => {
-                        self.notify_subscribers_message(&msg, &receipts);
-                        self.broadcast_to_peers(None, &self.publish_frame(&msg, &receipts));
-                        self.dispatch_and_propagate(&msg, now);
+                        if msg.to.is_group() {
+                            self.publish_live_group(None, &msg, &receipts, &receipts);
+                        } else {
+                            self.notify_subscribers_message(&msg, &receipts);
+                            self.broadcast_to_peers(None, &self.publish_frame(&msg, &receipts));
+                            self.dispatch_and_propagate(&msg, now);
+                        }
                         let latest_receipts =
                             self.store.list_wire_receipts(&msg.id).unwrap_or(receipts);
                         (
@@ -893,7 +1005,7 @@ where
             };
             self.notify_subscribers_message(message, &receipts);
             self.broadcast_to_peers(Some(from_peer_id), &self.publish_frame(message, &receipts));
-            if !message.to.is_direct() || report.hosted_delivery.contains(&message.id) {
+            if message.to.is_tree() || report.hosted_delivery.contains(&message.id) {
                 dispatches.push(message);
             }
         }
@@ -1068,6 +1180,7 @@ where
                 self.import_peer_sync_batch(from_peer_id, batch, Some(position), now)?;
             }
             PeerFrame::Publish {
+                group_offer,
                 message,
                 receipts,
                 direct_delivery_proof,
@@ -1084,6 +1197,18 @@ where
                         .import_peer_wire_batch(messages, &receipts, proof, now.clone());
                 self.warn_on_import(from_peer_id, "Publish", &imported);
                 if let Ok(report) = imported {
+                    if group_offer
+                        && message.to.is_group()
+                        && report.new_legacy.contains(&message.id)
+                        && !report.rejects_message(&message.id)
+                    {
+                        let current = self
+                            .store
+                            .list_wire_receipts(&message.id)
+                            .unwrap_or_default();
+                        self.publish_live_group(Some(from_peer_id), &message, &current, &receipts);
+                        return Ok(());
+                    }
                     let dispatches =
                         self.announce_imported_messages(from_peer_id, messages, &report);
                     self.relay_existing_tree_receipts(from_peer_id, &report, &now);
@@ -1114,6 +1239,18 @@ where
                             self.notify_subscribers_receipt(&change.committed);
                         }
                         self.relay_existing_tree_receipts(from_peer_id, &report, &now);
+                    } else if self
+                        .store
+                        .get_wire_message(&receipt.message_id)
+                        .is_ok_and(|message| message.is_some_and(|message| message.to.is_group()))
+                    {
+                        for receipt in report.legacy_receipt_changes.into_values() {
+                            self.notify_subscribers_receipt(&receipt);
+                            self.broadcast_to_peers(
+                                Some(from_peer_id),
+                                &PeerFrame::ReceiptUpdate { receipt },
+                            );
+                        }
                     } else if report.is_clean() && receipt.status.rank() > prev_rank {
                         self.notify_subscribers_receipt(&receipt);
                         self.broadcast_to_peers(
@@ -1481,6 +1618,434 @@ mod tests {
             .collect()
     }
 
+    fn group_agent(store: &impl AgentRegistry, name: &str) {
+        store
+            .register_agent(fl_core::agent::RegisterAgentArgs {
+                display_name: name.into(),
+                email: None,
+                project: "wire-fixture".into(),
+                role: fl_core::agent::AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(1),
+                by: "fixture".into(),
+            })
+            .unwrap();
+    }
+
+    fn group_mail(rig: &Rig, subject: &str) -> (WireMessage, Vec<DeliveryReceipt>) {
+        let mut args = send_args(subject, "group fixture", 10);
+        args.to = WireAddress::All;
+        rig.source.send_wire(args).unwrap()
+    }
+
+    fn group_publish(
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        group_offer: bool,
+    ) -> PeerFrame {
+        PeerFrame::Publish {
+            message: message.clone(),
+            receipts: receipts.to_vec(),
+            direct_delivery_proof: None,
+            group_offer,
+        }
+    }
+
+    fn group_webhook(rig: &Rig, persona: &str) -> UnixListener {
+        let socket_path = rig._tmp.path().join(format!("{persona}.sock"));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (response, _) = rig.inner.handle_local_request(LocalRequest::RegisterRoute {
+            persona: persona.into(),
+            route: VendorRoute::Webhook { socket_path },
+        });
+        assert!(matches!(response, LocalResponse::RouteRegistered));
+        listener
+    }
+
+    fn receive(rig: &Rig, frame: PeerFrame) {
+        rig.inner
+            .process_incoming_peer_frame(rig.sender, frame)
+            .unwrap();
+    }
+
+    #[test]
+    fn standalone_group_offer_is_an_optional_v2_publish_extension() {
+        #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyPublish {
+            Publish {
+                message: Box<WireMessage>,
+                receipts: Vec<DeliveryReceipt>,
+            },
+        }
+
+        let rig = rig();
+        group_agent(&rig.source, "recipient");
+        let (message, receipts) = group_mail(&rig, "extension");
+        let legacy = LegacyPublish::Publish {
+            message: Box::new(message.clone()),
+            receipts: receipts.clone(),
+        };
+        let missing = serde_json::to_value(&legacy).unwrap();
+        let mut explicit_false = missing.clone();
+        explicit_false["group_offer"] = false.into();
+        let plain = group_publish(&message, &receipts, false);
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(missing.clone()).unwrap(),
+            plain
+        );
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(explicit_false).unwrap(),
+            plain
+        );
+        assert_eq!(serde_json::to_value(plain).unwrap(), missing);
+        let offered = group_publish(&message, &receipts, true);
+        let json = serde_json::to_value(&offered).unwrap();
+        assert_eq!(json["group_offer"], true);
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(json.clone()).unwrap(),
+            offered
+        );
+        assert_eq!(
+            serde_json::from_value::<LegacyPublish>(json).unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn group_history_and_a_late_route_remain_mailbox_only() {
+        let rig = rig();
+        group_agent(&rig.source, "recipient");
+        group_agent(rig.inner.store.as_ref(), "recipient");
+        let (history, history_rows) = group_mail(&rig, "legacy catch-up");
+        let (positioned, positioned_rows) = group_mail(&rig, "positioned catch-up");
+        let (bare, bare_rows) = group_mail(&rig, "unmarked publish");
+        let (late, late_rows) = group_mail(&rig, "live offer without route");
+        receive(
+            &rig,
+            PeerFrame::SyncBatch {
+                registry_events: vec![],
+                messages: vec![history.clone()],
+                receipts: history_rows.clone(),
+                direct_delivery_proofs: None,
+            },
+        );
+        receive(&rig, group_publish(&late, &late_rows, true));
+        let listener = group_webhook(&rig, "recipient");
+        let (link, _frames) = register_incoming_sync(&rig.inner, PeerJournalPositions::default());
+        rig.inner
+            .process_incoming_peer_frame(
+                link,
+                PeerFrame::PositionedSyncBatch {
+                    position: PeerSyncPosition {
+                        after: PeerJournalPositions::default(),
+                        through: (1, 1, 0).into(),
+                        receipt_message_through: 1,
+                    },
+                    batch: PeerSyncBatch {
+                        messages: vec![positioned.clone()],
+                        receipts: positioned_rows.clone(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        // Registration, a later marked copy of a historical envelope and a
+        // legacy Publish with a live local route all leave the mailbox intact.
+        receive(&rig, group_publish(&history, &history_rows, true));
+        receive(&rig, group_publish(&late, &late_rows, true));
+        receive(&rig, group_publish(&bare, &bare_rows, false));
+        let attempted = bare_rows[0].with_status_update(
+            DeliveryStatus::Pending,
+            true,
+            At::from_unix_millis(11),
+        );
+        for _ in 0..2 {
+            receive(
+                &rig,
+                PeerFrame::ReceiptUpdate {
+                    receipt: attempted.clone(),
+                },
+            );
+        }
+        let relayed: Vec<_> = rig.observed.try_iter().collect();
+        let marked_ids: Vec<_> = relayed
+            .iter()
+            .filter_map(|frame| match frame {
+                PeerFrame::Publish {
+                    message,
+                    group_offer: true,
+                    ..
+                } => Some(&message.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marked_ids, [&late.id]);
+        let forwarded_attempts = relayed.iter().filter(|frame| matches!(frame, PeerFrame::ReceiptUpdate { receipt } if receipt == &attempted)).count();
+        assert_eq!(forwarded_attempts, 1);
+        assert_eq!(
+            rig.inner.store.list_wire_receipts(&history.id).unwrap(),
+            history_rows
+        );
+        assert_eq!(
+            rig.inner.store.list_wire_receipts(&positioned.id).unwrap(),
+            positioned_rows
+        );
+        assert_eq!(
+            rig.inner.store.list_wire_receipts(&late.id).unwrap(),
+            late_rows
+        );
+        assert_eq!(
+            rig.inner.store.list_wire_receipts(&bare.id).unwrap(),
+            [attempted]
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn group_marker_does_not_offer_synthesized_or_ambiguous_recipients() {
+        let rig = rig();
+        group_agent(&rig.source, "recipient");
+        group_agent(rig.inner.store.as_ref(), "recipient");
+        let listener = group_webhook(&rig, "recipient");
+        let (synthesized, _) = group_mail(&rig, "synthesized mailbox row");
+        receive(&rig, group_publish(&synthesized, &[], true));
+        let [synthesized_receipt]: [DeliveryReceipt; 1] = rig
+            .inner
+            .store
+            .list_wire_receipts(&synthesized.id)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(synthesized_receipt.is_unattempted());
+
+        let (ambiguous, mut receipts) = group_mail(&rig, "ambiguous route");
+        let mut alias = receipts[0].clone();
+        alias.recipient_id = Iri::parse("urn:fl:agent:other-identity").unwrap();
+        alias.recipient_name = " Recipient ".into();
+        receipts.push(alias);
+        receive(&rig, group_publish(&ambiguous, &receipts, true));
+        let retained = rig.inner.store.list_wire_receipts(&ambiguous.id).unwrap();
+        assert_eq!(retained.len(), 2);
+        assert!(retained.iter().all(DeliveryReceipt::is_unattempted));
+
+        let (direct, direct_rows) = rig
+            .source
+            .send_wire(send_args("direct without proof", "body", 10))
+            .unwrap();
+        let direct_listener = group_webhook(&rig, "test-recipient");
+        receive(&rig, group_publish(&direct, &direct_rows, true));
+        assert_eq!(
+            rig.inner.store.list_wire_receipts(&direct.id).unwrap(),
+            direct_rows
+        );
+        assert_eq!(
+            direct_listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!rig.observed.try_iter().any(|frame| matches!(
+            frame,
+            PeerFrame::Publish {
+                group_offer: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn group_marker_does_not_change_explicit_tree_receipt_delivery() {
+        let rig = rig();
+        let (mut message, receipts) = rig
+            .source
+            .send_wire(send_args("tree", "tree fixture", 10))
+            .unwrap();
+        message.to = WireAddress::parse("@tree:ops/helper").unwrap();
+        let listener = group_webhook(&rig, "test-recipient");
+        receive(&rig, group_publish(&message, &receipts, true));
+        let (stream, _) = listener.accept().unwrap();
+        assert_eq!(
+            serde_json::from_reader::<_, WireMessage>(stream).unwrap(),
+            message
+        );
+        let [receipt]: [DeliveryReceipt; 1] = rig
+            .inner
+            .store
+            .list_wire_receipts(&message.id)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(receipt.status, DeliveryStatus::Acked);
+        assert_eq!(receipt.attempts, 1);
+        assert!(!rig.observed.try_iter().any(|frame| matches!(
+            frame,
+            PeerFrame::Publish {
+                group_offer: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn live_group_reserves_local_overlap_and_offers_remote_only_recipient() {
+        for reserve_on_relay in [false, true] {
+            let origin = rig();
+            let relay = rig();
+            let downstream = rig();
+            let owner = if reserve_on_relay { &relay } else { &origin };
+            for rig in [&origin, &relay, &downstream] {
+                group_agent(rig.inner.store.as_ref(), "local");
+                group_agent(rig.inner.store.as_ref(), "remote");
+            }
+            let local = group_webhook(owner, "local");
+            let overlapping = group_webhook(&downstream, "local");
+            let remote = group_webhook(&downstream, "remote");
+            let mut args = send_args("overlapping group routes", "peer delivery fixture", 10);
+            args.to = WireAddress::All;
+            let LocalResponse::Sent { message, .. } = origin
+                .inner
+                .handle_local_request(LocalRequest::Send { args })
+                .0
+            else {
+                panic!("group send failed");
+            };
+            if reserve_on_relay {
+                let source: Vec<_> = origin.observed.try_iter().collect();
+                assert!(
+                    matches!(source.as_slice(), [PeerFrame::Publish { receipts, group_offer: true, .. }] if receipts.len() == 2)
+                );
+                for frame in source {
+                    receive(&relay, frame);
+                }
+            }
+            let (stream, _) = local.accept().unwrap();
+            assert_eq!(
+                serde_json::from_reader::<_, WireMessage>(stream).unwrap(),
+                message
+            );
+            let frames: Vec<_> = owner.observed.try_iter().collect();
+            let [
+                PeerFrame::Publish {
+                    receipts: offered,
+                    group_offer: true,
+                    ..
+                },
+                PeerFrame::ReceiptUpdate { receipt: reserved },
+                PeerFrame::ReceiptUpdate { receipt: finished },
+            ] = frames.as_slice()
+            else {
+                panic!("expected marked remaining offers, reservation, and outcome: {frames:?}");
+            };
+            assert_eq!(offered.len(), 1);
+            assert_eq!(offered[0].recipient_name, "remote");
+            assert!(offered[0].is_unattempted());
+            assert_eq!(reserved.recipient_name, "local");
+            assert_eq!(reserved.status, DeliveryStatus::Pending);
+            assert_eq!(reserved.attempts, 1);
+            assert_eq!(finished.recipient_id, reserved.recipient_id);
+            assert_eq!(finished.status, DeliveryStatus::Acked);
+            assert_eq!(finished.attempts, 1);
+
+            for frame in &frames {
+                receive(&downstream, frame.clone());
+            }
+            receive(&downstream, frames[0].clone());
+            let (stream, _) = remote.accept().unwrap();
+            assert_eq!(
+                serde_json::from_reader::<_, WireMessage>(stream).unwrap(),
+                message
+            );
+            assert_eq!(
+                remote.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                overlapping.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let rows = downstream
+                .inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap();
+            let delivered = rows
+                .iter()
+                .find(|row| row.recipient_id == offered[0].recipient_id)
+                .unwrap();
+            assert_eq!(delivered.attempts, 1);
+            assert_eq!(delivered.status, DeliveryStatus::Acked);
+        }
+    }
+
+    #[test]
+    fn group_reservation_is_an_exact_journaled_compare_and_set_in_each_backend() {
+        let rig = rig();
+        group_agent(&rig.source, "first");
+        group_agent(&rig.source, "second");
+        let (mut message, rows) = group_mail(&rig, "group compare and set");
+        message.deadline_at = Some(At::from_unix_millis(30));
+        let now = &At::from_unix_millis(20);
+        let mem = fl_core::mem::MemStore::default();
+        let ferro = fl_store::AnyStore::from(fl_store::FerroStore::in_memory());
+        let redb = rig.inner.store.as_ref();
+        for store in [&mem as &dyn MessageStore, &ferro, redb] {
+            store
+                .import_wire_batch(std::slice::from_ref(&message), &rows)
+                .unwrap();
+            let (offer, other) = (&rows[0], &rows[1]);
+            let mut stale = offer.clone();
+            stale.updated_at = now.clone();
+            assert!(
+                store
+                    .claim_wire_group_deliveries(&message, &[stale], now)
+                    .unwrap()
+                    .is_empty()
+            );
+            let [claimed]: [DeliveryReceipt; 1] = store
+                .claim_wire_group_deliveries(&message, std::slice::from_ref(offer), now)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(
+                offer.with_status_update(DeliveryStatus::Pending, true, now.clone()),
+                claimed
+            );
+            assert!(
+                store
+                    .claim_wire_group_deliveries(&message, std::slice::from_ref(offer), now)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .claim_wire_group_deliveries(
+                        &message,
+                        std::slice::from_ref(other),
+                        message.deadline_at.as_ref().unwrap()
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            let updates: Vec<_> = store
+                .wire_receipts_after(0)
+                .unwrap()
+                .into_iter()
+                .map(|(_, row)| row)
+                .filter(|row| row.attempts != 0)
+                .collect();
+            assert_eq!(updates, [claimed]);
+        }
+    }
+
     #[test]
     fn reconnects_exchange_three_sender_journals_with_asymmetric_histories() {
         use fl_core::agent::AreaRecord;
@@ -1595,6 +2160,7 @@ mod tests {
         };
         for frame in [
             PeerFrame::Publish {
+                group_offer: false,
                 message,
                 receipts: vec![],
                 direct_delivery_proof: None,
@@ -1932,6 +2498,7 @@ mod tests {
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: invalid.clone(),
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -2157,6 +2724,7 @@ mod tests {
         let stray = other_receipts[0].clone();
         assert_eq!(stray.message_id, other.id);
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: m.clone(),
             receipts: vec![stray],
             direct_delivery_proof: None,

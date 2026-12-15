@@ -1487,6 +1487,7 @@ delegate! {
         fn list_wire_receipts(&self, message_id: &MessageId) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn update_wire_receipt(&self, message_id: &MessageId, recipient: &str, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
         fn update_wire_receipt_for_recipient_id(&self, message_id: &MessageId, recipient_id: &Iri, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
+        fn claim_wire_group_deliveries(&self, message: &WireMessage, offered: &[DeliveryReceipt], at: &At) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
         fn wire_receipts_after(&self, after_seq: u64) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
         fn wire_receipt_snapshot_after(&self, after_seq: u64) -> Result<WireReceiptSnapshot, StoreError>;

@@ -10,8 +10,9 @@ use crate::ferrowire::{
     WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
     WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
     WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
-    WireQueueGuardQuery, check_group_address, check_local_wire_address, resolve_recipients,
-    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
+    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
+    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
+    wire_import_hosted_recipient,
 };
 use crate::finding::{Finding, FindingState};
 use crate::ids::{
@@ -2839,6 +2840,35 @@ impl MessageStore for MemStore {
         }
         let key = (recipient_id.clone(), message_id.clone());
         Ok(s.update_wire_receipt_at_key(key, status, increment_attempts, at))
+    }
+
+    fn claim_wire_group_deliveries(
+        &self,
+        message: &WireMessage,
+        offered: &[DeliveryReceipt],
+        at: &At,
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        let mut s = self.inner.borrow_mut();
+        if s.wire_messages.get(&message.id) != Some(message) {
+            return Ok(Vec::new());
+        }
+        let receipts: Vec<_> = s
+            .wire_inbox
+            .values()
+            .filter(|receipt| receipt.message_id == message.id)
+            .cloned()
+            .collect();
+        Ok(group_offer_receipts(message, &receipts, offered, at)
+            .into_iter()
+            .filter_map(|receipt| {
+                s.update_wire_receipt_at_key(
+                    (receipt.recipient_id.clone(), message.id.clone()),
+                    DeliveryStatus::Pending,
+                    true,
+                    at.clone(),
+                )
+            })
+            .collect())
     }
 
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError> {

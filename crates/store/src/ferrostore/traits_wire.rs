@@ -20,8 +20,9 @@ use fl_core::ferrowire::{
     WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard,
     WireDeliveryRuntime, WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport,
     WireInboxItem, WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
-    WireQueueGuardQuery, check_group_address, check_local_wire_address, resolve_recipients,
-    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
+    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
+    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
+    wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
@@ -1855,6 +1856,35 @@ impl MessageStore for FerroStore {
             at,
             route,
         )
+    }
+
+    fn claim_wire_group_deliveries(
+        &self,
+        message: &WireMessage,
+        offered: &[DeliveryReceipt],
+        at: &At,
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        self.with_write(|txn| {
+            let message_id = message.id.as_str();
+            if doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, message_id)?.as_ref()
+                != Some(message)
+            {
+                return Ok(Vec::new());
+            }
+            let receipts: Vec<_> = inbox_rows(txn)?
+                .into_iter()
+                .filter(|(_, id, _)| id == message_id)
+                .map(|(_, _, receipt)| receipt)
+                .collect();
+            let mut claimed = Vec::new();
+            for offer in group_offer_receipts(message, &receipts, offered, at) {
+                let receipt = offer.with_status_update(DeliveryStatus::Pending, true, at.clone());
+                let key = doc::pair(receipt.recipient_id.as_str(), message_id);
+                put_wire_receipt(txn, &key, &receipt)?;
+                claimed.push(receipt);
+            }
+            Ok(claimed)
+        })
     }
 
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError> {

@@ -53,6 +53,9 @@ pub enum PeerFrame {
     Publish {
         message: WireMessage,
         receipts: Vec<DeliveryReceipt>,
+        /// The unattempted rows in this live group Publish were selected as offers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group_offer: bool,
         /// Absence indicates a legacy peer or an envelope outside direct delivery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direct_delivery_proof: Option<DirectDeliveryProof>,

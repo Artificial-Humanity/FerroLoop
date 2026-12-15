@@ -1594,6 +1594,10 @@ pub(crate) fn dispatch_selected_receipts<S: MessageStore>(
     now: At,
     selected: Option<&BTreeSet<Iri>>,
 ) -> Vec<DeliveryReceipt> {
+    // Group pushes use a live offer reserved by the daemon before transport.
+    if msg.to.is_group() {
+        return Vec::new();
+    }
     routes.discover_routes(home_override, now.clone());
     let Ok(receipts) = store.list_wire_receipts(&msg.id) else {
         return Vec::new();
