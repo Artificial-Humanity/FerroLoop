@@ -2083,7 +2083,7 @@ describe("Resizable chat composer (Record 57 & Record 112)", () => {
     expect(textarea.style.height).toBe("36px");
   });
 
-  it("resets selectedModel to opts[0] when switching from a Claude agent to an Antigravity agent with model={null}", () => {
+  it("reports an unknown model when switching between agents with no model value", () => {
     const { rerender } = render(
       <ChatPane
         agentName="felicity"
@@ -2096,7 +2096,7 @@ describe("Resizable chat composer (Record 57 & Record 112)", () => {
     );
 
     expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-      "claude · claude-opus-5-5 (unknown)",
+      "claude · Unknown (unknown)",
     );
 
     rerender(
@@ -2111,11 +2111,11 @@ describe("Resizable chat composer (Record 57 & Record 112)", () => {
     );
 
     expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-      "antigravity · gemini-4-argon (unknown)",
+      "antigravity · Unknown (unknown)",
     );
 
     const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
-    expect(select.value).toBe("gemini-4-argon");
+    expect(select.value).toBe("");
   });
 
   it("renders docked since-last-prompt-bar with activity summary, expands step details, and scrolls to prompt turn on jump", () => {

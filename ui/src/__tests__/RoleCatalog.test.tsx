@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import { SpinUpAgentModal } from "../components/SpinUpAgentModal";
 import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
+import { operatorCatalog } from "./fixtures/operatorCatalogs";
 import {
   AgentSettingsModal,
   type AgentSettingsModalProps,
@@ -162,10 +163,12 @@ describe("authenticated editable role catalog", () => {
     expect(within(select).getByRole("option", { name: "System / Backend Developer" })).toHaveValue("system-developer");
   });
 
-  it("shows the high level alongside the default designation", () => {
+  it("labels the catalog's default effort for the current model", async () => {
     const { client } = server();
-    render(<AgentSettingsModal {...agentProps(client)} />);
-    expect(within(screen.getByTestId("session-thinking-select")).getByRole("option", { name: "High — Default" })).toHaveValue("high");
+    vi.spyOn(client, "getVendorCatalog").mockResolvedValue(operatorCatalog("claude"));
+    render(<AgentSettingsModal {...agentProps(client)} selectedModel="claude-opus-5-5" />);
+    const option = await within(screen.getByTestId("session-thinking-select")).findByRole("option", { name: "High (catalog default)" });
+    expect(option).toHaveValue("high");
   });
 
   it("creates with a neutral catalog Chair choice and retains executable legacy choices", async () => {

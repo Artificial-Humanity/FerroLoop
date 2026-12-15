@@ -592,12 +592,54 @@ export interface ClearSessionResponse {
   prompt?: string | null;
 }
 
+export interface VendorSummary {
+  /** Canonical vendor id: trimmed, ASCII lowercase. */
+  id: string;
+  label: string;
+  capabilities: string[];
+}
+
+export interface VendorsResponse {
+  vendors: VendorSummary[];
+}
+
+export interface EffortOption {
+  /** The value passed to the vendor at launch. */
+  id: string;
+  /** Display text from the adapter; `null` shows `id`. The default effort is marked by
+   * `ModelOption.default_effort`, never in a label. */
+  label: string | null;
+}
+
+export interface ModelOption {
+  /** The value passed to the vendor at launch. */
+  id: string;
+  /** Display text; `null` shows `id`. */
+  label: string | null;
+  is_default: boolean;
+  /** Effort choices in display order. Empty means the model has no effort choice. */
+  efforts: EffortOption[];
+  /** The effort the vendor uses when none is chosen; one of `efforts`. */
+  default_effort: string | null;
+  /** A launch must name an effort. */
+  effort_required: boolean;
+}
+
+/** The model and effort fields of the Hub vendor catalog. */
+export interface VendorCatalogResponse {
+  vendor: string;
+  models: ModelOption[];
+  stale: boolean;
+  error: { kind: string; message: string } | null;
+}
+
 export interface SpinUpSessionRequest {
   persona: string;
   project: string;
   role: string;
   vendor: string;
   model?: string;
+  thinking_level?: string;
   node_id?: string;
   hosted?: boolean;
   cwd?: string;

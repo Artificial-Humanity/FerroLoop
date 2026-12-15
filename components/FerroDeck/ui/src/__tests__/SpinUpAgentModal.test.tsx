@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { HubApiClient } from "../lib/api";
+import { HubApiClient, HubApiError } from "../lib/api";
+import { mockLaunchVendors, operatorCatalog } from "./fixtures/operatorCatalogs";
 import type { HubWsClient } from "../api/ws";
 import { SpinUpAgentModal, SPIN_UP_ROLES } from "../components/SpinUpAgentModal";
 import {
@@ -12,7 +13,11 @@ import {
 } from "../components/SettingsModal";
 import type { SpinUpSessionRequest, SpinUpSessionResponse } from "../types/api";
 
+const submit = () => screen.getByTestId("spin-up-submit-btn");
+const waitForLaunch = () => waitFor(() => expect(submit()).toBeEnabled());
+
 describe("SpinUpAgentModal", () => {
+  mockLaunchVendors();
   it("renders all required inputs with defaults and submits spinUpSession payload", async () => {
     const onSpinUp = vi.fn(
       async (req: SpinUpSessionRequest): Promise<SpinUpSessionResponse> => ({
@@ -39,7 +44,7 @@ describe("SpinUpAgentModal", () => {
     const projectSelect = screen.getByTestId("spin-up-project-select") as HTMLSelectElement;
     const roleSelect = screen.getByTestId("spin-up-role-select") as HTMLSelectElement;
     const vendorSelect = screen.getByTestId("spin-up-vendor-select") as HTMLSelectElement;
-    const modelInput = screen.getByTestId("spin-up-model-input") as HTMLInputElement;
+    const modelInput = screen.getByTestId("spin-up-model-input") as HTMLSelectElement;
     const nodeSelect = screen.getByTestId("spin-up-node-select") as HTMLInputElement;
     const hostedCheckbox = screen.getByTestId("spin-up-hosted-checkbox") as HTMLInputElement;
 
@@ -48,6 +53,7 @@ describe("SpinUpAgentModal", () => {
     expect(
       Array.from(roleSelect.options).map((o) => o.value),
     ).toContain("strategist");
+    await waitForLaunch();
     expect(vendorSelect.value).toBe("claude");
     expect(nodeSelect.value).toBe("ai-lab-0");
     expect(hostedCheckbox.checked).toBe(true);
@@ -61,7 +67,9 @@ describe("SpinUpAgentModal", () => {
     fireEvent.change(projectSelect, { target: { value: "kaggle-gemma4" } });
     fireEvent.change(roleSelect, { target: { value: "assistant" } });
     fireEvent.change(vendorSelect, { target: { value: "antigravity" } });
+    await waitFor(() => expect(modelInput).toBeEnabled());
     fireEvent.change(modelInput, { target: { value: "gemini-4-argon" } });
+    fireEvent.change(screen.getByTestId("spin-up-effort-select"), { target: { value: "low" } });
     fireEvent.change(nodeSelect, { target: { value: "ai-lab-0" } });
 
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
@@ -73,6 +81,7 @@ describe("SpinUpAgentModal", () => {
         role: "assistant",
         vendor: "antigravity",
         model: "gemini-4-argon",
+        thinking_level: "low",
         node_id: "ai-lab-0",
         hosted: true,
       });
@@ -83,6 +92,7 @@ describe("SpinUpAgentModal", () => {
   it("clears validation/API errors when closed and reopened", async () => {
     const onClose = vi.fn();
     const { rerender } = render(<SpinUpAgentModal isOpen onClose={onClose} />);
+    await waitForLaunch();
 
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     expect(await screen.findByRole("alert")).toHaveTextContent(/persona name/i);
@@ -93,39 +103,45 @@ describe("SpinUpAgentModal", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("offers the three real Muse 1.4.14 model IDs and labels when muse vendor is selected", () => {
-    render(<SpinUpAgentModal isOpen onClose={() => {}} />);
+  it("offers only the Muse models returned by the adapter catalog", async () => {
+    render(<SpinUpAgentModal isOpen onClose={vi.fn()} />);
+    await waitForLaunch();
 
-    const vendorSelect = screen.getByTestId("spin-up-vendor-select") as HTMLSelectElement;
-    fireEvent.change(vendorSelect, { target: { value: "muse" } });
-
-    const datalist = screen.getByTestId("spin-up-model-options");
-    const options = Array.from(datalist.querySelectorAll("option")).map((opt) => ({
-      value: opt.getAttribute("value"),
-      label: opt.getAttribute("label"),
-      text: opt.textContent,
-    }));
-
-    expect(options).toEqual([
-      {
-        value: "muse-wonder-full-1.0",
-        label: "Muse Wonder Full (muse-wonder-full-1.0)",
-        text: "Muse Wonder Full (muse-wonder-full-1.0)",
-      },
-      {
-        value: "muse-wonder-1.0",
-        label: "Muse Wonder (muse-wonder-1.0)",
-        text: "Muse Wonder (muse-wonder-1.0)",
-      },
-      {
-        value: "muse-spark-1.3",
-        label: "Muse Spark (muse-spark-1.3)",
-        text: "Muse Spark (muse-spark-1.3)",
-      },
-    ]);
+    fireEvent.change(screen.getByTestId("spin-up-vendor-select"), { target: { value: "muse" } });
+    const modelSelect = screen.getByTestId<HTMLSelectElement>("spin-up-model-input");
+    await waitFor(() => expect(Array.from(modelSelect.options, (option) => option.value)).toEqual([
+      "", "muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3",
+    ]));
   });
 
-  it("offers all 11 default SPIN_UP_ROLES, matching RECAST_ROLE_OPTIONS, and Codex 6.1 models at the top of Codex options", () => {
+  it("keeps the vendor default as the only model choice for an empty catalog", async () => {
+    vi.spyOn(HubApiClient.prototype, "getVendorCatalog").mockResolvedValue({ ...operatorCatalog("claude"), models: [] });
+    render(<SpinUpAgentModal isOpen onClose={vi.fn()} />);
+    await waitForLaunch();
+
+    expect(screen.getByTestId("spin-up-model-input")).toBeDisabled();
+    expect(screen.getByTestId("spin-up-model-input")).toHaveValue("");
+    expect(screen.queryByTestId("spin-up-effort-select")).toBeNull();
+  });
+
+  it("uses a vendor default when an older Hub has no catalog endpoints", async () => {
+    vi.spyOn(HubApiClient.prototype, "getVendors").mockRejectedValue(new HubApiError(404, "Not found"));
+    vi.spyOn(HubApiClient.prototype, "getVendorCatalog").mockRejectedValue(new HubApiError(404, "Not found"));
+    const onSpinUp = vi.fn().mockResolvedValue({});
+    render(<SpinUpAgentModal isOpen onClose={vi.fn()} onSpinUp={onSpinUp} />);
+    await waitForLaunch();
+
+    expect(screen.getByTestId("spin-up-model-input")).toBeDisabled();
+    expect(screen.queryByTestId("spin-up-effort-select")).toBeNull();
+    fireEvent.change(screen.getByTestId("spin-up-persona-input"), { target: { value: "fiona" } });
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ vendor: "claude" });
+    expect(onSpinUp.mock.calls[0][0].model).toBeUndefined();
+    expect(onSpinUp.mock.calls[0][0].thinking_level).toBeUndefined();
+  });
+
+  it("offers all 11 default SPIN_UP_ROLES, matching RECAST_ROLE_OPTIONS", () => {
     render(<SpinUpAgentModal isOpen onClose={() => {}} />);
 
     expect(SPIN_UP_ROLES).toEqual([
@@ -181,29 +197,6 @@ describe("SpinUpAgentModal", () => {
     expect(normalizeRecastRole(CREATE_CUSTOM_ROLE_VALUE, "strategist")).toBe(
       "strategist",
     );
-
-    const vendorSelect = screen.getByTestId("spin-up-vendor-select") as HTMLSelectElement;
-    fireEvent.change(vendorSelect, { target: { value: "codex" } });
-
-    const datalist = screen.getByTestId("spin-up-model-options");
-    const codexOptions = Array.from(datalist.querySelectorAll("option")).map((opt) => ({
-      value: opt.getAttribute("value"),
-      label: opt.getAttribute("label"),
-      text: opt.textContent,
-    }));
-
-    expect(codexOptions.slice(0, 2)).toEqual([
-      {
-        value: "gpt-6.1-terra",
-        label: "Codex Terra 6.1 (gpt-6.1-terra)",
-        text: "Codex Terra 6.1 (gpt-6.1-terra)",
-      },
-      {
-        value: "gpt-6.1-sol",
-        label: "Codex Sol 6.1 (gpt-6.1-sol)",
-        text: "Codex Sol 6.1 (gpt-6.1-sol)",
-      },
-    ]);
   });
 
   it("clears transcript state and avoids re-fetching torn-down session transcript in App on teardown", async () => {
@@ -358,7 +351,8 @@ describe("SpinUpAgentModal", () => {
     fireEvent.change(screen.getByTestId("spin-up-project-select"), {
       target: { value: "kaggle-gemma4" },
     });
-    fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
+    await waitForLaunch();
+    fireEvent.click(submit());
 
     await waitFor(() => {
       expect(spinUpCalls).toEqual([

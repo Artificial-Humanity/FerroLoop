@@ -1,3 +1,4 @@
+import { mockLaunchVendors } from "./fixtures/operatorCatalogs";
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -126,7 +127,9 @@ describe("Wave 8 Item 2 (Issue #205 Phase C): Versioned releases/<ver>+<sha12>/ 
 });
 
 describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Model, Compile Receipt & Channel-Honest Remote Resolution", () => {
-  it("renders separated Posture, Sandbox, and Rule Preset controls, Compile Receipt, and keyed Change Classes in SpinUpAgentModal and AgentSettingsModal", () => {
+  mockLaunchVendors();
+
+  it("renders separated Posture, Sandbox, and Rule Preset controls, Compile Receipt, and keyed Change Classes in SpinUpAgentModal and AgentSettingsModal", async () => {
     expect(ReExportedCapabilities).toEqual(UNIVERSAL_PERMISSION_CAPABILITIES);
     expect(ReExportedVendorPreview).toBe(resolveVendorPermissionPreview);
     expect(ReExportedCompile).toBe(compileUniversalPermissions);
@@ -228,7 +231,7 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
     ).toBe("workspace");
     expect(screen.getByTestId("spin-up-compile-receipt")).toBeTruthy();
     expect(
-      screen.getByTestId("spin-up-compile-emulation").textContent,
+      (await screen.findByTestId("spin-up-compile-emulation")).textContent,
     ).toContain("Edit(.claude/**)");
 
     for (const cap of UNIVERSAL_PERMISSION_CAPABILITIES) {

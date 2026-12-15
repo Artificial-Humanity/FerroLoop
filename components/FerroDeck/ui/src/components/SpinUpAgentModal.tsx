@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { HubApiClient } from "../api/client";
-import {
-  formatModelOptionLabel,
-  getVendorModelOptions,
-} from "./ChatPane";
+import { useVendorCatalog, useVendors } from "../hooks/useVendors";
 import type {
+  EffortOption,
   EnrolledNode,
+  ModelOption,
+  VendorCatalogResponse,
   SpinUpSessionRequest,
   SpinUpSessionResponse,
 } from "../types/api";
@@ -34,13 +34,64 @@ export const SPIN_UP_ROLES = [
   { value: "lab-manager", label: "lab-manager (Lab Manager)" },
 ] as const;
 
-export const SPIN_UP_VENDORS = [
+const LEGACY_SPIN_UP_VENDORS = [
   { value: "claude", label: "claude (Claude Code CLI)" },
   { value: "antigravity", label: "antigravity (Google Antigravity)" },
   { value: "codex", label: "codex (OpenAI Codex)" },
   { value: "grok", label: "grok (xAI Grok)" },
   { value: "muse", label: "muse (Muse Code)" },
 ] as const;
+
+/** A catalog model's display text: its label or id, marked when the vendor uses it by default. */
+function spinUpModelLabel(model: ModelOption): string {
+  const text = model.label ?? model.id;
+  return model.is_default ? `${text} (default)` : text;
+}
+
+/** An effort's display text: its label, or its id when it has none; the default is marked. */
+function spinUpEffortLabel(effort: EffortOption, defaultEffort: string | null): string {
+  const text = effort.label ?? effort.id;
+  return effort.id === defaultEffort ? `${text} (default)` : text;
+}
+
+/**
+ * The text of the effort select's "send nothing" option: `Vendor default`, with the catalog's
+ * default effort named when the model lists it (`Vendor default (catalog: High)`). The user's
+ * own vendor config can override that default, so the label says where it comes from.
+ */
+function spinUpVendorDefaultEffortLabel(model: ModelOption | null): string {
+  const effort = model?.efforts.find((e) => e.id === model.default_effort);
+  return effort ? `Vendor default (catalog: ${effort.label ?? effort.id})` : "Vendor default";
+}
+
+/**
+ * The model whose efforts and windows the dialog offers: the chosen model, or with no model
+ * chosen the catalog's default model (the vendor uses it when none is chosen). `null` when the
+ * catalog does not know which model runs.
+ */
+function spinUpEffectiveModel(
+  catalog: VendorCatalogResponse | null,
+  model: string,
+): ModelOption | null {
+  if (!catalog) return null;
+  return model
+    ? (catalog.models.find((m) => m.id === model) ?? null)
+    : (catalog.models.find((m) => m.is_default) ?? null);
+}
+
+/**
+ * The effort the effort select starts at for `model`. A model that requires an effort starts at
+ * its `default_effort` when it lists it, otherwise at its first effort; spin-up always sends it.
+ * Any other model starts at none (`""`): spin-up sends no effort and the vendor uses its own
+ * default, for example the user's own vendor config, until the user picks one.
+ */
+function spinUpDefaultEffort(model: ModelOption | null): string {
+  if (!model || model.efforts.length === 0 || !model.effort_required) return "";
+  if (model.default_effort && model.efforts.some((e) => e.id === model.default_effort)) {
+    return model.default_effort;
+  }
+  return model.efforts[0].id;
+}
 
 export interface SpinUpAgentModalProps {
   isOpen: boolean;
@@ -533,8 +584,37 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     resolveSpinUpProject(initialProject),
   );
   const [role, setRole] = useState<string>("assistant");
-  const [vendor, setVendor] = useState<string>("claude");
-  const [model, setModel] = useState("");
+  const [vendorChoice, setVendorChoice] = useState("");
+  const [modelChoice, setModelChoice] = useState<{ catalog: VendorCatalogResponse; id: string } | null>(null);
+  const [effortChoice, setEffortChoice] = useState<{ model: ModelOption; id: string } | null>(null);
+  const vendorList = useVendors(isOpen, apiClient);
+  const vendorOptions = vendorList.missing
+    ? LEGACY_SPIN_UP_VENDORS
+    : (vendorList.data ?? []).filter((entry) => entry.capabilities.includes("launch"))
+      .map((entry) => ({ value: entry.id, label: entry.label.trim() || entry.id }));
+  const vendor = vendorOptions.some((entry) => entry.value === vendorChoice)
+    ? vendorChoice
+    : (vendorOptions.find((entry) => entry.value === "claude") ?? vendorOptions[0])?.value ?? "";
+  const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
+  const modelCatalog = vendorCatalog.catalog;
+  const model = modelChoice?.catalog === modelCatalog ? modelChoice.id : "";
+  const effectiveModel = spinUpEffectiveModel(modelCatalog, model);
+  const efforts = effectiveModel?.efforts ?? [];
+  const effortRequired = effectiveModel?.effort_required ?? false;
+  const effort = effortChoice?.model === effectiveModel
+    ? effortChoice.id
+    : spinUpDefaultEffort(effectiveModel);
+  const launchingWithDefault = vendorCatalog.missing;
+  const launchBlockedReason =
+    vendorList.loading || vendorCatalog.loading
+      ? "Loading the vendor catalog."
+      : !vendor
+        ? "The Hub offers no vendor that can launch."
+        : !modelCatalog && !launchingWithDefault
+          ? "The vendor catalog is unavailable."
+          : effortRequired && !effort
+            ? "This model requires a thinking level that the catalog does not offer."
+            : null;
   const [nodeId, setNodeId] = useState("ai-lab-0");
   const [hosted, setHosted] = useState(true);
   const [worktreePolicy, setWorktreePolicy] =
@@ -585,6 +665,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || launchBlockedReason) return;
     const trimmedPersona = persona.trim().toLowerCase();
     if (!trimmedPersona) {
       setError("Please enter a persona name (e.g. kacey).");
@@ -605,7 +686,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       project,
       role,
       vendor,
-      ...(model.trim() ? { model: model.trim() } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { thinking_level: effort } : {}),
       node_id: nodeId.trim() || "ai-lab-0",
       hosted,
       ...(worktreePolicyTouched
@@ -629,7 +711,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       }
       onSpunUp?.(res);
       setPersona("");
-      setModel("");
+      setModelChoice(null);
+      setEffortChoice(null);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create new agent session");
@@ -827,17 +910,15 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 className="fd-select fd-mono"
                 value={vendor}
                 onChange={(e) => {
-                  const nextVendor = e.target.value;
-                  setVendor(nextVendor);
-                  const nextOpts = getVendorModelOptions(nextVendor);
-                  if (model.trim() && nextOpts.length > 0 && !nextOpts.includes(model.trim())) {
-                    setModel("");
-                  }
+                  setVendorChoice(e.target.value);
+                  setModelChoice(null);
+                  setEffortChoice(null);
                 }}
-                disabled={submitting}
+                disabled={submitting || vendorList.loading || vendorOptions.length === 0}
                 style={{ width: "100%" }}
               >
-                {SPIN_UP_VENDORS.map((v) => (
+                {!vendor && <option value="">{vendorList.loading ? "Loading vendors…" : "No vendors available"}</option>}
+                {vendorOptions.map((v) => (
                   <option key={v.value} value={v.value}>
                     {v.label}
                   </option>
@@ -859,41 +940,56 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               >
                 Model (Optional)
               </label>
-              <input
+              <select
                 id="fd-spin-up-model"
-                type="text"
-                list="fd-spin-up-model-options"
-                name="fd-spin-up-model"
-                autoComplete="off"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                data-1p-ignore="true"
-                data-lpignore="true"
-                data-form-type="other"
                 data-testid="spin-up-model-input"
-                className="fd-input fd-mono"
-                placeholder={
-                  getVendorModelOptions(vendor)[0]
-                    ? `e.g. ${getVendorModelOptions(vendor)[0]}`
-                    : "e.g. claude-opus-5-5"
-                }
+                className="fd-select fd-mono"
                 value={model}
-                onChange={(e) => setModel(e.target.value)}
-                disabled={submitting}
+                onChange={(e) => {
+                  setModelChoice(modelCatalog ? { catalog: modelCatalog, id: e.target.value } : null);
+                  setEffortChoice(null);
+                }}
+                disabled={submitting || vendorCatalog.loading || !modelCatalog?.models.length}
                 style={{ width: "100%" }}
-              />
-              <datalist id="fd-spin-up-model-options" data-testid="spin-up-model-options">
-                {getVendorModelOptions(vendor).map((opt) => {
-                  const label = formatModelOptionLabel(opt);
-                  return (
-                    <option key={opt} value={opt} label={label}>
-                      {label}
-                    </option>
-                  );
-                })}
-              </datalist>
+              >
+                <option value="">Vendor default</option>
+                {modelCatalog?.models.map((entry) => (
+                  <option key={entry.id} value={entry.id}>{spinUpModelLabel(entry)}</option>
+                ))}
+              </select>
             </div>
+            {efforts.length > 0 && (
+              <div>
+                <label htmlFor="fd-spin-up-effort">Thinking Level</label>
+                <select
+                  id="fd-spin-up-effort"
+                  data-testid="spin-up-effort-select"
+                  className="fd-select fd-mono"
+                  value={effort}
+                  onChange={(e) => {
+                    if (effectiveModel) setEffortChoice({ model: effectiveModel, id: e.target.value });
+                  }}
+                  disabled={submitting || vendorCatalog.loading}
+                  style={{ width: "100%" }}
+                >
+                  {!effortRequired && (
+                    <option value="">{spinUpVendorDefaultEffortLabel(effectiveModel)}</option>
+                  )}
+                  {efforts.map((entry) => (
+                    <option key={entry.id} value={entry.id}>
+                      {spinUpEffortLabel(entry, effectiveModel?.default_effort ?? null)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {(launchBlockedReason || launchingWithDefault || modelCatalog?.stale) && (
+              <div role="status" style={{ gridColumn: "1 / -1" }}>
+                {launchBlockedReason ?? (launchingWithDefault
+                  ? "The model catalog is unavailable. This launch uses the vendor default."
+                  : "The vendor catalog may be out of date.")}
+              </div>
+            )}
           </div>
 
           <div>
@@ -1451,7 +1547,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               type="submit"
               className="fd-btn fd-btn-primary"
               data-testid="spin-up-submit-btn"
-              disabled={submitting}
+              disabled={submitting || launchBlockedReason !== null}
             >
               {submitting ? "Creating Agent..." : "New Agent"}
             </button>

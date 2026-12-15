@@ -574,59 +574,6 @@ export const EncapsulatedWorkBlock: React.FC<EncapsulatedWorkBlockProps> = ({
   );
 };
 
-export const MUSE_MODEL_OPTIONS: ReadonlyArray<{
-  value: string;
-  label: string;
-}> = [
-  {
-    value: "muse-wonder-full-1.0",
-    label: "Muse Wonder Full (muse-wonder-full-1.0)",
-  },
-  {
-    value: "muse-wonder-1.0",
-    label: "Muse Wonder (muse-wonder-1.0)",
-  },
-  {
-    value: "muse-spark-1.3",
-    label: "Muse Spark (muse-spark-1.3)",
-  },
-];
-
-export const CODEX_MODEL_OPTIONS: ReadonlyArray<{
-  value: string;
-  label: string;
-}> = [
-  {
-    value: "gpt-6.1-terra",
-    label: "Codex Terra 6.1 (gpt-6.1-terra)",
-  },
-  {
-    value: "gpt-6.1-sol",
-    label: "Codex Sol 6.1 (gpt-6.1-sol)",
-  },
-  {
-    value: "gpt-6-astra",
-    label: "gpt-6-astra",
-  },
-  {
-    value: "gpt-6-sol",
-    label: "gpt-6-sol",
-  },
-  {
-    value: "gpt-6-luna",
-    label: "gpt-6-luna",
-  },
-];
-
-export function formatModelOptionLabel(modelId: string): string {
-  const trimmed = (modelId ?? "").trim();
-  const museMatch = MUSE_MODEL_OPTIONS.find((m) => m.value === trimmed);
-  if (museMatch) return museMatch.label;
-  const codexMatch = CODEX_MODEL_OPTIONS.find((m) => m.value === trimmed);
-  if (codexMatch) return codexMatch.label;
-  return trimmed;
-}
-
 export function isAntigravityAdapter(adapter?: string | null): boolean {
   const normalized = (adapter ?? "").trim().toLowerCase();
   return (
@@ -646,66 +593,6 @@ export function inferVendorFromModel(modelId?: string | null): string | null {
   if (lower.startsWith("gpt-") || lower.startsWith("codex-")) return "codex";
   if (lower.startsWith("grok-")) return "grok";
   return null;
-}
-
-export function getVendorModelOptions(
-  adapter?: string | null,
-  currentModel?: string | null,
-  availableModels?: string[] | null,
-): string[] {
-  const rawAdapter = (adapter ?? "").trim().toLowerCase();
-  const trimmedCurrent = (currentModel ?? "").trim();
-  const inferred =
-    !rawAdapter || rawAdapter === "unknown"
-      ? (inferVendorFromModel(trimmedCurrent) ?? "")
-      : "";
-  const normalized =
-    rawAdapter && rawAdapter !== "unknown" ? rawAdapter : inferred;
-
-  let base: string[];
-  if (Array.isArray(availableModels) && availableModels.length > 0) {
-    base = [...availableModels];
-    if (normalized === "codex" || normalized.startsWith("codex-")) {
-      const topCodex = ["gpt-6.1-terra", "gpt-6.1-sol"].filter(
-        (id) => !base.includes(id),
-      );
-      if (topCodex.length > 0) {
-        base = [...topCodex, ...base];
-      }
-    }
-  } else if (isAntigravityAdapter(normalized)) {
-    base = [
-      "gemini-4-argon",
-      "gemini-3.8-flash",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "gpt-oss-120b",
-    ];
-  } else if (normalized === "claude" || normalized.startsWith("claude-")) {
-    base = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
-  } else if (normalized === "codex" || normalized.startsWith("codex-")) {
-    base = CODEX_MODEL_OPTIONS.map((m) => m.value);
-  } else if (normalized === "grok" || normalized.startsWith("grok-")) {
-    base = ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"];
-  } else if (normalized === "muse" || normalized.startsWith("muse-")) {
-    base = MUSE_MODEL_OPTIONS.map((m) => m.value);
-  } else {
-    base = [];
-  }
-
-  const isStaleAntigravityFallback =
-    !isAntigravityAdapter(normalized) &&
-    trimmedCurrent.toLowerCase().startsWith("gemini-") &&
-    (!Array.isArray(availableModels) || !availableModels.includes(trimmedCurrent));
-
-  if (
-    trimmedCurrent &&
-    !isStaleAntigravityFallback &&
-    !base.includes(trimmedCurrent)
-  ) {
-    return [trimmedCurrent, ...base];
-  }
-  return base;
 }
 
 /** Rough fixed cost of system prompt plus tool definitions per session. */
@@ -1017,7 +904,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   adapter,
   model = null,
   thinkingLevel = null,
-  availableModels = null,
   executionMode,
   sessionId,
   turns,
@@ -1261,33 +1147,23 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     onCloseAgentSettings?.();
   }, [onCloseAgentSettings]);
 
-  const [selectedModel, setSelectedModel] = React.useState<string>(
-    () =>
-      (model && model.trim()) ||
-      getVendorModelOptions(adapter, model, availableModels)[0] ||
-      "",
+  const [selectedModel, setSelectedModel] = React.useState(() => (model ?? "").trim());
+  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState(
+    () => (thinkingLevel ?? "").trim(),
   );
-  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState<string>(
-    () => (thinkingLevel && thinkingLevel.trim().toLowerCase()) || "high",
-  );
+  const modelTargetGeneration = React.useRef(0);
+
+  React.useLayoutEffect(() => {
+    modelTargetGeneration.current += 1;
+    setSwitchingModel(false);
+  }, [targetSessionOrAgent, apiClient]);
 
   React.useEffect(() => {
-    const trimmed = (model ?? "").trim();
-    if (trimmed) {
-      setSelectedModel(trimmed);
-    } else {
-      const opts = getVendorModelOptions(adapter, model, availableModels);
-      setSelectedModel(opts[0] ?? "");
-    }
-  }, [model, adapter, availableModels, targetSessionOrAgent]);
+    setSelectedModel((model ?? "").trim());
+  }, [model, targetSessionOrAgent]);
 
   React.useEffect(() => {
-    const trimmedThinking = (thinkingLevel ?? "").trim().toLowerCase();
-    if (trimmedThinking) {
-      setSelectedThinkingLevel(trimmedThinking);
-    } else {
-      setSelectedThinkingLevel("high");
-    }
+    setSelectedThinkingLevel((thinkingLevel ?? "").trim());
   }, [thinkingLevel, targetSessionOrAgent]);
 
   React.useEffect(() => {
@@ -1457,43 +1333,45 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     nextModel: string,
     nextThinkingLevel?: string,
   ) => {
+    if (!targetSessionOrAgent || !nextModel || switchingModel) return;
+    const generation = modelTargetGeneration.current;
+    const isCurrent = () => modelTargetGeneration.current === generation;
     const prevModel = selectedModel;
     const prevThinking = selectedThinkingLevel;
-    const effectiveThinking = (nextThinkingLevel ?? selectedThinkingLevel ?? "high")
-      .trim()
-      .toLowerCase();
+    const effectiveThinking = (nextThinkingLevel ?? selectedThinkingLevel).trim();
+    const thinkingArg = effectiveThinking || undefined;
     setSelectedModel(nextModel);
     setSelectedThinkingLevel(effectiveThinking);
-    if (!targetSessionOrAgent || !nextModel || switchingModel) {
-      return;
-    }
     setSwitchingModel(true);
     setCompactFeedback(null);
     setSubmitError(null);
     try {
       if (onSetSessionModel) {
-        await onSetSessionModel(nextModel, effectiveThinking);
+        await onSetSessionModel(nextModel, thinkingArg);
       } else if (apiClient) {
         await apiClient.setSessionModel(
           targetSessionOrAgent,
           nextModel,
-          effectiveThinking,
+          thinkingArg,
         );
+        if (!isCurrent()) return;
         if (onRefresh) {
           onRefresh();
         }
       } else {
         throw new Error("No session route is configured for switching model.");
       }
-      setCompactFeedback(`Model: ${nextModel} (${effectiveThinking})`);
+      if (!isCurrent()) return;
+      setCompactFeedback(effectiveThinking ? `Model: ${nextModel} (${effectiveThinking})` : `Model: ${nextModel}`);
     } catch (err) {
+      if (!isCurrent()) return;
       setSelectedModel(prevModel);
       setSelectedThinkingLevel(prevThinking);
       setSubmitError(
         err instanceof Error ? err.message : "Failed to switch model",
       );
     } finally {
-      setSwitchingModel(false);
+      if (isCurrent()) setSwitchingModel(false);
     }
   };
 
@@ -3700,7 +3578,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         sessionId={sessionId}
         selectedModel={selectedModel}
         selectedThinkingLevel={selectedThinkingLevel}
-        availableModels={availableModels}
         switchingModel={switchingModel}
         onChangeModelAndThinking={(nextModel, nextThinking) =>
           void handleChangeModelAndThinking(nextModel, nextThinking)

@@ -613,59 +613,6 @@ export const EncapsulatedWorkBlock: React.FC<EncapsulatedWorkBlockProps> = ({
   );
 };
 
-export const MUSE_MODEL_OPTIONS: ReadonlyArray<{
-  value: string;
-  label: string;
-}> = [
-  {
-    value: "muse-wonder-full-1.0",
-    label: "Muse Wonder Full (muse-wonder-full-1.0)",
-  },
-  {
-    value: "muse-wonder-1.0",
-    label: "Muse Wonder (muse-wonder-1.0)",
-  },
-  {
-    value: "muse-spark-1.3",
-    label: "Muse Spark (muse-spark-1.3)",
-  },
-];
-
-export const CODEX_MODEL_OPTIONS: ReadonlyArray<{
-  value: string;
-  label: string;
-}> = [
-  {
-    value: "gpt-6.1-terra",
-    label: "Codex Terra 6.1 (gpt-6.1-terra)",
-  },
-  {
-    value: "gpt-6.1-sol",
-    label: "Codex Sol 6.1 (gpt-6.1-sol)",
-  },
-  {
-    value: "gpt-6-astra",
-    label: "gpt-6-astra",
-  },
-  {
-    value: "gpt-6-sol",
-    label: "gpt-6-sol",
-  },
-  {
-    value: "gpt-6-luna",
-    label: "gpt-6-luna",
-  },
-];
-
-export function formatModelOptionLabel(modelId: string): string {
-  const trimmed = (modelId ?? "").trim();
-  const museMatch = MUSE_MODEL_OPTIONS.find((m) => m.value === trimmed);
-  if (museMatch) return museMatch.label;
-  const codexMatch = CODEX_MODEL_OPTIONS.find((m) => m.value === trimmed);
-  if (codexMatch) return codexMatch.label;
-  return trimmed;
-}
-
 export function isAntigravityAdapter(adapter?: string | null): boolean {
   const normalized = (adapter ?? "").trim().toLowerCase();
   return (
@@ -674,35 +621,6 @@ export function isAntigravityAdapter(adapter?: string | null): boolean {
     normalized === "argon" ||
     normalized === "gemini"
   );
-}
-
-/**
- * True when an Antigravity model id requires an explicit thinking level (`low`, `medium`, `high`)
- * rather than already carrying an effort suffix or having only a single effort variant in
- * `availableModels`.
- */
-export function agyModelRequiresThinkingLevel(
-  modelId?: string | null,
-  availableModels?: string[] | null,
-): boolean {
-  const lower = (modelId ?? "").trim().toLowerCase();
-  if (!lower) return true;
-  for (const suffix of ["-low", "-medium", "-high"]) {
-    if (lower.endsWith(suffix) && lower.length > suffix.length) {
-      return false;
-    }
-  }
-  if (Array.isArray(availableModels) && availableModels.length > 0) {
-    const variants = availableModels
-      .map((m) => (m ?? "").trim().toLowerCase())
-      .filter((m) =>
-        ["-low", "-medium", "-high"].some((s) => m === `${lower}${s}`),
-      );
-    if (variants.length === 1) {
-      return false;
-    }
-  }
-  return true;
 }
 
 /** Lower-cased, trimmed adapter name with the antigravity aliases folded into "antigravity". */
@@ -733,60 +651,6 @@ export function resolveSessionVendor(
   const rawAdapter = (adapter ?? "").trim();
   if (rawAdapter && rawAdapter.toLowerCase() !== "unknown") return rawAdapter;
   return inferVendorFromModel(modelId) ?? "";
-}
-
-export function getVendorModelOptions(
-  adapter?: string | null,
-  currentModel?: string | null,
-  availableModels?: string[] | null,
-): string[] {
-  const trimmedCurrent = (currentModel ?? "").trim();
-  const normalized = resolveSessionVendor(adapter, trimmedCurrent).toLowerCase();
-
-  let base: string[];
-  if (Array.isArray(availableModels) && availableModels.length > 0) {
-    base = [...availableModels];
-    if (normalized === "codex" || normalized.startsWith("codex-")) {
-      const topCodex = ["gpt-6.1-terra", "gpt-6.1-sol"].filter(
-        (id) => !base.includes(id),
-      );
-      if (topCodex.length > 0) {
-        base = [...topCodex, ...base];
-      }
-    }
-  } else if (isAntigravityAdapter(normalized)) {
-    base = [
-      "gemini-4-argon",
-      "gemini-3.8-flash",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "gpt-oss-120b",
-    ];
-  } else if (normalized === "claude" || normalized.startsWith("claude-")) {
-    base = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
-  } else if (normalized === "codex" || normalized.startsWith("codex-")) {
-    base = CODEX_MODEL_OPTIONS.map((m) => m.value);
-  } else if (normalized === "grok" || normalized.startsWith("grok-")) {
-    base = ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"];
-  } else if (normalized === "muse" || normalized.startsWith("muse-")) {
-    base = MUSE_MODEL_OPTIONS.map((m) => m.value);
-  } else {
-    base = [];
-  }
-
-  const isStaleAntigravityFallback =
-    !isAntigravityAdapter(normalized) &&
-    trimmedCurrent.toLowerCase().startsWith("gemini-") &&
-    (!Array.isArray(availableModels) || !availableModels.includes(trimmedCurrent));
-
-  if (
-    trimmedCurrent &&
-    !isStaleAntigravityFallback &&
-    !base.includes(trimmedCurrent)
-  ) {
-    return [trimmedCurrent, ...base];
-  }
-  return base;
 }
 
 /** Rough fixed cost of system prompt plus tool definitions per session. */
@@ -1340,7 +1204,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   adapter,
   model = null,
   thinkingLevel = null,
-  availableModels = null,
   executionMode,
   hydrationStatus,
   hydrationDispatched,
@@ -1800,29 +1663,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     onCloseAgentSettings?.();
   }, [onCloseAgentSettings]);
 
-  const [selectedModel, setSelectedModel] = React.useState<string>(
-    () =>
-      (model && model.trim()) ||
-      getVendorModelOptions(adapter, model, availableModels)[0] ||
-      "",
-  );
-  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState<string>(
-    () => (thinkingLevel && thinkingLevel.trim().toLowerCase()) || "",
+  const [selectedModel, setSelectedModel] = React.useState(() => (model ?? "").trim());
+  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState(
+    () => (thinkingLevel ?? "").trim(),
   );
 
   React.useEffect(() => {
-    const trimmed = (model ?? "").trim();
-    if (trimmed) {
-      setSelectedModel(trimmed);
-    } else {
-      const opts = getVendorModelOptions(adapter, model, availableModels);
-      setSelectedModel(opts[0] ?? "");
-    }
-  }, [model, adapter, availableModels, targetSessionOrAgent]);
+    setSelectedModel((model ?? "").trim());
+  }, [model, targetSessionOrAgent]);
 
   React.useEffect(() => {
-    const trimmedThinking = (thinkingLevel ?? "").trim().toLowerCase();
-    setSelectedThinkingLevel(trimmedThinking);
+    setSelectedThinkingLevel((thinkingLevel ?? "").trim());
   }, [thinkingLevel, targetSessionOrAgent]);
 
   React.useEffect(() => {
@@ -2039,19 +1890,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const prevThinking = selectedThinkingLevel;
     const rawThinking =
       nextThinkingLevel !== undefined ? nextThinkingLevel : selectedThinkingLevel;
-    const effectiveThinking = (rawThinking ?? "").trim().toLowerCase();
+    const effectiveThinking = (rawThinking ?? "").trim();
     const thinkingArg = effectiveThinking || undefined;
-    if (
-      isAntigravityAdapter(resolveSessionVendor(adapter, nextModel)) &&
-      !effectiveThinking &&
-      agyModelRequiresThinkingLevel(nextModel, availableModels)
-    ) {
-      setSelectedModel(nextModel);
-      const message = "Choose a thinking level to switch this Antigravity model.";
-      showModelFeedback(message);
-      setSubmitError(message);
-      return;
-    }
     setSelectedModel(nextModel);
     setSelectedThinkingLevel(effectiveThinking);
     if (!targetSessionOrAgent || !nextModel || switchingModel) {
@@ -5292,14 +5132,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         sessionId={sessionId}
         selectedModel={selectedModel}
         selectedThinkingLevel={selectedThinkingLevel}
-        availableModels={availableModels}
         switchingModel={switchingModel}
         modelSwitchFeedback={modelSwitchFeedback}
-        onModelValidation={(message) => {
-          setCompactFeedback(null);
-          setSubmitError(null);
-          setModelSwitchFeedback(message);
-        }}
         onChangeModelAndThinking={(nextModel, nextThinking) =>
           void handleChangeModelAndThinking(nextModel, nextThinking)
         }

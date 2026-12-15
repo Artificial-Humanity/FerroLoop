@@ -4,13 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { HubApiClient } from "../api/client";
 import { HubWsClient } from "../api/ws";
-import {
-  ChatPane,
-  formatModelOptionLabel,
-  getVendorModelOptions,
-  MUSE_MODEL_OPTIONS,
-} from "../components/ChatPane";
+import { ChatPane } from "../components/ChatPane";
+import { mockOperatorCatalogs } from "./fixtures/operatorCatalogs";
 import { SettingsModal } from "../components/SettingsModal";
+
+mockOperatorCatalogs();
 
 describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () => {
   beforeEach(() => {
@@ -87,192 +85,17 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
   });
 
   describe("Records 48 & 57 — Per-Agent Model & Thinking Level Selector in AgentSettingsModal", () => {
-    it("offers accurate ai-lab-0 vendor model options, respects availableModels, and preserves custom session.model", () => {
-      expect(getVendorModelOptions("claude")).toEqual([
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-4-5",
-      ]);
-      expect(getVendorModelOptions("antigravity")).toEqual([
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b",
-      ]);
-      expect(getVendorModelOptions("agy")).toEqual([
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b",
-      ]);
-      expect(getVendorModelOptions("codex")).toEqual([
-        "gpt-6.1-terra",
-        "gpt-6.1-sol",
-        "gpt-6-astra",
-        "gpt-6-sol",
-        "gpt-6-luna",
-      ]);
-      expect(getVendorModelOptions("grok")).toEqual([
-        "grok-4.7",
-        "grok-4.7-build-fast",
-        "grok-4.6",
-        "grok-4.5",
-      ]);
-      expect(getVendorModelOptions("muse")).toEqual([
-        "muse-wonder-full-1.0",
-        "muse-wonder-1.0",
-        "muse-spark-1.3",
-      ]);
-      expect(MUSE_MODEL_OPTIONS).toEqual([
-        {
-          value: "muse-wonder-full-1.0",
-          label: "Muse Wonder Full (muse-wonder-full-1.0)",
-        },
-        {
-          value: "muse-wonder-1.0",
-          label: "Muse Wonder (muse-wonder-1.0)",
-        },
-        {
-          value: "muse-spark-1.3",
-          label: "Muse Spark (muse-spark-1.3)",
-        },
-      ]);
-      expect(formatModelOptionLabel("muse-wonder-full-1.0")).toBe(
-        "Muse Wonder Full (muse-wonder-full-1.0)",
-      );
-      expect(formatModelOptionLabel("muse-wonder-1.0")).toBe(
-        "Muse Wonder (muse-wonder-1.0)",
-      );
-      expect(formatModelOptionLabel("muse-spark-1.3")).toBe(
-        "Muse Spark (muse-spark-1.3)",
-      );
-      expect(formatModelOptionLabel("gpt-6.1-terra")).toBe(
-        "Codex Terra 6.1 (gpt-6.1-terra)",
-      );
-      expect(formatModelOptionLabel("gpt-6.1-sol")).toBe(
-        "Codex Sol 6.1 (gpt-6.1-sol)",
-      );
-      expect(
-        getVendorModelOptions("codex", null, ["gpt-6-astra", "gpt-6-sol"]),
-      ).toEqual(["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol"]);
-      expect(getVendorModelOptions("unknown")).toEqual([]);
-      expect(getVendorModelOptions(null)).toEqual([]);
-      expect(getVendorModelOptions("unknown", "gemini-4-argon")).toEqual([]);
-      expect(getVendorModelOptions("muse", "gemini-4-argon")).toEqual([
-        "muse-wonder-full-1.0",
-        "muse-wonder-1.0",
-        "muse-spark-1.3",
-      ]);
-      expect(getVendorModelOptions("unknown", "muse-spark-1.3")).toEqual([
-        "muse-wonder-full-1.0",
-        "muse-wonder-1.0",
-        "muse-spark-1.3",
-      ]);
-      expect(getVendorModelOptions("claude", "claude-custom-preview")).toEqual([
-        "claude-custom-preview",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-4-5",
-      ]);
-      expect(
-        getVendorModelOptions("codex", "gpt-6.1-terra", [
-          "gpt-6.1-terra",
-          "gpt-6.1-sol",
-        ]),
-      ).toEqual(["gpt-6.1-terra", "gpt-6.1-sol"]);
-    });
+    it("shows an unknown current model without picking a catalog default", async () => {
+      render(<ChatPane agentName="fenris" adapter="muse" model={null}
+        sessionId="sess-fenris-01" turns={[]} agentSettingsOpen />);
 
-    it("never falls back to gemini-4-argon in AgentSettingsModal for unknown or muse adapters and renders Muse 1.4.14 option labels", () => {
-      const { rerender } = render(
-        <ChatPane
-          agentName="fenris"
-          agentDisplayName="Fenris"
-          adapter="unknown"
-          model={null}
-          thinkingLevel="high"
-          sessionId="sess-fenris-01"
-          turns={[]}
-          agentSettingsOpen={true}
-        />,
-      );
-
-      expect(screen.getByTestId("agent-settings-modal")).toBeInTheDocument();
-      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "default (high)",
-      );
-      expect(screen.getByTestId("chat-active-model-badge")).not.toHaveTextContent(
-        "gemini-4-argon",
-      );
-      const unknownSelect = screen.getByTestId(
-        "session-model-select",
-      ) as HTMLSelectElement;
-      expect(unknownSelect.value).toBe("");
-      expect(
-        Array.from(unknownSelect.options).map((o) => o.value),
-      ).not.toContain("gemini-4-argon");
-
-      // When adapter resolves to muse (with model={null}), selects muse-wonder-full-1.0 and renders Muse 1.4.14 labels
-      rerender(
-        <ChatPane
-          agentName="fenris"
-          agentDisplayName="Fenris"
-          adapter="muse"
-          model={null}
-          thinkingLevel="high"
-          sessionId="sess-fenris-01"
-          turns={[]}
-          agentSettingsOpen={true}
-        />,
-      );
-
-      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "muse · muse-wonder-full-1.0 (high)",
-      );
-      const museSelect = screen.getByTestId(
-        "session-model-select",
-      ) as HTMLSelectElement;
-      expect(museSelect.value).toBe("muse-wonder-full-1.0");
-      expect(
-        Array.from(museSelect.options).map((o) => ({
-          value: o.value,
-          label: o.textContent,
-        })),
-      ).toEqual([
-        {
-          value: "muse-wonder-full-1.0",
-          label: "Muse Wonder Full (muse-wonder-full-1.0)",
-        },
-        {
-          value: "muse-wonder-1.0",
-          label: "Muse Wonder (muse-wonder-1.0)",
-        },
-        {
-          value: "muse-spark-1.3",
-          label: "Muse Spark (muse-spark-1.3)",
-        },
+      const select = screen.getByTestId<HTMLSelectElement>("session-model-select");
+      await waitFor(() => expect(select).toBeEnabled());
+      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent("muse · Unknown");
+      expect(select.value).toBe("");
+      expect(Array.from(select.options, (option) => option.value)).toEqual([
+        "", "muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3",
       ]);
-
-      // Preserves explicit session.model on Muse agent
-      rerender(
-        <ChatPane
-          agentName="fenris"
-          agentDisplayName="Fenris"
-          adapter="muse"
-          model="muse-spark-1.3"
-          thinkingLevel="high"
-          sessionId="sess-fenris-01"
-          turns={[]}
-          agentSettingsOpen={true}
-        />,
-      );
-      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "muse · muse-spark-1.3 (high)",
-      );
-      expect(
-        (screen.getByTestId("session-model-select") as HTMLSelectElement).value,
-      ).toBe("muse-spark-1.3");
     });
 
     it("renders session-model-select and session-thinking-select inside AgentSettingsModal and calls onSetSessionModel on change", async () => {
@@ -331,6 +154,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       expect(select.value).toBe("gemini-4-argon");
       expect(thinkingSelect.value).toBe("high");
 
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "gemini-3.8-flash" } });
 
       await waitFor(() => {
@@ -368,6 +192,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         thinkingLevel="high" sessionId="sess-ada-01" turns={[]} agentSettingsOpen
         onSetSessionModel={onSetSessionModel} />);
       const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "claude-sonnet-5-5" } });
       await waitFor(() => expect(screen.getByTestId("compact-feedback")).toHaveTextContent(message));
       expect(select.value).toBe(expectedModel);
@@ -385,6 +210,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         sessionId="fixture-only-thread" turns={[]} agentSettingsOpen
         onSetSessionModel={onSetSessionModel} />);
       const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "gpt-6-astra" } });
       await waitFor(() => expect(screen.getByTestId("compact-feedback")).toHaveTextContent(
         "Model change was not applied; the choice was not saved.",
@@ -399,6 +225,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         thinkingLevel="high" sessionId="sess-ada-01" turns={[]} agentSettingsOpen
         onSetSessionModel={onSetSessionModel} />);
       const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "claude-sonnet-5-5" } });
       await waitFor(() => expect(screen.getByTestId("compact-feedback")).toHaveTextContent(/status unavailable/i));
       expect(select.value).toBe("claude-opus-5-5");
@@ -413,6 +240,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         thinkingLevel="high" sessionId="sess-ada-01" turns={[]} agentSettingsOpen
         onSetSessionModel={onSetSessionModel} />);
       const model = screen.getByTestId("session-model-select") as HTMLSelectElement;
+      await waitFor(() => expect(model).toBeEnabled());
       fireEvent.change(model, { target: { value: "claude-sonnet-5-5" } });
       await waitFor(() => expect(screen.getByTestId("compact-feedback")).toHaveTextContent(/model.*applied.*effort/i));
       expect(screen.getByTestId("compact-feedback")).toHaveTextContent(/not saved/i);
@@ -427,6 +255,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       render(<ChatPane agentName="ada" adapter="claude" model="claude-opus-5-5"
         thinkingLevel="high" sessionId="sess-ada-01" turns={[]} agentSettingsOpen
         onSetSessionModel={onSetSessionModel} />);
+      await waitFor(() => expect(screen.getByTestId("session-model-select")).toBeEnabled());
       fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "claude-sonnet-5-5" } });
       await waitFor(() => expect(screen.getByTestId("compact-feedback")).toHaveTextContent(/not queued.*retry/i));
     });
@@ -437,6 +266,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         thinkingLevel="high" sessionId="sess-ada-01" turns={[]} agentSettingsOpen
         onSetSessionModel={onSetSessionModel} />);
       const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "claude-sonnet-5-5" } });
       await waitFor(() => expect(screen.getByTestId("model-switch-feedback")).toHaveTextContent("Save failed"));
       expect(select.value).toBe("claude-opus-5-5");
@@ -448,10 +278,14 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         persisted: true, record_id: "hosted-ada", restart_applies: true,
         live: { status: "failed", mechanism: "terminal_paste" },
       });
+      const apiClient = new HubApiClient();
+      vi.spyOn(apiClient, "setSessionModel").mockImplementation(setSessionModel);
+      vi.spyOn(apiClient, "listSlashCommands").mockResolvedValue({ commands: [] });
       render(<ChatPane agentName="ada" adapter="claude" model="claude-opus-5-5"
         thinkingLevel="high" sessionId="sess-ada-01" turns={[]} agentSettingsOpen
-        apiClient={{ setSessionModel, getToken: () => null, listSlashCommands: async () => ({ commands: [] }) } as unknown as HubApiClient} />);
+        apiClient={apiClient} />);
       const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "claude-sonnet-5-5" } });
       await waitFor(() => expect(screen.getByTestId("compact-feedback")).toHaveTextContent(/saved.*failed/i));
       expect(select.value).toBe("claude-sonnet-5-5");
@@ -462,10 +296,12 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         live: { status: "deferred", mechanism: "override", model_applied: false, queued: false } });
       const props = { agentName: "felix", adapter: "antigravity", model: "gemini-4-argon", sessionId: "sess-felix", turns: [], agentSettingsOpen: true, onSetSessionModel };
       const { rerender } = render(<ChatPane {...props} thinkingLevel="high" />);
+      await waitFor(() => expect(screen.getByTestId("session-model-select")).toBeEnabled());
       fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "gemini-3.8-flash" } });
       await waitFor(() => expect(screen.getByTestId("model-switch-feedback")).toHaveTextContent(/applies on next restart/i));
       rerender(<ChatPane {...props} thinkingLevel={null} />);
       await waitFor(() => expect((screen.getByTestId("session-thinking-select") as HTMLSelectElement).value).toBe(""));
+      await waitFor(() => expect(screen.getByTestId("session-model-select")).toBeEnabled());
       fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "gemini-4-argon" } });
       expect(screen.getByTestId("model-switch-feedback")).toHaveTextContent(/choose a thinking level/i);
       expect(screen.getByTestId("model-switch-feedback")).not.toHaveTextContent(/restart/i);
@@ -477,6 +313,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         live: { status: "deferred", mechanism: "override", model_applied: false, queued: false } });
       render(<ChatPane agentName="ada" adapter="claude" model="claude-opus-5-5" thinkingLevel="high"
         sessionId="sess-ada" turns={[]} agentSettingsOpen onSetSessionModel={onSetSessionModel} />);
+      await waitFor(() => expect(screen.getByTestId("session-model-select")).toBeEnabled());
       fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "claude-sonnet-5-5" } });
       const dialog = screen.getByTestId("agent-settings-modal");
       await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent(/applies on next restart/i));
@@ -489,6 +326,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       const onSetSessionModel = vi.fn().mockReturnValue(pending);
       const { rerender } = render(<ChatPane agentName="ada" adapter="claude" model="claude-opus-5-5"
         thinkingLevel="high" sessionId="sess-ada" turns={[]} agentSettingsOpen onSetSessionModel={onSetSessionModel} />);
+      await waitFor(() => expect(screen.getByTestId("session-model-select")).toBeEnabled());
       fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "claude-sonnet-5-5" } });
       rerender(<ChatPane agentName="bob" adapter="claude" model="claude-haiku-4-5" thinkingLevel="low"
         sessionId="sess-bob" turns={[]} agentSettingsOpen onSetSessionModel={onSetSessionModel} />);
@@ -525,6 +363,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       const select = await screen.findByTestId("session-model-select") as HTMLSelectElement;
       await waitFor(() => expect(select.value).toBe("claude-opus-5-5"));
       const readsBefore = sessionReads;
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "claude-sonnet-5-5" } });
       await waitFor(() => expect(screen.getByTestId("compact-feedback")).toHaveTextContent(/not saved.*held/i));
       await waitFor(() => expect(sessionReads).toBeGreaterThan(readsBefore));
@@ -563,8 +402,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       const modelSelect = screen.getByTestId("session-model-select") as HTMLSelectElement;
       const thinkingSelect = screen.getByTestId("session-thinking-select") as HTMLSelectElement;
       expect(thinkingSelect.value).toBe("");
-      expect(modelSelect).not.toBeDisabled();
-      expect(screen.queryByTestId("agy-thinking-required-hint")).toBeNull();
+      await waitFor(() => expect(modelSelect).toBeEnabled());
 
       // Claude model-only change with unknown effort sends `undefined` for thinking_level (no guessed "high").
       fireEvent.change(modelSelect, { target: { value: "claude-sonnet-5-5" } });
@@ -596,30 +434,30 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
         "antigravity · gemini-4-argon (unknown)",
       );
-      expect(thinkingSelect.value).toBe("");
-      expect(modelSelect).not.toBeDisabled();
-      expect(screen.getByTestId("agy-thinking-required-hint")).toHaveTextContent(
-        /choose a thinking level/i,
-      );
+      const antigravityModel = screen.getByTestId<HTMLSelectElement>("session-model-select");
+      const antigravityEffort = screen.getByTestId<HTMLSelectElement>("session-thinking-select");
+      expect(antigravityEffort.value).toBe("");
+      await waitFor(() => expect(antigravityModel).toBeEnabled());
       // Antigravity thinking options must not label `high` as `(Default)`.
-      const highOption = Array.from(thinkingSelect.options).find((o) => o.value === "high");
+      const highOption = Array.from(antigravityEffort.options).find((o) => o.value === "high");
       expect(highOption?.textContent).toBe("High");
       expect(highOption?.textContent).not.toContain("Default");
 
       // Operator picks a model, then changes their mind to another model before picking a level:
       // the select stays enabled and updates, and no API call is made yet.
-      fireEvent.change(modelSelect, { target: { value: "gemini-3.8-flash" } });
-      expect(modelSelect.value).toBe("gemini-3.8-flash");
-      expect(modelSelect).not.toBeDisabled();
+      fireEvent.change(antigravityModel, { target: { value: "gemini-3.8-flash" } });
+      expect(antigravityModel.value).toBe("gemini-3.8-flash");
+      expect(screen.getByTestId("model-switch-feedback")).toHaveTextContent(/choose a thinking level/i);
+      expect(antigravityModel).not.toBeDisabled();
       expect(onSetSessionModel).not.toHaveBeenCalled();
 
-      fireEvent.change(modelSelect, { target: { value: "claude-sonnet-5-5" } });
-      expect(modelSelect.value).toBe("claude-sonnet-5-5");
-      expect(modelSelect).not.toBeDisabled();
+      fireEvent.change(antigravityModel, { target: { value: "claude-sonnet-5-5" } });
+      expect(antigravityModel.value).toBe("claude-sonnet-5-5");
+      expect(antigravityModel).not.toBeDisabled();
       expect(onSetSessionModel).not.toHaveBeenCalled();
 
       // Once the operator picks an explicit thinking level, the change is sent with the chosen model and level.
-      fireEvent.change(thinkingSelect, { target: { value: "low" } });
+      fireEvent.change(antigravityEffort, { target: { value: "low" } });
       await waitFor(() => {
         expect(onSetSessionModel).toHaveBeenCalledWith("claude-sonnet-5-5", "low");
       });
