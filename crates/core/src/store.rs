@@ -1407,7 +1407,8 @@ pub trait MessageStore {
     }
 
     /// Capture pending direct peer proofs in the Store snapshot that sees their
-    /// exact receipt and still-unclaimed guard.
+    /// exact receipt, still-unclaimed guard, and any potentially attempted
+    /// alternate receipt for the same persona.
     fn wire_unattempted_delivery_proofs(
         &self,
         _messages: &[&MessageId],

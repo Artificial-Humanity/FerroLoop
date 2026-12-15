@@ -2537,18 +2537,35 @@ impl MessageStore for MemStore {
         messages: &[&MessageId],
     ) -> Result<Vec<DeliveryReceipt>, StoreError> {
         let s = self.inner.borrow();
-        Ok(messages
+        let mut proved: BTreeMap<_, _> = messages
             .iter()
-            .filter(|id| !s.wire_peer_inbox_only.contains(**id))
+            .copied()
+            .filter(|id| !s.wire_peer_inbox_only.contains(*id))
             .filter_map(|id| {
-                let proof = s.wire_awaiting_hosted.get(*id)?;
-                let key = (proof.recipient_id.clone(), (*id).clone());
+                let proof = s.wire_awaiting_hosted.get(id)?;
+                let key = (proof.recipient_id.clone(), id.clone());
                 if s.wire_queue_guard.contains(&key) {
                     return None;
                 }
                 let receipt = s.wire_inbox.get(&key)?;
-                (proof.matches(receipt) && receipt.is_unattempted()).then(|| receipt.clone())
+                (proof.matches(receipt) && receipt.is_unattempted()).then_some((id, receipt))
             })
+            .collect();
+        for (key, receipt) in &s.wire_inbox {
+            if proved.is_empty() {
+                break;
+            }
+            let (_, message_id) = key;
+            if let Some(proof) = proved.get(message_id)
+                && receipt.competes_with_direct_proof(proof)
+                && (!receipt.is_unattempted() || s.wire_queue_guard.contains(key))
+            {
+                proved.remove(message_id);
+            }
+        }
+        Ok(messages
+            .iter()
+            .filter_map(|id| proved.get(*id).copied().cloned())
             .collect())
     }
 

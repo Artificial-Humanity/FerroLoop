@@ -20,7 +20,7 @@ use fl_core::wire_queue_retention::{
     WireQueueTailAdmission, WireQueueTailClaim, WireSendEnrollment,
 };
 use redb::{ReadOnlyTable, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::state::{AGENT_BY_NAME, AGENTS, AREAS, STATE_KEYS};
 use crate::{
@@ -1509,7 +1509,7 @@ impl MessageStore for RedbStore {
             Err(error) => return Err(backend(error)),
         };
         let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
-        let mut proved = Vec::new();
+        let mut proved = BTreeMap::new();
         for id in messages {
             if let Some(markers) = &inbox_only
                 && markers.get(id.as_str()).map_err(backend)?.is_some()
@@ -1532,10 +1532,41 @@ impl MessageStore for RedbStore {
             };
             let receipt: DeliveryReceipt = serde_json::from_str(row.value()).map_err(decode)?;
             if proof.matches(&receipt) && receipt.is_unattempted() {
-                proved.push(receipt);
+                proved.insert(id.as_str(), receipt);
             }
         }
-        Ok(proved)
+
+        if !proved.is_empty() {
+            for row in inbox.iter().map_err(backend)? {
+                let (key, value) = row.map_err(backend)?;
+                let (recipient_id, message_id) = key.value();
+                let Some(proof) = proved.get(message_id) else {
+                    continue;
+                };
+                if proof.recipient_id.as_str() == recipient_id {
+                    continue;
+                }
+                let receipt: DeliveryReceipt =
+                    serde_json::from_str(value.value()).map_err(decode)?;
+                if receipt.competes_with_direct_proof(proof)
+                    && (!receipt.is_unattempted()
+                        || if let Some(queue_guards) = &queue_guards {
+                            queue_guards.get(key.value()).map_err(backend)?.is_some()
+                        } else {
+                            false
+                        })
+                {
+                    proved.remove(message_id);
+                    if proved.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(messages
+            .iter()
+            .filter_map(|id| proved.get(id.as_str()).cloned())
+            .collect())
     }
 
     fn wire_guarded_delivery_messages(

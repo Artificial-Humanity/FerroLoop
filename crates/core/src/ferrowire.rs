@@ -412,6 +412,19 @@ impl DeliveryReceipt {
         self.status == DeliveryStatus::Pending && self.attempts == 0 && self.acked_at.is_none()
     }
 
+    /// A different Inbox key for the same addressed persona and envelope.
+    pub fn competes_with_direct_proof(&self, proof: &Self) -> bool {
+        let name = proof.recipient_name.trim();
+        self.message_id == proof.message_id
+            && self.recipient_id != proof.recipient_id
+            && (self.recipient_name.trim().eq_ignore_ascii_case(name)
+                || self
+                    .recipient_id
+                    .as_str()
+                    .strip_prefix("urn:fl:agent:")
+                    .is_some_and(|fallback| fallback.eq_ignore_ascii_case(name)))
+    }
+
     /// Fold a transport observation into this receipt without regressing status.
     pub fn with_status_update(
         &self,

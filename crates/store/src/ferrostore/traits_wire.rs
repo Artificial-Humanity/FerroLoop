@@ -254,6 +254,37 @@ fn inbox_rows(txn: &super::Txn) -> Result<Vec<(String, String, DeliveryReceipt)>
     Ok(out)
 }
 
+fn blocks_direct_proof(
+    txn: &super::Txn,
+    key: &str,
+    receipt: &DeliveryReceipt,
+    proof: &DeliveryReceipt,
+) -> bool {
+    receipt.competes_with_direct_proof(proof)
+        && (!receipt.is_unattempted() || txn.get(WIRE_QUEUE_GUARD, key).is_some())
+}
+
+fn remote_proof_has_competitor(
+    txn: &super::Txn,
+    proof: &DeliveryReceipt,
+) -> Result<bool, StoreError> {
+    // Fetch only this message's keys and receipts. A remote scan would send
+    // the entire Inbox and can exceed the Store session frame limit.
+    for key in txn.query_by_field(WIRE_INBOX, "message_id", proof.message_id.as_str()) {
+        if doc::split_pair(&key)
+            .is_some_and(|(recipient, _)| recipient == proof.recipient_id.as_str())
+        {
+            continue;
+        }
+        if let Some(receipt) = doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)?
+            && blocks_direct_proof(txn, &key, &receipt, proof)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 struct PreparedWireSend<'a> {
     args: &'a SendWireArgs,
     sender_name: String,
@@ -1465,7 +1496,7 @@ impl MessageStore for FerroStore {
         messages: &[&MessageId],
     ) -> Result<Vec<DeliveryReceipt>, StoreError> {
         self.with_read(|txn| {
-            let mut proved = Vec::new();
+            let mut proved = BTreeMap::new();
             for id in messages {
                 if txn.get(WIRE_PEER_INBOX_ONLY, id.as_str()).is_some() {
                     continue;
@@ -1486,10 +1517,56 @@ impl MessageStore for FerroStore {
                     && proof.matches(&receipt)
                     && receipt.is_unattempted()
                 {
-                    proved.push(receipt);
+                    proved.insert(id.as_str(), receipt);
                 }
             }
-            Ok(proved)
+
+            if txn.remote_base().is_some() {
+                let mut retained = Vec::new();
+                for id in messages {
+                    if let Some(proof) = proved.get(id.as_str())
+                        && !remote_proof_has_competitor(txn, proof)?
+                    {
+                        retained.push(proof.clone());
+                    }
+                }
+                return Ok(retained);
+            }
+
+            if !proved.is_empty() {
+                let mut parse_error = None;
+                txn.visit(WIRE_INBOX, |key, value| {
+                    if parse_error.is_some() || proved.is_empty() {
+                        return;
+                    }
+                    let Some((recipient_id, message_id)) = doc::split_pair(key) else {
+                        return;
+                    };
+                    let Some(proof) = proved.get(message_id) else {
+                        return;
+                    };
+                    if proof.recipient_id.as_str() == recipient_id {
+                        return;
+                    }
+                    let receipt = match DeliveryReceipt::deserialize(value) {
+                        Ok(receipt) => receipt,
+                        Err(error) => {
+                            parse_error = Some(decode(error));
+                            return;
+                        }
+                    };
+                    if blocks_direct_proof(txn, key, &receipt, proof) {
+                        proved.remove(message_id);
+                    }
+                });
+                if let Some(error) = parse_error {
+                    return Err(error);
+                }
+            }
+            Ok(messages
+                .iter()
+                .filter_map(|id| proved.get(id.as_str()).cloned())
+                .collect())
         })
     }
 
