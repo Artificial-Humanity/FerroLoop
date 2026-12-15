@@ -9585,6 +9585,13 @@ fn handle_post_session_interrupt(
                     ));
                 }
                 if let Some(record) = hosted_codex {
+                    if selected.is_some_and(|entry| entry.external_codex_thread_id().is_some()) {
+                        let receipt = fl_core::TurnDeliveryOutcome::Rejected {
+                            reason: "external Codex registration conflicts with hosted Stop target"
+                                .into(),
+                        };
+                        return Ok(("codex-app-server", route_vendor(route), Some(receipt)));
+                    }
                     return session_actions::interrupt_hosted_codex(
                         state,
                         &env,
@@ -14667,7 +14674,7 @@ mod council_guidance_tests {
 
     #[test]
     fn http_restart_reports_only_surviving_launches() {
-        for outcome in ["refused", "died", "live"] {
+        for outcome in ["refused", "died", "sibling", "dead-pane", "live"] {
             let tmp = TempDir::new().unwrap();
             let state = HubState::new(HubServerConfig {
                 store_path: tmp.path().join("store.redb"),
@@ -14688,6 +14695,14 @@ mod council_guidance_tests {
                 runtime.fail_windows.borrow_mut().push("claude".into());
             } else if outcome == "died" {
                 runtime.vanish_windows.borrow_mut().push("claude".into());
+            } else if outcome == "sibling" {
+                runtime.add_session_windows(&[("Ada", "codex")]);
+            } else if outcome == "dead-pane" {
+                runtime.add_session_windows(&[("Ada", "claude")]);
+                runtime
+                    .presence_of
+                    .borrow_mut()
+                    .insert("Ada:claude".into(), lifecycle::RuntimePresence::Gone);
             }
             let mut env = lifecycle_env(&state);
             env.runtime = &runtime;

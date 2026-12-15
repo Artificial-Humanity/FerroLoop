@@ -2033,7 +2033,7 @@ fn a_restart_of_a_stale_display_record_with_a_live_old_session_opens_no_second_m
     record.tmux_target = Some("Ada:muse".into());
     record.runtime_spawned = true;
     persist_hosted_session(&store, &record, "owner").unwrap();
-    fake.live.borrow_mut().insert("Ada".to_string());
+    fake.add_session_windows(&[("Ada", "muse")]);
     fake.close_window("muse:ada");
     fake.calls.borrow_mut().clear();
     fake.launches.borrow_mut().clear();

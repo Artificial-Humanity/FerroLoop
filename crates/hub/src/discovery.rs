@@ -412,19 +412,19 @@ impl<'a> RouteFiles<'a> {
         RouteTable::load(Some(&self.primary()))
     }
 
-    /// Check the effective registration under the same sidecar locks as rebind.
-    /// The caller takes the persona fence first. Never keep a file lock through RPC.
-    pub(crate) fn locked_snapshot(self) -> std::io::Result<RouteTable> {
+    /// Take the persona fence first. Keep the returned writer locks through
+    /// submission only, so a rebind cannot commit after validation but before write.
+    pub(crate) fn locked_snapshot(self) -> std::io::Result<(RouteTable, Vec<std::fs::File>)> {
         let primary = self.primary();
         let fallback = self.durable_fallback(&primary);
         let paths = std::iter::once(&primary)
             .chain(fallback.as_ref())
             .collect::<BTreeSet<_>>();
-        let _locks = paths
+        let locks = paths
             .into_iter()
             .map(|path| RouteTable::lock_registration_file(path))
             .collect::<std::io::Result<Vec<_>>>()?;
-        RouteTable::load_for_write(Some(&primary))
+        Ok((RouteTable::load_for_write(Some(&primary))?, locks))
     }
 
     /// Include the legacy file for default-path teardown, even when the primary exists.

@@ -528,7 +528,7 @@ struct PromptQueueState {
 struct InterruptClaim<'a> {
     state: &'a HubState,
     keys: [Option<&'a str>; 3],
-    watermark: u64,
+    active_turns: [Option<u64>; 3],
     accepted: bool,
 }
 
@@ -545,12 +545,13 @@ impl Drop for InterruptClaim<'_> {
             .prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for key in self.keys.into_iter().flatten() {
+        for (key, active) in self.keys.into_iter().zip(self.active_turns) {
+            let Some(key) = key else { continue };
             if self.accepted
                 && queues
                     .in_flight
                     .get(key)
-                    .is_some_and(|flight| flight.admission_seq <= self.watermark)
+                    .is_some_and(|flight| Some(flight.admission_seq) == active)
             {
                 queues.in_flight.remove(key);
             }
@@ -1466,7 +1467,19 @@ impl HubState {
         Some(InterruptClaim {
             state: self,
             keys,
-            watermark: queues.next_seq,
+            // Stop acknowledges only the active turn. A native queue receipt,
+            // ambiguous acceptance or unresolved write still needs reconciliation.
+            active_turns: keys.map(|key| {
+                let flight = queues.in_flight.get(key?)?;
+                let active = flight.codex_completion.as_ref().map_or_else(
+                    || {
+                        flight.dispatch == ObservedPromptDispatch::Generic
+                            && !flight.require_observed_completion
+                    },
+                    |completion| !completion.is_queued(),
+                );
+                (active && !flight.unknown_overridden).then_some(flight.admission_seq)
+            }),
             accepted: false,
         })
     }
@@ -9686,8 +9699,111 @@ mod tests {
         );
         // A hosted pane dispatch in the test runtime would return 200 / noop-test.
         assert_eq!(response.status, 502, "{:?}", response.json_value());
+        let receipt = response.json_value().unwrap();
+        assert_eq!(receipt["outcome"], "rejected");
+        assert_eq!(receipt["session_id"], "external");
+        assert_eq!(receipt["vendor"], "codex");
+        assert_eq!(receipt["method"], "codex-app-server");
+        assert_eq!(receipt["interrupted"], false);
+        assert!(receipt["reason"].as_str().unwrap().contains("hosted"));
+        assert_eq!(receipt["error"], receipt["reason"]);
         assert!(state.is_session_busy_from_turns("external", &[]));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn interrupt_endpoint_keeps_queued_codex_work_when_stopping_a_steered_turn() {
+        use crate::prompt_completion::Completion;
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        let thread = "019d9000-0000-7000-8000-000000000888";
+        let alias = format!("codex-{thread}");
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex(thread.into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.codex_interrupt = Some(|_, _, admit| {
+            admit(Box::new(|| {})).unwrap();
+            fl_core::TurnDeliveryOutcome::Accepted { turn_id: None }
+        });
+        state.mark_codex_prompt_in_flight(&alias, Completion::queued(None, "later", None));
+        state.mark_codex_prompt_in_flight(thread, Completion::steered(None, "active".into()));
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        let guard = state.prompt_queues.lock().unwrap();
+        assert!(!guard.in_flight.contains_key(thread));
+        assert!(
+            guard.in_flight[&alias]
+                .codex_completion
+                .as_ref()
+                .unwrap()
+                .is_queued()
+        );
+    }
+
+    #[test]
+    fn interrupt_endpoint_excludes_registration_writers_during_submission() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("selected".into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.codex_interrupt = Some(|home, _, admit| {
+            let path = discovery::route_table_path(home).unwrap();
+            let check_fence = || {
+                lifecycle::with_lifecycle_fence(
+                    &lifecycle::LifecycleEnv::new(home),
+                    "ada",
+                    "rebind",
+                    |_| Ok(()),
+                )
+            };
+            assert!(
+                check_fence().is_ok(),
+                "initialization held the lifecycle fence"
+            );
+            admit(Box::new(|| {
+                // A writer racing the very first byte must still find both locks held.
+                assert!(check_fence().is_err());
+                let deadline = Instant::now() + Duration::from_millis(50);
+                assert_eq!(
+                    RouteTable::lock_registration_file_until(&path, deadline)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::TimedOut
+                );
+            }))
+            .unwrap();
+            assert!(
+                check_fence().is_ok(),
+                "response wait held the lifecycle fence"
+            );
+            assert!(RouteTable::lock_registration_file(&path).is_ok());
+            fl_core::TurnDeliveryOutcome::Accepted { turn_id: None }
+        });
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/selected/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
     }
 
     #[test]
@@ -11982,6 +12098,10 @@ mod tests {
         let session = "thread";
         state.mark_codex_prompt_in_flight(session, Completion::queued(None, "queued", None));
         state.mark_codex_prompt_in_flight(session, Completion::steered(None, "turn".into()));
+        state
+            .claim_interrupt(session, session, None)
+            .unwrap()
+            .accept();
         let guard = state.prompt_queues.lock().unwrap();
         assert!(
             guard.in_flight[session]

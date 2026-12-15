@@ -152,6 +152,25 @@ impl HostedExitIncident {
         self.launch.take().is_some()
     }
 
+    pub(super) fn live_generation(
+        &self,
+        runtime: &dyn SessionRuntime,
+        record: &HostedSessionRecord,
+    ) -> Result<Option<&str>, LifecycleError> {
+        let Some(launch) = self.launch.as_ref() else {
+            return Ok(None);
+        };
+        // A matching registration alone cannot establish ownership of a new epoch.
+        if !is_valid_hydration_generation(&launch.generation)
+            || !runtime.owns_host_stream(&launch.stream, &record.session_id)
+        {
+            return Err(LifecycleError::Conflict(
+                "cannot verify the original hosted launch".into(),
+            ));
+        }
+        Ok(Some(&launch.generation))
+    }
+
     pub(super) fn keep_live_launch(
         &mut self,
         runtime: &dyn SessionRuntime,

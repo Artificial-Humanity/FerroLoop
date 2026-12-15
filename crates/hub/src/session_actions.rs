@@ -17,9 +17,12 @@ use crate::lifecycle::LifecycleEnv;
 pub const MAX_MODEL_CHARS: usize = 128;
 /// `method` reported when the interrupt was planned but real dispatch is switched off.
 pub const METHOD_NOOP_TEST: &str = "noop-test";
-/// Native Stop must call admission after initialization, just before submitting once.
-pub type CodexInterrupt =
-    fn(Option<&std::path::Path>, &str, &dyn Fn() -> Result<(), String>) -> TurnDeliveryOutcome;
+/// Native Stop passes just the bounded write to admission, after initialization.
+pub type CodexInterrupt = fn(
+    Option<&std::path::Path>,
+    &str,
+    &dyn Fn(Box<dyn FnOnce() + '_>) -> Result<(), String>,
+) -> TurnDeliveryOutcome;
 /// `method` reported when the model was recorded and the vendor CLI was sent `/model <id>`.
 pub const METHOD_OPERATOR_PROMPT: &str = "operator-prompt";
 /// `method` reported when the model was recorded but nothing reached a CLI.
@@ -248,17 +251,18 @@ pub fn route_vendor(route: &VendorRoute) -> &'static str {
     }
 }
 
-/// The locked snapshot is Stop's admission point relative to Wire registration writers.
-/// The persona fence orders lifecycle changes. The sidecars are gone before any RPC.
-fn admit_codex_stop(state: &crate::HubState, selected: &RouteEntry) -> Result<(), String> {
-    let current = state
+fn admit_codex_stop(
+    state: &crate::HubState,
+    selected: &RouteEntry,
+) -> Result<Vec<std::fs::File>, String> {
+    let (current, locks) = state
         .route_files()
         .locked_snapshot()
         .map_err(|_| "cannot verify Codex registration".to_string())?;
     if current.get(&selected.persona).is_some_and(|entry| {
         entry.persona == selected.persona && entry.same_registration_identity(selected)
     }) {
-        Ok(())
+        Ok(locks)
     } else {
         Err("Codex thread registration changed".into())
     }
@@ -312,7 +316,7 @@ pub(crate) fn interrupt_hosted_codex(
                 ));
             }
         }
-        admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?;
+        let _registration = admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?;
         Ok(interrupt_route(env, route, hosted.tmux_target.as_deref()))
     })
     .map_err(|err| err.to_string())?
@@ -343,37 +347,36 @@ pub(crate) fn interrupt_external_codex(
         return rejected("native Codex interrupt is unavailable");
     };
     let persona = &selected.persona;
-    lifecycle::with_lifecycle_fence(env, persona, "interrupt", |_| {
-        // Do not keep a store guard across native I/O. A new hosted launch owns the
-        // persona even when the previous external thread still accepts commands.
-        {
-            let store = state.try_open_lifecycle_store()?;
-            let id = format!("{}:{persona}", ferrohost_codex_route_evidence::VENDOR_ID);
-            if lifecycle::get_hosted_session_by_id(&*store, &id)?
-                .is_some_and(|record| record.hosted && lifecycle::is_live_hosted(&record))
+    // Refuse known stale selections before connecting. Only the post-initialize
+    // check under both fences can admit the write.
+    if !state
+        .route_files()
+        .load()
+        .get(persona)
+        .is_some_and(|entry| entry.same_registration_identity(selected))
+    {
+        return rejected("Codex thread registration changed");
+    }
+    interrupt(env.home_override, thread, &|submit| {
+        lifecycle::with_lifecycle_fence(env, persona, "interrupt", |_| {
             {
-                return Err(LifecycleError::Conflict(
-                    "Codex thread is now hosted".into(),
-                ));
+                let store = state.try_open_lifecycle_store()?;
+                let id = format!("{}:{persona}", ferrohost_codex_route_evidence::VENDOR_ID);
+                if lifecycle::get_hosted_session_by_id(&*store, &id)?
+                    .is_some_and(|record| record.hosted && lifecycle::is_live_hosted(&record))
+                {
+                    return Err(LifecycleError::Conflict(
+                        "Codex thread is now hosted".into(),
+                    ));
+                }
             }
-        }
-        // Avoid opening a connection for a known stale selection. Only the post-initialize
-        // callback can admit the write, since Wire may register during connection setup.
-        if !state
-            .route_files()
-            .load()
-            .get(persona)
-            .is_some_and(|entry| entry.same_registration_identity(selected))
-        {
-            return Err(LifecycleError::Conflict(
-                "Codex thread registration changed".into(),
-            ));
-        }
-        Ok(interrupt(env.home_override, thread, &|| {
-            admit_codex_stop(state, selected)
-        }))
+            let _registration =
+                admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?;
+            submit();
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
     })
-    .unwrap_or_else(|e| rejected(&e.to_string()))
 }
 
 /// Interrupt the turn running on `route` and return the `method` label.
