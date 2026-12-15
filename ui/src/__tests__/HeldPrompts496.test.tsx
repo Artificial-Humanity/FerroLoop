@@ -188,22 +188,30 @@ describe("held operator prompts (#496 defect 1)", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("keeps a retained Hub draft until every attachment can be restored", async () => {
-    const target = "sess-retained-files";
+  it.each([true, false])("keeps a refused Hub draft until every attachment can be restored (retained=%s)", async (retained) => {
+    const target = `sess-retained-files-${retained}`;
     const files = ["first.txt", "second.txt"].map((name) => ({
       name, media_type: "text/plain", url: `/api/v1/attachments/${name}`, path: name,
     }));
     const item = heldItem({ id: "retained-files", session_id: target, prompt: "Keep both attachments",
-      hold_reason: null, delivery_state: "refused", retained_as_draft: true, attachments: files });
+      hold_reason: null, delivery_state: "refused", retained_as_draft: retained, attachments: files });
     const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
+    if (!retained) {
+      writeParkedPromptDraft(scope, {
+        id: item.id, sessionId: target, epoch: "hub-1", text: item.prompt, queuedText: item.prompt, files, recovery: "refused",
+      });
+    }
     const readFile = vi.spyOn(client, "getQueuedPromptAttachment")
       .mockResolvedValueOnce(new Blob(["first"]))
       .mockRejectedValueOnce(new HubApiError(503, "Try again"))
       .mockResolvedValue(new Blob(["available"]));
-    const cancel = vi.fn().mockResolvedValue(undefined);
+    const cancel = vi.spyOn(client, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: target, prompt_id: item.id, status: "cancelled", queue: [],
+    });
     render(<ChatPane agentName={target} adapter="claude" sessionId={target} apiClient={client}
       authority={{ tier: "owner", login: "owner" }} queueEpoch="hub-1" turns={[]} queue={[item]}
-      onCancelQueued={cancel} />);
+      onCancelQueued={retained ? (id) => client.cancelQueuedPrompt(target, id) : undefined} />);
 
     const restore = screen.getByRole("button", { name: "Restore draft" });
     fireEvent.click(restore);
@@ -211,14 +219,35 @@ describe("held operator prompts (#496 defect 1)", () => {
     expect(restore).toBeEnabled();
     expect(cancel).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Message")).toHaveValue("");
-    expect(readParkedPromptDrafts(parkedPromptDraftScope(client.getBaseUrl(), "owner", target))).toEqual([]);
+    expect(readParkedPromptDrafts(scope)).toHaveLength(retained ? 0 : 1);
 
     fireEvent.click(restore);
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue(item.prompt));
     expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent("first.txt");
     expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent("second.txt");
     expect(readFile).toHaveBeenCalledTimes(4);
-    expect(cancel).toHaveBeenCalledExactlyOnceWith(item.id);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(target, item.id);
+  });
+
+  it("keeps the Hub source when browser storage cannot stage a retained draft", async () => {
+    const target = "retained-draft-storage-unavailable";
+    const item = heldItem({ session_id: target, delivery_state: "refused", retained_as_draft: true });
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const cancel = vi.spyOn(client, "cancelQueuedPrompt");
+    const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage is full", "QuotaExceededError");
+    });
+    try {
+      render(<ChatPane agentName={target} sessionId={target} apiClient={client}
+        authority={{ tier: "owner", login: "owner" }} queueEpoch="hub-1" turns={[]} queue={[item]} />);
+      fireEvent.click(screen.getByRole("button", { name: "Restore draft" }));
+      expect(await screen.findByText(/Could not save the complete draft/)).toBeVisible();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Restore draft" })).toBeEnabled();
+      expect(screen.getByLabelText("Message")).toHaveValue("");
+    } finally {
+      storage.mockRestore();
+    }
   });
 
   it.each(["the composer changes", "the DELETE reply is lost"] as const)(
@@ -244,8 +273,8 @@ describe("held operator prompts (#496 defect 1)", () => {
         .mockRejectedValueOnce(new HubApiError(404, "Draft already removed"));
       const props = { agentName: target, adapter: "claude", sessionId: target, apiClient: client,
         authority: { tier: "owner", login: "owner" } as const, queueEpoch: "hub-1", turns: [] };
-      const { rerender } = render(<ChatPane {...props} queue={[item]} />);
-      const composer = screen.getByLabelText("Message");
+      const { rerender, unmount } = render(<ChatPane {...props} queue={[item]} />);
+      let composer = screen.getByLabelText("Message");
       const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
 
       expect(readParkedPromptDrafts(scope)).toHaveLength(0);
@@ -260,6 +289,10 @@ describe("held operator prompts (#496 defect 1)", () => {
       const newDraft = replyLost ? "" : "Independent new draft";
       if (replyLost) {
         await act(async () => loseReply(new TypeError("Lost DELETE reply")));
+        unmount();
+        sessionDraftMemory.clear();
+        render(<ChatPane {...props} queue={[]} />);
+        composer = screen.getByLabelText("Message");
       } else {
         fireEvent.change(composer, { target: { value: newDraft } });
         rerender(<ChatPane {...props} queue={[]} />);

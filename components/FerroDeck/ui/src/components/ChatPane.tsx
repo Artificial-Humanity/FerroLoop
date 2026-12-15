@@ -781,6 +781,7 @@ export interface SessionDraft {
 export const sessionDraftMemory = new Map<string, SessionDraft>();
 
 export const DRAFT_STORAGE_PREFIX = "ferrodeck.draft.";
+const RESTORED_DRAFT_PREFIX = "\0restored.";
 
 function loadSessionDraft(targetKey: string): SessionDraft {
   const cached = targetKey ? sessionDraftMemory.get(targetKey) : undefined;
@@ -791,6 +792,12 @@ function loadSessionDraft(targetKey: string): SessionDraft {
   try {
     if (targetKey && typeof window !== "undefined" && window.localStorage) {
       storedText = window.localStorage.getItem(DRAFT_STORAGE_PREFIX + targetKey) ?? "";
+      if (storedText && targetKey.startsWith(RESTORED_DRAFT_PREFIX)) {
+        const draft = JSON.parse(storedText) as Partial<SessionDraft>;
+        if (typeof draft.promptText === "string" && Array.isArray(draft.attachments)) {
+          return { promptText: draft.promptText, attachments: draft.attachments };
+        }
+      }
     }
   } catch {
     // Ignore storage errors.
@@ -798,13 +805,15 @@ function loadSessionDraft(targetKey: string): SessionDraft {
   return { promptText: storedText, attachments: [] };
 }
 
-function saveSessionDraft(targetKey: string, draft: SessionDraft): void {
-  sessionDraftMemory.set(targetKey, draft);
+function saveSessionDraft(targetKey: string, draft: SessionDraft, requireStorage = false): boolean {
   try {
-    window.localStorage.setItem(DRAFT_STORAGE_PREFIX + targetKey, draft.promptText);
+    const stored = targetKey.startsWith(RESTORED_DRAFT_PREFIX) ? JSON.stringify(draft) : draft.promptText;
+    window.localStorage.setItem(DRAFT_STORAGE_PREFIX + targetKey, stored);
   } catch {
-    // The draft remains available in memory when storage is unavailable.
+    if (requireStorage) return false;
   }
+  sessionDraftMemory.set(targetKey, draft);
+  return true;
 }
 
 function isKnownPromptRefusal(error: unknown): error is HubApiError {
@@ -823,6 +832,14 @@ function clearSessionDraft(targetKey: string): void {
   } catch {
     // Ignore storage errors.
   }
+}
+
+function selectSessionDraft(target: string, restoredKey: string | null): { key: string; draft: SessionDraft } {
+  if (restoredKey) {
+    const draft = loadSessionDraft(restoredKey);
+    if (draft.promptText || draft.attachments.length) return { key: restoredKey, draft };
+  }
+  return { key: target, draft: loadSessionDraft(target) };
 }
 
 export interface ChatPaneProps {
@@ -981,27 +998,29 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   >("all");
   useActiveTimeZone();
   const targetSessionOrAgent = sessionId || agentName || "";
-  const initialDraftRef = React.useRef<SessionDraft | null>(null);
-  if (initialDraftRef.current === null) {
-    initialDraftRef.current = loadSessionDraft(targetSessionOrAgent);
-  }
+  const defaultDraftKey = targetSessionOrAgent.startsWith("\0") ? `\0session.${targetSessionOrAgent}` : targetSessionOrAgent;
+  const restoredDraftKey = authority?.tier === "owner" && apiClient && targetSessionOrAgent
+    ? `${RESTORED_DRAFT_PREFIX}${JSON.stringify([apiClient.getBaseUrl(), authority.login, targetSessionOrAgent])}`
+    : null;
+  const [draftKey, setDraftKey] = React.useState(() => selectSessionDraft(defaultDraftKey, restoredDraftKey).key);
   const [promptText, setPromptText] = React.useState<string>(
-    initialDraftRef.current.promptText,
+    () => loadSessionDraft(draftKey).promptText,
   );
   const [alwaysSendNow, setAlwaysSendNow] = React.useState<boolean>(() =>
     readInitialAlwaysSendNow(),
   );
   const [attachments, setAttachments] = React.useState<PromptAttachment[]>(
-    initialDraftRef.current.attachments,
+    () => loadSessionDraft(draftKey).attachments,
   );
   // Render-phase draft load on target switch: swap in the incoming
   // target's draft before commit so effects never see the new target
   // paired with the old target's draft.
-  const [prevDraftTarget, setPrevDraftTarget] =
-    React.useState<string>(targetSessionOrAgent);
-  if (prevDraftTarget !== targetSessionOrAgent) {
-    const draft = loadSessionDraft(targetSessionOrAgent);
-    setPrevDraftTarget(targetSessionOrAgent);
+  const draftIdentity = restoredDraftKey ?? defaultDraftKey;
+  const [previousDraftIdentity, setPreviousDraftIdentity] = React.useState(draftIdentity);
+  if (previousDraftIdentity !== draftIdentity) {
+    const { key, draft } = selectSessionDraft(defaultDraftKey, restoredDraftKey);
+    setPreviousDraftIdentity(draftIdentity);
+    setDraftKey(key);
     setPromptText(draft.promptText);
     setAttachments(draft.attachments);
   }
@@ -1102,15 +1121,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const displayTarget = agentDisplayName || agentName || sessionId || "Agent";
 
   React.useEffect(() => {
-    if (!targetSessionOrAgent) {
+    if (!draftKey) {
       return;
     }
     if (promptText.length === 0 && attachments.length === 0) {
-      clearSessionDraft(targetSessionOrAgent);
+      clearSessionDraft(draftKey);
       return;
     }
-    saveSessionDraft(targetSessionOrAgent, { promptText, attachments });
-  }, [promptText, attachments, targetSessionOrAgent]);
+    saveSessionDraft(draftKey, { promptText, attachments });
+  }, [promptText, attachments, draftKey]);
 
   const contextEstimate = React.useMemo(
     () =>
@@ -1967,7 +1986,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const handleRestoreQueuedDraft = async (item: QueuedOperatorPrompt) => {
     const composerAvailable = () => !draftRef.current.promptText && !draftRef.current.attachments.length;
-    if (!canManageQueue || !item.retained_as_draft || !targetSessionOrAgent ||
+    if (!canManageQueue || !item.retained_as_draft || !targetSessionOrAgent || !restoredDraftKey ||
       !apiClient || !composerAvailable() || submitting || restoringQueuedDraft) return;
     setRestoringQueuedDraft(true);
     setSubmitError(null);
@@ -1978,9 +1997,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }));
       if (!isCurrentOperation() || !composerAvailable()) return;
       const restored = { promptText: item.prompt, attachments: files };
-      // Persist the draft before a DELETE whose response may be lost.
-      saveSessionDraft(targetSessionOrAgent, restored);
+      if (!saveSessionDraft(restoredDraftKey, restored, true)) {
+        throw new Error("Could not save the complete draft in this browser. The queued draft was kept.");
+      }
       draftRef.current = restored;
+      setDraftKey(restoredDraftKey);
       setPromptText(restored.promptText);
       setAttachments(restored.attachments);
       if (onCancelQueued) await onCancelQueued(item.id);
@@ -2011,7 +2032,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       ...(alwaysSendNow ? { send_now: true } : {}),
     };
     const submittedTarget = targetSessionOrAgent;
-    const submittedDraft = sessionDraftMemory.get(submittedTarget);
+    const submittedDraftKey = draftKey;
+    const submittedDraft = sessionDraftMemory.get(submittedDraftKey);
     const submittedAuthGeneration = authGeneration.current;
     beginTargetSubmitting(submittedTarget);
     setSubmitError(null);
@@ -2024,9 +2046,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         // Returning to that target creates a new active selection.
         if (mountedRef.current && currentTargetRef.current !== submittedTarget &&
           authGeneration.current === submittedAuthGeneration && apiClient?.getToken() === token &&
-          sessionDraftMemory.get(submittedTarget) === submittedDraft &&
+          sessionDraftMemory.get(submittedDraftKey) === submittedDraft &&
           (hasPromptDeliveryAcceptance(receipt) || isPromptQueued(receipt))) {
-          clearSessionDraft(submittedTarget);
+          clearSessionDraft(submittedDraftKey);
         }
         return;
       }
@@ -2041,7 +2063,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         return;
       }
       if (!onSendPrompt && accepted) appendConfirmedPrompt(receipt?.effective_body || payload.prompt);
-      clearSessionDraft(submittedTarget);
+      clearSessionDraft(submittedDraftKey);
       setPromptText("");
       setAttachments([]);
       if (accepted) scrollToBottom("smooth");

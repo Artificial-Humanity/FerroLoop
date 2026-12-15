@@ -18,6 +18,7 @@ import {
   formatTokenCount,
   estimateSessionContextUsage,
   hasNewTurnActivity,
+  sessionDraftMemory,
 } from "../components/ChatPane";
 import { ThinkingBlock } from "../components/ThinkingBlock";
 import { summarizeWireContent } from "../components/TurnCard";
@@ -299,6 +300,52 @@ describe("session queue receipts", () => {
     expect(screen.getByRole("searchbox", { name: "Message" })).toHaveValue(item.prompt);
     expect(send).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["lost reply", "storage unavailable", "partial download"] as const)(
+    "preserves the retained draft after %s",
+    async (failure) => {
+      const session = `retained-draft-${failure}`;
+      const item: QueuedOperatorPrompt = {
+        ...queued(session, "recoverable", "Keep this prompt and both files"),
+        retained_as_draft: true, delivery_state: "refused",
+        attachments: ["first.txt", "second.txt"].map((name) => ({
+          name, url: `/api/v1/attachments/${name}`, path: name, media_type: "text/plain",
+        })),
+      };
+      const api = new HubApiClient();
+      const files = vi.spyOn(api, "getQueuedPromptAttachment").mockResolvedValue(new Blob(["saved"]));
+      if (failure === "partial download") {
+        files.mockResolvedValueOnce(new Blob(["saved"])).mockRejectedValueOnce(new Error("File unavailable"));
+      }
+      const cancel = vi.spyOn(api, "cancelQueuedPrompt").mockRejectedValue(new TypeError("Lost the removal reply"));
+      const props = { agentName: "ferris", sessionId: session, turns: [], apiClient: api,
+        authority: { tier: "owner", login: "operator" } as const };
+      const { unmount } = render(<ChatPane {...props} queue={[item]} />);
+      const storage = failure === "storage unavailable" ? vi.spyOn(Storage.prototype, "setItem")
+        .mockImplementation(() => { throw new DOMException("Storage is full", "QuotaExceededError"); }) : null;
+      try {
+        fireEvent.click(screen.getByRole("button", { name: "Restore Draft" }));
+        const alert = await screen.findByRole("alert");
+        if (failure !== "lost reply") {
+          expect(alert).toHaveTextContent(failure === "storage unavailable"
+            ? /Could not save the complete draft/ : "File unavailable");
+          expect(cancel).not.toHaveBeenCalled();
+          expect(screen.getByRole("searchbox", { name: "Message" })).toHaveValue("");
+          return;
+        }
+        expect(alert).toHaveTextContent("Lost the removal reply");
+        expect(cancel).toHaveBeenCalledExactlyOnceWith(session, item.id);
+        unmount();
+        sessionDraftMemory.clear();
+        render(<ChatPane {...props} queue={[]} />);
+        expect(screen.getByRole("searchbox", { name: "Message" })).toHaveValue(item.prompt);
+        expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent("first.txt");
+        expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent("second.txt");
+      } finally {
+        storage?.mockRestore();
+      }
+    },
+  );
 
   it("blocks another Send Now when the result is unconfirmed", async () => {
     const session = "queue-unconfirmed-fixture";

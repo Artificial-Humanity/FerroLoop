@@ -14,6 +14,8 @@ export interface ParkedPromptDraft {
   savedAt?: number;
   /** View-only metadata carried by the current Hub snapshot. */
   retainedByHub?: true;
+  /** The browser may have the only remaining copy after a restore deletes the Hub row. */
+  stagedForRestore?: true;
   refusalDetail?: string | null;
 }
 
@@ -63,6 +65,19 @@ export function readParkedPromptDrafts(scope: string): ParkedPromptDraft[] {
   return [...readParkedPromptDraftEntries(scope).values()];
 }
 
+export function stageParkedPromptRestore(scope: string, draft: ParkedPromptDraft): boolean {
+  const key = `${scope}${draft.epoch}.${draft.id}`;
+  const { retainedByHub: _retainedByHub, ...content } = draft;
+  const saved: ParkedPromptDraft = { ...content, savedAt: Date.now(), stagedForRestore: true };
+  try {
+    window.localStorage.setItem(key, JSON.stringify(saved));
+    memory.delete(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function removeParkedDraft(key: string): void {
   memory.delete(key);
   try {
@@ -108,7 +123,7 @@ export function writeParkedPromptDraft(scope: string, draft: ParkedPromptDraft, 
   }
   if (saved.recovery) {
     const recovered = [...readParkedPromptDraftEntries(PARKED_DRAFT_PREFIX)]
-      .filter(([, entry]) => entry.recovery)
+      .filter(([, entry]) => entry.recovery && !entry.stagedForRestore)
       .sort(([, left], [, right]) => (left.savedAt ?? 0) - (right.savedAt ?? 0));
     for (const [oldest] of recovered.slice(0, Math.max(0, recovered.length - MAX_RECOVERY_DRAFTS))) {
       removeParkedDraft(oldest);

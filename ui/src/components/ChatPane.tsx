@@ -47,6 +47,7 @@ import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
 import {
   parkedPromptDraftScope,
   readParkedPromptDrafts,
+  stageParkedPromptRestore,
   writeParkedPromptDraft,
   type ParkedPromptDraft,
 } from "../lib/parkedPromptDrafts";
@@ -1024,13 +1025,17 @@ const draftListeners = new Set<
 function notifyDraft(target: string, draft: SessionDraft | null, error?: string) {
   for (const listener of draftListeners) listener(target, draft, error);
 }
-function saveSessionDraft(target: string, draft: SessionDraft) {
-  sessionDraftMemory.set(target, draft);
+const RESTORED_DRAFT_PREFIX = "\0restored.";
+
+function saveSessionDraft(target: string, draft: SessionDraft, requireStorage = false): boolean {
   try {
-    window.localStorage.setItem(DRAFT_STORAGE_PREFIX + target, draft.promptText);
+    const stored = target.startsWith(RESTORED_DRAFT_PREFIX) ? JSON.stringify(draft) : draft.promptText;
+    window.localStorage.setItem(DRAFT_STORAGE_PREFIX + target, stored);
   } catch {
-    // Storage is optional; the in-memory draft still survives target switches.
+    if (requireStorage) return false;
   }
+  sessionDraftMemory.set(target, draft);
+  return true;
 }
 
 export const DRAFT_STORAGE_PREFIX = "ferrodeck.draft.";
@@ -1044,6 +1049,12 @@ function loadSessionDraft(targetKey: string): SessionDraft {
   try {
     if (targetKey && typeof window !== "undefined" && window.localStorage) {
       storedText = window.localStorage.getItem(DRAFT_STORAGE_PREFIX + targetKey) ?? "";
+      if (storedText && targetKey.startsWith(RESTORED_DRAFT_PREFIX) && storedText.startsWith("{")) {
+        const draft = JSON.parse(storedText) as Partial<SessionDraft>;
+        if (typeof draft.promptText === "string" && Array.isArray(draft.attachments)) {
+          return { promptText: draft.promptText, attachments: draft.attachments };
+        }
+      }
     }
   } catch {
     // Ignore storage errors.
@@ -1258,7 +1269,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const readGuard = React.useRef(createTranscriptReadGuard()).current;
   const token = apiClient?.getToken();
   const principal = authority?.tier === "owner" ? authority.login : authority?.agent;
-  const identityRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, agentName, sessionId });
+  const appAuthEpoch = getPromptAuthEpoch?.();
+  const identity = { apiClient, token, tier: authority?.tier, principal, agentName, sessionId, appAuthEpoch };
+  const identityRef = React.useRef(identity);
   const getAuthEpochRef = React.useRef(getPromptAuthEpoch);
   getAuthEpochRef.current = getPromptAuthEpoch;
   const ownerRef = React.useRef<TranscriptReadOwner>({
@@ -1267,7 +1280,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const resetPendingRef = React.useRef(false);
   const previousIdentity = identityRef.current;
   const authChanged = previousIdentity.apiClient !== apiClient || previousIdentity.token !== token ||
-    previousIdentity.tier !== authority?.tier || previousIdentity.principal !== principal;
+    previousIdentity.tier !== authority?.tier || previousIdentity.principal !== principal ||
+    previousIdentity.appAuthEpoch !== appAuthEpoch;
   const selectionChanged = previousIdentity.agentName !== agentName || previousIdentity.sessionId !== sessionId;
   if (authChanged || selectionChanged) {
     resetPendingRef.current = false;
@@ -1279,7 +1293,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       agentKey: agentName || "",
       sessionId: sessionId || null,
     };
-    identityRef.current = { apiClient, token, tier: authority?.tier, principal, agentName, sessionId };
+    identityRef.current = identity;
   }
   const owner = ownerRef.current;
   const [snapshot, setSnapshotState] = React.useState<TranscriptSnapshot | null>(null);
@@ -1385,7 +1399,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const recoveryScope = authority?.tier === "owner" && apiClient && targetSessionOrAgent
     ? parkedPromptDraftScope(apiClient.getBaseUrl(), authority.login, agentName?.trim().toLowerCase() || targetSessionOrAgent)
     : null;
-  const restoredDraftKey = recoveryScope ? `\0restored.${recoveryScope}${encodeURIComponent(targetSessionOrAgent)}` : null;
+  const restoredDraftKey = recoveryScope ? `${RESTORED_DRAFT_PREFIX}${recoveryScope}${encodeURIComponent(targetSessionOrAgent)}` : null;
   const [draftKey, setDraftKey] = React.useState(() => selectSessionDraft(defaultDraftKey, restoredDraftKey).key);
   const [promptText, setPromptText] = React.useState(() => loadSessionDraft(draftKey).promptText);
   const [alwaysSendNow, setAlwaysSendNow] = React.useState<boolean>(() =>
@@ -1428,10 +1442,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const submitting = Boolean(targetSessionOrAgent && pendingPrompts.has(targetSessionOrAgent));
   const receiptTarget = JSON.stringify([
     apiClient?.getBaseUrl(), apiClient?.getPrincipalKey?.(), authority?.tier,
-    authority?.tier === "owner" ? authority.login : authority?.agent, targetSessionOrAgent,
+    authority?.tier === "owner" ? authority.login : authority?.agent,
+    appAuthEpoch ?? owner.authEpoch, targetSessionOrAgent,
   ]);
   const exactQueueTarget = Boolean(sessionId && !isSyntheticSessionId(sessionId));
-  const queueReceiptTarget = JSON.stringify([receiptTarget, exactQueueTarget ? null : owner.selectionEpoch]);
+  const queueReceiptTarget = JSON.stringify([
+    receiptTarget, exactQueueTarget ? null : owner.selectionEpoch,
+  ]);
   const queueReceipt = sessionDeliveryReceipts.get(queueReceiptTarget);
   const deliveryReceipt = queueReceipt?.text ? queueReceipt : sessionDeliveryReceipts.get(receiptTarget);
   const deliveryStatus = deliveryReceipt?.text;
@@ -1500,9 +1517,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const effectiveError = error ?? (readStateMatches ? internalError : null);
 
   // Async callbacks retain their dispatch owner; they cannot borrow a later render's authority.
-  const isCurrentOperation = () => mountedRef.current && !resetPendingRef.current &&
-    sameTranscriptOwner(owner, ownerRef.current) && identityRef.current.apiClient === apiClient &&
+  const isCurrentAuthentication = () => appAuthEpoch !== null && appAuthEpoch === getAuthEpochRef.current?.() &&
+    owner.authEpoch === ownerRef.current.authEpoch && identityRef.current.apiClient === apiClient &&
     apiClient?.getToken() === token;
+  const isCurrentOperation = () => mountedRef.current && !resetPendingRef.current &&
+    sameTranscriptOwner(owner, ownerRef.current) && isCurrentAuthentication();
 
   const parkedDrafts = React.useMemo(() => recoveryScope ? readParkedPromptDrafts(recoveryScope) : [], [recoveryScope, promptUpdates]);
   const retainedDrafts: ParkedPromptDraft[] = !recoveryScope || !queueEpochEvidence ? [] : observedQueue
@@ -2594,7 +2613,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setRecovering(true);
     setSubmitError(null);
     try {
-      const stagedAttachments = restore && draft.retainedByHub
+      const deletesHubRow = draft.recovery === "session_replaced" || draft.recovery === "refused";
+      const stagedAttachments = restore && deletesHubRow
         ? readParkedPromptDrafts(recoveryScope)
           .find((item) => item.id === draft.id && item.epoch === draft.epoch)?.attachments
         : undefined;
@@ -2608,26 +2628,25 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         files = restored.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
       }
       if (!accepts() || (restore && !composerAvailable())) return;
-      if (restore && draft.retainedByHub) {
+      if (restore && deletesHubRow) {
         if (files.length !== (draft.attachmentCount ?? draft.files.length)) {
           throw new Error("Could not recover every attachment. The draft was kept. Try again.");
         }
-        // A DELETE can succeed even if its reply is lost or the composer changes while waiting.
-        writeParkedPromptDraft(recoveryScope, { ...draft, attachments: files, retainedByHub: undefined });
-        if (files.length > 0 && !readParkedPromptDrafts(recoveryScope).some((saved) =>
-          saved.id === draft.id && saved.epoch === draft.epoch && saved.attachments?.length === files.length
-        )) {
-          throw new Error("Could not keep a local copy of every attachment. The draft was kept.");
+        if (!stageParkedPromptRestore(recoveryScope, { ...draft, attachments: files })) {
+          throw new Error("Could not save the complete draft in this browser. The queued draft was kept.");
         }
         refreshPendingPrompts();
       }
-      if (draft.recovery === "session_replaced" || draft.recovery === "refused") {
+      if (deletesHubRow) {
         try {
           if (draft.retainedByHub && onCancelQueued) {
             await onCancelQueued(draft.id);
           } else {
             const target = draft.retainedByHub ? targetSessionOrAgent : draft.sessionId;
             const response = await apiClient.cancelQueuedPrompt(target, draft.id);
+            if (!promptReceiptMatchesTarget(target, target, response)) {
+              throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+            }
             if (accepts() && !onCancelQueued && target === targetSessionOrAgent) {
               adoptPromptMetadata(response);
               setInternalQueue(response.queue);
@@ -2640,7 +2659,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (!accepts() || (restore && !composerAvailable())) return;
       if (restore) {
         const restored = { promptText: draft.text, attachments: files };
-        saveSessionDraft(restoredDraftKey, restored);
+        const saved = saveSessionDraft(restoredDraftKey, restored, deletesHubRow);
+        if (deletesHubRow && !saved) {
+          setSubmitError("Could not save the restored composer. A complete recovery copy is available below.");
+          return;
+        }
         draftRef.current = restored;
         currentDraftKeyRef.current = restoredDraftKey;
         setDraftKey(restoredDraftKey);
@@ -2670,7 +2693,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
-    if (!canManageQueue || !targetSessionOrAgent || (!onSendQueuedNow && !apiClient)) return;
+    if (!canManageQueue || !targetSessionOrAgent || !isCurrentAuthentication() || (!onSendQueuedNow && !apiClient)) return;
     const submittedTarget = targetSessionOrAgent;
     const authEpoch = getAuthEpochRef.current?.();
     // Composer-held prompts are known not to have landed and remain retryable.
@@ -2682,15 +2705,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     sessionDeliveryReceipts.set(queueReceiptTarget, receipt);
     const remember = (result: SessionDeliveryReceipt) => {
       const current = isCurrentOperation();
-      // Exact sessions can retain history across navigation. Only a current
-      // operation can publish its completion to the rendered pane.
-      if (exactQueueTarget || current) Object.assign(receipt, result);
-      if (current && sessionDeliveryReceipts.get(queueReceiptTarget) === receipt) refreshPendingPrompts();
+      if (!isCurrentAuthentication() || (!exactQueueTarget && !current)) return;
+      if (result.stage === "unconfirmed") fenceQueuedPrompt(queueReceiptTarget, promptId);
+      if (sessionDeliveryReceipts.get(queueReceiptTarget) === receipt) Object.assign(receipt, result);
+      if (current || (mountedRef.current && exactQueueTarget && currentTargetRef.current === submittedTarget)) {
+        refreshPendingPrompts();
+      }
     };
-    const markUnconfirmed = () => {
-      if (exactQueueTarget || isCurrentOperation()) fenceQueuedPrompt(queueReceiptTarget, promptId);
-      remember({ stage: "unconfirmed", text: UNCONFIRMED_PROMPT_DELIVERY });
-    };
+    const markUnconfirmed = () => remember({ stage: "unconfirmed", text: UNCONFIRMED_PROMPT_DELIVERY });
     let response: PromptResponse | undefined;
     setSubmitError(null);
     refreshPendingPrompts();
@@ -2753,6 +2775,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         await onCancelQueued(promptId);
       } else if (apiClient) {
         const res = await apiClient.cancelQueuedPrompt(submittedTarget, promptId);
+        if (!promptReceiptMatchesTarget(submittedTarget, sessionId, res)) {
+          throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+        }
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
@@ -2788,6 +2813,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           promptId,
           trimmed,
         );
+        if (!promptReceiptMatchesTarget(submittedTarget, sessionId, res)) {
+          throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+        }
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
@@ -2905,7 +2933,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       } else if (codexSendNow) {
         res = codexSendNowReceipt(submittedTarget, res);
       }
-      if (res?.delivery_stage === "held" && !sameSubmissionAuth()) return;
+      if (!sameSubmissionAuth()) return;
       const wasQueued = isPromptQueued(res);
       const deliveryFailed = isPromptDeliveryFailure(res);
       const queuedItem = res?.queued_prompt;

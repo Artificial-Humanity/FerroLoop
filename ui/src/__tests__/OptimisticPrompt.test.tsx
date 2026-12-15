@@ -52,7 +52,7 @@ describe("optimistic prompt submission", () => {
     await act(async () => fireEvent.click(screen.getByTestId("queued-send-now-q1")));
     expect(onSendQueuedNow).toHaveBeenCalledWith("q1");
   });
-  it("fences a lost Claude Send Now reply only in the dispatched Hub session and principal", async () => {
+  it("fences a lost Claude Send Now reply only in the dispatched Hub session and authentication", async () => {
     const target = "claude-queue-original";
     const item = { id: "claude-queue-retry", session_id: target, prompt: "Send once", by: "owner", created_at: "now" };
     const receipt = deferred<PromptResponse>();
@@ -66,21 +66,79 @@ describe("optimistic prompt submission", () => {
     const { rerender } = render(pane("first-owner", target));
 
     fireEvent.click(button());
-    rerender(pane("second-owner", target));
+    rerender(pane("first-owner", "claude-queue-other"));
     await act(async () => { receipt.reject(new TypeError("Lost HTTP reply")); });
     expect(button()).toBeEnabled();
     expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
 
-    rerender(pane("first-owner", target, otherHub));
-    expect(button()).toBeEnabled();
-    rerender(pane("first-owner", "claude-queue-other"));
-    expect(button()).toBeEnabled();
     rerender(pane("first-owner", target));
     expect(screen.getByText(/Delivery unconfirmed/)).toBeVisible();
     expect(screen.getByTestId(`queued-diagnostics-${item.id}`)).toHaveTextContent("Unconfirmed.");
     expect(button()).toBeDisabled();
     fireEvent.click(button());
     expect(sendNow).toHaveBeenCalledOnce();
+    rerender(pane("first-owner", target, otherHub));
+    expect(button()).toBeEnabled();
+    rerender(pane("second-owner", target));
+    expect(button()).toBeEnabled();
+  });
+
+  it("ignores a lost Send Now receipt after the same cookie owner pairs again", async () => {
+    const target = "cookie-queue-target";
+    const receipt = deferred<PromptResponse>();
+    const sendNow = vi.fn(() => receipt.promise);
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const item = { id: "cookie-queue", session_id: target, prompt: "New owner login uses the same name", by: "owner", created_at: "now" };
+    let authEpoch = 1;
+    const pane = () => <ChatPane authority={{ tier: "owner", login: "owner" }} sessionId={target}
+      adapter="claude" turns={[]} queue={[item]} apiClient={client}
+      getPromptAuthEpoch={() => authEpoch} onSendQueuedNow={sendNow} />;
+    const { rerender } = render(pane());
+    fireEvent.click(screen.getByTestId("queued-send-now-cookie-queue"));
+    expect(sendNow).toHaveBeenCalledOnce();
+    authEpoch++;
+    rerender(pane());
+    await act(async () => { receipt.reject(new TypeError("Lost reply from the first login")); });
+    expect(screen.getByTestId("queued-send-now-cookie-queue")).toBeEnabled();
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+  });
+
+  it("keeps the exact queue fence when the chat remounts within the same App authentication", async () => {
+    const target = "remounted-queue-target";
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const item = { id: "remounted-queue", session_id: target, prompt: "Do not retry automatically", by: "owner", created_at: "now" };
+    const sendNow = vi.fn(async () => { throw new TypeError("Lost HTTP reply"); });
+    const pane = (authority?: { tier: "owner"; login: string }) => <ChatPane authority={authority} sessionId={target}
+      adapter="claude" turns={[]} queue={[item]} apiClient={client} onSendQueuedNow={sendNow}
+      getPromptAuthEpoch={() => 4} />;
+    const owner = { tier: "owner", login: "owner" } as const;
+    const { rerender, unmount } = render(pane());
+    rerender(pane(owner));
+    fireEvent.click(screen.getByTestId("queued-send-now-remounted-queue"));
+    await waitFor(() => expect(screen.getByTestId("queued-send-now-remounted-queue")).toBeDisabled());
+    unmount();
+    render(pane(owner));
+    expect(screen.getByTestId("queued-send-now-remounted-queue")).toBeDisabled();
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeVisible();
+  });
+
+  it("does not report an old composer receipt after a same-owner cookie re-pair", async () => {
+    const receipt = deferred<PromptResponse>();
+    const onSendPrompt = vi.fn(() => receipt.promise);
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    let authEpoch = 1;
+    const pane = () => <ChatPane authority={{ tier: "owner", login: "owner" }} sessionId="cookie-composer"
+      adapter="codex" turns={[]} apiClient={client} getPromptAuthEpoch={() => authEpoch} onSendPrompt={onSendPrompt} />;
+    const { rerender } = render(pane());
+    fireEvent.change(input(), { target: { value: "First login's prompt" } });
+    send();
+    expect(onSendPrompt).toHaveBeenCalledOnce();
+    authEpoch++;
+    rerender(pane());
+    await act(async () => receipt.resolve({
+      session_id: "cookie-composer", delivery_stage: "app_server_accepted", delivered: true,
+    }));
+    expect(screen.queryByText(/Codex app server accepted the submission/)).toBeNull();
   });
 
   it.each([false, true])("rejects a direct receipt for a different session (queued=%s)", async (queued) => {

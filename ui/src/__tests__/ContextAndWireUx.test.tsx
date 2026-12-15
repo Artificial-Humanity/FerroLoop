@@ -18,6 +18,7 @@ import {
   transcriptPollIntervalMs,
 } from "../App";
 import { HubWsClient } from "../api/ws";
+import { parseVendorCatalogResponse } from "../api/vendors";
 import {
   ALWAYS_SEND_NOW_STORAGE_KEY,
   ChatPane,
@@ -30,8 +31,9 @@ import {
 } from "../components/ChatPane";
 import { ThinkingBlock } from "../components/ThinkingBlock";
 import { summarizeWireContent } from "../components/TurnCard";
-import { promptReceiptMatchesTarget, type PromptRequest, type PromptResponse, type SessionTranscriptResponse, type TranscriptTurn } from "../types/api";
-import { TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
+import { promptReceiptMatchesTarget, type DiscoveredSessionSummary, type PromptRequest, type PromptResponse, type SessionTranscriptResponse, type TranscriptTurn } from "../types/api";
+import { TEST_PROJECTS, TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
+import { goldenCatalogJson, launchVendors } from "./fixtures/vendors";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -2313,10 +2315,10 @@ describe("App transcript observation ownership", () => {
   const observed = (content: string) => response({ session_id: "session-a", turns: content ? [turn({ index: 0, content })] : [], queue: [], is_busy: false });
   function harness(
     initialRead?: (target: string) => Promise<Response>,
-    { adapter = "claude", send, sessionDiscovered = true }:
-      { adapter?: string; send?: (request: PromptRequest) => Response; sessionDiscovered?: boolean } = {},
+    { adapter = "claude", send, sessionDiscovered = true, projects = [] }:
+      { adapter?: string; send?: (request: PromptRequest) => Response; sessionDiscovered?: boolean; projects?: typeof TEST_PROJECTS } = {},
   ) {
-    let sessions = sessionDiscovered
+    let sessions: DiscoveredSessionSummary[] = sessionDiscovered
       ? [{ id: "session-a", source: "route", adapter, persona: "ferris", status: "active", updated_at: "t1" }]
       : [];
     let rosterRoutes: typeof sessions = [];
@@ -2332,6 +2334,7 @@ describe("App transcript observation ownership", () => {
       }
       if (url.endsWith("/agents")) return response({ agents: TEST_WORKSPACE_AGENTS, routes: rosterRoutes });
       if (url.endsWith("/sessions")) return readSessions();
+      if (url.endsWith("/projects")) return response({ projects });
       return response({});
     });
     const api = new HubApiClient({ fetchImpl: fetchImpl as typeof fetch });
@@ -2339,6 +2342,80 @@ describe("App transcript observation ownership", () => {
     const view = render(<App apiClient={api} wsClient={ws} />);
     return { ...view, api, ws, fetchImpl, setRead: (next: typeof read) => { read = next; }, setSessionsRead: (next: typeof readSessions) => { readSessions = next; }, setSessions: (next: typeof sessions) => { sessions = next; }, setRosterRoutes: (next: typeof rosterRoutes) => { rosterRoutes = next; }, refresh: (data?: Record<string, unknown>) => act(() => listener?.({ type: "event", topic: "session", event: data ? "prompt_sent" : "updated", data: data ?? {} })) };
   }
+
+  it("holds prompt and queue receipts to the launched session when discovery lists only its sibling", async () => {
+    const launched = "codex:ferris";
+    const native = "new-native-thread";
+    const sibling = "older-same-persona-session";
+    const item = { id: "launched-queue", session_id: launched, prompt: "Prompt held in new launch", by: "owner", created_at: "now" };
+    const h = harness(async (url) => {
+      const session = url.includes(encodeURIComponent(launched)) ? launched : url.includes(native) ? native : sibling;
+      return response({ session_id: session, turns: [], queue: session === launched ? [item] : [], is_busy: false });
+    }, { sessionDiscovered: false, projects: TEST_PROJECTS });
+    const older = { id: sibling, source: "route", adapter: "codex", persona: "ferris", status: "active", updated_at: "t1",
+      hosted_launch: { session_id: launched, hydration_generation: "old-launch-generation" } };
+    h.setSessions([older]);
+    vi.spyOn(h.api, "getVendors").mockResolvedValue(launchVendors(["codex"]));
+    vi.spyOn(h.api, "getVendorCatalog").mockImplementation(async (vendor) => parseVendorCatalogResponse(goldenCatalogJson(vendor), vendor));
+    vi.spyOn(h.api, "spinUpSession").mockResolvedValue({
+      session_id: launched, persona: "ferris", project: "FerroLoop", role: "lead",
+      vendor: "codex", node_id: "local", hosted: true, status: "running", hydration_dispatched: true,
+      hydration_generation: "new-launch-generation",
+    });
+    const foreignReceipt: PromptResponse = {
+      session_id: sibling, delivery_stage: "app_server_accepted", delivered: true,
+      effective_body: "Foreign optimistic turn", is_busy: true,
+      queue: [{ ...item, id: "foreign-row", prompt: "Foreign queue entry" }],
+    };
+    const post = vi.spyOn(h.api, "sendSessionPrompt").mockResolvedValue(foreignReceipt);
+    const sendQueued = vi.spyOn(h.api, "sendQueuedPromptNow").mockResolvedValue(foreignReceipt);
+    const patchQueued = vi.spyOn(h.api, "updateQueuedPrompt").mockResolvedValue({
+      session_id: sibling, prompt_id: item.id, status: "updated", queued_prompt: item, queue: [],
+    });
+
+    fireEvent.click(await screen.findByTestId("spin-up-agent-btn"));
+    fireEvent.change(await screen.findByTestId("spin-up-persona-input"), { target: { value: "ferris" } });
+    fireEvent.change(screen.getByTestId("spin-up-project-select"), { target: { value: "ferroloop" } });
+    const launch = screen.getByTestId("spin-up-submit-btn");
+    await waitFor(() => expect(launch).toBeEnabled());
+    fireEvent.click(launch);
+    await waitFor(() => expect(screen.queryByTestId("spin-up-agent-modal")).toBeNull());
+    await screen.findByText(item.prompt);
+
+    const composer = screen.getByLabelText("Message", { exact: true });
+    fireEvent.change(composer, { target: { value: "Keep this unconfirmed draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    await screen.findByText(/Delivery unconfirmed/);
+    expect(post).toHaveBeenCalledExactlyOnceWith(launched, expect.objectContaining({ prompt: "Keep this unconfirmed draft" }));
+    expect(screen.queryByText("Keep this unconfirmed draft")).toBeNull();
+    expect(screen.queryByText("Foreign optimistic turn")).toBeNull();
+    expect(screen.queryByText("Foreign queue entry")).toBeNull();
+
+    fireEvent.click(screen.getByTestId(`queued-edit-${item.id}`));
+    fireEvent.change(screen.getByTestId(`queued-edit-input-${item.id}`), { target: { value: "Do not apply a sibling receipt" } });
+    fireEvent.click(screen.getByTestId(`queued-save-${item.id}`));
+    await waitFor(() => expect(patchQueued).toHaveBeenCalledExactlyOnceWith(launched, item.id, "Do not apply a sibling receipt"));
+    await waitFor(() => expect(screen.getByTestId(`queued-edit-input-${item.id}`)).toBeVisible());
+    fireEvent.click(screen.getByTestId(`queued-edit-cancel-${item.id}`));
+    fireEvent.click(screen.getByTestId(`queued-send-now-${item.id}`));
+    await waitFor(() => expect(sendQueued).toHaveBeenCalledExactlyOnceWith(launched, item.id));
+    await waitFor(() => expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled());
+    expect(screen.queryByText("Foreign optimistic turn")).toBeNull();
+    expect(screen.queryByText("Foreign queue entry")).toBeNull();
+
+    h.setSessions([older, { ...older, id: native,
+      hosted_launch: { session_id: launched, hydration_generation: "new-launch-generation" } }]);
+    h.refresh();
+    await waitFor(() => expect(screen.getByTestId("session-selector")).toHaveValue(native));
+    post.mockResolvedValueOnce({
+      session_id: native, delivery_stage: "app_server_accepted", delivered: true,
+      effective_body: "Confirmed by the launched native session",
+    });
+    fireEvent.change(screen.getByLabelText("Message", { exact: true }), { target: { value: "Send to the confirmed native session" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith(native, expect.objectContaining({ prompt: "Send to the confirmed native session" })));
+    expect(await screen.findByText(/Codex app server accepted the submission/)).toBeVisible();
+  });
 
   it("keeps ordinary Send visible through uncertain completion and a Hub-observed queue drain", async () => {
     const sessionId = "session-a";

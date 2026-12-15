@@ -7,6 +7,7 @@ import {
   isSyntheticSessionId,
   promptReceiptMatchesTarget,
   unconfirmedPromptReceipt,
+  UNCONFIRMED_PROMPT_DELIVERY,
   resolveLivenessState,
 } from "./types/api";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -2612,6 +2613,7 @@ export const App: React.FC<AppProps> = ({
         sessionId: string | null;
         hydrationDispatched?: boolean;
         hydrationStatus?: HydrationStatus;
+        hydrationGeneration?: string;
         warnings?: string[];
       }
     >
@@ -2620,40 +2622,58 @@ export const App: React.FC<AppProps> = ({
     Record<string, HostedSessionSummary>
   >({});
 
+  const activeAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
+  const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
+  const selectedLaunch = selectedSessionId && selectedSessionId === activeSpunUp?.sessionId ? activeSpunUp : null;
   const activeSession = useMemo(() => {
-    const key = (selectedAgent?.name_key ?? "").toLowerCase();
     if (selectedSessionId) {
+      if (selectedLaunch?.hydrationGeneration) {
+        const native = sessions.find((session) =>
+          session.persona?.toLowerCase() === activeAgentKey &&
+          session.hosted_launch?.session_id === selectedSessionId &&
+          session.hosted_launch.hydration_generation === selectedLaunch.hydrationGeneration,
+        );
+        if (native) return native;
+      }
       const explicit = sessions.find((s) => s.id === selectedSessionId);
       if (
         explicit &&
-        (!key || !explicit.persona || explicit.persona.toLowerCase() === key)
+        (!activeAgentKey || !explicit.persona || explicit.persona.toLowerCase() === activeAgentKey)
       ) {
         return explicit;
       }
+      // Discovery can keep listing a sibling after the launch reports its exact ID.
+      if (selectedLaunch) return null;
     }
-    if (!key) {
+    if (!activeAgentKey) {
       return null;
     }
     return (
-      sessions.find((s) => (s.persona ?? "").toLowerCase() === key) ??
-      routes.find((r) => (r.persona ?? "").toLowerCase() === key) ??
+      sessions.find((s) => (s.persona ?? "").toLowerCase() === activeAgentKey) ??
+      routes.find((r) => (r.persona ?? "").toLowerCase() === activeAgentKey) ??
       null
     );
-  }, [sessions, routes, selectedSessionId, selectedAgent]);
+  }, [sessions, routes, selectedSessionId, activeAgentKey, selectedLaunch]);
 
-  const concreteSessionId = activeSession?.id ?? null;
-  const derivedAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
-  if (ownerRef.current.agentKey !== derivedAgentKey || ownerRef.current.sessionId !== concreteSessionId) {
-    advanceTranscriptSelection(derivedAgentKey, concreteSessionId);
+  const activePromptSessionId = activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  if (ownerRef.current.agentKey !== activeAgentKey || ownerRef.current.sessionId !== activePromptSessionId) {
+    advanceTranscriptSelection(activeAgentKey, activePromptSessionId);
   }
-  activeSessionIdRef.current = concreteSessionId;
+  activeSessionIdRef.current = activePromptSessionId;
+  const discoveredLaunchId = selectedLaunch && activeSession?.id !== selectedSessionId ? activeSession?.id : null;
+  useEffect(() => {
+    if (!discoveredLaunchId || selectedSessionIdRef.current !== selectedSessionId) return;
+    selectedSessionIdRef.current = discoveredLaunchId;
+    setSelectedSessionId(discoveredLaunchId);
+    void refreshSessionsAndTranscript(discoveredLaunchId);
+  }, [discoveredLaunchId, refreshSessionsAndTranscript, selectedSessionId]);
   const snapshotMatches = transcriptSnapshot && sameTranscriptOwner(transcriptSnapshot.owner, ownerRef.current);
   const transcriptRefreshState: TranscriptRefreshState = snapshotMatches ? transcriptSnapshot.status : "loading";
   const metadataMatches = sessionMetadataOwner && sameTranscriptOwner(sessionMetadataOwner, ownerRef.current) &&
     transcriptRefreshState !== "denied";
   const sessionQueue = metadataMatches ? rawSessionQueue : [];
   const isSessionBusy = metadataMatches ? rawIsSessionBusy : false;
-  const inFlightUnconfirmed = unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ?? false;
+  const inFlightUnconfirmed = unconfirmedBySession[activePromptSessionId ?? selectedAgent?.name_key ?? ""] ?? false;
   // Send receipts can set the queue gate. Only an accepted transcript read supplies working evidence.
   const isSessionWorking = transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true;
   const activeSessionBusy = isSessionBusy ||
@@ -2667,10 +2687,9 @@ export const App: React.FC<AppProps> = ({
     snapshotMatches ? transcriptSnapshot.turns : [],
     loggedOutRef.current || transcriptRefreshState === "denied" ? [] : optimisticPromptRef.current.filter(
       (prompt) => prompt.authEpoch === ownerRef.current.authEpoch),
-    Date.now(), ownerRef.current.agentKey, ownerRef.current.sessionId, activeSessionBusy,
+    Date.now(), ownerRef.current.agentKey, activePromptSessionId, activeSessionBusy,
   );
 
-  const activeAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
   const activeRoute = useMemo(
     () =>
       activeAgentKey
@@ -2687,7 +2706,6 @@ export const App: React.FC<AppProps> = ({
         : null,
     [liveness, activeAgentKey],
   );
-  const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
   const activeHostedSession = activeAgentKey
     ? hostedSessionsByAgent[activeAgentKey]
     : undefined;
@@ -2766,11 +2784,12 @@ export const App: React.FC<AppProps> = ({
     return "dead";
   }, [activeSession, activeRoute, activeHostedSession, activeSpunUp, activeLiveness]);
   const activeAdapter = useMemo(() => {
+    const launchedAdapter = activeSpunUp?.sessionId === activePromptSessionId ? activeSpunUp?.adapter : undefined;
     const candidates = [
       activeSession?.adapter,
+      launchedAdapter,
       activeRoute?.adapter,
       activeLiveness?.adapter,
-      activeSpunUp?.adapter,
     ];
     for (const candidate of candidates) {
       const trimmed = (candidate ?? "").trim();
@@ -2780,11 +2799,11 @@ export const App: React.FC<AppProps> = ({
     }
     return (
       activeSession?.adapter ??
+      launchedAdapter ??
       activeRoute?.adapter ??
-      activeSpunUp?.adapter ??
       null
     );
-  }, [activeSession, activeRoute, activeLiveness, activeSpunUp]);
+  }, [activeSession, activeRoute, activeLiveness, activeSpunUp, activePromptSessionId]);
   const activeModel = useMemo(() => {
     const candidates = [
       activeSession?.model,
@@ -3050,7 +3069,7 @@ export const App: React.FC<AppProps> = ({
     const submittedToken = apiClient.getToken();
     const submittedAgent = selectedAgentNameRef.current;
     const submittedSession = selectedSessionIdRef.current;
-    const submittedActiveSession = activeSessionIdRef.current;
+    const submittedActiveSession = activePromptSessionId;
     const response = await apiClient.sendSessionPrompt(targetId, payload);
     if (!promptReceiptMatchesTarget(targetId, submittedActiveSession, response)) {
       return unconfirmedPromptReceipt(targetId);
@@ -3095,12 +3114,13 @@ export const App: React.FC<AppProps> = ({
 
   const handleSendQueuedNow = async (promptId: string) => {
     if (authority?.tier !== "owner" || loggedOutRef.current) return;
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const targetId = activePromptSessionId ?? selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
     const routeAtSend = queueDiagnosticRouteRef.current;
     const submittedQueueRefresh = queueRefreshRef.current;
-    const submittedSession = activeSessionIdRef.current;
+    const submittedSession = activePromptSessionId;
+    const submittedToken = apiClient.getToken();
     const submittedAgent = selectedAgentNameRef.current;
     const response = await apiClient.sendQueuedPromptNow(targetId, promptId);
     if (!promptReceiptMatchesTarget(targetId, submittedSession, response)) {
@@ -3108,7 +3128,9 @@ export const App: React.FC<AppProps> = ({
     }
     const res = activeAdapter === CODEX_ADAPTER ? codexSendNowReceipt(targetId, response) : response;
     if (!ownsSnapshot(submittedOwner.authEpoch) || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
-      activeSessionIdRef.current !== submittedSession || selectedAgentNameRef.current !== submittedAgent) {
+      apiClient.getToken() !== submittedToken ||
+      activeSessionIdRef.current !== submittedSession ||
+      selectedAgentNameRef.current !== submittedAgent) {
       return res;
     }
     if (queueRefreshRef.current === submittedQueueRefresh) adoptPromptMetadata(res, submittedOwner, routeAtSend);
@@ -3177,19 +3199,25 @@ export const App: React.FC<AppProps> = ({
 
   const handleCancelQueued = async (promptId: string) => {
     if (authority?.tier !== "owner" || loggedOutRef.current) return;
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const targetId = activePromptSessionId ?? selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
     const receipt = await apiClient.cancelQueuedPrompt(targetId, promptId);
+    if (!promptReceiptMatchesTarget(targetId, activePromptSessionId, receipt)) {
+      throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+    }
     void refreshQueueAfterMutation(targetId, submittedOwner, receipt?.session_id);
   };
 
   const handleUpdateQueued = async (promptId: string, prompt: string) => {
     if (authority?.tier !== "owner" || loggedOutRef.current) return;
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const targetId = activePromptSessionId ?? selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
     const receipt = await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
+    if (!promptReceiptMatchesTarget(targetId, activePromptSessionId, receipt)) {
+      throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+    }
     void refreshQueueAfterMutation(targetId, submittedOwner, receipt?.session_id);
   };
 
@@ -3239,6 +3267,7 @@ export const App: React.FC<AppProps> = ({
           sessionId: res.session_id || null,
           hydrationDispatched: Boolean(res.hydration_dispatched),
           hydrationStatus,
+          hydrationGeneration: res.hydration_generation,
           warnings,
         },
       }));
@@ -3665,12 +3694,11 @@ export const App: React.FC<AppProps> = ({
             onRefreshWorktrees={() => void loadAllInitialState()}
             onReviewPr={handleReviewPr}
             onMergePr={handleMergePr}
-            sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+            sessionId={activePromptSessionId}
             agentName={selectedAgent?.name_key ?? null}
             onSubmitDiffReview={async (batch) => {
               const targetId =
-                activeSession?.id ??
-                activeSpunUp?.sessionId ??
+                activePromptSessionId ??
                 selectedAgent?.name_key ??
                 "";
               if (!targetId) {
@@ -4103,7 +4131,7 @@ export const App: React.FC<AppProps> = ({
       hydrationDispatched={activeHydrationDispatched}
       hydrationWarnings={activeHydrationWarnings}
       hostedVendorVersions={hostedVendorVersions}
-      sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+      sessionId={activePromptSessionId}
       turns={transcriptTurns}
       transcriptRefreshState={transcriptRefreshState}
       onResetSession={handleResetSession}

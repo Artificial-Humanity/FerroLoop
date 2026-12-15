@@ -882,6 +882,7 @@ export interface SpinUpSessionResponse {
   hydration_dispatched: boolean;
   /** Acceptance evidence for the current hydration submission (`confirmed` | `unconfirmed` | `failed`; defaults to `unconfirmed`). */
   hydration_status?: HydrationStatus;
+  hydration_generation?: string;
   prompt?: string | null;
   context_window?: number;
 }
@@ -1105,7 +1106,7 @@ export function isSyntheticSessionId(id: string): boolean {
   return /^[a-z]+-[a-z0-9_.]+(?:-[a-z0-9_.]+)*-\d+$/i.test(id);
 }
 
-export function promptReceiptMatchesTarget(target: string, sessionId: string | null | undefined, response?: PromptResponse): boolean {
+export function promptReceiptMatchesTarget(target: string, sessionId: string | null | undefined, response?: Pick<PromptResponse, "session_id">): boolean {
   // A persona or synthetic target may resolve to a concrete session in the Hub.
   return !sessionId || target !== sessionId || isSyntheticSessionId(sessionId) ||
     !response?.session_id || response.session_id === sessionId;
