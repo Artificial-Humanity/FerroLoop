@@ -2496,9 +2496,11 @@ fn admit_inline_mail(
     if retry || !msg.to.is_direct() {
         return RouteTable::with_admission_snapshot(&path, |live| {
             let entry = live.get(name)?;
-            hosted_codex_assistant_binding(&*store, name)
-                .ok()?
-                .is_none()
+            let binding = hosted_codex_assistant_binding(&*store, name).ok()?;
+            binding
+                .is_none_or(|binding| {
+                    !msg.to.is_direct() && binding.allows_route(name, Some(entry))
+                })
                 .then(|| entry.route.clone())
         })
         .ok()?;
@@ -2536,6 +2538,8 @@ type BeforeWireDeliveryPush = Box<dyn FnOnce(&HubState, &DeliveryReceipt)>;
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static BEFORE_WIRE_ACCEPTANCE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_WIRE_DELIVERY_PUSH: std::cell::RefCell<Option<BeforeWireDeliveryPush>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_WIRE_DELIVERY_CLAIM: std::cell::RefCell<Option<BeforeWireDeliveryClaim>> =
@@ -2623,26 +2627,30 @@ fn handle_post_wire_send(
         at: now.clone(),
     };
 
-    let recipient = match &args.to {
-        WireAddress::AgentName(name) => Ok(Some(name.clone())),
-        WireAddress::AgentId(id) => store.get_agent(id).map(|agent| agent.map(|a| a.name_key)),
-        _ => Ok(None),
+    // Match the exact ID lookup in resolve_recipients. An unknown ID
+    // still has a mailbox under the original IRI.
+    let resolve = |store: &AnyStore| -> Result<_, fl_core::store::StoreError> {
+        let name = match &args.to {
+            WireAddress::AgentName(name) => Some(name.clone()),
+            WireAddress::AgentId(id) => store
+                .list_agents(None, true)?
+                .into_iter()
+                .find(|agent| &agent.id == id)
+                .map(|agent| agent.name_key),
+            _ => None,
+        };
+        let hosted = match name.as_deref() {
+            Some(name) => hosted_codex_assistant_binding(store, name)?.is_some(),
+            None => false,
+        };
+        Ok((name, hosted))
     };
-    let Ok(recipient) = recipient else {
+    let Ok((recipient, owned)) = resolve(&store) else {
         return store_open_failure();
     };
     use fl_core::ferrowire::WireHubDelivery;
     let files = state.route_files();
     let mut scanned = false;
-    let hosted = |store: &AnyStore| -> Result<bool, fl_core::store::StoreError> {
-        match recipient.as_deref() {
-            Some(name) => Ok(hosted_codex_assistant_binding(store, name)?.is_some()),
-            None => Ok(false),
-        }
-    };
-    let Ok(owned) = hosted(&store) else {
-        return store_open_failure();
-    };
     // This preview only decides whether discovery is worth doing. Store
     // resolves the actual membership in the acceptance transaction.
     let candidates = if args.to.is_direct() {
@@ -2676,10 +2684,14 @@ fn handle_post_wire_send(
             scan_routes_once(files, &mut scanned);
         }
     }
+    #[cfg(test)]
+    if let Some(before) = BEFORE_WIRE_ACCEPTANCE.take() {
+        before();
+    }
     let Ok(store) = open_store_response(state) else {
         return store_open_failure();
     };
-    let Ok(owned) = hosted(&store) else {
+    let Ok((recipient, owned)) = resolve(&store) else {
         return store_open_failure();
     };
     let direct = args.to.is_direct();
@@ -2688,8 +2700,14 @@ fn handle_post_wire_send(
             delivery,
             WireHubDelivery::Inline | WireHubDelivery::Group(_)
         );
+        let expected = match &args.to {
+            WireAddress::AgentId(id) => {
+                Some(recipient.clone().unwrap_or_else(|| id.as_str().to_owned()))
+            }
+            _ => None,
+        };
         store
-            .send_wire_from_hub(args, &delivery)
+            .send_wire_from_hub_checked(args, &delivery, expected.as_deref())
             .map(|pair| (pair, inline))
     };
     let stored = if owned {

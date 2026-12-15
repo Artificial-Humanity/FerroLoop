@@ -2873,7 +2873,11 @@ impl RouteTable {
             }
             if let Some((persona, route)) = checked_legacy_route_item(&alias, row) {
                 entries.insert(alias, Self::legacy_entry_from_route(persona, route, row));
-            } else if row.get("vendor").and_then(Value::as_str).is_none()
+            } else if row
+                .get("vendor")
+                .or_else(|| row.get("kind"))
+                .and_then(Value::as_str)
+                .is_none()
                 || parse_legacy_route_item(row).is_some()
             {
                 return None;
@@ -7613,7 +7617,7 @@ mod tests {
     fn admission_keeps_unambiguous_legacy_rows_under_the_registration_lock() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("routes.json");
-        let mixed = r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"vendor":"unknown"}}"#;
+        let mixed = r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"vendor":"unknown"},"third":{"kind":"unknown"}}"#;
         fs::write(&path, mixed).unwrap();
         RouteTable::with_admission_snapshot(&path, |routes| {
             assert_eq!(
@@ -7621,6 +7625,7 @@ mod tests {
                 VendorRoute::codex("id".into(), None)
             );
             assert!(routes.get("other").is_none());
+            assert!(routes.get("third").is_none());
         })
         .unwrap();
         assert!(RouteTable::load_for_write(Some(&path)).is_err());

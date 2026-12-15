@@ -1398,8 +1398,19 @@ pub trait MessageStore {
     /// intent with the envelope. A direct peer grant excludes a local claim.
     fn send_wire_from_hub(
         &self,
+        args: SendWireArgs,
+        delivery: &crate::ferrowire::WireHubDelivery,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_from_hub_checked(args, delivery, None)
+    }
+
+    /// For an agent ID, bind the ownership decision to the registry name
+    /// (or unresolved ID) used to select its route.
+    fn send_wire_from_hub_checked(
+        &self,
         _args: SendWireArgs,
         _delivery: &crate::ferrowire::WireHubDelivery,
+        _expected_name: Option<&str>,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
         Err(StoreError::Backend(
             "atomic Wire publication is unsupported".into(),
@@ -1455,8 +1466,18 @@ pub trait MessageStore {
                 message_id,
                 queued_at,
                 hosted: None,
+                group: None,
             })
             .collect())
+    }
+
+    /// Compare and change a live group reservation. A stale selection loses.
+    fn change_wire_group_admission(
+        &self,
+        _id: &MessageId,
+        _change: crate::ferrowire::WireGroupChange<'_>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
     }
 
     /// Capture pending direct peer proofs in the Store snapshot that sees their

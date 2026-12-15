@@ -4,9 +4,10 @@ use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
-    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
-    WireFilter, WireHubDelivery, WireImportBatch, WireImportRejectReason, WireImportReport,
-    WireInboxItem, WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
+    WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard,
+    WireDeliveryRuntime, WireFilter, WireGroupAdmission, WireGroupChange, WireGroupStage,
+    WireHubDelivery, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
+    WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
     WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts, resolve_recipients,
     validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
@@ -34,21 +35,113 @@ pub(crate) enum WireSendMode<'a> {
     Mailbox,
     Daemon,
     RecoverHosted(&'a At),
-    Hub(&'a WireHubDelivery),
+    Hub(&'a WireHubDelivery, Option<&'a str>),
 }
 
 impl<'a> WireSendMode<'a> {
+    pub(crate) fn validate_recipient(
+        self,
+        address: &WireAddress,
+        recipients: &[(Iri, String)],
+    ) -> Result<(), StoreError> {
+        if let (Self::Hub(_, Some(expected)), WireAddress::AgentId(id)) = (self, address)
+            && !matches!(recipients, [(recipient, name)] if recipient == id.iri() && name == expected)
+        {
+            return Err(StoreError::InvalidState(
+                "Wire recipient changed during acceptance; retry the send".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn group_offers(
+        self,
+        msg: &WireMessage,
+        receipts: &[DeliveryReceipt],
+    ) -> Option<WireGroupAdmission> {
+        (msg.to.is_legacy_group() && matches!(self, Self::Daemon | Self::Hub(..))).then(|| {
+            WireGroupAdmission {
+                queued_at: msg.created_at.clone(),
+                recipients: receipts
+                    .iter()
+                    .filter(|r| r.is_unattempted())
+                    .map(|r| (r.recipient_id.clone(), r.recipient_name.clone()))
+                    .collect(),
+                stage: if matches!(self, Self::Daemon) {
+                    WireGroupStage::Daemon
+                } else {
+                    WireGroupStage::Hub
+                },
+            }
+        })
+    }
+
     // Group delivery has no singleton claim. Reserve the attempt for each
     // local recipient before a peer can observe its first journal row.
     pub(crate) fn group_attempts(self, name: &str) -> u32 {
-        u32::from(matches!(self, Self::Hub(WireHubDelivery::Group(local)) if local.contains(name)))
+        u32::from(
+            matches!(self, Self::Hub(WireHubDelivery::Group(local), _) if local.contains(name)),
+        )
     }
 
     pub(crate) fn direct_queued_at(self, message: &'a WireMessage) -> Option<&'a At> {
         match self {
             Self::Mailbox => None,
-            Self::Daemon | Self::Hub(_) => Some(&message.created_at),
+            Self::Daemon | Self::Hub(..) => Some(&message.created_at),
             Self::RecoverHosted(at) => Some(at),
+        }
+    }
+}
+
+// Existing direct, tree and pre-upgrade markers are bare timestamps.
+// A timestamp alone never authorizes a legacy group recipient.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum DaemonMarker {
+    Time(At),
+    Group(WireGroupAdmission),
+}
+
+impl DaemonMarker {
+    pub(crate) fn into_admission(self) -> (At, Option<WireGroupAdmission>) {
+        match self {
+            Self::Time(at) => (at, None),
+            Self::Group(group) => (group.queued_at.clone(), Some(group)),
+        }
+    }
+
+    pub(crate) fn change(
+        current: Option<Self>,
+        change: WireGroupChange<'_>,
+    ) -> Option<WireGroupAdmission> {
+        match change {
+            WireGroupChange::Reserve { expected, local } => {
+                let previous = match &current {
+                    Some(Self::Time(_)) => return None,
+                    Some(Self::Group(group)) => Some(group),
+                    None => None,
+                };
+                (local.stage == WireGroupStage::Local
+                    && previous == expected
+                    && previous.is_none_or(|g| {
+                        g.stage != WireGroupStage::Local
+                            && local
+                                .recipients
+                                .iter()
+                                .all(|(id, name)| g.recipients.get(id) == Some(name))
+                    }))
+                .then(|| local.clone())
+            }
+            WireGroupChange::Claim(receipt) => {
+                let Self::Group(mut group) = current? else {
+                    return None;
+                };
+                if group.stage != WireGroupStage::Local || !group.matches(receipt) {
+                    return None;
+                }
+                group.recipients.remove(&receipt.recipient_id);
+                Some(group)
+            }
         }
     }
 }
@@ -1013,7 +1106,8 @@ impl RedbStore {
                             let _: HostedDeliveryAdmission =
                                 serde_json::from_str(v.value()).map_err(decode)?;
                         } else {
-                            let _: At = serde_json::from_str(v.value()).map_err(decode)?;
+                            let _: DaemonMarker =
+                                serde_json::from_str(v.value()).map_err(decode)?;
                         }
                         if messages.get(mid).map_err(backend)?.is_none() {
                             return Err(decode(format!(
@@ -1218,6 +1312,7 @@ impl RedbStore {
             &areas,
         );
 
+        mode.validate_recipient(&msg.to, &recipients)?;
         let message_seq = self.append_wire_message_in(&tx, &msg, enrollment.is_some())?;
         if enrollment.is_some() {
             Self::check_enrolled_wire_sequence(&tx, &msg.id, message_seq)?;
@@ -1253,7 +1348,7 @@ impl RedbStore {
                 receipts.push(rcpt);
             }
         }
-        if let WireSendMode::Hub(delivery) = mode {
+        if let WireSendMode::Hub(delivery, _) = mode {
             tx.open_table(WIRE_HUB_LOCAL)
                 .map_err(backend)?
                 .insert(msg.id.as_str(), !matches!(delivery, WireHubDelivery::Peer))
@@ -1265,7 +1360,7 @@ impl RedbStore {
         }
         let awaiting_daemon = matches!(
             mode,
-            WireSendMode::Daemon | WireSendMode::Hub(WireHubDelivery::Hosted)
+            WireSendMode::Daemon | WireSendMode::Hub(WireHubDelivery::Hosted, _)
         );
         let direct_queued_at = mode.direct_queued_at(&msg);
         let marker = if let Some(queued_at) = direct_queued_at
@@ -1279,6 +1374,8 @@ impl RedbStore {
                 allow_external: awaiting_daemon,
             };
             Some((WIRE_AWAITING_HOSTED, serde_json::to_string(&proof)))
+        } else if let Some(group) = mode.group_offers(&msg, &receipts) {
+            Some((WIRE_AWAITING_DAEMON, serde_json::to_string(&group)))
         } else if awaiting_daemon {
             Some((WIRE_AWAITING_DAEMON, serde_json::to_string(&msg.created_at)))
         } else {
@@ -1495,14 +1592,20 @@ impl MessageStore for RedbStore {
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
-    fn send_wire_from_hub(
+    fn send_wire_from_hub_checked(
         &self,
         args: SendWireArgs,
         delivery: &WireHubDelivery,
+        expected_name: Option<&str>,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
         delivery.validate(&args.to)?;
-        self.send_wire_inner(args, WireSendMode::Hub(delivery), false, None)
-            .map(|value| value.expect("ordinary send always inserts").into_send())
+        self.send_wire_inner(
+            args,
+            WireSendMode::Hub(delivery, expected_name),
+            false,
+            None,
+        )
+        .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
     fn send_wire_recover_hosted(
@@ -1632,6 +1735,38 @@ impl MessageStore for RedbStore {
             .collect())
     }
 
+    fn change_wire_group_admission(
+        &self,
+        id: &MessageId,
+        change: WireGroupChange<'_>,
+    ) -> Result<bool, StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        if let WireGroupChange::Claim(receipt) = change
+            && (&receipt.message_id != id || !Self::has_exact_pending_wire_receipt(&tx, receipt)?)
+        {
+            return Ok(false);
+        }
+        {
+            let mut table = tx.open_table(WIRE_AWAITING_DAEMON).map_err(backend)?;
+            let current = table
+                .get(id.as_str())
+                .map_err(backend)?
+                .map(|row| serde_json::from_str(row.value()).map_err(decode))
+                .transpose()?;
+            let Some(next) = DaemonMarker::change(current, change) else {
+                return Ok(false);
+            };
+            if next.recipients.is_empty() {
+                table.remove(id.as_str()).map_err(backend)?;
+            } else {
+                let json = serde_json::to_string(&next).map_err(backend)?;
+                table.insert(id.as_str(), json.as_str()).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(true)
+    }
+
     fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
         let tx = self.db.begin_read().map_err(backend)?;
         let mut out = Vec::new();
@@ -1649,17 +1784,21 @@ impl MessageStore for RedbStore {
                     continue;
                 }
                 let iri = Iri::parse(k.value()).map_err(decode)?;
-                let (queued_at, hosted) = if hosted_only {
+                let (queued_at, hosted, group) = if hosted_only {
                     let proof: HostedDeliveryAdmission =
                         serde_json::from_str(v.value()).map_err(decode)?;
-                    (proof.queued_at.clone(), Some(proof))
+                    (proof.queued_at.clone(), Some(proof), None)
                 } else {
-                    (serde_json::from_str(v.value()).map_err(decode)?, None)
+                    let (at, group) = serde_json::from_str::<DaemonMarker>(v.value())
+                        .map_err(decode)?
+                        .into_admission();
+                    (at, None, group)
                 };
                 out.push(WireDeliveryAdmission {
                     message_id: MessageId(iri),
                     queued_at,
                     hosted,
+                    group,
                 });
             }
         }

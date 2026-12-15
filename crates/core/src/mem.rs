@@ -2517,6 +2517,7 @@ impl MessageStore for MemStore {
                 message_id: id.clone(),
                 queued_at: at.clone(),
                 hosted: None,
+                group: None,
             })
             .chain(
                 s.wire_awaiting_hosted
@@ -2525,6 +2526,7 @@ impl MessageStore for MemStore {
                         message_id: id.clone(),
                         queued_at: proof.queued_at.clone(),
                         hosted: Some(proof.clone()),
+                        group: None,
                     }),
             )
             .collect();

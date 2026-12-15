@@ -4121,7 +4121,7 @@ test "$3" != uncertain
             );
             assert_eq!(
                 std::fs::read_to_string(home.path().join("codex.calls")).unwrap(),
-                format!("{QUEUED}\nuncertain\n")
+                format!("{QUEUED}\nuncertain\n{REPLACEMENT_THREAD}\n")
             );
             return;
         };
@@ -4202,6 +4202,58 @@ test "$3" != uncertain
                 );
             }
         }
+        for (generation, expected) in [(PRIOR, "pending"), (RECOVERY_GENERATION, "delivered")] {
+            let tmp = TempDir::new().unwrap();
+            let state = hub_with_ferris(&tmp, 1);
+            register_ada(&state);
+            save_ada_runtime(&state.open_store().unwrap(), "running");
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit_with_meta(
+                "ada",
+                VendorRoute::codex(REPLACEMENT_THREAD.into(), None),
+                fl_exec::stamp::now(),
+                Some("codex:ada".into()),
+                Some(generation.into()),
+                false,
+            );
+            routes.save(Some(&state.route_files().primary())).unwrap();
+            super::route_lookup::scanned_just_now(tmp.path());
+            let (body, _) = send(&state, "@all");
+            assert_eq!(body["receipts"][0]["status"], expected);
+            assert_eq!(body["receipts"][0]["attempts"], 1);
+        }
+    }
+
+    #[test]
+    fn agent_id_import_during_discovery_uses_the_new_local_route() {
+        let source_home = TempDir::new().unwrap();
+        let source = hub_with_ferris(&source_home, 1);
+        let id = register_ada(&source);
+        let events = source
+            .open_store()
+            .unwrap()
+            .registry_events_after(0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect::<Vec<_>>();
+        let tmp = TempDir::new().unwrap();
+        let state = std::rc::Rc::new(hub_with_ferris(&tmp, 1));
+        let socket = tmp.path().join("ada.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        save_webhook(&state, "ada", &socket);
+        let during_discovery = state.clone();
+        crate::api::BEFORE_WIRE_ACCEPTANCE.set(Some(Box::new(move || {
+            during_discovery
+                .open_store()
+                .unwrap()
+                .import_registry_events(&events)
+                .unwrap();
+        })));
+        let (body, _) = send(&state, id.as_str());
+        assert_eq!(body["receipts"][0]["recipient_name"], "ada");
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(super::route_lookup::connections(&listener).len(), 1);
     }
 
     #[test]

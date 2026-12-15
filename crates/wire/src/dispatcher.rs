@@ -8417,7 +8417,11 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         routes.discover_routes(home_override, now.clone());
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
-    let admit_direct = admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard);
+    let admit_direct = admit_direct.filter(|_| {
+        msg.to.is_direct()
+            || report.rechecking_queue_guard
+            || (msg.to.is_legacy_group() && report.required_receipt_id.is_some())
+    });
     let mut updated = Vec::new();
     let mut attempted = false;
     #[cfg(test)]

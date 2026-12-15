@@ -1496,9 +1496,10 @@ delegate! {
         fn send_wire_recover_hosted(&self, args: SendWireArgs, queued_at: At) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
         fn list_wire_receipt_publications(&self) -> Result<Vec<(MessageId, u64)>, StoreError>;
         fn clear_wire_receipt_publication(&self, id: &MessageId, revision: u64) -> Result<(), StoreError>;
-        fn send_wire_from_hub(&self, args: SendWireArgs, delivery: &fl_core::ferrowire::WireHubDelivery) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn send_wire_from_hub_checked(&self, args: SendWireArgs, delivery: &fl_core::ferrowire::WireHubDelivery, expected_name: Option<&str>) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
         fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError>;
         fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError>;
+        fn change_wire_group_admission(&self, id: &MessageId, change: fl_core::ferrowire::WireGroupChange<'_>) -> Result<bool, StoreError>;
         fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError>;
         fn wire_unattempted_delivery_proofs(&self, messages: &[&MessageId]) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn wire_guarded_delivery_messages(&self, messages: &[&MessageId]) -> Result<std::collections::BTreeSet<MessageId>, StoreError>;

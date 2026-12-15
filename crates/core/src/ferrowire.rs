@@ -92,6 +92,10 @@ impl WireAddress {
 
     /// Group delivery using name-based routes. Tree addresses use explicit receipt keys.
     pub fn is_group(&self) -> bool {
+        self.is_legacy_group()
+    }
+
+    pub fn is_legacy_group(&self) -> bool {
         !self.is_direct() && !self.is_tree()
     }
 
@@ -563,6 +567,46 @@ pub struct WireDeliveryAdmission {
     pub message_id: MessageId,
     pub queued_at: At,
     pub hosted: Option<HostedDeliveryAdmission>,
+    pub group: Option<WireGroupAdmission>,
+}
+
+/// Original group recipients that still have a first delivery available.
+/// Once partitioned, only the local subset remains and it cannot be offered again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGroupAdmission {
+    pub queued_at: At,
+    pub recipients: BTreeMap<Iri, String>,
+    pub stage: WireGroupStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireGroupStage {
+    /// Hub already reserved local transport. Only peer offers remain.
+    Hub,
+    /// A daemon send has yet to select local and peer recipients.
+    Daemon,
+    /// Only these recipients can still claim a local first attempt.
+    Local,
+}
+
+impl WireGroupAdmission {
+    pub fn matches(&self, receipt: &DeliveryReceipt) -> bool {
+        receipt.is_unattempted()
+            && self.recipients.get(&receipt.recipient_id) == Some(&receipt.recipient_name)
+    }
+}
+
+/// A single transaction either reserves the local subset before relay, or
+/// consumes one exact local recipient before transport.
+#[derive(Clone, Copy)]
+pub enum WireGroupChange<'a> {
+    Reserve {
+        expected: Option<&'a WireGroupAdmission>,
+        local: &'a WireGroupAdmission,
+    },
+    Claim(&'a DeliveryReceipt),
 }
 
 /// The workspace runtime revision observed during a direct route check.

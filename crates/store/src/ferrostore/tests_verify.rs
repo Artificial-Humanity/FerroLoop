@@ -264,6 +264,16 @@ fn populate(redb: &RedbStore) -> Populated {
         deadline_at: None,
         at: At::from_unix_millis(11),
     };
+    redb.send_wire_awaiting_daemon(SendWireArgs {
+        sender_name: "carol".into(),
+        to: WireAddress::All,
+        subject: "group admission".into(),
+        kind: MessageKind::Mail,
+        reply_to: None,
+        thread_id: None,
+        ..reply.clone()
+    })
+    .unwrap();
     let (waiting, _) = redb.send_wire(reply.clone()).unwrap();
     redb.mark_wire_awaiting_daemon(&waiting.id, At::from_unix_millis(11))
         .unwrap();

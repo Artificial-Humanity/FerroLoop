@@ -1057,7 +1057,7 @@ fn validate_domain(
             reference("/key", doc::WIRE_MESSAGES, &json!(message))?;
         }
         doc::WIRE_AWAITING_DAEMON => {
-            let _ = parse!(fl_core::At);
+            let _ = parse!(crate::ferrowire::DaemonMarker);
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
         }
         doc::WIRE_HUB_LOCAL => {
