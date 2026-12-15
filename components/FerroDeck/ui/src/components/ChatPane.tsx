@@ -1,5 +1,6 @@
 import React from "react";
 import { HubApiError, type HubApiClient } from "../api/client";
+import { useSessionSettingsScope, type SessionSettingsSelection } from "../hooks/useSessionSettingsScope";
 import {
   DEFAULT_SLASH_COMMANDS,
   hasPromptDeliveryAcceptance,
@@ -866,6 +867,9 @@ export interface ChatPaneProps {
     mode: DecommissionMode,
   ) => Promise<DecommissionSessionResponse | unknown> | void;
   onInterruptSession?: () => Promise<InterruptSessionResponse | unknown> | void;
+  sessionSettings?: SessionSettingsSelection;
+  settingsAuthority?: HubAuthority | null;
+  getSessionSettingsAuthEpoch?: () => number | null;
   onSetSessionModel?: (
     model: string,
     thinkingLevel?: string | null,
@@ -925,6 +929,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onUpdateQueued,
   onDecommissionSession,
   onInterruptSession,
+  sessionSettings,
+  settingsAuthority,
+  getSessionSettingsAuthEpoch,
   onSetSessionModel,
   onOpenArtifact,
   onOpenHelpTopic,
@@ -1147,24 +1154,32 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     onCloseAgentSettings?.();
   }, [onCloseAgentSettings]);
 
-  const [selectedModel, setSelectedModel] = React.useState(() => (model ?? "").trim());
-  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState(
-    () => (thinkingLevel ?? "").trim(),
+  const settingsSessionId = sessionSettings ? sessionSettings.sessionId : sessionId;
+  const settingsAdapter = sessionSettings ? sessionSettings.adapter : adapter;
+  const settingsModel = sessionSettings ? sessionSettings.model : model;
+  const settingsThinking = sessionSettings ? sessionSettings.thinkingLevel : thinkingLevel;
+  const settingsTarget = settingsSessionId || agentName || "";
+  const settingsRequest = useSessionSettingsScope(
+    settingsSessionId, agentName, apiClient, settingsAuthority, getSessionSettingsAuthEpoch,
   );
-  const modelTargetGeneration = React.useRef(0);
+  const [selectedModel, setSelectedModel] = React.useState(() => (settingsModel ?? "").trim());
+  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState(
+    () => (settingsThinking ?? "").trim(),
+  );
 
   React.useLayoutEffect(() => {
-    modelTargetGeneration.current += 1;
     setSwitchingModel(false);
-  }, [targetSessionOrAgent, apiClient]);
+    setCompactFeedback(null);
+    setSubmitError(null);
+  }, [settingsRequest.scope]);
 
-  React.useEffect(() => {
-    setSelectedModel((model ?? "").trim());
-  }, [model, targetSessionOrAgent]);
+  React.useLayoutEffect(() => {
+    setSelectedModel((settingsModel ?? "").trim());
+  }, [settingsModel, settingsRequest.scope]);
 
-  React.useEffect(() => {
-    setSelectedThinkingLevel((thinkingLevel ?? "").trim());
-  }, [thinkingLevel, targetSessionOrAgent]);
+  React.useLayoutEffect(() => {
+    setSelectedThinkingLevel((settingsThinking ?? "").trim());
+  }, [settingsThinking, settingsRequest.scope]);
 
   React.useEffect(() => {
     if (slashCommands) {
@@ -1333,9 +1348,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     nextModel: string,
     nextThinkingLevel?: string,
   ) => {
-    if (!targetSessionOrAgent || !nextModel || switchingModel) return;
-    const generation = modelTargetGeneration.current;
-    const isCurrent = () => modelTargetGeneration.current === generation;
+    const isCurrent = settingsRequest.isCurrent;
+    if (!settingsTarget || !nextModel || switchingModel || !isCurrent()) return;
     const prevModel = selectedModel;
     const prevThinking = selectedThinkingLevel;
     const effectiveThinking = (nextThinkingLevel ?? selectedThinkingLevel).trim();
@@ -1350,7 +1364,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         await onSetSessionModel(nextModel, thinkingArg);
       } else if (apiClient) {
         await apiClient.setSessionModel(
-          targetSessionOrAgent,
+          settingsTarget,
           nextModel,
           thinkingArg,
         );
@@ -3574,8 +3588,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         agentDisplayName={agentDisplayName}
         agentRole={agentRole}
         agentProject={agentProject}
-        adapter={adapter}
-        sessionId={sessionId}
+        adapter={settingsAdapter}
+        sessionId={settingsSessionId}
+        requireKnownSettingsAdapter={Boolean(sessionSettings?.sessionId)}
+        getSessionSettingsAuthEpoch={getSessionSettingsAuthEpoch}
+        settingsAuthority={settingsAuthority}
         selectedModel={selectedModel}
         selectedThinkingLevel={selectedThinkingLevel}
         switchingModel={switchingModel}
@@ -3584,7 +3601,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         }
         contextEstimate={contextEstimate}
         quotaUsage={effectiveQuotaUsage}
-        executionMode={executionMode}
+        executionMode={sessionSettings ? sessionSettings.executionMode : executionMode}
         turnCount={filteredTurns.length}
         canCompact={canCompact}
         compacting={compacting}

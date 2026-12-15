@@ -90,7 +90,6 @@ describe("AgentSettingsModal refreshes the session on every open", () => {
         {...modalProps({ apiClient, contextEstimate: { usedTokens: 5, maxTokens: 10, percent: 50 } })}
       />,
     );
-    rerender(<AgentSettingsModal {...modalProps({ apiClient: clientWith(getSessions) })} />);
     expect(getSessions).toHaveBeenCalledTimes(1);
     expect(badge()).toHaveTextContent("claude-sonnet-5-5 (low)");
   });

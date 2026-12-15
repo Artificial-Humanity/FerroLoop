@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import { AgentSettingsModal } from "../components/AgentSettingsModal";
+import { ChatPane } from "../components/ChatPane";
 
 const source = { source: "built_in", observed_at_ms: null, max_age_ms: null };
+let fixtureNumber = 0;
 
 function catalogClient(models: unknown[], vendor = "codex") {
   const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
@@ -20,16 +22,17 @@ function catalogClient(models: unknown[], vendor = "codex") {
     }
     return Response.json({ sessions: [] });
   });
-  return { fetchImpl, client: new HubApiClient({ fetchImpl, baseUrl: "https://deck-catalog-fixture.invalid" }) };
+  return { fetchImpl, client: new HubApiClient({ fetchImpl, baseUrl: `https://deck-catalog-fixture-${++fixtureNumber}.invalid` }) };
 }
 
-function renderSettings(apiClient: HubApiClient, settings: {
-  selectedModel?: string;
-  selectedThinkingLevel?: string;
-  adapter?: string;
-} = {}) {
-  const onChangeModelAndThinking = vi.fn();
-  render(<AgentSettingsModal
+type SettingsOverride = Partial<React.ComponentProps<typeof AgentSettingsModal>>;
+
+function settingsElement(
+  apiClient: HubApiClient,
+  settings: SettingsOverride = {},
+  onChangeModelAndThinking = vi.fn(),
+) {
+  return <AgentSettingsModal
     isOpen onClose={vi.fn()} agentName="fixture" sessionId="exact-thread" adapter="codex"
     selectedModel="retired-model" selectedThinkingLevel="unlisted-effort"
     availableModels={["discovery-only", "gpt-6.1-sol"]}
@@ -39,7 +42,12 @@ function renderSettings(apiClient: HubApiClient, settings: {
     canClear={false} clearing={false} onOpenClearModal={vi.fn()}
     canDecommission={false} decommissioning={false} onOpenDecommissionModal={vi.fn()}
     {...settings}
-  />);
+  />;
+}
+
+function renderSettings(apiClient: HubApiClient, settings?: SettingsOverride) {
+  const onChangeModelAndThinking = vi.fn();
+  render(settingsElement(apiClient, settings, onChangeModelAndThinking));
   return onChangeModelAndThinking;
 }
 
@@ -92,11 +100,70 @@ describe("session model catalog", () => {
     expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent("retired-model");
   });
 
+  it.each(["client", "token", "epoch"])(
+    "discards a late settings read after the %s changes for the same session",
+    async (change) => {
+      const { client } = catalogClient([{ id: "old-model" }, { id: "new-model" }]);
+      const replacement = catalogClient([{ id: "new-model" }]).client;
+      type Sessions = Awaited<ReturnType<HubApiClient["getSessions"]>>;
+      const session = (model: string): Sessions => ({ sessions: [{
+        id: "exact-thread", persona: "fixture", adapter: "codex", model,
+        source: "route", status: "running",
+      }] });
+      let finishOldRead!: (value: Sessions) => void;
+      const old = new Promise<Sessions>((resolve) => { finishOldRead = resolve; });
+      const read = vi.spyOn(client, "getSessions").mockReturnValueOnce(old)
+        .mockResolvedValue(session("new-model"));
+      vi.spyOn(replacement, "getSessions").mockResolvedValue(session("new-model"));
+      let epoch = 0;
+      const settings = { selectedModel: "", getSessionSettingsAuthEpoch: () => epoch };
+      const { rerender } = render(settingsElement(client, settings));
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+
+      if (change === "token") act(() => client.setToken("rotated-fixture-token"));
+      if (change === "epoch") epoch++;
+      rerender(settingsElement(change === "client" ? replacement : client, settings));
+      await waitFor(() => expect(modelSelect()).toHaveValue("new-model"));
+
+      await act(async () => finishOldRead(session("old-model")));
+      expect(modelSelect()).toHaveValue("new-model");
+      if (change === "token") act(() => client.setToken(null));
+    },
+  );
+
+  it("clears a pending model choice when re-pairing with the same token and session ID", async () => {
+    const { client } = catalogClient([{ id: "original-model" }, { id: "next-model" }]);
+    client.setToken("same-fixture-token");
+    let failWrite!: (reason: Error) => void;
+    const pending = new Promise<unknown>((_resolve, reject) => { failWrite = reject; });
+    const write = vi.fn(() => pending);
+    let epoch = 1;
+    const chat = () => <ChatPane
+      agentName="fixture" sessionId="exact-thread" adapter="codex" model="original-model"
+      turns={[]} agentSettingsOpen apiClient={client} onSetSessionModel={write}
+      getSessionSettingsAuthEpoch={() => epoch}
+    />;
+    const { rerender } = render(chat());
+    await waitFor(() => expect(within(modelSelect()).getByRole("option", { name: "next-model" })).toBeEnabled());
+    fireEvent.change(modelSelect(), { target: { value: "next-model" } });
+    expect(write).toHaveBeenCalledOnce();
+    expect(modelSelect()).toHaveValue("next-model");
+
+    epoch++;
+    rerender(chat());
+    expect(modelSelect()).toHaveValue("original-model");
+    expect(modelSelect()).toBeEnabled();
+    await act(async () => failWrite(new Error("late old model error")));
+    expect(modelSelect()).toHaveValue("original-model");
+    expect(screen.queryByText("late old model error")).toBeNull();
+    act(() => client.setToken(null));
+  });
+
   it("does not synthesize choices for an empty authoritative catalog", async () => {
     const { client, fetchImpl } = catalogClient([], "muse");
     renderSettings(client, { adapter: "muse", selectedModel: "", selectedThinkingLevel: "" });
     await waitFor(() => expect(fetchImpl).toHaveBeenCalledWith(
-      "https://deck-catalog-fixture.invalid/api/v1/vendors/muse/catalog", expect.anything(),
+      expect.stringMatching(/\/api\/v1\/vendors\/muse\/catalog$/), expect.anything(),
     ));
     await waitFor(() => expect(screen.getByRole("status", { name: "Model catalog status" })).toHaveTextContent(/offers no models/i));
     expect(modelSelect()).toBeDisabled();

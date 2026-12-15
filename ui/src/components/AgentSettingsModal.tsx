@@ -1,4 +1,5 @@
 import { AreaBadge, areaReferenceIndex, CoverageChips } from "./AreaCoverage";
+import { useSessionSettingsScope } from "../hooks/useSessionSettingsScope";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { HubApiClient, HubApiError } from "../api/client";
 import { effectsRecord } from "../api/ruleSets";
@@ -344,6 +345,8 @@ export interface AgentSettingsModalProps {
   availableModels?: string[] | null;
   switchingModel?: boolean;
   modelSwitchFeedback?: string | null;
+  requireKnownSettingsAdapter?: boolean;
+  getSessionSettingsAuthEpoch?: () => number | null;
   onChangeModelAndThinking: (nextModel: string, nextThinkingLevel: string) => void;
   contextEstimate: EstimatedContextUsage;
   /**
@@ -418,7 +421,7 @@ function vendorDisplayName(vendor: string): string {
 export type AgentSettingsTabId = "overview" | "permissions" | "runtime";
 
 interface FetchedSessionState {
-  target: string;
+  scope: ReturnType<typeof useSessionSettingsScope>["scope"];
   executionMode: string | null;
   adapter: string | null;
   model: string | null;
@@ -488,6 +491,8 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   selectedThinkingLevel,
   switchingModel = false,
   modelSwitchFeedback,
+  requireKnownSettingsAdapter = false,
+  getSessionSettingsAuthEpoch,
   onChangeModelAndThinking,
   contextEstimate,
   quotaUsage,
@@ -633,9 +638,12 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   // (the operator switched it, even while the request was in flight) or the
   // operator changes it in this modal; it then keeps showing the prop until the
   // modal reopens, the target changes or a new fetch is issued.
-  const sessionTarget = sessionId ? `id:${sessionId}` : `persona:${agentName ?? ""}`;
+  const settingsRequest = useSessionSettingsScope(
+    sessionId, agentName, apiClient, authority, getSessionSettingsAuthEpoch,
+  );
+  const { scope: settingsScope, isCurrent: settingsCurrent } = settingsRequest;
   const [fetched, setFetchedSession] = useState<FetchedSessionState | null>(null);
-  const fetchedSession = isOpen && fetched?.target === sessionTarget ? fetched : null;
+  const fetchedSession = isOpen && fetched?.scope === settingsScope ? fetched : null;
   const [overridden, setOverridden] = useState<OverrideLatch>(NO_OVERRIDES);
   const latestPropsRef = useRef<SessionPropSnapshot & { apiClient?: HubApiClient }>({
     adapter,
@@ -680,14 +688,14 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       staleAcrossPoolSwitch: false,
     };
     setOverridden((prev) => (prev === NO_OVERRIDES ? prev : NO_OVERRIDES));
-    if (!isOpen || !canFetchSessions || !client || (!sessionId && !agentName)) {
+    if (!isOpen || !canFetchSessions || !client || !settingsCurrent() || (!sessionId && !agentName)) {
       return;
     }
     let cancelled = false;
     Promise.resolve()
-      .then(() => client.getSessions())
+      .then(() => !cancelled && settingsCurrent() ? client.getSessions() : undefined)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || !settingsCurrent()) return;
         const sessions = res?.sessions ?? [];
         const wanted = agentName?.trim().toLowerCase();
         const match = sessionId
@@ -696,7 +704,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
             ? sessions.find((s) => s.persona?.trim().toLowerCase() === wanted)
             : undefined;
         setFetchedSession({
-          target: sessionTarget,
+          scope: settingsScope,
           executionMode: match?.execution_mode ?? null,
           adapter: match?.adapter ?? null,
           model: match?.model ?? null,
@@ -710,7 +718,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, canFetchSessions, sessionId, agentName, sessionTarget]);
+  }, [isOpen, canFetchSessions, sessionId, agentName, settingsScope, settingsCurrent]);
   // Declared after the fetch effect so that a new fetch resets the snapshot
   // before this compares against it.
   useEffect(() => {
@@ -784,7 +792,9 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     !isOverridden("adapter", adapter)
       ? rawFetchedAdapter
       : rawPropAdapter;
-  const knownAdapter = resolveSessionVendor(chosenAdapter, rawSelectedModel);
+  const knownAdapter = resolveSessionVendor(
+    chosenAdapter, requireKnownSettingsAdapter ? null : rawSelectedModel,
+  );
   const effectiveAdapter = knownAdapter || chosenAdapter || null;
   const catalogClient = typeof apiClient?.getVendorCatalog === "function" ? apiClient : undefined;
   const modelCatalog = useVendorCatalog(
@@ -1401,7 +1411,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
               }}
             >
               <SessionModelOptions
-                key={targetSessionOrAgent}
+                key={settingsRequest.generation}
                 catalog={modelCatalog.catalog}
                 loading={modelCatalog.loading}
                 error={modelCatalog.error}
@@ -1410,6 +1420,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                 disabled={!targetSessionOrAgent || switchingModel}
                 feedback={modelSwitchFeedback ?? null}
                 onChange={(nextModel, nextEffort) => {
+                  if (!settingsCurrent()) return;
                   setOverridden((prev) => ({
                     ...prev,
                     model: prev.model || nextModel !== effectiveModel,

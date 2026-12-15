@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from "react";
+import type { HubAuthority } from "../types/api";
+import { useSessionSettingsScope } from "../hooks/useSessionSettingsScope";
 import { HubApiClient, HubApiError } from "../api/client";
 import type { SessionQuotaUsage } from "../types/api";
 import { useVendorCatalog } from "../hooks/useVendors";
@@ -318,6 +320,9 @@ export interface AgentSettingsModalProps {
   selectedThinkingLevel: string;
   availableModels?: string[] | null;
   switchingModel?: boolean;
+  requireKnownSettingsAdapter?: boolean;
+  getSessionSettingsAuthEpoch?: () => number | null;
+  settingsAuthority?: HubAuthority | null;
   onChangeModelAndThinking: (nextModel: string, nextThinkingLevel: string) => void;
   contextEstimate: EstimatedContextUsage;
   /**
@@ -365,6 +370,9 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   selectedModel,
   selectedThinkingLevel,
   switchingModel = false,
+  requireKnownSettingsAdapter = false,
+  getSessionSettingsAuthEpoch,
+  settingsAuthority,
   onChangeModelAndThinking,
   contextEstimate,
   executionMode,
@@ -425,16 +433,18 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     setPostureActionStatus(null);
     setActiveTab(initialTab);
   }, [isOpen, agentName, agentProject, agentRole, initialTab]);
-  const sessionTarget = sessionId ? `id:${sessionId}` : `persona:${agentName ?? ""}`;
+  const settingsRequest = useSessionSettingsScope(
+    sessionId, agentName, apiClient, settingsAuthority, getSessionSettingsAuthEpoch,
+  );
+  const { scope: settingsScope, isCurrent: settingsCurrent } = settingsRequest;
   const [fetched, setFetched] = useState<{
-    target: string;
-    client: HubApiClient;
+    scope: ReturnType<typeof useSessionSettingsScope>["scope"];
     executionMode: string | null;
     adapter: string | null;
     model: string | null;
     thinkingLevel: string | null;
   } | null>(null);
-  const fetchedSession = isOpen && fetched?.target === sessionTarget && fetched.client === apiClient
+  const fetchedSession = isOpen && fetched?.scope === settingsScope
     ? fetched
     : null;
   useEffect(() => {
@@ -442,7 +452,8 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     const needsAdapter = !adapter || adapter.trim().toLowerCase() === "unknown";
     if (
       !isOpen ||
-      (executionMode !== undefined && !needsAdapter) ||
+      (executionMode !== undefined && !needsAdapter && !requireKnownSettingsAdapter) ||
+      !settingsCurrent() ||
       !apiClient ||
       (!sessionId && !agentName) ||
       typeof apiClient.getSessions !== "function"
@@ -451,9 +462,9 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     }
     let cancelled = false;
     Promise.resolve()
-      .then(() => apiClient.getSessions())
+      .then(() => !cancelled && settingsCurrent() ? apiClient.getSessions() : undefined)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || !settingsCurrent()) return;
         const sessions = res?.sessions ?? [];
         const wanted = agentName?.trim().toLowerCase();
         const match = sessionId
@@ -462,8 +473,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
             ? sessions.find((s) => s.persona?.trim().toLowerCase() === wanted)
             : undefined;
         setFetched({
-          target: sessionTarget,
-          client: apiClient,
+          scope: settingsScope,
           executionMode: match?.execution_mode ?? null,
           adapter: match?.adapter ?? null,
           model: match?.model ?? null,
@@ -474,7 +484,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, executionMode, adapter, apiClient, sessionId, agentName, sessionTarget]);
+  }, [isOpen, executionMode, adapter, apiClient, sessionId, agentName, requireKnownSettingsAdapter, settingsScope, settingsCurrent]);
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -504,7 +514,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       ? rawPropAdapter
       : rawFetchedAdapter && rawFetchedAdapter.toLowerCase() !== "unknown"
         ? rawFetchedAdapter
-        : inferVendorFromModel(rawSelectedModel || rawFetchedModel) ?? "";
+        : requireKnownSettingsAdapter ? "" : inferVendorFromModel(rawSelectedModel || rawFetchedModel) ?? "";
   const effectiveAdapter = knownAdapter || rawPropAdapter || rawFetchedAdapter || null;
   const vendorId = isAntigravityAdapter(knownAdapter) ? "antigravity" : knownAdapter;
   const { catalog, loading, error } = useVendorCatalog(isOpen ? vendorId || null : null, apiClient);
@@ -852,14 +862,16 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
               }}
             >
               <SessionModelOptions
-                key={targetSessionOrAgent}
+                key={settingsRequest.generation}
                 catalog={catalog}
                 loading={loading}
                 error={error}
                 model={effectiveModel}
                 effort={effectiveThinking}
                 disabled={!targetSessionOrAgent || switchingModel}
-                onChange={onChangeModelAndThinking}
+                onChange={(nextModel, nextEffort) => {
+                  if (settingsCurrent()) onChangeModelAndThinking(nextModel, nextEffort);
+                }}
               />
             </div>
 

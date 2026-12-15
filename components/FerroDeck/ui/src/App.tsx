@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSessionSettingsScope } from "./hooks/useSessionSettingsScope";
 import "./styles/tokens.css";
 import { HubApiClient, HubApiError } from "./api/client";
 import { HubWsClient } from "./api/ws";
@@ -147,6 +148,7 @@ interface PromptSelection {
   client: HubApiClient;
   token: string | null;
   authority: HubAuthority | null;
+  authGeneration: number;
   agentKey: string;
   explicitSession: string | null;
   sessionId: string | null;
@@ -711,6 +713,13 @@ export const App: React.FC<AppProps> = ({
   const refreshInFlightRef = useRef<boolean>(false);
   const tornDownTargetsRef = useRef<Set<string>>(new Set());
   const loggedOutRef = useRef<boolean>(false);
+  // Cookie-backed sign-in can change the principal without changing the token.
+  const authGenerationRef = useRef(0);
+  const explicitAuthClientRef = useRef<HubApiClient | null>(null);
+  const getSessionSettingsAuthEpoch = useCallback(
+    () => loggedOutRef.current || explicitAuthClientRef.current !== null ? null : authGenerationRef.current,
+    [],
+  );
   const selectionRef = useRef<PromptSelection | null>(null);
   const mountedRef = useRef(false);
   useEffect(() => {
@@ -721,6 +730,7 @@ export const App: React.FC<AppProps> = ({
   const queueObservationRef = useRef(0);
   const ownsSelection = useCallback((selection: PromptSelection | null) =>
     Boolean(selection && selectionRef.current === selection && mountedRef.current && !loggedOutRef.current &&
+      selection.authGeneration === authGenerationRef.current && explicitAuthClientRef.current !== selection.client &&
       selection.token === selection.client.getToken() &&
       selection.agentKey === selectedAgentNameRef.current.trim().toLowerCase() &&
       selection.explicitSession === selectedSessionIdRef.current), []);
@@ -734,11 +744,8 @@ export const App: React.FC<AppProps> = ({
     if (Array.isArray(observation.queue)) setSessionQueue(observation.queue as QueuedOperatorPrompt[]);
     if (typeof observation.is_busy === "boolean") setIsSessionBusy(observation.is_busy);
   }, [ownsSelection]);
-  // Cookie-backed sign-in can change the principal without changing the token.
-  const authGenerationRef = useRef(0);
   const startupClientRef = useRef<HubApiClient | null>(null);
   const [startupAttempt, setStartupAttempt] = useState(0);
-  const explicitAuthClientRef = useRef<HubApiClient | null>(null);
   const urlPairRef = useRef<{
     client: HubApiClient;
     generation: number;
@@ -1022,18 +1029,25 @@ export const App: React.FC<AppProps> = ({
   // A refresh requested while one is in flight is coalesced into a single
   // trailing run instead of being dropped (a dropped post-send or post-switch
   // refresh leaves the transcript stale until the next poll tick).
-  const refreshQueuedRef = useRef<{ override: string | null | undefined } | null>(null);
+  const refreshQueuedRef = useRef<{ override: string | null | undefined; acceptsResult?: () => boolean } | null>(null);
   const refreshSessionsAndTranscriptRef = useRef<
-    (sessionOverride?: string | null) => Promise<void>
+    (sessionOverride?: string | null, acceptsResult?: () => boolean) => Promise<void>
   >(async () => {});
 
   const refreshSessionsAndTranscript = useCallback(
-    async (sessionOverride?: string | null) => {
-      if (loggedOutRef.current) {
+    async (sessionOverride?: string | null, acceptsResult?: () => boolean) => {
+      const generation = authGenerationRef.current;
+      const token = apiClient.getToken();
+      const authorityAtRequest = selectionRef.current?.authority;
+      const isCurrent = () => mountedRef.current && isCurrentAuthOperation(generation) &&
+        !loggedOutRef.current && explicitAuthClientRef.current !== apiClient &&
+        apiClient.getToken() === token && selectionRef.current?.authority === authorityAtRequest &&
+        (acceptsResult?.() ?? true);
+      if (!isCurrent()) {
         return;
       }
       if (refreshInFlightRef.current) {
-        refreshQueuedRef.current = { override: sessionOverride };
+        refreshQueuedRef.current = { override: sessionOverride, acceptsResult };
         return;
       }
       refreshInFlightRef.current = true;
@@ -1043,12 +1057,9 @@ export const App: React.FC<AppProps> = ({
         const selection = selectionRef.current;
         const observedQueue = queueObservationRef.current;
         const requestedSessionId = selection?.sessionId;
-        const token = apiClient.getToken();
         const sessRes = await apiClient.getSessions().catch(() => null);
-        // The session list belongs to the authenticated Hub, so a roster switch
-        // may use it even when the earlier selection's transcript is obsolete.
-        if (!mountedRef.current || loggedOutRef.current || selectionRef.current?.client !== apiClient ||
-          selectionRef.current.authority !== selection?.authority || apiClient.getToken() !== token) return;
+        // A session list can outlive a roster selection within the same authenticated Hub.
+        if (!isCurrent()) return;
         const rawList = sessRes?.sessions ?? [];
         const list = rawList.filter(
           (s) =>
@@ -1058,7 +1069,7 @@ export const App: React.FC<AppProps> = ({
         if (sessRes) {
           setSessions(list);
         }
-        void scanBackgroundTranscripts(list);
+        if (!acceptsResult) void scanBackgroundTranscripts(list, isCurrent);
         if (!ownsSelection(selection)) return;
         const rawTargetId =
           sessionOverride === null
@@ -1072,7 +1083,7 @@ export const App: React.FC<AppProps> = ({
             : null;
         if (targetId) {
           const trRes = await apiClient.getSessionTranscript(targetId).catch(() => null);
-          if (!ownsSelection(selection)) return;
+          if (!isCurrent() || !ownsSelection(selection)) return;
           if (trRes && (!selection?.sessionId || (
             targetId === selection.sessionId && trRes.session_id === selection.sessionId
           ))) {
@@ -1093,7 +1104,7 @@ export const App: React.FC<AppProps> = ({
         const queued = refreshQueuedRef.current;
         if (queued) {
           refreshQueuedRef.current = null;
-          void refreshSessionsAndTranscriptRef.current(queued.override);
+          void refreshSessionsAndTranscriptRef.current(queued.override, queued.acceptsResult);
         }
       }
     },
@@ -1106,6 +1117,7 @@ export const App: React.FC<AppProps> = ({
       recordTranscript,
       recordAgentBusy,
       recordAgentContextUsage,
+      isCurrentAuthOperation,
       ownsSelection,
       updateQueue,
     ],
@@ -1486,7 +1498,7 @@ export const App: React.FC<AppProps> = ({
   const [spunUpByAgent, setSpunUpByAgent] = useState<
     Record<
       string,
-      { adapter: string; model: string | null; sessionId: string | null }
+      { adapter: string; model: string | null; sessionId: string | null; thinkingLevel?: string | null }
     >
   >({});
 
@@ -1529,10 +1541,11 @@ export const App: React.FC<AppProps> = ({
   const activeToken = apiClient.getToken();
   const priorSelection = selectionRef.current;
   if (!priorSelection || priorSelection.client !== apiClient || priorSelection.token !== activeToken ||
-    priorSelection.authority !== authority || priorSelection.agentKey !== activeAgentKey ||
+    priorSelection.authority !== authority || priorSelection.authGeneration !== authGenerationRef.current ||
+    priorSelection.agentKey !== activeAgentKey ||
     priorSelection.explicitSession !== selectedSessionId || priorSelection.sessionId !== exactSessionId) {
-    selectionRef.current = { client: apiClient, token: activeToken, authority, agentKey: activeAgentKey,
-      explicitSession: selectedSessionId, sessionId: exactSessionId };
+    selectionRef.current = { client: apiClient, token: activeToken, authority, authGeneration: authGenerationRef.current,
+      agentKey: activeAgentKey, explicitSession: selectedSessionId, sessionId: exactSessionId };
   }
 
   const activeAdapter = useMemo(() => {
@@ -1569,6 +1582,32 @@ export const App: React.FC<AppProps> = ({
     }
     return null;
   }, [activeSession, activeRoute, activeSpunUp]);
+  // The explicit selection can precede discovery, for example after launching a session.
+  const settingsSessionId = selectedSessionId ?? activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  const settingsDiscovered = sessions.find((session) => session.id === settingsSessionId);
+  const settingsRoute = routes.find((route) => route.id === settingsSessionId);
+  const settingsLaunch = activeSpunUp?.sessionId === settingsSessionId ? activeSpunUp : undefined;
+  const settingsAdapter = [settingsDiscovered?.adapter, settingsRoute?.adapter, settingsLaunch?.adapter]
+    .find((candidate) => candidate?.trim() && candidate.trim().toLowerCase() !== "unknown");
+  const sessionSettings = {
+    sessionId: settingsSessionId,
+    adapter: settingsSessionId ? settingsAdapter ?? null : activeAdapter,
+    model: settingsSessionId
+      ? settingsDiscovered?.model || settingsRoute?.model || settingsLaunch?.model || null
+      : activeModel,
+    thinkingLevel: settingsDiscovered?.thinking_level !== undefined
+      ? settingsDiscovered.thinking_level
+      : settingsRoute?.thinking_level !== undefined
+        ? settingsRoute.thinking_level
+        : settingsLaunch?.thinkingLevel ?? null,
+    executionMode: settingsSessionId
+      ? settingsDiscovered?.execution_mode ?? settingsRoute?.execution_mode
+      : activeRoute?.execution_mode,
+  };
+  // App applies token transitions through its pairing and bootstrap flow.
+  const settingsRequest = useSessionSettingsScope(
+    settingsSessionId, selectedAgent?.name_key, apiClient, authority, getSessionSettingsAuthEpoch, false,
+  );
 
   const prevLoadedAgentKeyRef = useRef<string>("");
 
@@ -2010,20 +2049,22 @@ export const App: React.FC<AppProps> = ({
     model: string,
     thinkingLevel?: string | null,
   ) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const targetId = settingsSessionId || selectedAgent?.name_key;
     if (!targetId) {
       throw new Error("No active session selected to update model.");
     }
+    if (!settingsRequest.isCurrent()) return;
     const res = await apiClient.setSessionModel(targetId, model, thinkingLevel);
-    const matchesTarget = (sess: DiscoveredSessionSummary) =>
-      sess.id === targetId ||
-      (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
+    if (!settingsRequest.isCurrent()) return;
+    const matchesTarget = (sess: DiscoveredSessionSummary) => settingsSessionId
+      ? sess.id === settingsSessionId
+      : (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
     const updatedModel = res.model || model;
     const updatedThinking =
       res.thinking_level !== undefined ? res.thinking_level : thinkingLevel;
     setSessions((prev) =>
       prev.map((sess) =>
-        matchesTarget(sess)
+        settingsRequest.isCurrent() && matchesTarget(sess)
           ? {
               ...sess,
               model: updatedModel,
@@ -2034,9 +2075,23 @@ export const App: React.FC<AppProps> = ({
           : sess,
       ),
     );
+    if (settingsSessionId && settingsLaunch?.sessionId === settingsSessionId) {
+      setSpunUpByAgent((previous) => {
+        const launch = previous[activeAgentKey];
+        if (!settingsRequest.isCurrent() || launch?.sessionId !== settingsSessionId) return previous;
+        return {
+          ...previous,
+          [activeAgentKey]: {
+            ...launch,
+            model: updatedModel,
+            ...(updatedThinking !== undefined ? { thinkingLevel: updatedThinking } : {}),
+          },
+        };
+      });
+    }
     setRoutes((prev) =>
       prev.map((sess) =>
-        matchesTarget(sess)
+        settingsRequest.isCurrent() && matchesTarget(sess)
           ? {
               ...sess,
               model: updatedModel,
@@ -2047,7 +2102,7 @@ export const App: React.FC<AppProps> = ({
           : sess,
       ),
     );
-    await refreshSessionsAndTranscript(targetId);
+    await refreshSessionsAndTranscript(targetId, settingsRequest.isCurrent);
     return res;
   };
 
@@ -2287,6 +2342,9 @@ export const App: React.FC<AppProps> = ({
             onUpdateQueued={handleUpdateQueued}
             onDecommissionSession={handleDecommissionSession}
             onInterruptSession={handleInterruptSession}
+            sessionSettings={sessionSettings}
+            settingsAuthority={authority}
+            getSessionSettingsAuthEpoch={getSessionSettingsAuthEpoch}
             onSetSessionModel={handleSetSessionModel}
             onOpenArtifact={handleOpenArtifact}
             onOpenHelpTopic={(topic) => {
@@ -2361,6 +2419,7 @@ export const App: React.FC<AppProps> = ({
           switchedAgent = true;
           selectedAgentNameRef.current = nameKey;
           selectedSessionIdRef.current = null;
+          setSelectedSessionId(null);
           setTranscriptTurns(
             preserveOptimisticTurn(
               backgroundTranscriptsRef.current[nextKey] ?? [],
@@ -2376,7 +2435,6 @@ export const App: React.FC<AppProps> = ({
           setSessionQuotaUsage(null);
         }
         setSelectedAgentName(nameKey);
-        setSelectedSessionId(null);
       }
       if (!splitView && activeTab !== "chat") {
         setActiveTab("chat");
@@ -2629,6 +2687,9 @@ export const App: React.FC<AppProps> = ({
             onUpdateQueued={handleUpdateQueued}
             onDecommissionSession={handleDecommissionSession}
             onInterruptSession={handleInterruptSession}
+            sessionSettings={sessionSettings}
+            settingsAuthority={authority}
+            getSessionSettingsAuthEpoch={getSessionSettingsAuthEpoch}
             onSetSessionModel={handleSetSessionModel}
             onOpenArtifact={handleOpenArtifact}
             onOpenHelpTopic={(topic) => {

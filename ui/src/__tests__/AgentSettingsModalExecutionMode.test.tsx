@@ -119,7 +119,7 @@ describe("AgentSettingsModal Execution Mode block", () => {
     });
     const { unmount } = render(
       <AgentSettingsModal
-        {...modalProps({ sessionId: "sess-gone", apiClient: { getSessions: byPersona } as unknown as HubApiClient })}
+        {...modalProps({ sessionId: null, apiClient: { getSessions: byPersona } as unknown as HubApiClient })}
       />,
     );
     await waitFor(() =>

@@ -1,4 +1,5 @@
 import { useRoles } from "./hooks/useRoles";
+import { useSessionSettingsScope } from "./hooks/useSessionSettingsScope";
 import {
   codexSendNowReceipt,
   hasPromptDeliveryAcceptance,
@@ -2607,6 +2608,7 @@ export const App: React.FC<AppProps> = ({
       {
         adapter: string;
         model: string | null;
+        thinkingLevel?: string | null;
         sessionId: string | null;
         hydrationDispatched?: boolean;
         hydrationStatus?: HydrationStatus;
@@ -2797,6 +2799,32 @@ export const App: React.FC<AppProps> = ({
     }
     return null;
   }, [activeSession, activeRoute, activeSpunUp]);
+  // The explicit selection can precede discovery, for example after launching a session.
+  const settingsSessionId = selectedSessionId ?? activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  const settingsDiscovered = sessions.find((session) => session.id === settingsSessionId);
+  const settingsRoute = routes.find((route) => route.id === settingsSessionId);
+  const settingsLaunch = activeSpunUp?.sessionId === settingsSessionId ? activeSpunUp : undefined;
+  const settingsAdapter = [settingsDiscovered?.adapter, settingsRoute?.adapter, settingsLaunch?.adapter]
+    .find((candidate) => candidate?.trim() && candidate.trim().toLowerCase() !== "unknown");
+  const sessionSettings = {
+    sessionId: settingsSessionId,
+    adapter: settingsSessionId ? settingsAdapter ?? null : activeAdapter,
+    model: settingsSessionId
+      ? settingsDiscovered?.model || settingsRoute?.model || settingsLaunch?.model || null
+      : activeModel,
+    thinkingLevel: settingsDiscovered?.thinking_level !== undefined
+      ? settingsDiscovered.thinking_level
+      : settingsRoute?.thinking_level !== undefined
+        ? settingsRoute.thinking_level
+        : settingsLaunch?.thinkingLevel ?? null,
+    executionMode: settingsSessionId
+      ? settingsDiscovered?.execution_mode ?? settingsRoute?.execution_mode
+      : activeRoute?.execution_mode,
+  };
+  // App applies token transitions through its pairing and bootstrap flow.
+  const settingsRequest = useSessionSettingsScope(
+    settingsSessionId, selectedAgent?.name_key, apiClient, authority, () => loggedOutRef.current ? null : ownerRef.current.authEpoch, false,
+  );
 
   // Selection ownership is advanced synchronously above and at every navigation entry point.
   useEffect(() => {
@@ -3402,14 +3430,16 @@ export const App: React.FC<AppProps> = ({
     model: string,
     thinkingLevel?: string | null,
   ) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const targetId = settingsSessionId || selectedAgent?.name_key;
     if (!targetId) {
       throw new Error("No active session selected to update model.");
     }
+    if (!settingsRequest.isCurrent()) return;
     const res = await apiClient.setSessionModel(targetId, model, thinkingLevel);
-    const matchesTarget = (sess: DiscoveredSessionSummary) =>
-      sess.id === targetId ||
-      (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
+    if (!settingsRequest.isCurrent()) return;
+    const matchesTarget = (sess: DiscoveredSessionSummary) => settingsSessionId
+      ? sess.id === settingsSessionId
+      : (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
     const updatedModel = res.model || model;
     const updatedThinking =
       res.thinking_level !== undefined ? res.thinking_level : thinkingLevel;
@@ -3417,7 +3447,7 @@ export const App: React.FC<AppProps> = ({
     if (updateThinking || res.live?.model_applied) {
       setSessions((prev) =>
         prev.map((sess) =>
-          matchesTarget(sess)
+          settingsRequest.isCurrent() && matchesTarget(sess)
             ? {
                 ...sess,
                 model: updatedModel,
@@ -3428,9 +3458,23 @@ export const App: React.FC<AppProps> = ({
             : sess,
         ),
       );
+      if (settingsSessionId && settingsLaunch?.sessionId === settingsSessionId) {
+        setSpunUpByAgent((previous) => {
+          const launch = previous[activeAgentKey];
+          if (!settingsRequest.isCurrent() || launch?.sessionId !== settingsSessionId) return previous;
+          return {
+            ...previous,
+            [activeAgentKey]: {
+              ...launch,
+              model: updatedModel,
+              ...(updateThinking && updatedThinking !== undefined ? { thinkingLevel: updatedThinking } : {}),
+            },
+          };
+        });
+      }
       setRoutes((prev) =>
         prev.map((sess) =>
-          matchesTarget(sess)
+          settingsRequest.isCurrent() && matchesTarget(sess)
             ? {
                 ...sess,
                 model: updatedModel,
@@ -3769,6 +3813,7 @@ export const App: React.FC<AppProps> = ({
           selectTranscriptAgent(nameKey);
           selectedAgentNameRef.current = nameKey;
           selectedSessionIdRef.current = null;
+          setSelectedSessionId(null);
           setTranscriptTurns([]);
           setSessionQueue([]);
           setIsSessionBusy(false);
@@ -3776,7 +3821,6 @@ export const App: React.FC<AppProps> = ({
           setSessionQuotaUsage(quotaUsageByAgent[nextKey] ?? null);
         }
         setSelectedAgentName(nameKey);
-        setSelectedSessionId(null);
       }
       if (deviceLayoutRef.current === "phone") {
         // Agent settings render inside ChatPane, so show Chat without touching desktop state.
@@ -4113,6 +4157,7 @@ export const App: React.FC<AppProps> = ({
       onUpdateQueued={handleUpdateQueued}
       onDecommissionSession={handleDecommissionSession}
       onInterruptSession={handleInterruptSession}
+      sessionSettings={sessionSettings}
       onSetSessionModel={handleSetSessionModel}
       onOpenArtifact={handleOpenArtifact}
       onOpenHelpTopic={(topic) => {
