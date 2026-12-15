@@ -1585,6 +1585,7 @@ pub fn dispatch_message_for_store<S: MessageStore>(
     let Ok(receipts) = store.list_wire_receipts(&msg.id) else {
         return Vec::new();
     };
+    let direct = msg.to.is_direct();
     let mut updated = Vec::new();
     for rcpt in receipts {
         if matches!(rcpt.status, DeliveryStatus::Acked | DeliveryStatus::Expired) {
@@ -1596,20 +1597,31 @@ pub fn dispatch_message_for_store<S: MessageStore>(
         let Some(entry) = routes.get(&rcpt.recipient_name).cloned() else {
             continue;
         };
-        if msg.to.is_direct() && !matches!(store.claim_wire_delivery(&rcpt), Ok(true)) {
+        if direct && !matches!(store.claim_wire_delivery(&rcpt), Ok(true)) {
             continue;
         }
         let target_status = match dispatch_to_route(&entry.route, msg) {
             Ok(()) => DeliveryStatus::Acked,
             Err(_) => DeliveryStatus::Pending,
         };
-        if let Ok(Some(new_rcpt)) = store.update_wire_receipt(
-            &msg.id,
-            &rcpt.recipient_name,
-            target_status,
-            true,
-            now.clone(),
-        ) {
+        let result = if direct {
+            store.update_wire_receipt_for_recipient_id(
+                &msg.id,
+                &rcpt.recipient_id,
+                target_status,
+                true,
+                now.clone(),
+            )
+        } else {
+            store.update_wire_receipt(
+                &msg.id,
+                &rcpt.recipient_name,
+                target_status,
+                true,
+                now.clone(),
+            )
+        };
+        if let Ok(Some(new_rcpt)) = result {
             updated.push(new_rcpt);
         }
     }
@@ -1766,6 +1778,85 @@ mod tests {
         let rcpts = store.list_wire_receipts(&msg.id).unwrap();
         assert_eq!(rcpts[0].status, DeliveryStatus::Pending);
         assert_eq!(rcpts[0].attempts, 1);
+    }
+
+    #[test]
+    fn direct_push_records_the_attempt_on_the_claimed_receipt() {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::ferrowire::fallback_agent_iri;
+        use fl_core::store::AgentRegistry;
+        use fl_store::RedbStore;
+
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("webhook.sock");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let store = RedbStore::open(&tmp.path().join("wire.redb")).unwrap();
+        let recipient = "test-recipient";
+        let queued_at = At::from_unix_millis(10);
+        let agent = store
+            .register_agent(RegisterAgentArgs {
+                display_name: recipient.into(),
+                email: None,
+                project: "fixture".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: queued_at.clone(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let (message, receipts) = store
+            .send_wire_awaiting_daemon(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "test-sender".into(),
+                sender_host: None,
+                to: WireAddress::AgentName(recipient.into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "delivery".into(),
+                body: "hello".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: queued_at.clone(),
+            })
+            .unwrap();
+        let [claimed] = receipts.as_slice() else {
+            panic!("a direct message must have one initial receipt");
+        };
+        assert_eq!(claimed.recipient_id, agent.id.0);
+        let fallback = DeliveryReceipt {
+            recipient_id: fallback_agent_iri(recipient),
+            ..claimed.clone()
+        };
+        assert!(fallback.recipient_id < claimed.recipient_id);
+        assert!(
+            store
+                .import_wire_batch(&[], std::slice::from_ref(&fallback))
+                .unwrap()
+                .is_clean()
+        );
+
+        let mut routes = RouteTable::default();
+        routes.upsert(recipient, VendorRoute::Webhook { socket_path }, queued_at);
+        let attempted_at = At::from_unix_millis(20);
+        let updated = dispatch_message_for_store(
+            &store,
+            &mut routes,
+            Some(tmp.path()),
+            &message,
+            attempted_at.clone(),
+        );
+
+        let expected = claimed.with_status_update(DeliveryStatus::Acked, true, attempted_at);
+        assert_eq!(updated.as_slice(), std::slice::from_ref(&expected));
+        assert_eq!(
+            store.list_wire_receipts(&message.id).unwrap(),
+            [fallback, expected]
+        );
     }
 
     #[test]
