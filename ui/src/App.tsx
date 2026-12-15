@@ -2818,8 +2818,8 @@ export const App: React.FC<AppProps> = ({
     }
     return null;
   }, [activeSession, activeRoute, activeSpunUp]);
-  // The explicit selection can precede discovery, for example after launching a session.
-  const settingsSessionId = selectedSessionId ?? activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  // Settings follow the same exact session as the composer, including a verified launch promotion.
+  const settingsSessionId = activePromptSessionId;
   const settingsDiscovered = sessions.find((session) => session.id === settingsSessionId);
   const settingsRoute = routes.find((route) => route.id === settingsSessionId);
   const settingsLaunch = activeSpunUp?.sessionId === settingsSessionId ? activeSpunUp : undefined;

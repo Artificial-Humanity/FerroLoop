@@ -10,6 +10,9 @@ const sibling = {
   id: "sibling-thread", persona: "ferris", source: "route",
   adapter: "claude", model: "claude-opus-5-5", status: "running",
 };
+const launchId = "launched-thread";
+const launchGeneration = "current-launch-generation";
+const nativeId = "launched-native-thread";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -23,8 +26,10 @@ function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, w
   launched?: boolean;
   write?: Promise<Response>;
 } = {}) {
+  let nativeDiscovered = false;
   const modelWrites = vi.fn((path: string, body: string) => write ?? Promise.resolve(Response.json({
-    session_id: "launched-thread", vendor: "codex", model: JSON.parse(body).model,
+    session_id: decodeURIComponent(path.split("/").at(-2) ?? ""),
+    vendor: "codex", model: JSON.parse(body).model,
     persisted: true, restart_applies: true, live: { status: "applied" },
   })));
   const fetchImpl = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
@@ -42,15 +47,27 @@ function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, w
       return Response.json({ projects: [{ name: "FerroLoop", slug: "ferroloop", path: "FerroLoop" }] });
     }
     if (path === "/api/v1/sessions") {
-      return Response.json({ sessions: launched ? [sibling] : [{
+      if (launched) {
+        const sessions = [{
+          ...sibling,
+          hosted_launch: { session_id: launchId, hydration_generation: "previous-launch-generation" },
+        }];
+        if (nativeDiscovered) sessions.push({
+          ...sibling, id: nativeId, adapter: "codex", model: "gpt-6-sol",
+          hosted_launch: { session_id: launchId, hydration_generation: launchGeneration },
+        });
+        return Response.json({ sessions });
+      }
+      return Response.json({ sessions: [{
         id: "exact-thread", persona: "ferris", source: "route", status: "running",
         adapter: unknown ? "unknown" : "codex", model, thinking_level: unknown ? undefined : "high",
       }, sibling] });
     }
     if (path === "/api/v1/sessions/spin-up") {
       return Response.json({
-        session_id: "launched-thread", persona: "ferris", project: "ferroloop",
+        session_id: launchId, persona: "ferris", project: "ferroloop",
         vendor: "codex", model: "gpt-6-astra", status: "running", hosted: true, hydration_dispatched: true,
+        hydration_generation: launchGeneration,
       });
     }
     if (path.endsWith("/model")) {
@@ -61,7 +78,7 @@ function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, w
   const apiClient = new HubApiClient({ fetchImpl, baseUrl: "https://settings-app-fixture.invalid" });
   const catalog = vi.spyOn(apiClient, "getVendorCatalog").mockImplementation(async (vendor) => operatorCatalog(vendor));
   vi.spyOn(apiClient, "getVendors").mockResolvedValue([{ id: "codex", label: "Codex", colour: "slate", capabilities: ["launch"] }]);
-  return { apiClient, catalog, modelWrites };
+  return { apiClient, catalog, modelWrites, discoverNative: () => { nativeDiscovered = true; } };
 }
 
 function socket() {
@@ -77,6 +94,16 @@ async function openSettings(discoveredId?: string) {
   }
   fireEvent.click(screen.getByTestId("agent-settings-btn-ferris"));
   return screen.findByTestId<HTMLSelectElement>("session-model-select");
+}
+
+async function launchSession() {
+  fireEvent.click(await screen.findByTestId("spin-up-agent-btn"));
+  fireEvent.change(await screen.findByTestId("spin-up-persona-input"), { target: { value: "ferris" } });
+  fireEvent.change(screen.getByTestId("spin-up-project-select"), { target: { value: "ferroloop" } });
+  const submit = screen.getByTestId("spin-up-submit-btn");
+  await waitFor(() => expect(submit).toBeEnabled());
+  fireEvent.click(submit);
+  await waitFor(() => expect(screen.queryByTestId("spin-up-agent-modal")).toBeNull());
 }
 
 beforeEach(() => window.localStorage.clear());
@@ -96,19 +123,30 @@ describe("App session settings selection", () => {
   it("writes to the launched exact ID when discovery still shows its same-persona sibling", async () => {
     const { apiClient, modelWrites } = dashboard({ launched: true });
     render(<App apiClient={apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);
-    fireEvent.click(await screen.findByTestId("spin-up-agent-btn"));
-    fireEvent.change(await screen.findByTestId("spin-up-persona-input"), { target: { value: "ferris" } });
-    fireEvent.change(screen.getByTestId("spin-up-project-select"), { target: { value: "ferroloop" } });
-    const submit = screen.getByTestId("spin-up-submit-btn");
-    await waitFor(() => expect(submit).toBeEnabled());
-    fireEvent.click(submit);
-    await waitFor(() => expect(screen.queryByTestId("spin-up-agent-modal")).toBeNull());
+    await launchSession();
     const select = await openSettings();
     await waitFor(() => expect(select).toHaveValue("gpt-6-astra"));
     await waitFor(() => expect(select).toBeEnabled());
     fireEvent.change(select, { target: { value: "gpt-6-sol" } });
     await waitFor(() => expect(modelWrites).toHaveBeenCalledExactlyOnceWith(
       "/api/v1/sessions/launched-thread/model", expect.stringContaining('"model":"gpt-6-sol"'),
+    ));
+  });
+
+  it("uses the discovered native session for settings when its hosted launch generation matches", async () => {
+    const { apiClient, modelWrites, discoverNative } = dashboard({ launched: true });
+    render(<App apiClient={apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);
+    await launchSession();
+
+    discoverNative();
+    fireEvent.focus(window);
+    const select = await openSettings(nativeId);
+    await waitFor(() => expect(select).toHaveValue("gpt-6-sol"));
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.change(select, { target: { value: "gpt-6-astra" } });
+
+    await waitFor(() => expect(modelWrites).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/sessions/${nativeId}/model`, expect.stringContaining('"model":"gpt-6-astra"'),
     ));
   });
 
