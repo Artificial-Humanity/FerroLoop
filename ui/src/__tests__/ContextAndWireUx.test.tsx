@@ -3668,10 +3668,14 @@ describe("App transcript observation ownership", () => {
   it.each(["session-a", "session-b"])("verifies the queue response from %s after an unresolved persona cancel", async (responseSession) => {
     const item = { id: "unresolved-cancel", session_id: "session-a", prompt: "Unresolved persona queue",
       by: "owner", created_at: "now" };
-    const h = harness(async () => response({ session_id: "ferris", resolved_session_id: "session-a",
-      turns: [turn({ index: 0, content: "Unresolved owner history" })], queue: [item], is_busy: true }),
-    { sessionDiscovered: false });
-    await screen.findByText(item.prompt);
+    // The selection read can show the queue while the startup transcript read is still pending.
+    let h!: ReturnType<typeof harness>;
+    await act(async () => {
+      h = harness(async () => response({ session_id: "ferris", resolved_session_id: "session-a",
+        turns: [turn({ index: 0, content: "Unresolved owner history" })], queue: [item], is_busy: true }),
+      { sessionDiscovered: false });
+    });
+    expect(screen.getByText(item.prompt)).toBeInTheDocument();
     vi.spyOn(h.api, "cancelQueuedPrompt")
       .mockResolvedValue({ session_id: "session-a", status: "cancelled", prompt_id: item.id, queue: [] });
     const replacement = { ...item, id: "new-row", session_id: responseSession, prompt: "Queue response row" };
