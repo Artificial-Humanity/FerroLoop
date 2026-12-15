@@ -19,6 +19,7 @@ import {
 } from "../App";
 import { HubWsClient } from "../api/ws";
 import {
+  ALWAYS_SEND_NOW_STORAGE_KEY,
   ChatPane,
   coalesceTurnsWithToolOutputs,
   computeLastTurnKey,
@@ -29,7 +30,7 @@ import {
 } from "../components/ChatPane";
 import { ThinkingBlock } from "../components/ThinkingBlock";
 import { summarizeWireContent } from "../components/TurnCard";
-import type { PromptRequest, PromptResponse, SessionTranscriptResponse, TranscriptTurn } from "../types/api";
+import { promptReceiptMatchesTarget, type PromptRequest, type PromptResponse, type SessionTranscriptResponse, type TranscriptTurn } from "../types/api";
 import { TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
 
 function deferred<T>() {
@@ -705,6 +706,14 @@ describe("optimistic prompt preservation", () => {
     expect(activeSessionStillCurrent(hexLetterUuid, resolved, hexLetterUuid)).toBe(false);
     expect(activeSessionStillCurrent(resolved, null, resolved)).toBe(false);
     expect(activeSessionStillCurrent(resolved, resolved, "other-target")).toBe(false);
+  });
+
+  it("allows a successful persona or synthetic target to resolve to a concrete session", () => {
+    const receipt = { session_id: "72e7cfb2-13cc-4e34-8b49-ee789472fdc6", delivered: true } as const;
+    expect(promptReceiptMatchesTarget("felix", null, receipt)).toBe(true);
+    expect(promptReceiptMatchesTarget("felix", "other-concrete-id", receipt)).toBe(true);
+    expect(promptReceiptMatchesTarget("claude-felix-2027881", "claude-felix-2027881", receipt)).toBe(true);
+    expect(promptReceiptMatchesTarget("other-concrete-id", "other-concrete-id", receipt)).toBe(false);
   });
 
   it("keeps an expired optimistic prompt while the session is busy, up to a hard cap", () => {
@@ -1737,6 +1746,46 @@ describe("Agent switch transcript isolation", () => {
     expect(screen.queryByText("A only")).toBeNull();
     expect(screen.queryByText("A queue")).toBeNull();
     unmount();
+  });
+
+  it.each([false, true])("does not apply another session's prompt receipt in App (queued=%s)", async (queued) => {
+    const target = queued ? "app-queued-receipt-session" : "app-composer-receipt-session";
+    window.localStorage.setItem(ALWAYS_SEND_NOW_STORAGE_KEY, "true");
+    const item = { id: "app-receipt-row", session_id: target, prompt: "Original App queue", by: "owner", created_at: "now" };
+    const queue = queued ? [item] : [];
+    const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+    const apiClient = new HubApiClient({ fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.includes("/api/v1/auth/session")) return json({ authenticated: true, authority: { tier: "owner", login: "owner" } });
+      if (url.includes("/transcript")) return json({ session_id: target, turns: [turn({ index: 0, content: "App receipt fixture ready" })], queue });
+      if (url.includes("/queue")) return json({ session_id: target, queue, is_busy: false });
+      if (url.includes("/api/v1/sessions")) return json({ sessions: [
+        { id: target, source: "route", adapter: "codex", persona: "ferris", status: "active", updated_at: "t1" },
+      ] });
+      return json({});
+    } });
+    const receipt: PromptResponse = {
+      session_id: "other-app-session", delivered: true, delivery_stage: "transport_accepted",
+      effective_body: "App foreign receipt turn", is_busy: true,
+      queue: [{ ...item, id: "other-app-row", prompt: "App foreign receipt queue" }],
+    };
+    const submit = queued
+      ? vi.spyOn(apiClient, "sendQueuedPromptNow").mockResolvedValue(receipt)
+      : vi.spyOn(apiClient, "sendSessionPrompt").mockResolvedValue(receipt);
+    const wsStub = { setToken: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), onStatusChange: () => () => {}, subscribe: () => () => {} } as unknown as HubWsClient;
+    render(<App apiClient={apiClient} wsClient={wsStub} />);
+    await screen.findByText("App receipt fixture ready");
+    if (queued) {
+      fireEvent.click(await screen.findByTestId(`queued-send-now-${item.id}`));
+    } else {
+      fireEvent.change(screen.getByPlaceholderText(/Send a message/i), { target: { value: "App submitted text" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Send Message$/i }));
+    }
+    await waitFor(() => expect(screen.getAllByText(/Delivery unconfirmed/).length).toBeGreaterThan(0));
+    expect(submit).toHaveBeenCalledOnce();
+    expect(screen.queryByText("App foreign receipt turn")).toBeNull();
+    expect(screen.queryByText("App foreign receipt queue")).toBeNull();
+    window.localStorage.removeItem(ALWAYS_SEND_NOW_STORAGE_KEY);
   });
 
   it("does not apply a late initial transcript after the implicit session changes", async () => {

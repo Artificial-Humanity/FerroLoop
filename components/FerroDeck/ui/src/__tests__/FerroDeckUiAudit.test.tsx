@@ -491,7 +491,7 @@ describe("ChatPane send race", () => {
     fireEvent.change(input(), { target: { value: "draft for beta" } });
 
     await act(async () => {
-      pending.resolve({ queued: false });
+      pending.resolve({ session_id: "sess-a", delivered: true, delivery_stage: "transport_accepted" });
       await pending.promise;
     });
 

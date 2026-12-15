@@ -8,6 +8,9 @@ import {
   hasPromptDeliveryAcceptance,
   isPromptDeliveryFailure,
   isPromptQueued,
+  isSyntheticSessionId,
+  promptReceiptMatchesTarget,
+  unconfirmedPromptReceipt,
   normalizeHydrationStatus,
   normalizeHydrationWarnings,
   promptDeliveryStatus,
@@ -1021,12 +1024,14 @@ export const sessionDraftMemory = new Map<string, SessionDraft>();
 export const sessionSendErrors = new Map<string, string>();
 // Receipts can arrive after selection changes or the submitting pane unmounts.
 // Retain their stage with the submitted target, just like drafts and pending sends.
-export const sessionDeliveryReceipts = new Map<string, {
-  stage: PromptResponse["delivery_stage"];
-  text: string;
+interface SessionDeliveryReceipt {
+  stage?: PromptResponse["delivery_stage"];
+  text?: string;
+  error?: string;
   promptId?: string;
   diagnosticScope?: string;
-}>();
+}
+export const sessionDeliveryReceipts = new Map<string, SessionDeliveryReceipt>();
 /** A prompt held because the vendor composer holds non-wire input or a dialog (#496). Zero keys were sent, so it is known not to have landed and stays retryable. */
 export function isComposerHeldPrompt(item: QueuedOperatorPrompt): boolean {
   return item.hold_reason === "composer_occupied"
@@ -1118,13 +1123,10 @@ function PromptQueueDiagnostics({
 // A lost Send Now reply must also hold its queue item against another click.
 const unconfirmedQueuedPrompts = new Map<string, Set<string>>();
 const deliveryReceiptListeners = new Set<() => void>();
-function recordUnconfirmedDelivery(target: string, promptId?: string) {
-  if (promptId) {
-    const ids = unconfirmedQueuedPrompts.get(target) ?? new Set<string>();
-    ids.add(promptId);
-    unconfirmedQueuedPrompts.set(target, ids);
-  }
-  recordPromptDelivery(target, { session_id: target, delivery_stage: "unconfirmed" });
+function fenceQueuedPrompt(target: string, promptId: string) {
+  const ids = unconfirmedQueuedPrompts.get(target) ?? new Set<string>();
+  ids.add(promptId);
+  unconfirmedQueuedPrompts.set(target, ids);
 }
 
 function isKnownPromptRefusal(error: unknown): boolean {
@@ -1566,7 +1568,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     };
   }, []);
   const submitting = Boolean(targetSessionOrAgent && pendingPrompts.has(targetSessionOrAgent));
-  const deliveryReceipt = sessionDeliveryReceipts.get(targetSessionOrAgent);
+  const receiptTarget = JSON.stringify([
+    apiClient?.getBaseUrl(), apiClient?.getPrincipalKey?.(), authority?.tier,
+    authority?.tier === "owner" ? authority.login : authority?.agent, targetSessionOrAgent,
+  ]);
+  const exactQueueTarget = Boolean(sessionId && !isSyntheticSessionId(sessionId));
+  const queueReceiptTarget = JSON.stringify([receiptTarget, exactQueueTarget ? null : owner.selectionEpoch]);
+  const queueReceipt = sessionDeliveryReceipts.get(queueReceiptTarget);
+  const deliveryReceipt = queueReceipt?.text ? queueReceipt : sessionDeliveryReceipts.get(receiptTarget);
   const deliveryStatus = deliveryReceipt?.text;
   const promptDiagnosticScope = JSON.stringify([queueDiagnosticScope ?? owner, apiClient?.getPrincipalKey?.()]);
   const receiptPromptId = deliveryReceipt?.diagnosticScope === promptDiagnosticScope ? deliveryReceipt?.promptId : undefined;
@@ -1626,7 +1635,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const effectiveQueue = observedQueue.filter((item) => !item.retained_as_draft || !canManageQueue).map((item) =>
     // A composer-held prompt is known not to have landed, so a lost-reply fence must not mask it as unconfirmed (#496).
     isComposerHeldPrompt(item) ? item :
-    unconfirmedQueuedPrompts.get(targetSessionOrAgent)?.has(item.id)
+    unconfirmedQueuedPrompts.get(queueReceiptTarget)?.has(item.id)
       ? { ...item, delivery_state: "unconfirmed" as const } : item,
   );
   const effectiveLoading = loading || (turns === undefined && (!readStateMatches || internalLoading));
@@ -2351,6 +2360,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
   };
 
+  const needsCodexSteeringReceipt = adapter === "codex" && authority?.tier !== "peer";
   const handleCompactContext = async () => {
     if (!canCompact) return;
     const submittedTarget = targetSessionOrAgent;
@@ -2368,10 +2378,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         ? (await onSendPrompt(submittedTarget, payload)) as PromptResponse | undefined
         : await apiClient?.sendSessionPrompt(submittedTarget, payload);
       if (!isCurrentOperation()) return;
-      const receipt = adapter === "codex" && authority?.tier !== "peer"
+      if (!promptReceiptMatchesTarget(submittedTarget, sessionId, response)) {
+        setCompactFeedback(UNCONFIRMED_PROMPT_DELIVERY);
+        return;
+      }
+      const receipt = needsCodexSteeringReceipt
         ? codexSendNowReceipt(submittedTarget, response)
         : response;
-      if (receipt && !onSendPrompt) {
+      if (receipt && receipt.delivery_stage !== "unconfirmed" && !onSendPrompt) {
         adoptPromptMetadata(receipt);
         if (hasPromptDeliveryAcceptance(receipt)) appendConfirmedPrompt(receipt.effective_body || payload.prompt);
         void fetchTranscript();
@@ -2732,6 +2746,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       !pendingPrompts.has(targetSessionOrAgent) && !pendingAttachmentReads.has(draftKey);
     if (restore && ((!sessionId && draft.epoch !== "local") || !composerAvailable())) return;
     setRecovering(true);
+    setSubmitError(null);
     try {
       const stagedAttachments = restore && draft.retainedByHub
         ? readParkedPromptDrafts(recoveryScope)
@@ -2748,8 +2763,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }
       if (!accepts() || (restore && !composerAvailable())) return;
       if (restore && draft.retainedByHub) {
+        if (files.length !== (draft.attachmentCount ?? draft.files.length)) {
+          throw new Error("Could not recover every attachment. The draft was kept. Try again.");
+        }
         // A DELETE can succeed even if its reply is lost or the composer changes while waiting.
         writeParkedPromptDraft(recoveryScope, { ...draft, attachments: files, retainedByHub: undefined });
+        if (files.length > 0 && !readParkedPromptDrafts(recoveryScope).some((saved) =>
+          saved.id === draft.id && saved.epoch === draft.epoch && saved.attachments?.length === files.length
+        )) {
+          throw new Error("Could not keep a local copy of every attachment. The draft was kept.");
+        }
         refreshPendingPrompts();
       }
       if (draft.recovery === "session_replaced" || draft.recovery === "refused") {
@@ -2801,82 +2824,69 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
-    if (!canManageQueue || !targetSessionOrAgent) return;
+    if (!canManageQueue || !targetSessionOrAgent || (!onSendQueuedNow && !apiClient)) return;
     const submittedTarget = targetSessionOrAgent;
-    const submittedDraftKey = draftKey;
     const authEpoch = getAuthEpochRef.current?.();
-    // Composer-held prompts are known not to have landed; Send Now goes through the hub send-now endpoint, which re-runs the clean-composer check and fails closed over non-wire input (#496).
+    // Composer-held prompts are known not to have landed and remain retryable.
     const heldItem = effectiveQueue.find((queued) => queued.id === promptId);
-    if (!heldItem || !isComposerHeldPrompt(heldItem)) {
-      if (unconfirmedQueuedPrompts.get(submittedTarget)?.has(promptId)) return;
-    }
-    const codexSendNow = adapter === "codex";
+    if ((!heldItem || !isComposerHeldPrompt(heldItem)) &&
+      unconfirmedQueuedPrompts.get(queueReceiptTarget)?.has(promptId)) return;
+
+    const receipt: SessionDeliveryReceipt = {};
+    sessionDeliveryReceipts.set(queueReceiptTarget, receipt);
+    const remember = (result: SessionDeliveryReceipt) => {
+      const current = isCurrentOperation();
+      // Exact sessions can retain history across navigation. Only a current
+      // operation can publish its completion to the rendered pane.
+      if (exactQueueTarget || current) Object.assign(receipt, result);
+      if (current && sessionDeliveryReceipts.get(queueReceiptTarget) === receipt) refreshPendingPrompts();
+    };
+    const markUnconfirmed = () => {
+      if (exactQueueTarget || isCurrentOperation()) fenceQueuedPrompt(queueReceiptTarget, promptId);
+      remember({ stage: "unconfirmed", text: UNCONFIRMED_PROMPT_DELIVERY });
+    };
     let response: PromptResponse | undefined;
-    let attempted = false;
+    setSubmitError(null);
+    refreshPendingPrompts();
     try {
-      setSubmitError(null);
-      sessionSendErrors.delete(submittedTarget);
-      setSendErrorsByTarget((prev) => {
-        const next = { ...prev };
-        delete next[submittedTarget];
-        return next;
-      });
-      if (onSendQueuedNow) {
-        attempted = true;
-        response = (await onSendQueuedNow(promptId)) as PromptResponse | undefined;
-        const res = codexSendNow ? codexSendNowReceipt(submittedTarget, response) : response;
-        if (isPromptDeliveryFailure(res)) {
-          throw new Error(res?.delivery_error || "Queued message delivery could not be confirmed");
-        }
-        if (res?.delivery_stage === "unconfirmed" ||
-          (!hasPromptDeliveryAcceptance(res) && !isPromptQueued(res) && res?.delivery_stage !== "held")) {
-          if (owner.authEpoch === ownerRef.current.authEpoch) recordUnconfirmedDelivery(submittedTarget, promptId);
-        }
-        else recordPromptDelivery(submittedTarget, res);
-      } else if (apiClient) {
-        attempted = true;
-        response = await apiClient.sendQueuedPromptNow(submittedTarget, promptId);
-        const res = codexSendNow ? codexSendNowReceipt(submittedTarget, response) : response;
-        if (isCurrentOperation()) {
-          adoptPromptMetadata(res);
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-        }
-        if (isPromptDeliveryFailure(res)) {
-          throw new Error(res.delivery_error || "Queued message delivery could not be confirmed");
-        }
-        if (res.delivery_stage === "unconfirmed" ||
-          (!hasPromptDeliveryAcceptance(res) && !isPromptQueued(res) && res.delivery_stage !== "held")) {
-          if (owner.authEpoch === ownerRef.current.authEpoch) recordUnconfirmedDelivery(submittedTarget, promptId);
-        }
-        else recordPromptDelivery(submittedTarget, res);
-        if (isCurrentOperation()) {
-          const content = res.effective_body || res.prompt;
-          if (content && hasPromptDeliveryAcceptance(res)) {
-            appendConfirmedPrompt(content);
-          }
-        }
-      }
-      if (response?.delivered === true && response.delivery_stage === "transport_accepted") updateParkedBackup(promptId, authEpoch);
-      if (isCurrentOperation()) {
-        scrollToBottom("smooth");
-      }
-    } catch (err) {
-      if (codexSendNow && attempted && !isPromptDeliveryFailure(response) && !isKnownPromptRefusal(err)) {
-        recordUnconfirmedDelivery(submittedTarget, promptId);
+      const rawResponse = (await (onSendQueuedNow
+        ? onSendQueuedNow(promptId)
+        : apiClient?.sendQueuedPromptNow(submittedTarget, promptId))) as PromptResponse | undefined;
+      if (!promptReceiptMatchesTarget(submittedTarget, sessionId, rawResponse)) {
+        markUnconfirmed();
         return;
       }
-      if (codexSendNow && attempted) recordPromptRefusal(submittedTarget);
-      const message = err instanceof Error ? err.message : "Failed to send queued message";
-      if (owner.authEpoch === ownerRef.current.authEpoch) {
-        sessionSendErrors.set(submittedDraftKey, message);
-        notifyDraft(submittedDraftKey, null, message);
+      response = adapter === "codex" ? codexSendNowReceipt(submittedTarget, rawResponse) : rawResponse;
+      if (response && !onSendQueuedNow && isCurrentOperation()) {
+        adoptPromptMetadata(response);
+        if (Array.isArray(response.queue)) setInternalQueue(response.queue);
+        if (typeof response.is_busy === "boolean") setInternalIsBusy(response.is_busy);
       }
-      if (isCurrentOperation()) setSubmitError(message);
+      if (isPromptDeliveryFailure(response)) {
+        throw new Error(response?.delivery_error || "Queued message delivery was refused");
+      }
+      if (response?.delivery_stage === "unconfirmed" ||
+        (!hasPromptDeliveryAcceptance(response) && !isPromptQueued(response) && response?.delivery_stage !== "held")) {
+        markUnconfirmed();
+        return;
+      }
+      remember({ stage: response?.delivery_stage, text: promptDeliveryStatus(response) ?? undefined });
+      if (!isCurrentOperation()) return;
+
+      if (response && !onSendQueuedNow) {
+        const content = response.effective_body || response.prompt;
+        if (content && hasPromptDeliveryAcceptance(response)) appendConfirmedPrompt(content);
+      }
+      if (response?.delivered === true && response.delivery_stage === "transport_accepted") {
+        updateParkedBackup(promptId, authEpoch);
+      }
+      scrollToBottom("smooth");
+    } catch (err) {
+      if (!isPromptDeliveryFailure(response) && !isKnownPromptRefusal(err)) {
+        markUnconfirmed();
+      } else {
+        remember({ error: err instanceof Error ? err.message : "Failed to send queued message" });
+      }
     }
   };
 
@@ -2907,7 +2917,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           }
         }
       }
-      unconfirmedQueuedPrompts.get(submittedTarget)?.delete(promptId);
+      if (isCurrentOperation()) unconfirmedQueuedPrompts.get(queueReceiptTarget)?.delete(promptId);
       updateParkedBackup(promptId, authEpoch);
     } catch (err) {
       if (isCurrentOperation()) {
@@ -3013,6 +3023,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
     const pending: PendingPrompt = { content, attachments: submittedDraft.attachments, matchingBefore, draftKey: submittedDraftKey };
     pendingPrompts.set(submittedTarget, pending);
+    sessionDeliveryReceipts.delete(queueReceiptTarget);
     notifyPendingPrompts();
     setSubmitError(null);
     sessionSendErrors.delete(defaultDraftKey);
@@ -3028,7 +3039,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setPromptText("");
     setAttachments([]);
     scrollToBottom("smooth");
-    const codexSendNow = adapter === "codex" && authority?.tier !== "peer" && payload.send_now === true;
+    const codexSendNow = needsCodexSteeringReceipt && payload.send_now === true;
     let res: PromptResponse | undefined;
     let attempted = false;
     try {
@@ -3043,7 +3054,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       } else {
         throw new Error("No prompt connection is available");
       }
-      if (codexSendNow) res = codexSendNowReceipt(submittedTarget, res);
+      if (!promptReceiptMatchesTarget(submittedTarget, sessionId, res)) {
+        res = unconfirmedPromptReceipt(submittedTarget);
+      } else if (codexSendNow) {
+        res = codexSendNowReceipt(submittedTarget, res);
+      }
       if (res?.delivery_stage === "held" && !sameSubmissionAuth()) return;
       const wasQueued = isPromptQueued(res);
       const deliveryFailed = isPromptDeliveryFailure(res);
@@ -3061,7 +3076,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }
       if (
         isCurrentOperation() && !onSendPrompt && apiClient && res &&
-        (!deliveryFailed || res.delivery_stage === "held")
+        res.delivery_stage !== "unconfirmed" && (!deliveryFailed || res.delivery_stage === "held")
       ) {
         adoptPromptMetadata(res);
         if (Array.isArray(res.queue)) setInternalQueue(res.queue);
@@ -3080,9 +3095,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         throw new Error(detail ? `${message} ${detail}` : message);
       }
       if (!hasPromptDeliveryAcceptance(res) && !wasQueued && res?.delivery_stage !== "held") {
-        if (sameSubmissionAuth()) recordUnconfirmedDelivery(submittedTarget);
+        if (sameSubmissionAuth()) recordPromptDelivery(receiptTarget, unconfirmedPromptReceipt(submittedTarget));
       } else {
-        recordPromptDelivery(submittedTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined);
+        recordPromptDelivery(receiptTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined);
       }
       if (isCurrentOperation() && hasPromptDeliveryAcceptance(res)) {
         scrollToBottom("smooth");
@@ -3096,11 +3111,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         return;
       }
       if (codexSendNow && attempted && !isPromptDeliveryFailure(res) && !isKnownPromptRefusal(err)) {
-        recordUnconfirmedDelivery(submittedTarget);
+        recordPromptDelivery(receiptTarget, unconfirmedPromptReceipt(submittedTarget));
         return;
       }
       if ((codexSendNow && attempted) || res?.delivery_stage === "held") {
-        recordPromptRefusal(submittedTarget);
+        recordPromptRefusal(receiptTarget);
       }
       const message = err instanceof Error ? err.message : "Failed to send message";
       sessionSendErrors.set(submittedDraftKey, message);
@@ -4409,7 +4424,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </button>
           </div>
         ))}
-        {(submitError || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]) && (
+        {(submitError || queueReceipt?.error || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]) && (
           <div
             role="alert"
             style={{
@@ -4417,7 +4432,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               color: "#FCA5A5",
             }}
           >
-            {submitError || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]}
+            {submitError || queueReceipt?.error || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]}
           </div>
         )}
 

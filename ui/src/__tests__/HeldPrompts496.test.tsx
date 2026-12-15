@@ -188,6 +188,39 @@ describe("held operator prompts (#496 defect 1)", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("keeps a retained Hub draft until every attachment can be restored", async () => {
+    const target = "sess-retained-files";
+    const files = ["first.txt", "second.txt"].map((name) => ({
+      name, media_type: "text/plain", url: `/api/v1/attachments/${name}`, path: name,
+    }));
+    const item = heldItem({ id: "retained-files", session_id: target, prompt: "Keep both attachments",
+      hold_reason: null, delivery_state: "refused", retained_as_draft: true, attachments: files });
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const readFile = vi.spyOn(client, "getQueuedPromptAttachment")
+      .mockResolvedValueOnce(new Blob(["first"]))
+      .mockRejectedValueOnce(new HubApiError(503, "Try again"))
+      .mockResolvedValue(new Blob(["available"]));
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    render(<ChatPane agentName={target} adapter="claude" sessionId={target} apiClient={client}
+      authority={{ tier: "owner", login: "owner" }} queueEpoch="hub-1" turns={[]} queue={[item]}
+      onCancelQueued={cancel} />);
+
+    const restore = screen.getByRole("button", { name: "Restore draft" });
+    fireEvent.click(restore);
+    expect(await screen.findByText(/Could not recover every attachment/)).toBeVisible();
+    expect(restore).toBeEnabled();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Message")).toHaveValue("");
+    expect(readParkedPromptDrafts(parkedPromptDraftScope(client.getBaseUrl(), "owner", target))).toEqual([]);
+
+    fireEvent.click(restore);
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue(item.prompt));
+    expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent("first.txt");
+    expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent("second.txt");
+    expect(readFile).toHaveBeenCalledTimes(4);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(item.id);
+  });
+
   it.each(["the composer changes", "the DELETE reply is lost"] as const)(
     "keeps a fresh-device refused draft when %s during restore", async (interruption) => {
       const replyLost = interruption === "the DELETE reply is lost";

@@ -1097,6 +1097,24 @@ export function hasPromptDeliveryAcceptance(response?: Partial<PromptResponse>):
 export const UNCONFIRMED_PROMPT_DELIVERY =
   "Delivery unconfirmed. Check the session before resending; no automatic retry was made.";
 
+/** `claude-felix-2027881`: the placeholder id used before a session's canonical id resolves. */
+export function isSyntheticSessionId(id: string): boolean {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return false;
+  }
+  return /^[a-z]+-[a-z0-9_.]+(?:-[a-z0-9_.]+)*-\d+$/i.test(id);
+}
+
+export function promptReceiptMatchesTarget(target: string, sessionId: string | null | undefined, response?: PromptResponse): boolean {
+  // A persona or synthetic target may resolve to a concrete session in the Hub.
+  return !sessionId || target !== sessionId || isSyntheticSessionId(sessionId) ||
+    !response?.session_id || response.session_id === sessionId;
+}
+
+export function unconfirmedPromptReceipt(target: string): PromptResponse {
+  return { session_id: target, delivered: false, delivery_stage: "unconfirmed" };
+}
+
 /** Explicit steering needs a receipt stage; legacy/malformed replies prove no acceptance. */
 export function codexSendNowReceipt(sessionId: string, response?: PromptResponse): PromptResponse {
   if (response && ["vendor_queued", "app_server_accepted", "compaction_accepted", "refused", "unconfirmed", "not_connected", "held"].includes(response.delivery_stage ?? "")) {

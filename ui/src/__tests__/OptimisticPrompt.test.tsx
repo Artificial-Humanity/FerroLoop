@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ChatPane, DRAFT_STORAGE_PREFIX, sessionDraftMemory, sessionSendErrors } from "../components/ChatPane";
+import { ALWAYS_SEND_NOW_STORAGE_KEY, ChatPane, DRAFT_STORAGE_PREFIX, sessionDeliveryReceipts, sessionDraftMemory, sessionSendErrors } from "../components/ChatPane";
 import type { PromptResponse, TranscriptTurn } from "../types/api";
 import { HubApiClient } from "../api/client";
 
@@ -19,7 +19,12 @@ const directHold: PromptResponse = {
   session_id: "a", status: "sent", delivered: false, queued: false, delivery_stage: "held",
 };
 
-beforeEach(() => { sessionDraftMemory.clear(); sessionSendErrors.clear(); window.localStorage.clear(); });
+beforeEach(() => {
+  sessionDeliveryReceipts.clear();
+  sessionDraftMemory.clear();
+  sessionSendErrors.clear();
+  window.localStorage.clear();
+});
 describe("optimistic prompt submission", () => {
   it("keeps an in-flight turn and prevents a duplicate after remount", async () => {
     const pending = deferred<unknown>();
@@ -47,6 +52,67 @@ describe("optimistic prompt submission", () => {
     await act(async () => fireEvent.click(screen.getByTestId("queued-send-now-q1")));
     expect(onSendQueuedNow).toHaveBeenCalledWith("q1");
   });
+  it("fences a lost Claude Send Now reply only in the dispatched Hub session and principal", async () => {
+    const target = "claude-queue-original";
+    const item = { id: "claude-queue-retry", session_id: target, prompt: "Send once", by: "owner", created_at: "now" };
+    const receipt = deferred<PromptResponse>();
+    const sendNow = vi.fn(() => receipt.promise);
+    const client = new HubApiClient({ baseUrl: "https://first.example", fetchImpl: async () => new Response("{}") });
+    const otherHub = new HubApiClient({ baseUrl: "https://second.example", fetchImpl: async () => new Response("{}") });
+    const pane = (login: string, sessionId: string, apiClient = client) =>
+      <ChatPane authority={{ tier: "owner", login }} sessionId={sessionId} adapter="claude" turns={[]}
+        queue={[{ ...item, session_id: sessionId }]} apiClient={apiClient} onSendQueuedNow={sendNow} />;
+    const button = () => screen.getByTestId(`queued-send-now-${item.id}`);
+    const { rerender } = render(pane("first-owner", target));
+
+    fireEvent.click(button());
+    rerender(pane("second-owner", target));
+    await act(async () => { receipt.reject(new TypeError("Lost HTTP reply")); });
+    expect(button()).toBeEnabled();
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+
+    rerender(pane("first-owner", target, otherHub));
+    expect(button()).toBeEnabled();
+    rerender(pane("first-owner", "claude-queue-other"));
+    expect(button()).toBeEnabled();
+    rerender(pane("first-owner", target));
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeVisible();
+    expect(screen.getByTestId(`queued-diagnostics-${item.id}`)).toHaveTextContent("Unconfirmed.");
+    expect(button()).toBeDisabled();
+    fireEvent.click(button());
+    expect(sendNow).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("rejects a direct receipt for a different session (queued=%s)", async (queued) => {
+    const target = queued ? "direct-queue-session" : "direct-composer-session";
+    window.localStorage.setItem(ALWAYS_SEND_NOW_STORAGE_KEY, "true");
+    const item = { id: "direct-receipt-row", session_id: target, prompt: "Original queued prompt", by: "owner", created_at: "now" };
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    vi.spyOn(client, "getSessionTranscript").mockResolvedValue({
+      session_id: target, turns: [], queue: queued ? [item] : [], is_busy: false,
+    });
+    const reply: PromptResponse = {
+      session_id: "foreign-receipt-session", delivered: true, delivery_stage: "transport_accepted",
+      effective_body: "Wrong receipt turn", is_busy: true,
+      queue: [{ ...item, id: "foreign-queue", prompt: "Wrong receipt queue" }],
+    };
+    const submit = queued
+      ? vi.spyOn(client, "sendQueuedPromptNow").mockResolvedValue(reply)
+      : vi.spyOn(client, "sendSessionPrompt").mockResolvedValue(reply);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} sessionId={target} adapter="codex" apiClient={client} />);
+    if (queued) {
+      fireEvent.click(await screen.findByTestId(`queued-send-now-${item.id}`));
+    } else {
+      fireEvent.change(input(), { target: { value: "Submit this text" } });
+      send();
+    }
+    await waitFor(() => expect(screen.getAllByText(/Delivery unconfirmed/).length).toBeGreaterThan(0));
+    expect(submit).toHaveBeenCalledOnce();
+    expect(screen.queryByText("Wrong receipt turn")).toBeNull();
+    expect(screen.queryByText("Wrong receipt queue")).toBeNull();
+    if (queued) expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled();
+  });
+
   it("shows failed queued delivery without adding a sent turn", async () => {
     const handler = vi.fn(async () => ({ delivered: false, delivery_error: "delivery uncertain" }));
     render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now" }]} onSendQueuedNow={handler} />);

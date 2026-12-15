@@ -327,7 +327,7 @@ describe("ChatPane", () => {
       fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Check messaging progress." } });
       fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
     }
-    await waitFor(() => expect(sessionDeliveryReceipts.has(target)).toBe(true));
+    expect(await screen.findByText(status)).toBeInTheDocument();
     const laterTurns: TranscriptTurn[] = [
       { index: 1355, role: "user", content: "Check messaging progress.", thinking: null, tool_calls: [], created_at: "2026-11-06T14:01:21Z" },
       { index: 1358, role: "assistant", content: "Here is the progress report.", thinking: null, tool_calls: [], created_at: "2026-11-06T14:01:46Z" },
@@ -396,17 +396,17 @@ describe("ChatPane", () => {
         expect(screen.queryByText(new RegExp(status))).toBeNull();
         expect(screen.getByLabelText("Message")).toHaveValue("other target draft");
         view.rerender(pane(target));
-        expect(await screen.findByText(new RegExp(status))).toBeInTheDocument();
+        expect((await screen.findAllByText(new RegExp(status))).length).toBeGreaterThan(0);
         expect(screen.getByLabelText("Message")).toHaveValue("");
         // A successful send to another target must not overwrite this receipt.
         view.rerender(pane("receipt-other"));
         fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
         await act(async () => {});
         view.rerender(pane(target));
-        expect(screen.getByText(new RegExp(status))).toBeInTheDocument();
+        expect(screen.getAllByText(new RegExp(status)).length).toBeGreaterThan(0);
         view.unmount();
         const remounted = render(pane(target));
-        expect(screen.getByText(new RegExp(status))).toBeInTheDocument();
+        expect(screen.getAllByText(new RegExp(status)).length).toBeGreaterThan(0);
         expect(screen.getByLabelText("Message")).toHaveValue("");
         if (useApi) expect(fetchImpl.mock.calls.filter(([input]) => String(input).includes(`/sessions/${target}/`))).toHaveLength(1);
         else expect(queued ? onSendQueuedNow.mock.calls : onSendPrompt.mock.calls.filter(([id]) => id === target)).toHaveLength(1);
@@ -421,18 +421,23 @@ describe("ChatPane", () => {
     const response = new Promise<unknown>((resolve) => { resolveSend = resolve; });
     const onSendPrompt = vi.fn(() => response);
     const onSendQueuedNow = vi.fn(() => response);
-    const pane = <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="freya" adapter="codex" sessionId={target} turns={[]} onSendPrompt={onSendPrompt} onSendQueuedNow={onSendQueuedNow}
+    const pane = () => <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="freya" adapter="codex" sessionId={target} turns={[]} onSendPrompt={onSendPrompt} onSendQueuedNow={onSendQueuedNow}
       queue={queued ? [{ id: "unmounted-receipt", session_id: target, prompt: "queued fixture", by: "ferris", created_at: "2026-11-06T00:00:00Z" }] : []} />;
-    const view = render(pane);
+    const view = render(pane());
     if (queued) fireEvent.click(screen.getByTestId("queued-send-now-unmounted-receipt"));
     else {
       fireEvent.change(screen.getByLabelText("Message"), { target: { value: "submitted once" } });
       fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
     }
     view.unmount();
-    const remounted = render(pane);
+    const remounted = render(pane());
     await act(async () => { resolveSend({ session_id: target, queued: false, delivered: false, delivery_stage: "unconfirmed" }); });
-    expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+    if (queued) {
+      // The old operation keeps scoped retry evidence without updating the new pane.
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      remounted.rerender(pane());
+    }
+    expect((await screen.findAllByText(/Delivery unconfirmed/)).length).toBeGreaterThan(0);
     expect(screen.getByLabelText("Message")).toHaveValue("");
     expect(queued ? onSendQueuedNow : onSendPrompt).toHaveBeenCalledTimes(1);
     remounted.unmount();

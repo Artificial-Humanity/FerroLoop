@@ -3,6 +3,9 @@ import {
   codexSendNowReceipt,
   hasPromptDeliveryAcceptance,
   isPromptDeliveryFailure,
+  isSyntheticSessionId,
+  promptReceiptMatchesTarget,
+  unconfirmedPromptReceipt,
   resolveLivenessState,
 } from "./types/api";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -327,14 +330,6 @@ export const OPTIMISTIC_PROMPT_BUSY_MAX_MS = 1_800_000;
 function transcriptShowsWork({ is_working, is_busy, turns }: SessionTranscriptResponse): boolean {
   if (typeof is_working === "boolean") return is_working;
   return is_busy !== false && hasTrailingIncompleteWork(turns);
-}
-
-/** `claude-felix-2027881`: the placeholder id used before a session's canonical id resolves. */
-function isSyntheticSessionId(id: string): boolean {
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
-    return false;
-  }
-  return /^[a-z]+-[a-z0-9_.]+(?:-[a-z0-9_.]+)*-\d+$/i.test(id);
 }
 
 /**
@@ -2978,6 +2973,9 @@ export const App: React.FC<AppProps> = ({
     const submittedSession = selectedSessionIdRef.current;
     const submittedActiveSession = activeSessionIdRef.current;
     const response = await apiClient.sendSessionPrompt(targetId, payload);
+    if (!promptReceiptMatchesTarget(targetId, submittedActiveSession, response)) {
+      return unconfirmedPromptReceipt(targetId);
+    }
     const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" && payload.send_now
       ? codexSendNowReceipt(targetId, response) : response;
     if (
@@ -3026,6 +3024,9 @@ export const App: React.FC<AppProps> = ({
     const submittedSession = activeSessionIdRef.current;
     const submittedAgent = selectedAgentNameRef.current;
     const response = await apiClient.sendQueuedPromptNow(targetId, promptId);
+    if (!promptReceiptMatchesTarget(targetId, submittedSession, response)) {
+      return unconfirmedPromptReceipt(targetId);
+    }
     const res = activeAdapter === CODEX_ADAPTER ? codexSendNowReceipt(targetId, response) : response;
     if (!ownsSnapshot(submittedOwner.authEpoch) || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
       activeSessionIdRef.current !== submittedSession || selectedAgentNameRef.current !== submittedAgent) {

@@ -1119,6 +1119,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const token = apiClient?.getToken();
   const principal = authority?.tier === "owner" ? authority.login : authority?.agent;
   const operationRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, agentName, sessionId });
+  const authGeneration = React.useRef(0);
   const pendingQueueDispatches = React.useRef(new Set<string>());
   const unconfirmedQueueDispatches = React.useRef(new Set<string>());
   const previousOperation = operationRef.current;
@@ -1126,6 +1127,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     previousOperation.token !== token || previousOperation.tier !== authority?.tier ||
     previousOperation.principal !== principal;
   if (authenticationChanged) {
+    authGeneration.current += 1;
     pendingQueueDispatches.current = new Set();
     unconfirmedQueueDispatches.current = new Set();
   }
@@ -2117,13 +2119,25 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       ...(alwaysSendNow ? { send_now: true } : {}),
     };
     const submittedTarget = targetSessionOrAgent;
+    const submittedDraft = sessionDraftMemory.get(submittedTarget);
+    const submittedAuthGeneration = authGeneration.current;
     beginTargetSubmitting(submittedTarget);
     setSubmitError(null);
     try {
       const receipt = receiptForSession(onSendPrompt
         ? (await onSendPrompt(submittedTarget, payload)) as PromptResponse | undefined
         : await apiClient?.sendSessionPrompt(submittedTarget, payload));
-      if (!isCurrentOperation()) return;
+      if (!isCurrentOperation()) {
+        // A confirmed receipt can retire its own unchanged inactive draft.
+        // Returning to that target creates a new active selection.
+        if (mountedRef.current && currentTargetRef.current !== submittedTarget &&
+          authGeneration.current === submittedAuthGeneration && apiClient?.getToken() === token &&
+          sessionDraftMemory.get(submittedTarget) === submittedDraft &&
+          (hasPromptDeliveryAcceptance(receipt) || isPromptQueued(receipt))) {
+          clearSessionDraft(submittedTarget);
+        }
+        return;
+      }
       if (receipt && !onSendPrompt) applyQueueMetadata(receipt);
       if (isPromptDeliveryFailure(receipt)) {
         setSubmitError(promptDeliveryStatus(receipt) || receipt?.delivery_error || "Message delivery was refused.");

@@ -996,8 +996,12 @@ export const App: React.FC<AppProps> = ({
         const selection = selectionRef.current;
         const observedQueue = queueObservationRef.current;
         const requestedSessionId = selection?.sessionId;
+        const token = apiClient.getToken();
         const sessRes = await apiClient.getSessions().catch(() => null);
-        if (!ownsSelection(selection)) return;
+        // The session list belongs to the authenticated Hub, so a roster switch
+        // may use it even when the earlier selection's transcript is obsolete.
+        if (!mountedRef.current || loggedOutRef.current || selectionRef.current?.client !== apiClient ||
+          selectionRef.current.authority !== selection?.authority || apiClient.getToken() !== token) return;
         const rawList = sessRes?.sessions ?? [];
         const list = rawList.filter(
           (s) =>
@@ -1008,6 +1012,7 @@ export const App: React.FC<AppProps> = ({
           setSessions(list);
         }
         void scanBackgroundTranscripts(list);
+        if (!ownsSelection(selection)) return;
         const rawTargetId =
           sessionOverride === null
             ? null
