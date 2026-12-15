@@ -203,6 +203,8 @@ pub struct QueuedOperatorPrompt {
     pub id: String,
     #[serde(skip)]
     admission_seq: u64,
+    #[serde(skip)]
+    pub(crate) registration: Option<lifecycle::RouteRegistration>,
     pub session_id: String,
     /// Captured at admission; persona rediscovery must never retarget an explicit Codex send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +410,7 @@ struct PromptQueueState {
 /// A logical dispatch claim, held across I/O without holding the queue mutex.
 /// Drop releases it even if the dispatch path unwinds.
 pub(crate) struct SessionDispatchGuard<'a> {
+    registration: Option<lifecycle::RouteRegistration>,
     state: &'a HubState,
     canonical: String,
     raw: String,
@@ -568,6 +571,7 @@ impl Drop for SessionDispatchGuard<'_> {
 
 #[derive(Clone)]
 pub(crate) struct DirectPromptInput {
+    pub registration: Option<lifecycle::RouteRegistration>,
     pub queue_target: Option<PromptQueueTarget>,
     pub claude_terminal: bool,
     pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
@@ -627,7 +631,8 @@ impl QueuedOperatorPrompt {
         self.refusal_reason = reason.map(str::to_owned);
         self.failure_stage = None;
         self.codex_thread_unavailable = None;
-        self.retained_as_draft = self.claude_binding.is_some();
+        self.retained_as_draft = self.claude_binding.is_some()
+            || (self.registration.is_some() && reason == Some("session_replaced"));
         self.delivery_error = Some(error);
         self.retries_exhausted = false;
     }
@@ -698,7 +703,7 @@ impl PromptQueueState {
         };
         let mut changed = false;
         queue.retain(|item| {
-            if item.claude_binding.is_some() && item.retained_as_draft {
+            if item.retained_as_draft {
                 self.composer_hold_probes.remove(&item.id);
                 self.refused_claude_drafts
                     .insert(item.id.clone(), (item.clone(), Instant::now()));
@@ -798,6 +803,7 @@ impl PromptQueueState {
             id: format!("qp-{}-{admission_seq}", now.unix_millis()),
             admission_seq,
             session_id: session_key.to_string(),
+            registration: input.registration,
             intended_codex_thread_id: input.intended_codex_thread_id,
             claude_terminal: input.claude_terminal,
             claude_binding: input.claude_binding,
@@ -1366,7 +1372,13 @@ impl HubState {
         if let Some(name) = persona {
             item.claude_binding
                 .as_ref()
-                .is_some_and(|binding| binding.persona_name().eq_ignore_ascii_case(name))
+                .map(|binding| binding.persona_name())
+                .or_else(|| {
+                    item.registration
+                        .as_ref()
+                        .map(lifecycle::RouteRegistration::persona)
+                })
+                .is_some_and(|registered| registered.eq_ignore_ascii_case(name))
         } else {
             item.session_id == session_key
         }
@@ -1441,10 +1453,12 @@ impl HubState {
         by: String,
         attachments: Vec<SavedPromptAttachment>,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        let observed = discovery::lookup_one_route_session(
+        let routes = discovery::discovered_route_table(self.route_files());
+        let observed = discovery::lookup_one_route_session_in(
             &discovery::DiscoveryStoreSnapshot::default(),
             self.route_files(),
             session_key,
+            &routes,
         );
         let intended_codex_thread_id = match &observed {
             Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
@@ -1461,6 +1475,14 @@ impl HubState {
             guard.enqueue(
                 session_key,
                 DirectPromptInput {
+                    registration: api::session_route_query(
+                        observed
+                            .as_ref()
+                            .and_then(|s| s.persona.as_deref())
+                            .or(persona.as_deref()),
+                        observed.as_ref().map_or(session_key, |s| &s.id),
+                    )
+                    .registration(&routes),
                     queue_target: observed
                         .as_ref()
                         .and_then(|session| PromptQueueTarget::observed(session, session_key)),
@@ -1610,9 +1632,11 @@ impl HubState {
             require_idle,
             actor,
         )?;
+        let registration = item.registration.clone();
         Some((
             item,
             SessionDispatchGuard {
+                registration,
                 state: self,
                 canonical: canonical.into(),
                 raw: raw.into(),
@@ -1640,6 +1664,7 @@ impl HubState {
         guard.active_queue_sends.insert(requested.to_owned());
         guard.active_claude_clears.insert(native.to_owned());
         Some(SessionDispatchGuard {
+            registration: None,
             state: self,
             canonical: native.into(),
             raw: requested.into(),
@@ -1758,6 +1783,7 @@ impl HubState {
             .active_queue_sends
             .extend(keys.into_iter().flatten().map(str::to_owned));
         DirectPromptDecision::Dispatch(SessionDispatchGuard {
+            registration: input.registration,
             state: self,
             canonical: canonical.into(),
             raw: raw.into(),
@@ -3133,6 +3159,7 @@ mod tests {
                 false,
                 false,
                 DirectPromptInput {
+                    registration: None,
                     claude_terminal: false,
                     claude_binding: None,
                     intended_vendor: None,
@@ -3158,6 +3185,7 @@ mod tests {
             false,
             false,
             DirectPromptInput {
+                registration: None,
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
@@ -3699,6 +3727,7 @@ mod tests {
         let (item, _) = state.prompt_queues.lock().unwrap().enqueue(
             "ada",
             DirectPromptInput {
+                registration: None,
                 queue_target: None,
                 claude_terminal: false,
                 claude_binding: None,
@@ -9386,16 +9415,34 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
         assert_eq!(spin_up(&state, &spin_up_body("felicity")).status, 200);
-        install_route(
-            tmp.path(),
-            "felicity",
-            VendorRoute::Claude {
-                pid: 0,
-                session_id: "cs-felicity".into(),
-                socket_path: tmp.path().join("felicity.sock"),
-                key_path: Some(tmp.path().join("felicity.key")),
-            },
+        let native = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["felicity"])
+            .unwrap()
+            .unwrap()
+            .vendor_session_id
+            .unwrap();
+        let install_claude = |session_id| {
+            install_route(
+                tmp.path(),
+                "felicity",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id,
+                    socket_path: tmp.path().join("felicity.sock"),
+                    key_path: Some(tmp.path().join("felicity.key")),
+                },
+            );
+        };
+        // Another conversation under this persona cannot borrow the hosted pane.
+        install_claude("cs-felicity".into());
+        let stale = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/felicity/interrupt",
+            OWNER,
+            &json!({}),
         );
+        assert_ne!(stale.status, 200);
+        install_claude(native.clone());
         install_route(
             tmp.path(),
             "agy-1",
@@ -9418,7 +9465,7 @@ mod tests {
         let claude = claude.json_value().unwrap();
         assert_eq!(claude["vendor"], "claude");
         assert_eq!(claude["method"], "noop-test");
-        assert_eq!(claude["session_id"], "cs-felicity");
+        assert_eq!(claude["session_id"], native);
 
         let agy = call(
             &state,
@@ -11080,7 +11127,7 @@ mod tests {
             fs::write(
                 &bin,
                 format!(
-                    "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"display-message\" ] || [ \"$1\" = \"list-panes\" ]; then\n  echo \"%12\"\nelif [ \"$1\" = \"load-buffer\" ]; then\n  cat > /dev/null\nfi\n",
+                    "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"-S\" ]; then shift 2; fi\nif [ \"$1\" = \"display-message\" ] || [ \"$1\" = \"list-panes\" ]; then\n  echo \"%12\"\nelif [ \"$1\" = \"load-buffer\" ]; then\n  cat > /dev/null\nfi\n",
                     out.display()
                 ),
             )

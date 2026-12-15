@@ -559,25 +559,88 @@ fn kill_tmux_runtime(session: &str) -> bool {
     tmux_ok(&["kill-session", "-t", &target]) || !tmux_ok(&["has-session", "-t", &target])
 }
 
-/// The live route for `persona`, else any route that matches `fallback_session_id`.
+/// Discovery can run while another process publishes a replacement. Only return
+/// a route if its saved registration stayed unchanged throughout this scan.
+fn discover_route(
+    home_override: Option<&Path>,
+    persona: Option<&str>,
+    session_id: &str,
+    exact: bool,
+) -> Option<VendorRoute> {
+    let path = home_override.map(|home| home.join(".cache/agent-bus/routes.json"));
+    let load = || RouteTable::load(path.as_deref());
+    let before = load();
+    let mut routes = before.clone();
+    routes.discover_routes(home_override, stamp::now());
+    let entry = routes.get(persona.unwrap_or(session_id)).or_else(|| {
+        routes
+            .entries
+            .values()
+            .find(|entry| route_matches_session_id(&entry.route, session_id))
+    })?;
+    if exact {
+        if !serves_session(&entry.route, &entry.persona, session_id) {
+            return None;
+        }
+        // Standalone Wire has no generation field. A process, pane or
+        // endpoint change is a replacement even when the native ID recurs.
+        if let Some(prior) = before.get(&entry.persona)
+            && serves_session(&prior.route, &prior.persona, session_id)
+            && !same_registration(&prior.route, &entry.route)
+        {
+            return None;
+        }
+    }
+    let current = load();
+    if before.get(&entry.persona) != current.get(&entry.persona) {
+        return None;
+    }
+    Some(entry.route.clone())
+}
+
+fn same_registration(saved: &VendorRoute, found: &VendorRoute) -> bool {
+    let mut expected = saved.clone();
+    // Discovery supplies the missing CLI path for older Antigravity rows.
+    if let (
+        VendorRoute::Agy { agentapi_exe, .. },
+        VendorRoute::Agy {
+            agentapi_exe: exe, ..
+        },
+    ) = (&mut expected, found)
+        && agentapi_exe.is_none()
+    {
+        agentapi_exe.clone_from(exe);
+    }
+    expected == *found
+}
+
+fn serves_session(route: &VendorRoute, persona: &str, requested: &str) -> bool {
+    let id = requested.trim();
+    if id.is_empty() {
+        return false;
+    }
+    match route {
+        VendorRoute::Webhook { .. } => id == format!("webhook-{persona}"),
+        VendorRoute::Claude {
+            pid, session_id, ..
+        } if session_id.trim().is_empty() => id == format!("claude-{persona}-{pid}"),
+        VendorRoute::Grok { session_id, .. } if session_id.is_empty() => {
+            id == format!("grok-{persona}")
+        }
+        VendorRoute::Muse { session_id, .. } if session_id.is_empty() => {
+            id == format!("muse-{persona}")
+        }
+        _ => route_matches_session_id(route, id),
+    }
+}
+
+/// An operator action addresses the resolved session, even when a persona was supplied.
 pub(crate) fn find_route(
     home_override: Option<&Path>,
     persona: Option<&str>,
     fallback_session_id: &str,
 ) -> Option<VendorRoute> {
-    let route_override =
-        home_override.map(|h| h.join(".cache").join("agent-bus").join("routes.json"));
-    let mut routes = RouteTable::load(route_override.as_deref());
-    routes.discover_routes(home_override, stamp::now());
-    let lookup_key = persona.unwrap_or(fallback_session_id);
-    if let Some(entry) = routes.get(lookup_key) {
-        return Some(entry.route.clone());
-    }
-    routes
-        .entries
-        .values()
-        .find(|e| route_matches_session_id(&e.route, fallback_session_id))
-        .map(|e| e.route.clone())
+    discover_route(home_override, persona, fallback_session_id, true)
 }
 
 /// Best-effort delivery of `prompt` to a live route for the session; `true` when delivered.
@@ -588,7 +651,9 @@ fn deliver_prompt(
     by: &str,
     prompt: &str,
 ) -> bool {
-    find_route(env.home_override, Some(persona), session_id)
+    // Startup hydration addresses the newly provisioned persona. Its hosted ID
+    // is not a native transcript ID.
+    discover_route(env.home_override, Some(persona), session_id, false)
         .is_some_and(|route| dispatch_operator_prompt_to_route(&route, by, prompt).is_ok())
 }
 
@@ -1203,6 +1268,50 @@ mod tests {
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         path
+    }
+
+    #[test]
+    fn exact_route_refuses_successors_but_accepts_the_original_alias() {
+        let home = TempDir::new().unwrap();
+        let path = webhook_route_file(home.path(), "ada");
+        let find = |id| find_route(Some(home.path()), Some("ada"), id);
+        assert!(find("webhook-ada").is_some());
+        assert!(find("original").is_none());
+        let mut routes = RouteTable::default();
+        let successor = VendorRoute::Grok {
+            session_id: "successor".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        routes.upsert("ada", successor.clone(), At::from_unix_millis(1));
+        routes.save(Some(&path)).unwrap();
+        assert!(find("original").is_none());
+        assert_eq!(find("grok-successor"), Some(successor));
+    }
+
+    #[test]
+    fn exact_route_rejects_changed_claude_process_during_scan() {
+        let home = TempDir::new().unwrap();
+        let path = webhook_route_file(home.path(), "ada");
+        let mut routes = RouteTable::default();
+        routes.upsert(
+            "ada",
+            VendorRoute::Claude {
+                session_id: "native".into(),
+                pid: 1,
+                socket_path: home.path().join("original.sock"),
+                key_path: None,
+            },
+            At::from_unix_millis(1),
+        );
+        routes.save(Some(&path)).unwrap();
+        let sessions = home.path().join(".claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("4242.json"), serde_json::json!({
+            "name": "ada", "sessionId": "native", "messagingSocketPath": home.path().join("new.sock")
+        }).to_string()).unwrap();
+        assert!(find_route(Some(home.path()), Some("ada"), "native").is_none());
     }
 
     #[test]

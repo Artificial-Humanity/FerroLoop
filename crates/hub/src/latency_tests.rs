@@ -1114,6 +1114,7 @@ fn replacement_admission_checks_queue_created_after_its_discovery() {
     let mut replacement = original.clone();
     replacement.id = "conv-ferris-2".into();
     let input = |session: &crate::DiscoveredSessionSummary| crate::DirectPromptInput {
+        registration: None,
         claude_terminal: false,
         claude_binding: None,
         intended_vendor: None,
@@ -1357,13 +1358,14 @@ fn retained_queue_refuses_a_replacement_discovered_on_connect_retry() {
         attempted.load(std::sync::atomic::Ordering::SeqCst),
         "must exercise the connection refusal"
     );
-    let queue = state.session_queue("conv-ferris-1");
+    let queue = state.session_prompt_queue_view("conv-ferris-1", Some("ferris"), true);
     assert_eq!(
         queue.len(),
         1,
         "a retry cannot send to the replacement native ID"
     );
-    assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Pending);
+    assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Refused);
+    assert!(queue[0].retained_as_draft);
     assert!(
         queue[0]
             .delivery_error
@@ -1393,6 +1395,7 @@ fn retained_alias_is_ambiguous_until_its_original_queue_and_flight_are_gone() {
             false,
             false,
             crate::DirectPromptInput {
+                registration: None,
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
@@ -1997,6 +2000,7 @@ mod route_lookup {
 
     fn by_persona(persona: &str) -> RouteQuery<'_> {
         RouteQuery {
+            registration: None,
             persona: Some(persona),
             fallback_session_id: persona,
             session_id: None,
@@ -2030,6 +2034,7 @@ mod route_lookup {
         save_route(home.path(), "ada", agy("conv-ada"));
         scanned_just_now(home.path());
         let query = RouteQuery {
+            registration: None,
             persona: Some("ada"),
             fallback_session_id: "conv-ada",
             session_id: Some("conv-ada"),
@@ -2047,6 +2052,7 @@ mod route_lookup {
         let (hook, _listener) = listening_webhook(home.path(), "bob.sock");
         save_route(home.path(), "bob", hook.clone());
         let query = RouteQuery {
+            registration: None,
             persona: Some("bob"),
             fallback_session_id: "webhook-bob",
             session_id: Some("webhook-bob"),
@@ -2067,6 +2073,7 @@ mod route_lookup {
         host_runs_claude(home.path(), "ada", "new-sid");
         scanned_just_now(home.path());
         let query = RouteQuery {
+            registration: None,
             persona: Some("ada"),
             fallback_session_id: "new-sid",
             session_id: Some("new-sid"),
@@ -2085,6 +2092,272 @@ mod route_lookup {
             matches!(again, Some(RouteLookup::Saved(ref r)) if claude_session_id(r) == "new-sid")
         );
         assert_eq!(costs.route_scans, 0);
+    }
+
+    #[test]
+    fn exact_route_never_dispatches_to_a_successor_found_by_scan_or_retry() {
+        for fresh in [false, true] {
+            let home = TempDir::new().unwrap();
+            let files = RouteFiles::for_home(Some(home.path()));
+            let old = claude("old-sid", 0);
+            save_route(home.path(), "ada", old.clone());
+            host_runs_claude(home.path(), "ada", "new-sid");
+            if fresh {
+                scanned_just_now(home.path());
+            }
+            let mut sent = Vec::new();
+            let query = RouteQuery {
+                registration: None,
+                persona: Some("ada"),
+                fallback_session_id: "old-sid",
+                session_id: Some("old-sid"),
+            };
+            let result = dispatch_with_rediscovery(files, query, |route| {
+                sent.push(route.clone());
+                if route == &old {
+                    Err(PushError::NotConnected("refused".into()))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(
+                claude_session_id(&files.load().get("ada").unwrap().route),
+                "new-sid"
+            );
+            assert_eq!(sent, if fresh { vec![old] } else { vec![] });
+            assert_eq!(result, fresh.then(|| Err("refused".into())));
+        }
+    }
+
+    #[test]
+    fn exact_route_rejects_same_id_replacement_on_connect_retry() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        let old = claude("same", 0);
+        save_route(home.path(), "ada", old.clone());
+        scanned_just_now(home.path());
+        let query = RouteQuery {
+            registration: None,
+            persona: Some("ada"),
+            fallback_session_id: "claude-same",
+            session_id: Some("claude-same"),
+        };
+        let mut sent = Vec::new();
+        let result = dispatch_with_rediscovery(files, query, |route| {
+            sent.push(route.clone());
+            host_runs_claude(home.path(), "ada", "same");
+            Err::<(), _>(PushError::NotConnected("refused".into()))
+        });
+        assert_eq!(sent, vec![old]);
+        assert_eq!(result, Some(Err("refused".into())));
+    }
+
+    #[test]
+    fn exact_route_registration_survives_direct_and_queued_http_admission() {
+        for action in ["direct", "send-now", "drain"] {
+            let home = TempDir::new().unwrap();
+            let state = super::hub_with_ferris(&home, 2);
+            let (old, original) = listening_webhook(home.path(), "original.sock");
+            let (new, replacement) = listening_webhook(home.path(), "replacement.sock");
+            save_route(home.path(), "ada", old);
+            let request = |url: &str| {
+                super::handle_http_request(
+                    &state,
+                    &super::HttpRequest::new("POST", url)
+                        .with_header("Authorization", super::OWNER)
+                        .with_json_body(&serde_json::json!({"prompt":"draft"})),
+                )
+                .json_value()
+                .unwrap()
+            };
+            let path = home.path().to_owned();
+            let replace = move || save_route(&path, "ada", new);
+            let url = "/api/v1/sessions/ada/prompt";
+            let id = "webhook-ada";
+            if action == "direct" {
+                crate::api::before_next_prompt_dispatch(replace);
+                let response = request(url);
+                assert_eq!(response["session_id"], id);
+                assert_eq!(response["delivery_stage"], "refused", "{response}");
+                assert_eq!(response["delivered"], false);
+            } else {
+                state.mark_session_in_flight_from_turns(id, &[]);
+                let admission = request(url);
+                assert_eq!(admission["queued_prompt"]["session_id"], id, "{admission}");
+                let prompt = admission["queued_prompt"]["id"].as_str().unwrap();
+                replace();
+                state.clear_session_in_flight(id);
+                if action == "drain" {
+                    crate::api::drain_ready_session_queues(&state);
+                } else {
+                    let response =
+                        request(&format!("/api/v1/sessions/{id}/queue/{prompt}/send-now"));
+                    assert_eq!(response["delivery_stage"], "refused", "{response}");
+                    assert_eq!(response["delivered"], false);
+                }
+                let queue = state.session_prompt_queue_view(id, Some("ada"), true);
+                assert_eq!(queue.len(), 1, "{action}");
+                assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Refused);
+                assert!(queue[0].retained_as_draft);
+                assert!(state.session_queue(id).is_empty());
+                assert_eq!(queue[0].prompt, "draft");
+            }
+            assert!(connections(&replacement).is_empty());
+            assert!(connections(&original).is_empty());
+        }
+    }
+
+    #[test]
+    fn exact_route_preserves_the_original_host_generation_even_on_a_timestamp_tie() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let files = state.route_files();
+        let path = files.primary();
+        let (route, listener) = listening_webhook(home.path(), "ada.sock");
+        save_route(home.path(), "ada", route);
+        let mut routes = files.load();
+        routes.entries.get_mut("ada").unwrap().hydration_generation = Some("first".into());
+        routes.save(Some(&path)).unwrap();
+        scanned_just_now(home.path());
+        crate::api::before_next_prompt_dispatch(move || {
+            routes.entries.get_mut("ada").unwrap().hydration_generation = Some("second".into());
+            routes.save(Some(&path)).unwrap();
+        });
+        let response = super::handle_http_request(
+            &state,
+            &super::HttpRequest::new("POST", "/api/v1/sessions/webhook-ada/prompt")
+                .with_header("Authorization", super::OWNER)
+                .with_json_body(&serde_json::json!({"prompt":"first only"})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(response["delivery_stage"], "refused", "{response}");
+        assert!(connections(&listener).is_empty());
+    }
+
+    #[test]
+    fn exact_route_accepts_only_the_discovered_provisional_id() {
+        for (route, id) in [
+            (claude("", 4), "claude-ada-4"),
+            (
+                VendorRoute::Grok {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_pane: None,
+                    tmux_target: None,
+                },
+                "grok-ada",
+            ),
+            (
+                VendorRoute::Muse {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_pane: None,
+                    tmux_target: None,
+                },
+                "muse-ada",
+            ),
+            (
+                VendorRoute::HostCli {
+                    vendor: "local".into(),
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_pane: None,
+                    tmux_target: None,
+                },
+                "local-ada",
+            ),
+        ] {
+            let home = TempDir::new().unwrap();
+            let files = RouteFiles::for_home(Some(home.path()));
+            save_route(home.path(), "ada", route.clone());
+            scanned_just_now(home.path());
+            let find = |id| lookup_route(files, crate::api::session_route_query(Some("ada"), id));
+            assert_eq!(find(id), Some(RouteLookup::Saved(route)));
+            assert_eq!(find("unrelated"), None);
+        }
+    }
+
+    #[test]
+    fn exact_route_admission_holds_only_the_persona_fence_through_transport() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        save_route(home.path(), "ada", claude("sid", 0));
+        scanned_just_now(home.path());
+        let query = crate::api::session_route_query(Some("ada"), "sid");
+        let result = dispatch_with_rediscovery(files, query, |_| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let env = crate::lifecycle::LifecycleEnv::new(Some(home.path()));
+                        let rebind = |persona| {
+                            crate::lifecycle::with_lifecycle_fence(&env, persona, "replace", |_| {
+                                Ok(())
+                            })
+                        };
+                        assert!(rebind("ada").is_err());
+                        assert!(rebind("bob").is_ok());
+                        // Registration and unrelated route publication stay available.
+                        let _lock = RouteTable::lock_registration_file(&files.primary()).unwrap();
+                    })
+                    .join()
+                    .unwrap();
+            });
+            Ok(())
+        });
+        assert_eq!(result, Some(Ok(())));
+    }
+
+    #[test]
+    fn exact_route_alias_stop_reports_the_canonical_session() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let result = super::handle_http_request(
+            &state,
+            &super::HttpRequest::new("POST", "/api/v1/sessions/agy-conv-ferris-1/interrupt")
+                .with_header("Authorization", super::OWNER),
+        );
+        let body = result.json_value().unwrap();
+        assert_eq!(result.status, 200, "{body}");
+        assert_eq!(body["session_id"], "conv-ferris-1");
+    }
+
+    #[test]
+    fn exact_route_stop_contends_only_with_the_selected_lifecycle() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let id = "conv-ferris-1";
+        state.mark_session_in_flight_from_turns(id, &[]);
+        let stop = || {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new("POST", "/api/v1/sessions/ferris/interrupt")
+                    .with_header("Authorization", super::OWNER),
+            )
+        };
+        for persona in ["ferris", "ada"] {
+            std::thread::scope(|scope| {
+                crate::lifecycle::with_lifecycle_fence(
+                    &crate::api::lifecycle_env(&state),
+                    persona,
+                    "replace",
+                    |_| {
+                        let result = scope.spawn(stop).join().unwrap();
+                        let body = result.json_value().unwrap();
+                        if persona == "ferris" {
+                            assert_ne!(result.status, 200, "{body}");
+                            assert_ne!(body["interrupted"], true);
+                            assert!(state.is_session_busy_from_turns(id, &[]));
+                        } else {
+                            assert_eq!(result.status, 200, "{body}");
+                            assert_eq!(body["session_id"], id);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            });
+        }
     }
 
     #[test]
@@ -2143,6 +2416,7 @@ mod route_lookup {
             lookup_route(
                 RouteFiles::for_home(Some(home.path())),
                 RouteQuery {
+                    registration: None,
                     persona: None,
                     fallback_session_id: "conv-x",
                     session_id: None,
@@ -2384,6 +2658,27 @@ mod route_lookup {
         );
         assert_eq!(tried.into_inner(), vec!["old-sid".to_string()]);
         assert_eq!(costs.route_scans, 0);
+    }
+
+    #[test]
+    fn exact_route_scan_returns_the_concurrently_published_registration() {
+        for changed in [false, true] {
+            let home = TempDir::new().unwrap();
+            let files = RouteFiles::for_home(Some(home.path()));
+            save_route(home.path(), "ada", agy("before"));
+            let base = files.load();
+            let mut scanned = base.clone();
+            if changed {
+                scanned.upsert("ada", agy("passive"), At::from_unix_millis(3));
+            }
+            let mut live = base.clone();
+            live.upsert_explicit("ada", agy("winner"), At::from_unix_millis(4));
+            live.save(Some(&files.primary())).unwrap();
+            let effective =
+                crate::discovery::save_route_scan(files, &base, &scanned, Instant::now());
+            assert_eq!(files.load().get("ada"), live.get("ada"));
+            assert_eq!(effective.get("ada"), live.get("ada"));
+        }
     }
 
     #[test]

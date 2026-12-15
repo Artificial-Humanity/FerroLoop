@@ -39,7 +39,7 @@ use fl_wire::dispatcher::{
     push_operator_prompt_with_intent,
 };
 use fl_wire::hosted_recovery_notice;
-use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
+use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute, is_native_session_id};
 use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter, VendorLaunchOptions};
 use serde::{Deserialize, Serialize};
 
@@ -7051,15 +7051,69 @@ fn route_in(
     persona: Option<&str>,
     fallback_session_id: &str,
 ) -> Option<VendorRoute> {
+    entry_in(routes, persona, fallback_session_id).map(|entry| entry.route.clone())
+}
+
+fn entry_in<'a>(
+    routes: &'a RouteTable,
+    persona: Option<&str>,
+    fallback_session_id: &str,
+) -> Option<&'a RouteEntry> {
     let lookup_key = persona.unwrap_or(fallback_session_id);
     if let Some(entry) = routes.get(lookup_key) {
-        return Some(entry.route.clone());
+        return Some(entry);
     }
     routes
         .entries
         .values()
         .find(|e| e.route.matches_session_id(fallback_session_id))
-        .map(|e| e.route.clone())
+}
+
+/// Process-local evidence of the exact registration that discovery selected.
+/// The route may contain transport credentials. Keep it out of queue JSON and logs.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RouteRegistration(std::sync::Arc<RouteEntry>);
+
+impl std::fmt::Debug for RouteRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteRegistration(<redacted>)")
+    }
+}
+
+impl RouteRegistration {
+    pub(crate) fn persona(&self) -> &str {
+        &self.0.persona
+    }
+
+    pub(crate) fn session_id(&self) -> String {
+        crate::discovery::route_session_id(self.persona(), &self.0.route)
+    }
+
+    fn matches(&self, entry: &RouteEntry) -> bool {
+        self.persona() == entry.persona && self.0.same_registration_identity(entry)
+    }
+
+    pub(crate) fn replaced(&self, files: RouteFiles<'_>) -> bool {
+        files
+            .load()
+            .get(self.persona())
+            .is_some_and(|entry| !self.matches(entry))
+    }
+
+    pub(crate) fn matches_host(&self, record: &HostedSessionRecord) -> bool {
+        self.persona() == record.persona
+            && route_entry_matches_unit_provenance(
+                &self.0,
+                &record.session_id,
+                record.hydration_generation.as_deref(),
+            )
+            && record.vendor_session_id.as_deref().is_none_or(|native| {
+                self.0
+                    .route
+                    .session_identity()
+                    .is_none_or(|(_, id)| id == native)
+            })
+    }
 }
 
 /// The cheap liveness checks discovery itself uses, nothing heavier: a Claude route's process
@@ -7109,6 +7163,7 @@ pub(crate) struct RouteQuery<'a> {
     /// resolved one. A saved route that names another session is stale: the persona opened a new
     /// conversation or thread after the route was saved, and the old one still accepts input.
     pub(crate) session_id: Option<&'a str>,
+    pub(crate) registration: Option<&'a RouteRegistration>,
 }
 
 impl<'a> RouteQuery<'a> {
@@ -7118,12 +7173,36 @@ impl<'a> RouteQuery<'a> {
             persona: Some(persona),
             fallback_session_id,
             session_id: None,
+            registration: None,
         }
+    }
+
+    pub(crate) fn registration(self, routes: &RouteTable) -> Option<RouteRegistration> {
+        self.select(routes)
+            .map(|entry| RouteRegistration(std::sync::Arc::new(entry.clone())))
+    }
+
+    fn select(self, routes: &RouteTable) -> Option<&RouteEntry> {
+        let entry = entry_in(routes, self.persona, self.fallback_session_id)?;
+        if let Some(id) = self.session_id {
+            // A provisional route has no native ID. It can only serve the
+            // synthetic ID discovery assigned this particular window.
+            let serves = if entry.route.session_identity().is_some() {
+                entry.route.matches_session_id(id)
+            } else {
+                !id.trim().is_empty()
+                    && crate::discovery::route_session_id(&entry.persona, &entry.route) == id.trim()
+            };
+            if !serves || self.registration.is_some_and(|pin| !pin.matches(entry)) {
+                return None;
+            }
+        }
+        Some(entry)
     }
 }
 
-/// `false` when `route` names a vendor session other than `session_id`. A route that names no
-/// session (a webhook route, a Claude route with no session id) serves any.
+/// Reset preflight also recognizes transports without native session IDs.
+/// Operator dispatch uses the stricter discovery ID in [`RouteQuery::select`].
 fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
     match route {
         VendorRoute::Webhook { .. } => true,
@@ -7147,28 +7226,30 @@ fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
 ///
 /// [`ROUTE_REDISCOVERY_INTERVAL`]: fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
 pub(crate) fn lookup_route(files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<RouteLookup> {
-    lookup_route_with_scan(files, query, RouteScan::Persist)
+    lookup_route_with_scan(files, query, RouteScan::Persist).map(|(entry, saved)| {
+        if saved {
+            RouteLookup::Saved(entry.route)
+        } else {
+            RouteLookup::Scanned(entry.route)
+        }
+    })
 }
 
 fn lookup_route_with_scan(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
-) -> Option<RouteLookup> {
+) -> Option<(RouteEntry, bool)> {
     if crate::discovery::saved_routes_fresh(files, Instant::now()) {
         let saved = files.load();
-        if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
-            .filter(|route| {
-                query
-                    .session_id
-                    .is_none_or(|id| route_serves_session(route, id))
-            })
-            .filter(|route| route_looks_live(route, files.home_override))
+        if let Some(entry) = query
+            .select(&saved)
+            .filter(|entry| route_looks_live(&entry.route, files.home_override))
         {
-            return Some(RouteLookup::Saved(route));
+            return Some((entry.clone(), true));
         }
     }
-    scan.rescan(files, query).map(RouteLookup::Scanned)
+    scan.rescan(files, query).map(|entry| (entry, false))
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
@@ -7202,7 +7283,9 @@ pub(crate) fn lookup_reset_route_read_only(
 /// Scan the host for the session's route (never from the shared scan cache), save what the scan
 /// learned, and look the route up in it.
 pub(crate) fn rescan_route(files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
-    RouteScan::Persist.rescan(files, query)
+    RouteScan::Persist
+        .rescan(files, query)
+        .map(|entry| entry.route)
 }
 
 #[derive(Clone, Copy)]
@@ -7212,12 +7295,12 @@ enum RouteScan {
 }
 
 impl RouteScan {
-    fn rescan(self, files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
+    fn rescan(self, files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<RouteEntry> {
         let scanned = match self {
             Self::Persist => crate::discovery::scan_and_save_route_table(files),
             Self::ReadOnly => crate::discovery::scan_route_table(files),
         };
-        route_in(&scanned, query.persona, query.fallback_session_id)
+        query.select(&scanned).cloned()
     }
 }
 
@@ -7306,12 +7389,13 @@ fn tmux_target_exists(target: &str) -> bool {
 /// Nothing `send` delivers is ever delivered again. A route from the saved table first passes
 /// the pre-delivery check ([`undeliverable`]). When the check refuses it, nothing has been sent:
 /// the host is scanned, the scan saved, and `send` runs on the route the scan found instead.
-/// When the scan finds the same route or none, `send` runs on the saved route, so the caller
-/// gets fl-wire's own refusal (or its headless fallback).
+/// Persona-only delivery may fall back to the saved route. An exact action is
+/// refused if the registration disappears or is replaced, even by one with
+/// the same session ID.
 ///
 /// `send` runs a second time only when its first run on a saved route failed with
 /// [`PushError::NotConnected`] (the receiver was never reached, so nothing was delivered) and a
-/// scan then finds a different route. Every other failure of `send` is returned as it is, never
+/// persona-only scan then finds a different route. Every other failure of `send` is returned as it is, never
 /// retried: by then part of the delivery may have landed.
 pub(crate) fn dispatch_with_rediscovery_typed<T>(
     files: RouteFiles<'_>,
@@ -7327,18 +7411,51 @@ fn dispatch_with_route_scan<T>(
     scan: RouteScan,
     mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
-    let rescan = || scan.rescan(files, query);
-    let (route, from_saved) = match lookup_route_with_scan(files, query, scan)? {
-        RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
-            (rescan().unwrap_or(saved), false)
-        }
-        RouteLookup::Saved(saved) => (saved, true),
-        RouteLookup::Scanned(scanned) => (scanned, false),
+    let (selected, from_saved) = lookup_route_with_scan(files, query, scan)?;
+    let exact = query.session_id.is_some();
+    let rescan = || {
+        scan.rescan(files, query).filter(|fresh| {
+            !exact
+                || (selected.persona == fresh.persona && selected.same_registration_identity(fresh))
+        })
     };
-    Some(match send(&route) {
+    let mut admit = |entry: &RouteEntry| {
+        if !exact {
+            return Some(send(&entry.route));
+        }
+        // External rebind and hosted lifecycle operations take this same
+        // persona fence. The sidecars serialize the final read with Wire
+        // registration, but are released before calling the transport.
+        with_lifecycle_fence(
+            &LifecycleEnv::new(files.home_override),
+            &entry.persona,
+            "operator-dispatch",
+            |_| {
+                let live = files
+                    .locked_snapshot()
+                    .map_err(|e| LifecycleError::Store(e.to_string()))?;
+                Ok(query
+                    .select(&live)
+                    .filter(|current| {
+                        current.persona == entry.persona
+                            && entry.same_registration_identity(current)
+                    })
+                    .map(|_| send(&entry.route)))
+            },
+        )
+        .unwrap_or_else(|error| Some(Err(PushError::NotConnected(error.to_string()))))
+    };
+    if from_saved && undeliverable(&selected.route).is_some() {
+        return match rescan() {
+            Some(fresh) => admit(&fresh),
+            None if exact => None,
+            None => admit(&selected),
+        };
+    }
+    Some(match admit(&selected)? {
         Err(PushError::NotConnected(refused)) if from_saved => {
-            match rescan().filter(|fresh| *fresh != route) {
-                Some(fresh) => send(&fresh),
+            match rescan().filter(|fresh| fresh.route != selected.route) {
+                Some(fresh) => admit(&fresh)?,
                 None => Err(PushError::NotConnected(refused)),
             }
         }

@@ -1351,6 +1351,7 @@ mod tests {
                 queues.enqueue_at(
                     key,
                     crate::DirectPromptInput {
+                        registration: None,
                         queue_target: None,
                         claude_terminal: false,
                         claude_binding: None,
