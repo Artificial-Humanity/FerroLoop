@@ -6093,6 +6093,12 @@ fn handle_dynamic_api_routes(
         && segments[2] == "sessions"
         && segments[4] == "queue"
     {
+        // A shared credential cannot manage any row. Reject before alias
+        // resolution, body parsing, or any queue maintenance.
+        let actor = crate::QueueActor::from(authority);
+        if !actor.owner && actor.verified_id.is_none() {
+            return queued_prompt_forbidden();
+        }
         let session_id = percent_decode(segments[3]);
         let prompt_id = percent_decode(segments[5]);
         if segments.len() == 7 && segments[6] == "send-now" && method == "POST" {
@@ -7593,6 +7599,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 codex_legacy,
                 &prompt_id,
                 true,
+                crate::QueueActor::SYSTEM,
             )
         {
             let accepted_at = stamp::now().to_string();
@@ -7715,26 +7722,23 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
     }
 }
 
-/// Refusal for a queued-prompt verb (send-now, PATCH, DELETE) when the caller neither owns
-/// the hub nor queued this item. Peers can queue operator prompts; the item's `by` records
-/// its sender, so a peer may act only when that is its own authenticated, non-owner name.
-/// `None` also when the item is absent: the caller's normal 404/409 path then applies.
+/// Reject unauthorized requests before parsing the edit or starting a dispatch.
+/// The mutation rechecks the physical row while holding the queue lock.
 fn queued_prompt_refusal(
     authority: &HubAuthority,
     item: Option<&crate::QueuedOperatorPrompt>,
 ) -> Option<HttpResponse> {
-    let item = item?;
-    if authority.is_owner()
-        || (!item.claude_terminal
-            && !fl_wire::dispatcher::is_owner_sender(&item.by)
-            && authority.actor_name() == item.by)
-    {
+    if crate::QueueActor::from(authority).can_manage(item?) {
         return None;
     }
-    Some(HttpResponse::json(
+    Some(queued_prompt_forbidden())
+}
+
+fn queued_prompt_forbidden() -> HttpResponse {
+    HttpResponse::json(
         403,
-        json!({ "error": "only the owner or the peer that queued this prompt may change it" }),
-    ))
+        json!({ "error": "only the owner or verified submitter may change this queued prompt" }),
+    )
 }
 
 fn handle_post_queued_prompt_send_now(
@@ -7812,6 +7816,7 @@ fn handle_post_queued_prompt_send_now(
         codex_legacy.as_deref(),
         prompt_id,
         false,
+        authority.into(),
     );
     let Some((item, mut claim)) = claimed else {
         let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
@@ -7989,7 +7994,7 @@ fn handle_patch_queued_prompt(
         return HttpResponse::json(400, json!({ "error": "prompt must not be empty" }));
     }
     let updated = queued_item.map_or(Ok(None), |item| {
-        state.update_queued_prompt(&item.session_id, prompt_id, trimmed)
+        state.update_queued_prompt(authority.into(), &item.session_id, prompt_id, trimmed)
     });
     let Ok(updated) = updated else {
         return oversized_queued_prompt_refusal(&canonical_id);
@@ -8053,7 +8058,9 @@ fn handle_delete_queued_prompt(
     // `queue` and clients refetch rather than adopt an empty list.
     let removed = archived.map(|item| (item, None)).or_else(|| {
         queued_item
-            .and_then(|item| state.remove_queued_prompt(&item.session_id, prompt_id))
+            .and_then(|item| {
+                state.remove_queued_prompt_as(authority.into(), &item.session_id, prompt_id)
+            })
             .map(|(item, queue)| (item, Some(queue)))
     });
     let Some((item, queue)) = removed else {
@@ -8578,7 +8585,7 @@ fn handle_post_session_prompt(
         persona: target_persona.clone(),
         prompt: prompt_text.clone(),
         effective_body: effective_body.clone(),
-        by: sender_name.clone(),
+        by: crate::PromptSender::authenticated(sender_name.clone(), authority),
         attachments: saved_attachments.clone(),
     };
     let mut claim = match state.admit_direct_prompt_with_codex_alias(

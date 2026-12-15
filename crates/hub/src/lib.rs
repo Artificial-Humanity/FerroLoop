@@ -137,6 +137,66 @@ pub enum PromptAdmissionWaitReason {
     AwaitingConfirmedIdle,
 }
 
+/// The peer token authenticates a tier only. Neither `by` nor the peer's chosen
+/// agent name is a principal. Keep this evidence process-local, including on reload.
+#[derive(Clone, Copy)]
+struct QueueActor<'a> {
+    owner: bool,
+    verified_id: Option<&'a str>,
+}
+
+impl<'a> From<&'a HubAuthority> for QueueActor<'a> {
+    fn from(authority: &'a HubAuthority) -> Self {
+        Self {
+            owner: authority.is_owner(),
+            verified_id: match authority {
+                HubAuthority::Owner { login } => Some(login.as_str()),
+                HubAuthority::Peer { .. } => None,
+            },
+        }
+    }
+}
+
+impl QueueActor<'_> {
+    // The Hub's own drain and lifecycle operations are not HTTP mutations.
+    const SYSTEM: Self = Self {
+        owner: true,
+        verified_id: None,
+    };
+
+    fn can_manage(self, item: &QueuedOperatorPrompt) -> bool {
+        self.owner
+            || self
+                .verified_id
+                .is_some_and(|id| item.verified_submitter.as_deref() == Some(id))
+    }
+}
+
+#[derive(Clone)]
+struct PromptSender {
+    label: String,
+    verified_submitter: Option<String>,
+}
+
+impl PromptSender {
+    fn authenticated(label: String, authority: &HubAuthority) -> Self {
+        Self {
+            label,
+            verified_submitter: QueueActor::from(authority).verified_id.map(str::to_owned),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for PromptSender {
+    fn from(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            verified_submitter: None,
+        }
+    }
+}
+
 /// A queued operator chat prompt waiting for a busy session to become idle (or for "Send Now").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedOperatorPrompt {
@@ -168,6 +228,8 @@ pub struct QueuedOperatorPrompt {
     pub prompt: String,
     pub effective_body: String,
     pub by: String,
+    #[serde(skip)]
+    verified_submitter: Option<String>,
     #[serde(default)]
     pub attachments: Vec<SavedPromptAttachment>,
     pub created_at: String,
@@ -514,7 +576,7 @@ pub(crate) struct DirectPromptInput {
     pub persona: Option<String>,
     pub prompt: String,
     pub effective_body: String,
-    pub by: String,
+    by: PromptSender,
     pub attachments: Vec<SavedPromptAttachment>,
 }
 
@@ -746,7 +808,8 @@ impl PromptQueueState {
             persona: input.persona,
             prompt: input.prompt,
             effective_body: input.effective_body,
-            by: input.by,
+            by: input.by.label,
+            verified_submitter: input.by.verified_submitter,
             attachments: input.attachments,
             created_at: now.to_string(),
             admission_wait_reason: None,
@@ -1409,7 +1472,10 @@ impl HubState {
                     persona,
                     prompt,
                     effective_body,
-                    by,
+                    by: PromptSender {
+                        label: by,
+                        verified_submitter: None,
+                    },
                     attachments,
                 },
             ),
@@ -1424,7 +1490,14 @@ impl HubState {
         raw: &str,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
-        self.claim_queued_prompt_aliases_inner(canonical, raw, None, prompt_id, false)
+        self.claim_queued_prompt_aliases_inner(
+            canonical,
+            raw,
+            None,
+            prompt_id,
+            false,
+            QueueActor::SYSTEM,
+        )
     }
 
     fn claim_queued_prompt_aliases_inner(
@@ -1434,6 +1507,7 @@ impl HubState {
         codex_legacy: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
+        actor: QueueActor<'_>,
     ) -> Option<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
@@ -1474,7 +1548,7 @@ impl HubState {
                 return None;
             }
             let item = queue.iter_mut().find(|item| item.id == prompt_id)?;
-            if item.delivery_state != QueuedDeliveryState::Pending {
+            if !actor.can_manage(item) || item.delivery_state != QueuedDeliveryState::Pending {
                 return None;
             }
             item.delivery_state = QueuedDeliveryState::Sending;
@@ -1515,16 +1589,18 @@ impl HubState {
             None,
             prompt_id,
             require_idle,
+            QueueActor::SYSTEM,
         )
     }
 
-    pub(crate) fn claim_queued_for_dispatch_with_codex_alias<'a>(
+    fn claim_queued_for_dispatch_with_codex_alias<'a>(
         &'a self,
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
+        actor: QueueActor<'_>,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
         let item = self.claim_queued_prompt_aliases_inner(
             canonical,
@@ -1532,6 +1608,7 @@ impl HubState {
             codex_legacy,
             prompt_id,
             require_idle,
+            actor,
         )?;
         Some((
             item,
@@ -2149,8 +2226,18 @@ impl HubState {
         }
     }
 
-    pub fn remove_queued_prompt(
+    #[cfg(test)]
+    fn remove_queued_prompt(
         &self,
+        session_key: &str,
+        prompt_id: &str,
+    ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
+        self.remove_queued_prompt_as(QueueActor::SYSTEM, session_key, prompt_id)
+    }
+
+    fn remove_queued_prompt_as(
+        &self,
+        actor: QueueActor<'_>,
         session_key: &str,
         prompt_id: &str,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
@@ -2161,7 +2248,9 @@ impl HubState {
         }
         let queue = guard.queues.get_mut(session_key)?;
         let pos = queue.iter().position(|item| {
-            item.id == prompt_id && item.delivery_state != QueuedDeliveryState::Sending
+            item.id == prompt_id
+                && actor.can_manage(item)
+                && item.delivery_state != QueuedDeliveryState::Sending
         })?;
         let item = queue.remove(pos);
         let remaining = queue.clone();
@@ -2202,8 +2291,9 @@ impl HubState {
         Some((item, remaining))
     }
 
-    pub(crate) fn update_queued_prompt(
+    fn update_queued_prompt(
         &self,
+        actor: QueueActor<'_>,
         session_key: &str,
         prompt_id: &str,
         new_prompt: String,
@@ -2214,7 +2304,9 @@ impl HubState {
             return Ok(None);
         };
         let Some(item) = queue.iter_mut().find(|item| {
-            item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Pending
+            item.id == prompt_id
+                && actor.can_manage(item)
+                && item.delivery_state == QueuedDeliveryState::Pending
         }) else {
             return Ok(None);
         };
@@ -5208,6 +5300,112 @@ mod tests {
     }
 
     #[test]
+    fn queue_submitter_is_private_and_only_verified_ids_can_match() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let (mut item, _) = state.enqueue_session_prompt(
+            "session",
+            None,
+            "draft".into(),
+            "draft".into(),
+            "display".into(),
+            vec![],
+        );
+        let actor = QueueActor {
+            owner: false,
+            verified_id: Some("verified-id"),
+        };
+        let other = QueueActor {
+            owner: false,
+            verified_id: Some("display"),
+        };
+        assert!(!other.can_manage(&item));
+        item.verified_submitter = Some("verified-id".into());
+        assert!(actor.can_manage(&item));
+        assert!(!other.can_manage(&item));
+        let mut row = serde_json::to_value(&item).unwrap();
+        assert!(row.get("verified_submitter").is_none());
+        row["verified_submitter"] = json!("verified-id");
+        let legacy: QueuedOperatorPrompt = serde_json::from_value(row).unwrap();
+        assert!(!actor.can_manage(&legacy));
+        assert!(
+            QueueActor::from(&HubAuthority::Owner {
+                login: "owner".into()
+            })
+            .can_manage(&legacy)
+        );
+    }
+
+    #[test]
+    fn shared_peer_queue_labels_and_legacy_rows_are_owner_managed() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let key = "queue-fixture";
+        state.mark_session_in_flight_from_turns(key, &[]);
+        let (legacy, _) = state.enqueue_session_prompt(
+            key,
+            None,
+            "legacy".into(),
+            "legacy".into(),
+            "ada".into(),
+            vec![],
+        );
+        let mut ids = vec![legacy.id];
+        for token in ["peer-tok-secret", "owner-tok-secret"] {
+            let response = handle_http_request(
+                &state,
+                &HttpRequest::new("POST", format!("/api/v1/sessions/{key}/prompt"))
+                    .with_header("Authorization", format!("Bearer {token}"))
+                    .with_header("X-Fl-Agent", "ada")
+                    .with_json_body(
+                        &json!({"prompt":"original","by":"ada","verified_submitter":"ada"}),
+                    ),
+            );
+            let body = response.json_value().unwrap();
+            assert_eq!(body["queued_prompt"]["by"], "ada", "{body}");
+            assert!(body["queued_prompt"].get("verified_submitter").is_none());
+            let rows = state.session_queue(key);
+            assert_eq!(
+                rows.last().unwrap().verified_submitter.as_deref(),
+                (token == "owner-tok-secret").then_some("lmcfarlin"),
+            );
+            ids.push(body["queued_prompt"]["id"].as_str().unwrap().to_owned());
+        }
+        for id in ids {
+            let url = format!("/api/v1/sessions/{key}/queue/{id}");
+            let before = state.session_queue(key);
+            let mut events = state.subscribe();
+            for (method, suffix) in [
+                ("PATCH", ""),
+                ("PUT", ""),
+                ("DELETE", ""),
+                ("POST", "/send-now"),
+            ] {
+                let response = handle_http_request(
+                    &state,
+                    &HttpRequest::new(method, format!("{url}{suffix}?agent=ada"))
+                        .with_header("Authorization", "Bearer peer-tok-secret")
+                        .with_header("X-Fl-Agent", "ada")
+                        .with_json_body(&json!({"prompt":"replacement","by":"ada"})),
+                );
+                assert_eq!(response.status, 403, "{method} {url}");
+                assert_eq!(state.session_queue(key), before);
+                assert!(events.try_recv().is_err());
+            }
+            for method in ["PATCH", "DELETE"] {
+                let response = handle_http_request(
+                    &state,
+                    &HttpRequest::new(method, &url)
+                        .with_header("Authorization", "Bearer owner-tok-secret")
+                        .with_json_body(&json!({"prompt":"owner edit"})),
+                );
+                assert_eq!(response.status, 200, "{method} {url}");
+            }
+        }
+        assert!(state.session_queue(key).is_empty());
+    }
+
+    #[test]
     fn operator_prompt_queue_send_now_cancel_and_auto_drain_lifecycle() {
         let _queued_delivery = crate::api::stub_queued_delivery_success();
         let tmp = TempDir::new().unwrap();
@@ -5505,7 +5703,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_prompt_mutation_and_send_now_require_owner_or_queuing_peer() {
+    fn queued_prompt_mutation_and_send_now_require_verified_authority() {
         let _queued_delivery = crate::api::stub_queued_delivery_success();
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -5676,7 +5874,7 @@ mod tests {
         assert_eq!(owner_delete.status, 200);
         assert!(queued_prompt_text(&state, &owner_item2).is_none());
 
-        // Peer-queued item: peers can queue; only that peer (and the owner) may act on it.
+        // A shared peer credential establishes a tier only, even with the original label.
         let peer_item = queue_prompt(
             &state,
             "peer-tok-secret",
@@ -5725,46 +5923,33 @@ mod tests {
                 Some("Peer queued prompt (owner edit)")
             );
         }
-        let queuing_patch = call(
-            &state,
-            "PATCH",
-            format!("/api/v1/sessions/ferris/queue/{peer_item}"),
-            "peer-tok-secret",
-            Some("felicia"),
-            Some(json!({ "prompt": "Peer queued prompt (edited)" })),
-        );
-        assert_eq!(queuing_patch.status, 200, "queuing peer PATCH");
-        let queuing_send = call(
+        for (method, suffix) in [("PATCH", ""), ("DELETE", ""), ("POST", "/send-now")] {
+            let response = call(
+                &state,
+                method,
+                format!("/api/v1/sessions/ferris/queue/{peer_item}{suffix}"),
+                "peer-tok-secret",
+                Some("felicia"),
+                Some(json!({ "prompt": "Peer edit" })),
+            );
+            assert_eq!(response.status, 403, "{method}");
+            assert_eq!(crate::api::queued_delivery_calls(), 0);
+            assert_eq!(
+                queued_prompt_text(&state, &peer_item).as_deref(),
+                Some("Peer queued prompt (owner edit)")
+            );
+        }
+        let sent = call(
             &state,
             "POST",
             format!("/api/v1/sessions/ferris/queue/{peer_item}/send-now"),
-            "peer-tok-secret",
-            Some("felicia"),
+            "owner-tok-secret",
+            None,
             None,
         );
-        assert_eq!(
-            queuing_send.status, 200,
-            "queuing peer send-now: {:?}",
-            queuing_send.body
-        );
+        assert_eq!(sent.status, 200);
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
         assert!(queued_prompt_text(&state, &peer_item).is_none());
-
-        let peer_item2 = queue_prompt(
-            &state,
-            "peer-tok-secret",
-            Some("felicia"),
-            "Peer second prompt",
-        );
-        let queuing_delete = call(
-            &state,
-            "DELETE",
-            format!("/api/v1/sessions/ferris/queue/{peer_item2}"),
-            "peer-tok-secret",
-            Some("felicia"),
-            None,
-        );
-        assert_eq!(queuing_delete.status, 200, "queuing peer DELETE");
-        assert!(queued_prompt_text(&state, &peer_item2).is_none());
     }
 
     #[test]
@@ -13530,8 +13715,7 @@ mod tests {
                 .remove_queued_prompt("codex-thread-fixture", &item.id)
                 .is_some()
         );
-        // The queuing peer's authenticated name (no `X-Fl-Agent` in this helper): only it
-        // or the Owner may send this item now, and as Ordinary intent, never steering.
+        // The shared token's default display label is not proof of submission.
         let (peer_item, _) = state.enqueue_session_prompt(
             "codex-thread-fixture",
             Some("freya".into()),
@@ -13549,14 +13733,10 @@ mod tests {
             ),
             PEER,
             &json!({}),
-        )
-        .json_value()
-        .unwrap();
-        assert_eq!(
-            peer_queued["delivery_stage"], "vendor_queued",
-            "{peer_queued}"
         );
-        assert!(fs::read_to_string(&log).unwrap().contains("peer queued"));
+        assert_eq!(peer_queued.status, 403);
+        assert!(!log.exists());
+        assert_eq!(state.session_queue("codex-thread-fixture"), vec![peer_item]);
     }
 
     #[test]
