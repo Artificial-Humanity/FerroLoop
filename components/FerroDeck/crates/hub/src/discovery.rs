@@ -13,6 +13,7 @@ use fl_core::arch::{
     check_architecture_conformance,
 };
 use fl_core::store::{AgentRegistry, Catalog, Ledger};
+use fl_core::telemetry::AdapterKind;
 use fl_exec::stamp;
 use fl_store::RedbStore;
 use fl_wire::identity::{RouteTable, VendorRoute};
@@ -461,6 +462,69 @@ const CODEX_DEFAULT_MODELS: [&str; 5] = [
 const GROK_DEFAULT_MODELS: [&str; 4] = ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"];
 const MUSE_MODEL: &str = "muse-spark";
 
+/// Selectable ids only. A session's current model can be absent from these lists.
+pub(crate) fn built_in_models(kind: AdapterKind) -> &'static [&'static str] {
+    match kind {
+        AdapterKind::Antigravity => &AGY_DEFAULT_MODELS,
+        AdapterKind::Claude => &CLAUDE_MODELS,
+        AdapterKind::Codex => &CODEX_DEFAULT_MODELS,
+        AdapterKind::Grok => &GROK_DEFAULT_MODELS,
+        AdapterKind::Muse => &[MUSE_MODEL],
+    }
+}
+
+pub(crate) struct CachedModel {
+    pub id: String,
+    pub label: Option<String>,
+    pub context_window: Option<u64>,
+}
+
+pub(crate) struct ModelCache {
+    pub models: Vec<CachedModel>,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Share the same capped reads and visibility rules with the vendor catalog.
+/// A valid empty cache is distinct from a missing or unreadable file.
+pub(crate) fn model_cache(
+    kind: AdapterKind,
+    home: Option<&Path>,
+) -> std::io::Result<Option<ModelCache>> {
+    use std::io::ErrorKind;
+    let Some(home) = home else { return Ok(None) };
+    type ParseModels = fn(&Value) -> Option<Vec<CachedModel>>;
+    let (dir, parse): (_, ParseModels) = match kind {
+        AdapterKind::Codex => (".codex", codex_listed_models),
+        AdapterKind::Grok => (".grok", grok_visible_models),
+        _ => return Ok(None),
+    };
+    let path = home.join(dir).join("models_cache.json");
+    let meta = match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(ErrorKind::InvalidData.into()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let models = read_json_file(&path)
+        .as_ref()
+        .and_then(parse)
+        .ok_or(ErrorKind::InvalidData)?;
+    Ok(Some(ModelCache {
+        models,
+        modified: meta.modified().ok(),
+    }))
+}
+
+/// Session summaries historically fall back even when a cache lists no visible ids.
+fn available_model_ids(kind: AdapterKind, home: Option<&Path>) -> Vec<String> {
+    if let Ok(Some(cache)) = model_cache(kind, home)
+        && !cache.models.is_empty()
+    {
+        return cache.models.into_iter().map(|model| model.id).collect();
+    }
+    owned_strings(built_in_models(kind))
+}
+
 const AGY_LS_SERVICE: &str = "/exa.language_server_pb.LanguageServerService";
 /// Connect and per-read timeout for each language-server call.
 const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(1);
@@ -521,7 +585,7 @@ fn session_model_info(
         "muse" => SessionModelInfo {
             model: Some(MUSE_MODEL.to_string()),
             thinking_level: None,
-            available_models: vec![MUSE_MODEL.to_string()],
+            available_models: owned_strings(built_in_models(AdapterKind::Muse)),
         },
         _ => SessionModelInfo::default(),
     }
@@ -701,7 +765,7 @@ fn offline_agy_model_info() -> SessionModelInfo {
     SessionModelInfo {
         model: None,
         thinking_level: None,
-        available_models: owned_strings(&AGY_DEFAULT_MODELS),
+        available_models: owned_strings(built_in_models(AdapterKind::Antigravity)),
     }
 }
 
@@ -989,25 +1053,29 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
     SessionModelInfo {
         model,
         thinking_level: None,
-        available_models: owned_strings(&CLAUDE_MODELS),
+        available_models: owned_strings(built_in_models(AdapterKind::Claude)),
     }
 }
 
 // --- Codex ------------------------------------------------------------------
 
 /// `models[].slug` entries whose `visibility` is `list`.
-fn codex_listed_models(cache: &Value) -> Vec<String> {
-    cache
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|models| {
-            models
-                .iter()
-                .filter(|m| m.get("visibility").and_then(Value::as_str) == Some("list"))
-                .filter_map(|m| non_empty_str(m.get("slug")))
-                .collect()
-        })
-        .unwrap_or_default()
+fn codex_listed_models(cache: &Value) -> Option<Vec<CachedModel>> {
+    Some(
+        cache
+            .get("models")?
+            .as_array()?
+            .iter()
+            .filter(|m| m.get("visibility").and_then(Value::as_str) == Some("list"))
+            .filter_map(|m| {
+                Some(CachedModel {
+                    id: non_empty_str(m.get("slug"))?,
+                    label: plain_bounded_str(m.get("display_name"), 256),
+                    context_window: m.get("context_window").and_then(Value::as_u64),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Longest accepted per-session model id (Claude and Codex).
@@ -1069,14 +1137,7 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
     let config = codex_dir
         .as_ref()
         .and_then(|d| read_toml_file(&d.join("config.toml")));
-    let mut available_models = codex_dir
-        .as_ref()
-        .and_then(|d| read_json_file(&d.join("models_cache.json")))
-        .map(|cache| codex_listed_models(&cache))
-        .unwrap_or_default();
-    if available_models.is_empty() {
-        available_models = owned_strings(&CODEX_DEFAULT_MODELS);
-    }
+    let available_models = available_model_ids(AdapterKind::Codex, home);
     SessionModelInfo {
         model: session_model
             .or_else(|| config.as_ref().and_then(|c| toml_non_empty_str(c, "model"))),
@@ -1092,18 +1153,20 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
 // --- Grok -------------------------------------------------------------------
 
 /// Keys of the cache's `models` object whose `info.hidden` is not true.
-fn grok_visible_models(cache: &Value) -> Vec<String> {
-    cache
-        .get("models")
-        .and_then(Value::as_object)
-        .map(|models| {
-            models
-                .iter()
-                .filter(|(_, m)| m.pointer("/info/hidden").and_then(Value::as_bool) != Some(true))
-                .map(|(id, _)| id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+fn grok_visible_models(cache: &Value) -> Option<Vec<CachedModel>> {
+    Some(
+        cache
+            .get("models")?
+            .as_object()?
+            .iter()
+            .filter(|(_, m)| m.pointer("/info/hidden").and_then(Value::as_bool) != Some(true))
+            .map(|(id, m)| CachedModel {
+                id: id.clone(),
+                label: None,
+                context_window: m.pointer("/info/context_window").and_then(Value::as_u64),
+            })
+            .collect(),
+    )
 }
 
 fn grok_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> SessionModelInfo {
@@ -1127,14 +1190,7 @@ fn grok_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessio
             .and_then(|t| toml_non_empty_str(t, key))
             .or_else(|| toml_non_empty_str(config.as_ref()?, key))
     };
-    let mut available_models = grok_dir
-        .as_ref()
-        .and_then(|d| read_json_file(&d.join("models_cache.json")))
-        .map(|cache| grok_visible_models(&cache))
-        .unwrap_or_default();
-    if available_models.is_empty() {
-        available_models = owned_strings(&GROK_DEFAULT_MODELS);
-    }
+    let available_models = available_model_ids(AdapterKind::Grok, home);
     SessionModelInfo {
         model: session_model.or_else(|| config_str("default")),
         thinking_level: config_str("default_reasoning_effort"),

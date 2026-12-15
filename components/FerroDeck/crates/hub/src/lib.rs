@@ -17,6 +17,7 @@ pub mod runtime_matrix;
 pub mod session_actions;
 mod settings;
 pub mod terminal;
+mod vendors_api;
 pub mod ws;
 
 use std::collections::{BTreeMap, HashMap};

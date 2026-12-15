@@ -3813,6 +3813,9 @@ fn handle_dynamic_api_routes(
     authority: &HubAuthority,
     req: &HttpRequest,
 ) -> HttpResponse {
+    if let Some(response) = crate::vendors_api::route(state, authority, req) {
+        return response;
+    }
     let method = req.method.as_str();
     let segments: Vec<&str> = req
         .path
@@ -5062,7 +5065,7 @@ fn handle_post_session_spin_up(
     authority: &HubAuthority,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let payload: SpinUpRequest = match req.json() {
+    let payload = match SpinUpRequest::from_http(req) {
         Ok(payload) => payload,
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
