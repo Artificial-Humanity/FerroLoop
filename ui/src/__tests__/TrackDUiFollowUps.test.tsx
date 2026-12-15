@@ -13,7 +13,7 @@ import { HubDrawer } from "../components/HubDrawer";
 import { PairingModal } from "../components/PairingModal";
 import { RichMarkdown } from "../components/RichMarkdown";
 import { TerminalPane } from "../components/TerminalPane";
-import type { ArchitectureResponse, HubWsFrame } from "../types/api";
+import type { ArchitectureResponse, HubWsFrame, PromptResponse } from "../types/api";
 
 function derToP1363(der: Uint8Array): Uint8Array<ArrayBuffer> {
   if (der[0] !== 0x30) {
@@ -536,15 +536,10 @@ describe("Track D UI Follow-ups — Wave C F-3 & FerroDeck UI Audit O-3, O-4, O-
     });
 
     it("guards standalone apiClient post-await turn and queue mutations when the target switched", async () => {
-      const sendDeferred = deferred<{
-        status: string;
-        queued: boolean;
-        effective_body: string;
-        is_busy: boolean;
-        queue: Array<{ id: string; prompt: string; created_at: string }>;
-      }>();
+      const sendDeferred = deferred<PromptResponse>();
 
       const mockApiClient = {
+        getBaseUrl: () => "http://localhost:9000",
         getToken: () => null,
         listSlashCommands: vi.fn(async () => ({ commands: [] })),
         getSessionTranscript: vi.fn(async (targetId: string) => ({
@@ -600,11 +595,19 @@ describe("Track D UI Follow-ups — Wave C F-3 & FerroDeck UI Audit O-3, O-4, O-
       // Now resolve Agent A's sendSessionPrompt with Agent A's optimistic turn and queue
       await act(async () => {
         sendDeferred.resolve({
-          status: "delivered",
+          session_id: "sess-a",
+          status: "sent",
+          delivery_stage: "transport_accepted",
           queued: false,
           effective_body: "Alpha standalone message",
           is_busy: true,
-          queue: [{ id: "q-alpha-1", prompt: "Alpha queued item", created_at: "now" }],
+          queue: [{
+            id: "q-alpha-1",
+            session_id: "sess-a",
+            prompt: "Alpha queued item",
+            by: "operator",
+            created_at: "now",
+          }],
         });
         await sendDeferred.promise;
       });
