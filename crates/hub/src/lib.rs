@@ -298,7 +298,9 @@ struct InFlightPrompt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObservedPromptDispatch {
-    Generic,
+    GenericAccepted,
+    GenericUnconfirmed,
+    CodexTracked,
     CodexAccepted,
     CodexUnconfirmed,
 }
@@ -737,7 +739,7 @@ impl Drop for SessionDispatchGuard<'_> {
                     baseline_busy: false,
                     codex_completion: None,
                     require_observed_completion: true,
-                    dispatch: ObservedPromptDispatch::Generic,
+                    dispatch: ObservedPromptDispatch::GenericUnconfirmed,
                     unknown_overridden: false,
                     unwind_queue_keys: has_queue_evidence
                         .then(|| (self.canonical.clone(), self.raw.clone())),
@@ -1471,11 +1473,10 @@ impl HubState {
             // ambiguous acceptance or unresolved write still needs reconciliation.
             active_turns: keys.map(|key| {
                 let flight = queues.in_flight.get(key?)?;
-                let active = flight.codex_completion.as_ref().map_or_else(
-                    || {
-                        flight.dispatch == ObservedPromptDispatch::Generic
-                            && !flight.require_observed_completion
-                    },
+                // A failed transcript read affects completion tracking, not the
+                // transport's positive acknowledgement of a generic dispatch.
+                let active = flight.codex_completion.as_ref().map_or(
+                    flight.dispatch == ObservedPromptDispatch::GenericAccepted,
                     |completion| !completion.is_queued(),
                 );
                 (active && !flight.unknown_overridden).then_some(flight.admission_seq)
@@ -2899,11 +2900,23 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
     ) {
-        self.mark_observed_prompt_dispatch(
-            session_key,
-            observation,
-            ObservedPromptDispatch::Generic,
-        );
+        self.mark_generic_dispatch(session_key, observation, true);
+    }
+
+    /// The transport result determines what Stop can clear. A transcript
+    /// observation independently supplies the baseline for normal completion.
+    pub(crate) fn mark_generic_dispatch(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+        accepted: bool,
+    ) {
+        let dispatch = if accepted {
+            ObservedPromptDispatch::GenericAccepted
+        } else {
+            ObservedPromptDispatch::GenericUnconfirmed
+        };
+        self.mark_observed_prompt_dispatch(session_key, observation, dispatch);
     }
 
     pub(crate) fn mark_codex_accepted_without_submission(&self, session_key: &str) {
@@ -3005,7 +3018,7 @@ impl HubState {
                 baseline_busy: false,
                 codex_completion: Some(Arc::new(completion)),
                 require_observed_completion: true,
-                dispatch: ObservedPromptDispatch::Generic,
+                dispatch: ObservedPromptDispatch::CodexTracked,
                 unknown_overridden: false,
                 unwind_queue_keys: None,
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
@@ -3037,6 +3050,10 @@ impl HubState {
     /// Open the store, snapshot, drop the guard, then read the transcript and mark in-flight.
     /// A failed open still reads vendor files and records in-flight.
     pub fn mark_session_in_flight_released(&self, session_key: &str) {
+        self.mark_generic_dispatch_released(session_key, true);
+    }
+
+    pub(crate) fn mark_generic_dispatch_released(&self, session_key: &str, accepted: bool) {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
@@ -3046,7 +3063,7 @@ impl HubState {
             &snap,
             self.route_files(),
         );
-        self.mark_session_in_flight_from_observation(session_key, turns.as_deref());
+        self.mark_generic_dispatch(session_key, turns.as_deref(), accepted);
     }
 
     /// Open the workspace `AnyStore` for the duration of a single operation, retrying
@@ -9709,6 +9726,71 @@ mod tests {
         assert_eq!(receipt["error"], receipt["reason"]);
         assert!(state.is_session_busy_from_turns("external", &[]));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn interrupt_endpoint_clears_only_accepted_generic_dispatch_without_transcript() {
+        for accepted in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            install_route(tmp.path(), "ada", muse_route("ms-ada", Some("muse:ada")));
+            let enqueue = |text: &str| {
+                state
+                    .enqueue_session_prompt(
+                        "ms-ada",
+                        Some("ada".into()),
+                        text.into(),
+                        text.into(),
+                        "owner".into(),
+                        vec![],
+                    )
+                    .0
+            };
+            let first = enqueue("first");
+            let later = enqueue("later");
+            if accepted {
+                let path = tmp
+                    .path()
+                    .join(".local/share/muse/sessions/ms-ada/session.jsonl");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "{}\n").unwrap();
+                discovery::after_next_transcript_read(move || fs::write(path, "{}\n{}\n").unwrap());
+            }
+            let _delivery = api::stub_queued_delivery_success();
+            let _uncertain =
+                (!accepted).then(|| api::stub_queued_delivery_error("uncertain write"));
+            let sent = call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/ms-ada/queue/{}/send-now", first.id),
+                OWNER,
+                &json!({}),
+            );
+            let body = sent.json_value().unwrap();
+            assert_eq!(body["delivered"], accepted, "{body}");
+            if accepted {
+                assert!(
+                    state.prompt_queues.lock().unwrap().in_flight["ms-ada"]
+                        .baseline_turn_count
+                        .is_none()
+                );
+            }
+            let stop = call(
+                &state,
+                "POST",
+                "/api/v1/sessions/ada/interrupt",
+                OWNER,
+                &json!({}),
+            );
+            assert_eq!(stop.status, 200, "{:?}", stop.json_value());
+            assert_eq!(state.is_session_busy_from_turns("ms-ada", &[]), !accepted);
+            let queue = state.session_queue("ms-ada");
+            assert_eq!(queue.last().unwrap().id, later.id);
+            if !accepted {
+                assert_eq!(queue[0].id, first.id);
+                assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Unconfirmed);
+            }
+        }
     }
 
     #[test]

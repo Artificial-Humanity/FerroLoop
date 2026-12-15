@@ -3706,6 +3706,19 @@ impl SessionRuntime for FakeRuntime {
         (true, stream)
     }
 
+    fn spawn_with_launch_identity(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+        let (spawned, stream) = self.spawn_with_stream(session, window, cwd, launch, hosted_id);
+        let pid = self.recorded_leader_pid(&format!("{session}:{window}"), hosted_id);
+        (spawned, stream, pid)
+    }
+
     fn owns_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
         self.hosted_exit_fixture
             .borrow()
@@ -5024,6 +5037,9 @@ pub struct HostedRespawnState {
     pub recovery_attention: Option<HostedRecoveryAttention>,
     #[serde(default, skip_serializing_if = "HostedExitIncident::is_empty")]
     pub exit_evidence: HostedExitIncident,
+    /// The launch kept alive by prepare, independent of any later Wire registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<SupervisorTransfer>,
     /// Journal entry for hosted handback repair. Other callers should leave this at its default.
@@ -5046,6 +5062,7 @@ impl HostedRespawnState {
             && self.crash_loop_notified_recipients.is_empty()
             && self.recovery_attention.is_none()
             && self.exit_evidence.is_empty()
+            && self.prepared_generation.is_none()
             && self.transfer.is_none()
             && self.handback.is_none()
     }
@@ -8788,10 +8805,8 @@ where
     refresh_decommission_tombstones_dropping(store, env.home_override, &dropped_ids);
 
     let resume_launch_started_ms = now_ms();
-    let mut raw_spawned = has_runtime
-        && v.hosted
-        && env.spawn_runtime
-        && exit_evidence::spawn_and_remember_admitted(
+    let mut spawn = if has_runtime && v.hosted && env.spawn_runtime {
+        exit_evidence::spawn_and_remember_admitted(
             store,
             env,
             &mut respawn_state,
@@ -8800,7 +8815,12 @@ where
             config_home.as_ref(),
             by,
             admission,
-        )?;
+        )?
+    } else {
+        exit_evidence::SpawnOutcome::Refused
+    };
+    let mut raw_spawned = spawn.spawned();
+    let target = tmux_target.as_deref().unwrap_or_default();
     if raw_spawned && let Some(target) = tmux_target.as_deref() {
         apply_startup_prompt_rules(env.runtime, &v.vendor, target);
     }
@@ -8845,25 +8865,19 @@ where
         _reopened_guard = reopen_store()?;
         let store: &S = &_reopened_guard;
         let Some(fresh_record) = get_hosted_session_by_id(store, &session_id)? else {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &session_id);
-            }
+            spawn.rollback(env.runtime, target, &session_id);
             delete_claude_resume_state(store, &session_id);
             return Err(LifecycleError::Conflict(format!(
                 "hosted session `{session_id}` was removed during launch survival watch"
             )));
         };
         if is_decommissioned(&fresh_record) || fresh_record.status == STATUS_DECOMMISSIONING {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &session_id);
-            }
+            spawn.rollback(env.runtime, target, &session_id);
             delete_claude_resume_state(store, &session_id);
             return Err(decommissioned_conflict(&session_id));
         }
         if fresh_record.hydration_generation.as_deref() != Some(hydration_generation.as_str()) {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &session_id);
-            }
+            spawn.rollback(env.runtime, target, &session_id);
             let mut rstate = load_claude_resume_state(store, &session_id);
             if rstate.in_survival_window
                 && rstate.resume_launched_at_ms == Some(resume_launch_started_ms)
@@ -8908,7 +8922,7 @@ where
             } else {
                 None
             };
-            let _ = env.runtime.kill(&unit, &session_id);
+            spawn.rollback(env.runtime, target, &session_id);
             let failed_sid = resumed_sid;
             push_tombstone(&mut record.tombstone_ids, &failed_sid);
             push_claude_resume_fallback_notice(
@@ -8962,7 +8976,7 @@ where
             record.pid_start_time = None;
             record.updated_at_ms = now_ms();
             persist_hosted_session(store, &record, by)?;
-            raw_spawned = exit_evidence::spawn_and_remember(
+            spawn = exit_evidence::spawn_and_remember_admitted(
                 store,
                 env,
                 &mut respawn_state,
@@ -8970,7 +8984,9 @@ where
                 launch.as_ref(),
                 config_home.as_ref(),
                 by,
+                NativeSpawnAdmission::RuntimeDefault,
             )?;
+            raw_spawned = spawn.spawned();
             if !raw_spawned && let Some(exit) = failed_resume {
                 exit.save_after_unspawned_fallback(store, &record, &mut respawn_state, by)?;
             }
@@ -9076,7 +9092,7 @@ where
         if spawned {
             // The record cannot learn about this runtime, so teardown could never stop it. Only
             // the unit this call created: for Muse its window, never the shared session.
-            env.runtime.kill(&unit, &session_id);
+            spawn.rollback(env.runtime, target, &session_id);
         }
         return Err(e);
     }
@@ -9476,6 +9492,11 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
         .filter(|r| !r.supervisor_transfer && r.hydration_generation.is_some())
     {
         session_history::preserve_outgoing(store, record, env.route_files())?;
+        if record.hosted {
+            let mut state = load_hosted_respawn_state(store, &record.session_id)?;
+            state.prepared_generation = record.hydration_generation.clone();
+            save_hosted_respawn_state(store, &record.session_id, &state, by)?;
+        }
     }
     let handshake_dispatched =
         if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
@@ -11363,22 +11384,29 @@ where
     let registration = already_live
         .then(|| restart_registration(env.route_files(), &record))
         .flatten();
-    // Prepare clears the record's generation without stopping its process. Recover
-    // the owned stream first, falling back to an exact registration on legacy runtimes.
+    // A route cannot prove its own generation. Old prepared records without a
+    // saved generation can still recover from an independently owned Host stream.
     let mut existing_gen = record
         .hydration_generation
         .clone()
         .filter(|g| is_valid_hydration_generation(g));
     if already_live && existing_gen.is_none() {
-        existing_gen = respawn_state
+        let stream_gen = respawn_state
             .exit_evidence
-            .live_generation(env.runtime, &record)?
-            .map(str::to_owned)
-            .or_else(|| {
-                registration
-                    .as_ref()
-                    .map(|(generation, _)| generation.clone())
-            });
+            .live_generation(env.runtime, &record)?;
+        let prepared_gen = respawn_state.prepared_generation.as_deref().filter(|g| {
+            record.status == STATUS_DECOMMISSIONING && is_valid_hydration_generation(g)
+        });
+        existing_gen = stream_gen.or(prepared_gen).map(str::to_owned);
+        if (stream_gen.is_some() && prepared_gen.is_some() && stream_gen != prepared_gen)
+            || registration
+                .as_ref()
+                .is_some_and(|(generation, _)| existing_gen.as_ref() != Some(generation))
+        {
+            return Err(LifecycleError::Conflict(
+                "cannot verify the original hosted launch generation".into(),
+            ));
+        }
     }
 
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
@@ -11603,9 +11631,14 @@ where
         save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
     }
     if will_spawn {
-        if respawn_state.exit_evidence.clear_launch() || record.supervisor_transfer {
+        if respawn_state.exit_evidence.clear_launch()
+            || respawn_state.prepared_generation.is_some()
+            || record.supervisor_transfer
+        {
+            respawn_state.prepared_generation = None;
             save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
         }
+        record.runtime_spawned = false;
         record.pid = None;
         record.runtime_leader_pid = None;
         record.pid_start_time = None;
@@ -11626,8 +11659,8 @@ where
     // an incident. The flag may remain true after dead-session reconciliation.
     let mut restart_runtime_live = already_live;
     let resume_launch_started_ms = now_ms();
-    let raw_spawned = will_spawn
-        && exit_evidence::spawn_and_remember_admitted(
+    let spawn = if will_spawn {
+        exit_evidence::spawn_and_remember_admitted(
             store,
             env,
             &mut respawn_state,
@@ -11636,7 +11669,11 @@ where
             config_home.as_ref(),
             by,
             restart_admission,
-        )?;
+        )?
+    } else {
+        exit_evidence::SpawnOutcome::Refused
+    };
+    let raw_spawned = spawn.spawned();
     let _reopened_guard;
     let store: &S = if is_claude_resume {
         let hydration_generation = hydration_generation.expect("a resume has a generation");
@@ -11676,9 +11713,7 @@ where
         _reopened_guard = reopen_store()?;
         let store: &S = &_reopened_guard;
         let Some(fresh_record) = get_hosted_session_by_id(store, &record.session_id)? else {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &record.session_id);
-            }
+            spawn.rollback(env.runtime, &want_target, &record.session_id);
             delete_claude_resume_state(store, &record.session_id);
             return Err(LifecycleError::Conflict(format!(
                 "hosted session `{}` was removed during launch survival watch",
@@ -11686,16 +11721,12 @@ where
             )));
         };
         if is_decommissioned(&fresh_record) || fresh_record.status == STATUS_DECOMMISSIONING {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &record.session_id);
-            }
+            spawn.rollback(env.runtime, &want_target, &record.session_id);
             delete_claude_resume_state(store, &record.session_id);
             return Err(decommissioned_conflict(&record.session_id));
         }
         if fresh_record.hydration_generation.as_deref() != Some(hydration_generation.as_str()) {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &record.session_id);
-            }
+            spawn.rollback(env.runtime, &want_target, &record.session_id);
             let mut rstate = load_claude_resume_state(store, &record.session_id);
             if rstate.in_survival_window
                 && rstate.resume_launched_at_ms == Some(resume_launch_started_ms)
@@ -11741,7 +11772,7 @@ where
             } else {
                 None
             };
-            let _ = env.runtime.kill(&unit, &record.session_id);
+            spawn.rollback(env.runtime, &want_target, &record.session_id);
             let failed_sid = resumed_sid;
             push_tombstone(&mut record.tombstone_ids, &failed_sid);
             push_claude_resume_fallback_notice(
@@ -11967,7 +11998,17 @@ where
     let runtime_live = env.spawn_runtime
         && restart_runtime_live
         && !launch_died
-        && env.runtime.presence(live_target) != RuntimePresence::Gone;
+        && respawn_state
+            .exit_evidence
+            .bound_stream(&record)
+            .map_or_else(
+                || {
+                    env.runtime
+                        .owns(env.runtime.unit(live_target), &record.session_id)
+                },
+                |stream| env.runtime.owns_host_stream(stream, &record.session_id),
+            )
+        && env.runtime.presence(live_target) == RuntimePresence::Alive;
     let hydration = if !runtime_live {
         HydrationOutcome::from_launch(false)
     } else if resumed_existing {
@@ -12001,17 +12042,10 @@ where
             &prompt,
             RouteScan::ReadOnly,
             |route| {
-                // Keep the legacy webhook transport only for an unbound session.
-                // Rediscovery must never downgrade an exact target to persona delivery.
-                match route {
-                    VendorRoute::Webhook { .. } => native.is_none() && registration.is_none(),
-                    _ => {
-                        route.matches_hosted_vendor(&record.vendor)
-                            && route
-                                .session_identity()
-                                .is_some_and(|(_, id)| native == Some(id))
-                    }
-                }
+                route.matches_hosted_vendor(&record.vendor)
+                    && route
+                        .session_identity()
+                        .is_some_and(|(_, id)| native == Some(id))
             },
         )
     };
@@ -12061,7 +12095,7 @@ where
         respawn_state.clear_incident();
         save_cleared_hosted_incident(store, &record.session_id, &respawn_state, by)?;
     }
-    if resumed_existing {
+    if runtime_live && resumed_existing {
         let baseline_ms = crate::boot_reconcile::hydration_baseline_ms(store, &record);
         if let Err(err) = crate::boot_reconcile::send_service_resume_notice_in_store(
             store,
@@ -18617,6 +18651,13 @@ mod tests {
         prepare_decommission(&store, &env, &target, "owner", Caller::Owner).unwrap();
         let prepared = get_hosted_session_by_id(&store, id).unwrap().unwrap();
         assert!(prepared.hydration_generation.is_none());
+        // An older recovery payload has only the independently owned stream.
+        let mut state = load_hosted_respawn_state(&store, id).unwrap();
+        assert_eq!(
+            state.prepared_generation.take(),
+            started.hydration_generation
+        );
+        save_hosted_respawn_state(&store, id, &state, "owner").unwrap();
         webhook_route_file(home.path(), "ada");
         let listener =
             std::os::unix::net::UnixListener::bind(home.path().join("none.sock")).unwrap();
@@ -18643,8 +18684,11 @@ mod tests {
                     .stream
             )
         );
-        assert!(out.record.hydration_dispatched);
-        assert!(listener.accept().is_ok());
+        assert!(!out.record.hydration_dispatched);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         assert!(
             !runtime
                 .calls
@@ -18678,6 +18722,57 @@ mod tests {
                 .hydration_generation
                 .is_none()
         );
+    }
+
+    #[test]
+    fn restart_prepared_codex_rejects_a_previous_launch_registration() {
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let store = MemStore::default();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        let stale = next_hydration_generation();
+        let mut request = req("ada", "assistant", "codex");
+        request.cwd = Some(home.path().display().to_string());
+        let started = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+        let id = &started.session_id;
+        for _ in 0..2 {
+            let target = SessionTarget::resolve(&store, id, None).unwrap();
+            prepare_decommission(&store, &env, &target, "owner", Caller::Owner).unwrap();
+        }
+        let prepared = get_hosted_session_by_id(&store, id).unwrap().unwrap();
+        assert!(prepared.vendor_session_id.is_none());
+        assert!(prepared.hydration_generation.is_none());
+        assert_eq!(
+            load_hosted_respawn_state(&store, id)
+                .unwrap()
+                .prepared_generation,
+            started.hydration_generation
+        );
+        let mut routes = RouteTable::default();
+        register_codex_usage_route(
+            &mut routes,
+            home.path(),
+            "ada",
+            &stale,
+            "019d9000-0000-7000-8000-000000000888",
+        );
+        routes.save(Some(&env.route_files().primary())).unwrap();
+        assert!(matches!(
+            restart_hosted_session(&store, &env, id, "owner"),
+            Err(LifecycleError::Conflict(_))
+        ));
+        assert_eq!(
+            get_hosted_session_by_id(&store, id).unwrap().unwrap(),
+            prepared
+        );
+        // A legacy prepared record with neither stream nor saved generation
+        // cannot authenticate a registration using the registration itself.
+        save_hosted_respawn_state(&store, id, &HostedRespawnState::default(), "owner").unwrap();
+        assert!(matches!(
+            restart_hosted_session(&store, &env, id, "owner"),
+            Err(LifecycleError::Conflict(_))
+        ));
     }
 
     #[test]
@@ -22752,6 +22847,9 @@ mod tests {
             fn exists(&self, unit: &str) -> bool {
                 self.inner.exists(unit)
             }
+            fn presence(&self, unit: &str) -> RuntimePresence {
+                self.inner.presence(unit)
+            }
             fn owns(&self, unit: &str, hosted_id: &str) -> bool {
                 self.inner.owns(unit, hosted_id)
             }
@@ -23201,6 +23299,151 @@ mod tests {
             argv.iter().filter(|a| *a == "--permission-mode").count(),
             1,
             "{argv:?}"
+        );
+    }
+
+    fn resume_ready_ada(store: &MemStore, runtime: &FakeRuntime, home: &Path) {
+        let env = runtime.env(home);
+        let started = spin_up(
+            store,
+            &env,
+            &req("ada", "assistant", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let id = &started.session_id;
+        let record = get_hosted_session_by_id(store, id).unwrap().unwrap();
+        assert!(
+            record_hydration_ack(
+                store,
+                "ada",
+                true,
+                started.hydration_generation.as_deref(),
+                Some(id)
+            )
+            .unwrap()
+        );
+        write_claude_transcript(
+            home,
+            false,
+            record.vendor_session_id.as_deref().unwrap(),
+            "claude-opus-5-5",
+            10_000,
+            false,
+        );
+        runtime.clear();
+        runtime.calls.borrow_mut().clear();
+        runtime.launches.borrow_mut().clear();
+    }
+
+    #[test]
+    fn claude_resume_refused_spawn_leaves_the_sibling_window_running() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        resume_ready_ada(&store, &runtime, home.path());
+        runtime.add_session_windows(&[("Ada", "codex")]);
+        let out = restart_hosted_session(&store, &runtime.env(home.path()), "claude:ada", "owner")
+            .unwrap();
+        assert!(runtime.exists("Ada:codex"));
+        assert_eq!(
+            &*runtime.calls.borrow(),
+            &["spawn Ada:claude", "spawn Ada:claude"]
+        );
+        assert!(!out.runtime_live);
+        assert_eq!(out.record.status, STATUS_STOPPED);
+        assert!(!out.record.runtime_spawned);
+    }
+
+    #[test]
+    fn claude_resume_replaced_during_watch_never_kills_the_sibling() {
+        for restart in [true, false] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let runtime = FakeRuntime::default();
+            resume_ready_ada(&store, &runtime, home.path());
+            let env = runtime.env(home.path());
+            let reopen = || {
+                if !runtime.launches.borrow().is_empty() {
+                    runtime.clear();
+                    runtime.add_session_windows(&[("Ada", "codex")]);
+                    let mut record = get_hosted_session_by_id(&store, "claude:ada")?.unwrap();
+                    record.status = STATUS_DECOMMISSIONED.into();
+                    persist_hosted_session(&store, &record, "owner")?;
+                }
+                Ok(&store)
+            };
+            let result = if restart {
+                restart_hosted_session_with_store(&store, reopen, &env, "claude:ada", "owner")
+                    .map(|_| ())
+            } else {
+                spin_up_with_store(
+                    &store,
+                    reopen,
+                    &env,
+                    &req("ada", "assistant", "claude"),
+                    "owner",
+                    Caller::Owner,
+                )
+                .map(|_| ())
+            };
+            assert!(matches!(result, Err(LifecycleError::Conflict(_))));
+            assert!(runtime.exists("Ada:codex"));
+            assert!(
+                !runtime
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|call| call.starts_with("kill"))
+            );
+        }
+    }
+
+    #[test]
+    fn claude_resume_lost_after_watch_sends_no_restart_notice() {
+        use fl_core::ferrowire::WireFilter;
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        resume_ready_ada(&store, &runtime, home.path());
+        let out = restart_hosted_session_with_store(
+            &store,
+            || {
+                if !runtime.launches.borrow().is_empty() {
+                    runtime
+                        .presence_of
+                        .borrow_mut()
+                        .insert("Ada:claude".into(), RuntimePresence::Gone);
+                }
+                Ok(&store)
+            },
+            &runtime.env(home.path()),
+            "claude:ada",
+            "owner",
+        )
+        .unwrap();
+        assert!(
+            runtime.launches.borrow()[0]
+                .1
+                .as_ref()
+                .unwrap()
+                .argv
+                .iter()
+                .any(|arg| arg == "--resume")
+        );
+        assert!(!out.runtime_live);
+        assert_eq!(out.record.status, STATUS_STOPPED);
+        let inbox = store
+            .list_wire_inbox(&WireFilter {
+                recipient: Some("ada".into()),
+                ..WireFilter::default()
+            })
+            .unwrap();
+        assert!(
+            !inbox
+                .iter()
+                .any(|item| item.message.subject == "Host restarted")
         );
     }
 
@@ -25310,6 +25553,7 @@ mod tests {
             });
             TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|c| c.set(Some(watch_window)));
             let fake_r = FakeRuntime::default();
+            fake_r.set_unit_pid("Ada:claude", std::process::id());
             let env_r = fake_r.env(hub_home.path());
             let guard = state.open_store().unwrap();
             let res = restart_hosted_session_with_store(

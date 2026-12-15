@@ -7923,7 +7923,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         state.mark_codex_dispatch_unconfirmed(&canonical_id);
                     }
                     Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                        state.mark_session_in_flight_from_observation(&canonical_id, None);
+                        state.mark_generic_dispatch(&canonical_id, None, false);
                     }
                     _ => {
                         let after = transcript_observation_from_sessions(
@@ -7933,9 +7933,10 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                             home,
                             &mut files,
                         );
-                        state.mark_session_in_flight_from_observation(
+                        state.mark_generic_dispatch(
                             &canonical_id,
                             after.as_deref(),
+                            delivery_res.is_ok(),
                         );
                     }
                 }
@@ -8183,9 +8184,9 @@ fn handle_post_queued_prompt_send_now(
                 state.mark_codex_dispatch_unconfirmed(&canonical_id);
             }
             Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                state.mark_session_in_flight_from_observation(&canonical_id, None);
+                state.mark_generic_dispatch(&canonical_id, None, false);
             }
-            _ => state.mark_session_in_flight_released(&canonical_id),
+            _ => state.mark_generic_dispatch_released(&canonical_id, delivery_res.is_ok()),
         }
         if delivery_res.is_err() {
             state.associate_unconfirmed_queue(&canonical_id, &queue_key, prompt_id);
@@ -9052,7 +9053,7 @@ fn handle_post_session_prompt(
         }
         Err(OperatorPromptError::ClaudeUnconfirmed) => {
             // A post-dispatch transcript cannot establish completion of an uncertain write.
-            state.mark_session_in_flight_from_observation(&canonical_session_id, None);
+            state.mark_generic_dispatch(&canonical_session_id, None, false);
         }
         _ if !codex_tracked => {
             let after = transcript_observation_from_sessions(
@@ -9062,7 +9063,11 @@ fn handle_post_session_prompt(
                 home,
                 &mut files,
             );
-            state.mark_session_in_flight_from_observation(&canonical_session_id, after.as_deref());
+            state.mark_generic_dispatch(
+                &canonical_session_id,
+                after.as_deref(),
+                delivery_res.is_ok(),
+            );
         }
         _ => {}
     }
@@ -12278,7 +12283,7 @@ fn handle_post_gate_bridge_webhook(
                 &sender_label,
                 &plan.prompt_body,
             );
-            state.mark_session_in_flight_released(&canonical_id);
+            state.mark_generic_dispatch_released(&canonical_id, delivery_res.is_ok());
             HttpResponse::json(
                 200,
                 json!({
@@ -14674,7 +14679,14 @@ mod council_guidance_tests {
 
     #[test]
     fn http_restart_reports_only_surviving_launches() {
-        for outcome in ["refused", "died", "sibling", "dead-pane", "live"] {
+        for outcome in [
+            "refused",
+            "died",
+            "sibling",
+            "dead-pane",
+            "unknown-pane",
+            "live",
+        ] {
             let tmp = TempDir::new().unwrap();
             let state = HubState::new(HubServerConfig {
                 store_path: tmp.path().join("store.redb"),
@@ -14697,12 +14709,17 @@ mod council_guidance_tests {
                 runtime.vanish_windows.borrow_mut().push("claude".into());
             } else if outcome == "sibling" {
                 runtime.add_session_windows(&[("Ada", "codex")]);
-            } else if outcome == "dead-pane" {
+            } else if matches!(outcome, "dead-pane" | "unknown-pane") {
                 runtime.add_session_windows(&[("Ada", "claude")]);
+                let presence = if outcome == "dead-pane" {
+                    lifecycle::RuntimePresence::Gone
+                } else {
+                    lifecycle::RuntimePresence::Unknown
+                };
                 runtime
                     .presence_of
                     .borrow_mut()
-                    .insert("Ada:claude".into(), lifecycle::RuntimePresence::Gone);
+                    .insert("Ada:claude".into(), presence);
             }
             let mut env = lifecycle_env(&state);
             env.runtime = &runtime;

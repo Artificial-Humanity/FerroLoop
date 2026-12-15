@@ -906,7 +906,7 @@ fn a_muse_session_that_is_not_hosted_here_is_hydrated_by_delivery() {
 }
 
 #[test]
-fn a_custom_cli_opens_blank_and_is_hydrated_by_delivery() {
+fn a_custom_cli_opens_blank_and_needs_a_bound_route_for_reforge() {
     let vendor = super::vendor_registry_tests::custom_cli("freya-custom-cli");
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
@@ -920,9 +920,10 @@ fn a_custom_cli_opens_blank_and_is_hydrated_by_delivery() {
     fake.clear();
     let restarted =
         restart_hosted_session(&store, &fake.env(home.path()), &out.session_id, "owner").unwrap();
-    assert!(restarted.record.runtime_spawned && restarted.record.hydration_dispatched);
+    assert!(restarted.record.runtime_spawned);
+    assert!(!restarted.record.hydration_dispatched);
     assert_eq!(fake.launches.borrow()[1].1, None);
-    assert!(delivered(&listener));
+    assert!(!delivered(&listener));
 }
 
 #[test]
@@ -940,18 +941,19 @@ fn restart_of_a_launched_muse_does_not_deliver_the_prompt_again() {
 }
 
 #[test]
-fn restart_of_a_muse_whose_window_exists_delivers_the_prompt() {
+fn restart_of_a_live_muse_never_reforges_through_an_unbound_webhook() {
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
     let fake = FakeRuntime::default();
     let env = fake.env(home.path());
     spin(&store, &env, "ada", "muse");
-    // The window still exists: no launch, so the reforge prompt must be delivered.
+    // The owned window proves liveness. The webhook identifies no native session.
     let listener = webhook_listener(home.path(), "ada");
     let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
     assert_eq!(fake.launches.borrow().len(), 1);
-    assert!(out.record.hydration_dispatched);
-    assert!(delivered(&listener));
+    assert!(out.runtime_live);
+    assert!(!out.record.hydration_dispatched);
+    assert!(!delivered(&listener));
 }
 
 #[test]
@@ -2049,8 +2051,8 @@ fn a_restart_of_a_stale_display_record_with_a_live_old_session_opens_no_second_m
     );
     assert!(fake.launches.borrow().is_empty());
     assert!(!fake.is_live("muse:ada"));
-    assert!(out.record.hydration_dispatched);
-    assert!(delivered(&listener), "the prompt goes to the existing Muse");
+    assert!(!out.record.hydration_dispatched);
+    assert!(!delivered(&listener));
 }
 
 #[test]
@@ -2118,9 +2120,10 @@ fn a_restart_does_not_claim_or_kill_a_foreign_window_that_took_the_name_of_a_dea
     // The name exists, so a name check keeps the flag; the mark does not.
     let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
     assert!(!out.record.runtime_spawned, "the window is not ours");
+    assert!(!out.runtime_live);
     assert_eq!(fake.launches.borrow().len(), 1, "nothing new was opened");
-    assert!(out.record.hydration_dispatched);
-    assert!(delivered(&listener), "the prompt goes through delivery");
+    assert!(!out.record.hydration_dispatched);
+    assert!(!delivered(&listener));
 
     let stopped = teardown(&store, &env, "muse:ada");
     assert!(!stopped.runtime_stopped);
