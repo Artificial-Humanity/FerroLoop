@@ -306,12 +306,17 @@ enum ObservedPromptDispatch {
 pub(crate) struct PromptQueueTarget {
     pub(crate) session_id: String,
     pub(crate) persona: Option<String>,
+    pub(crate) registration: Option<lifecycle::RouteRegistration>,
     adapter: String,
     aliases: std::collections::BTreeSet<String>,
 }
 
 impl PromptQueueTarget {
-    pub(crate) fn observed(session: &DiscoveredSessionSummary, raw: &str) -> Option<Self> {
+    pub(crate) fn observed(
+        session: &DiscoveredSessionSummary,
+        raw: &str,
+        registration: Option<&lifecycle::RouteRegistration>,
+    ) -> Option<Self> {
         // Only passive Antigravity invalidation needs this retained ownership binding.
         if session.adapter != "antigravity" {
             return None;
@@ -321,6 +326,7 @@ impl PromptQueueTarget {
         Some(Self {
             session_id: session.id.clone(),
             persona: session.persona.clone(),
+            registration: registration.cloned(),
             adapter: session.adapter.clone(),
             aliases,
         })
@@ -385,6 +391,10 @@ struct DirectParkReservation {
 
 enum QueuedPromptCompletion {
     Delivered,
+    CodexDeferred {
+        registration: lifecycle::RouteRegistration,
+        error: String,
+    },
     NotConnected(String),
     Held(String),
     Unconfirmed(String),
@@ -474,15 +484,18 @@ impl SessionDispatchGuard<'_> {
 
     pub(crate) fn defer_codex_prompt(
         &self,
-        native: &str,
+        registration: &lifecycle::RouteRegistration,
         mut input: DirectPromptInput,
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
-        input.intended_codex_thread_id = Some(native.to_owned());
+        let native = registration.session_id();
+        input.intended_codex_thread_id = Some(native.clone());
+        input.persona = Some(registration.persona().to_owned());
+        input.registration = Some(registration.clone());
         self.state
             .prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .enqueue_direct_prompt(native, input, self.direct_admission_seq, None)
+            .enqueue_direct_prompt(&native, input, self.direct_admission_seq, None)
     }
 
     pub(crate) fn park_claude_prompt(
@@ -739,8 +752,18 @@ impl PromptQueueState {
         !self.refused_claude_drafts.is_empty() && !self.session_full(session_key)
     }
 
+    fn prune_inactive_targets(&mut self) {
+        self.targets.retain(|key, _| {
+            self.in_flight.contains_key(key)
+                || self.active_queue_sends.contains(key)
+                || self.queues.get(key).is_some_and(|q| !q.is_empty())
+        });
+    }
+
     fn remember_target(&mut self, target: Option<PromptQueueTarget>) {
         if let Some(target) = target {
+            // An idle native ID can be reused before the next queue lookup.
+            self.prune_inactive_targets();
             self.targets
                 .entry(target.session_id.clone())
                 .and_modify(|saved| saved.aliases.extend(target.aliases.iter().cloned()))
@@ -1214,22 +1237,12 @@ impl HubState {
     /// Resolve only queue ownership. Ambiguous aliases must never bypass a retained fence.
     pub(crate) fn prompt_queue_target(&self, raw: &str) -> Result<Option<PromptQueueTarget>, ()> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let PromptQueueState {
-            targets,
-            queues,
-            in_flight,
-            active_queue_sends,
-            ..
-        } = &mut *guard;
-        targets.retain(|key, _| {
-            in_flight.contains_key(key)
-                || active_queue_sends.contains(key)
-                || queues.get(key).is_some_and(|q| !q.is_empty())
-        });
-        if let Some(target) = targets.get(raw) {
+        guard.prune_inactive_targets();
+        if let Some(target) = guard.targets.get(raw) {
             return Ok(Some(target.clone()));
         }
-        let mut found = targets
+        let mut found = guard
+            .targets
             .values()
             .filter(|target| target.aliases.contains(raw));
         let first = found.next().cloned();
@@ -1467,41 +1480,40 @@ impl HubState {
                 .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
                 .map(str::to_string),
         };
+        let registration = api::session_route_query(
+            observed
+                .as_ref()
+                .and_then(|s| s.persona.as_deref())
+                .or(persona.as_deref()),
+            observed.as_ref().map_or(session_key, |s| &s.id),
+        )
+        .registration(&routes);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
         }
-        Some(
-            guard.enqueue(
-                session_key,
-                DirectPromptInput {
-                    registration: api::session_route_query(
-                        observed
-                            .as_ref()
-                            .and_then(|s| s.persona.as_deref())
-                            .or(persona.as_deref()),
-                        observed.as_ref().map_or(session_key, |s| &s.id),
-                    )
-                    .registration(&routes),
-                    queue_target: observed
-                        .as_ref()
-                        .and_then(|session| PromptQueueTarget::observed(session, session_key)),
-                    intended_codex_thread_id,
-                    claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
-                        && fl_wire::dispatcher::is_owner_sender(&by),
-                    claude_binding: None,
-                    intended_vendor: None,
-                    persona,
-                    prompt,
-                    effective_body,
-                    by: PromptSender {
-                        label: by,
-                        verified_submitter: None,
-                    },
-                    attachments,
+        Some(guard.enqueue(
+            session_key,
+            DirectPromptInput {
+                queue_target: observed.as_ref().and_then(|session| {
+                    PromptQueueTarget::observed(session, session_key, registration.as_ref())
+                }),
+                registration,
+                intended_codex_thread_id,
+                claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
+                    && fl_wire::dispatcher::is_owner_sender(&by),
+                claude_binding: None,
+                intended_vendor: None,
+                persona,
+                prompt,
+                effective_body,
+                by: PromptSender {
+                    label: by,
+                    verified_submitter: None,
                 },
-            ),
-        )
+                attachments,
+            },
+        ))
     }
 
     /// Claim against both names under one lock so an alias cannot bypass the send fence.
@@ -1877,6 +1889,17 @@ impl HubState {
                 QueuedPromptCompletion::Delivered => {
                     queue.remove(pos);
                     finished_ok = true;
+                }
+                QueuedPromptCompletion::CodexDeferred {
+                    registration,
+                    error,
+                } => {
+                    let item = &mut queue[pos];
+                    item.intended_codex_thread_id = Some(registration.session_id());
+                    item.persona = Some(registration.persona().to_owned());
+                    item.registration = Some(registration);
+                    item.delivery_state = QueuedDeliveryState::Pending;
+                    item.delivery_error = Some(error);
                 }
                 QueuedPromptCompletion::NotConnected(error) => {
                     queue[pos].delivery_state = QueuedDeliveryState::Pending;
@@ -9415,11 +9438,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
         assert_eq!(spin_up(&state, &spin_up_body("felicity")).status, 200);
-        let native = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["felicity"])
+        let hosted = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["felicity"])
             .unwrap()
-            .unwrap()
-            .vendor_session_id
             .unwrap();
+        let native = hosted.vendor_session_id.clone().unwrap();
         let install_claude = |session_id| {
             install_route(
                 tmp.path(),
@@ -9432,8 +9454,13 @@ mod tests {
                 },
             );
         };
-        // Another conversation under this persona cannot borrow the hosted pane.
-        install_claude("cs-felicity".into());
+        // Neither a provisional route nor another conversation may borrow this pane.
+        install_claude(String::new());
+        discovery::note_route_file_scan(state.route_files(), Instant::now());
+        let provisional = api::session_route_query(Some("felicity"), "claude-felicity-0")
+            .registration(&state.route_files().load())
+            .unwrap();
+        assert!(!provisional.matches_host(&hosted));
         let stale = call(
             &state,
             "POST",
@@ -9442,6 +9469,15 @@ mod tests {
             &json!({}),
         );
         assert_ne!(stale.status, 200);
+        install_claude("cs-felicity".into());
+        let mismatch = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/felicity/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_ne!(mismatch.status, 200);
         install_claude(native.clone());
         install_route(
             tmp.path(),
@@ -11801,6 +11837,44 @@ mod tests {
     }
 
     #[test]
+    fn codex_prompt_completion_late_deferral_refuses_same_thread_replacement() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000007";
+        let legacy = format!("codex-{thread}");
+        state.mark_codex_dispatch_unconfirmed(&legacy);
+        reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+        let accepted = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"next"}));
+        assert_eq!(accepted["queued"], true, "{accepted}");
+        let id = accepted["queued_prompt"]["id"].as_str().unwrap();
+        state.clear_session_in_flight(&legacy);
+        install_route(
+            tmp.path(),
+            "seat",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(tmp.path().join("replacement")),
+            },
+        );
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/queue/{id}/send-now"),
+            OWNER,
+            &Value::Null,
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(crate::api::queued_delivery_calls(), 0, "{response}");
+        assert_eq!(response["delivery_stage"], "refused", "{response}");
+        let drafts = state.session_prompt_queue_view(thread, Some("seat"), true);
+        assert_eq!(drafts[0].prompt, "next");
+        assert!(drafts[0].retained_as_draft);
+    }
+
+    #[test]
     fn codex_prompt_completion_late_direct_deferral_keeps_admission_order() {
         let tmp = TempDir::new().unwrap();
         let state = Arc::new(test_hub_state(&tmp));
@@ -11884,6 +11958,7 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].id, queued.id);
         assert_eq!(retained[0].delivery_state, QueuedDeliveryState::Pending);
+        assert_eq!(retained[0].registration.as_ref().unwrap().persona(), "seat");
         let queues = state.prompt_queues.lock().unwrap();
         assert_eq!(queues.in_flight.len(), 1);
         assert!(queues.in_flight.contains_key(thread));

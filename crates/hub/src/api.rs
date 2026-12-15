@@ -5834,26 +5834,22 @@ fn handle_dynamic_api_routes(
                 let snap = state.cached_discovery_snapshot().unwrap_or_default();
                 let home = state.config.home_override.as_deref();
                 // One route lookup and one read and parse per transcript file serve every step.
-                let sessions = lookup_sessions(&snap, state.route_files());
+                let (sessions, canonical_id, persona) =
+                    lookup_queue_sessions(state, &snap, &session_id);
                 let mut files = TranscriptReads::default();
-                let (canonical_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
-                let transcript_target = if legacy.is_some() {
+                let transcript_target = if legacy.is_some()
+                    || (canonical_id != session_id.trim()
+                        && persona.as_deref() != Some(session_id.trim()))
+                {
                     canonical_id.as_str()
                 } else {
                     session_id.as_str()
                 };
-                let resolved_session_id = if legacy.is_some() {
-                    Some(canonical_id.as_str())
-                } else {
-                    sessions
-                        .iter()
-                        .find(|session| {
-                            session.id == session_id.trim()
-                                || session.persona.as_deref() == Some(session_id.trim())
-                        })
-                        .map(|session| session.id.as_str())
-                };
+                let resolved_session_id = sessions
+                    .iter()
+                    .find(|session| session.id == canonical_id)
+                    .map(|session| session.id.as_str());
                 let all_observation = observe_transcript_from_sessions(
                     transcript_target,
                     &sessions,
@@ -5985,8 +5981,8 @@ fn handle_dynamic_api_routes(
                 drain_ready_session_queues(state);
                 let snap = load_discovery_snapshot(state);
                 let home = state.config.home_override.as_deref();
-                let sessions = lookup_sessions(&snap, state.route_files());
-                let (resolved_id, persona) = resolve_session_target_in(&sessions, &session_id);
+                let (sessions, resolved_id, persona) =
+                    lookup_queue_sessions(state, &snap, &session_id);
                 let draft_persona = queue_view_persona(&session_id, persona.as_deref());
                 if let Some(legacy) = exact_codex_legacy_queue_key(state, &sessions, &resolved_id) {
                     let turns = transcript_observation_from_sessions(
@@ -6441,13 +6437,39 @@ fn is_exact_codex_queue_request(canonical: &str, legacy: &str, requested: &str) 
     requested == canonical || requested == legacy
 }
 
+/// Use the same snapshot and alias precedence as prompt submission.
+fn lookup_queue_sessions(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    requested: &str,
+) -> (Vec<DiscoveredSessionSummary>, String, Option<String>) {
+    let routes = crate::discovery::discovered_route_table(state.route_files());
+    let sessions = crate::discovery::discover_sessions_from_routes(
+        snap,
+        state.config.home_override.as_deref(),
+        false,
+        &routes,
+        None,
+    );
+    let (canonical, persona) = operator_session_target(&sessions, &routes, requested)
+        .map(|session| (session.id.clone(), session.persona.clone()))
+        .or_else(|| {
+            state
+                .prompt_queue_target(requested.trim())
+                .ok()
+                .flatten()
+                .map(|target| (target.session_id, target.persona))
+        })
+        .unwrap_or_else(|| resolve_session_target_in(&sessions, requested));
+    (sessions, canonical, persona)
+}
+
 fn resolve_queued_prompt_target(
     state: &HubState,
     requested: &str,
 ) -> (String, Option<String>, Option<String>) {
     let snap = load_discovery_snapshot(state);
-    let sessions = lookup_sessions(&snap, state.route_files());
-    let (canonical, persona) = resolve_session_target_in(&sessions, requested);
+    let (sessions, canonical, persona) = lookup_queue_sessions(state, &snap, requested);
     let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical);
     (canonical, persona, legacy)
 }
@@ -6707,6 +6729,8 @@ fn require_intended_vendor(
 #[derive(Debug, Clone, thiserror::Error)]
 enum OperatorPromptError {
     #[error("{0}")]
+    AdmissionRefused(lifecycle::LifecycleError),
+    #[error("{0}")]
     Push(PushError),
     #[error("{0}")]
     Steer(CodexSteerError),
@@ -6727,7 +6751,9 @@ enum OperatorPromptError {
     #[error("Claude delivery is unconfirmed. Check the session before resending.")]
     ClaudeUnconfirmed,
     #[error("Another prompt is waiting or being dispatched to this Codex session.")]
-    CodexClaimDeferred { thread: String },
+    CodexClaimDeferred {
+        registration: lifecycle::RouteRegistration,
+    },
     #[error("{reason}")]
     Held {
         reason: String,
@@ -6858,9 +6884,10 @@ fn dispatch_codex_queue_pair(
     claim: &crate::SessionDispatchGuard<'_>,
     delivery: &Result<OperatorPromptOutcome, OperatorPromptError>,
 ) -> Option<(String, String)> {
-    if let Err(OperatorPromptError::CodexClaimDeferred { thread }) = delivery {
+    if let Err(OperatorPromptError::CodexClaimDeferred { registration }) = delivery {
+        let thread = registration.session_id();
         let legacy = format!("{}{thread}", codex_route::LEGACY_SESSION_ID_PREFIX);
-        return Some((thread.clone(), legacy));
+        return Some((thread, legacy));
     }
     claim
         .codex_queue_pair()
@@ -6953,7 +6980,8 @@ fn dispatch_operator_prompt_with_intent_for_session(
     );
     query.registration = registration.as_ref();
     let result =
-        crate::lifecycle::dispatch_with_rediscovery_typed(state.route_files(), query, |route| {
+        crate::lifecycle::dispatch_with_rediscovery_typed(state.route_files(), query, |entry| {
+            let route = &entry.route;
             match state.prompt_queue_target(session_id) {
                 Ok(Some(target)) => {
                     if !target.accepts(route) {
@@ -7038,7 +7066,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
                         }))
                 {
                     let error = OperatorPromptError::CodexClaimDeferred {
-                        thread: thread.to_owned(),
+                        registration: lifecycle::RouteRegistration::from_entry(entry),
                     };
                     let message = error.to_string();
                     terminal_error = Some(error);
@@ -7101,6 +7129,14 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     PushError::Failed(message)
                 })
         });
+    let result = match result {
+        Some(Err(lifecycle::RouteDispatchError::Admission(error))) => {
+            return Err(OperatorPromptError::AdmissionRefused(error));
+        }
+        Some(Err(lifecycle::RouteDispatchError::Push(error))) => Some(Err(error)),
+        Some(Ok(sent)) => Some(Ok(sent)),
+        None => None,
+    };
     // Only known zero-submission outcomes may become a stale-target refusal.
     // A replacement after a possible write must not erase the original receipt.
     let replaced = terminal_error.is_none()
@@ -7218,7 +7254,8 @@ fn with_operator_delivery(
         }
         Err(error) => {
             let stage = match error {
-                OperatorPromptError::Steer(CodexSteerError::Refused { .. })
+                OperatorPromptError::AdmissionRefused(_)
+                | OperatorPromptError::Steer(CodexSteerError::Refused { .. })
                 | OperatorPromptError::CodexSteerNotLoaded { .. }
                 | OperatorPromptError::CodexQueueNotSpawned { .. }
                 | OperatorPromptError::ClaudeRefused(_) => "refused",
@@ -7244,6 +7281,8 @@ fn with_operator_delivery(
                     _ => crate::composer_hold_reason(&error.to_string()),
                 };
                 fields["hold_reason"] = json!(reason);
+            } else if let OperatorPromptError::AdmissionRefused(error) = error {
+                fields["refusal_reason"] = json!(admission_refusal_reason(error));
             } else if stage == "refused"
                 && matches!(
                     error,
@@ -7323,6 +7362,13 @@ fn apply_queued_refusal(data: &mut Value, queue: &[crate::QueuedOperatorPrompt],
     }
 }
 
+fn admission_refusal_reason(error: &lifecycle::LifecycleError) -> &'static str {
+    match error {
+        lifecycle::LifecycleError::Conflict(_) => "dispatch_busy",
+        _ => "target_unverified",
+    }
+}
+
 fn complete_operator_queue_item(
     state: &HubState,
     item: &crate::QueuedOperatorPrompt,
@@ -7330,6 +7376,23 @@ fn complete_operator_queue_item(
 ) -> Vec<crate::QueuedOperatorPrompt> {
     let (key, id) = (item.session_id.as_str(), item.id.as_str());
     match result {
+        Err(OperatorPromptError::AdmissionRefused(error)) => state.hold_refused_queued_prompt(
+            key,
+            id,
+            error.to_string(),
+            Some(admission_refusal_reason(error)),
+            None,
+            None,
+        ),
+        Err(error @ OperatorPromptError::CodexClaimDeferred { registration }) => state
+            .complete_queued_prompt(
+                key,
+                id,
+                crate::QueuedPromptCompletion::CodexDeferred {
+                    registration: registration.clone(),
+                    error: error.to_string(),
+                },
+            ),
         Err(OperatorPromptError::Held { reason, stream }) => {
             state.finish_bound_claude_hold(key, id, reason.clone(), stream.clone())
         }
@@ -7380,9 +7443,6 @@ fn complete_operator_queue_item(
             id,
             result.clone().map(|_| ()).map_err(|error| match error {
                 OperatorPromptError::Push(error) => error,
-                error @ OperatorPromptError::CodexClaimDeferred { .. } => {
-                    PushError::NotConnected(error.to_string())
-                }
                 other => PushError::Failed(other.to_string()),
             }),
         ),
@@ -7698,7 +7758,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             ) && !zero_key_hold
                 && !matches!(
                     delivery_res,
-                    Err(OperatorPromptError::ClaudeRefused(_)
+                    Err(OperatorPromptError::AdmissionRefused(_)
+                        | OperatorPromptError::ClaudeRefused(_)
                         | OperatorPromptError::CodexSteerNotLoaded { .. }
                         | OperatorPromptError::CodexQueueNotSpawned { .. }
                         | OperatorPromptError::Push(PushError::NotConnected(_)))
@@ -7840,13 +7901,7 @@ fn handle_post_queued_prompt_send_now(
     } else {
         match state.prompt_queue_target(raw_session_id) {
             Ok(Some(target)) => (target.session_id, target.persona, None),
-            Ok(None) => {
-                let snap = load_discovery_snapshot(state);
-                let sessions = lookup_sessions(&snap, state.route_files());
-                let (canonical, persona) = resolve_session_target_in(&sessions, raw_session_id);
-                let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical);
-                (canonical, persona, legacy)
-            }
+            Ok(None) => resolve_queued_prompt_target(state, raw_session_id),
             Err(()) => {
                 return HttpResponse::json(409, json!({"error": "ambiguous queued session alias"}));
             }
@@ -7937,7 +7992,8 @@ fn handle_post_queued_prompt_send_now(
     };
     let refused = matches!(
         delivery_res,
-        Err(OperatorPromptError::ClaudeRefused(_)
+        Err(OperatorPromptError::AdmissionRefused(_)
+            | OperatorPromptError::ClaudeRefused(_)
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
@@ -8570,7 +8626,10 @@ fn handle_post_session_prompt(
     } else {
         None
     };
-    if payload.send_now && retained_target.is_some() {
+    if retained_target
+        .as_ref()
+        .is_some_and(|target| payload.send_now || target.registration.is_none())
+    {
         cleanup_undelivered_attachments();
         return operator_prompt_refusal(
             request_target,
@@ -8644,14 +8703,19 @@ fn handle_post_session_prompt(
         )
     };
 
-    let input = crate::DirectPromptInput {
-        registration: session_route_query(target_persona.as_deref(), &canonical_session_id)
+    let registration = match &retained_target {
+        Some(target) => target.registration.clone(),
+        None => session_route_query(target_persona.as_deref(), &canonical_session_id)
             .registration(&routes),
+    };
+    let input = crate::DirectPromptInput {
         claude_terminal: claude_binding.is_some(),
         claude_binding: claude_binding.clone(),
         intended_vendor: intended_vendor.clone(),
-        queue_target: observed_target
-            .and_then(|session| crate::PromptQueueTarget::observed(session, session_id)),
+        queue_target: observed_target.and_then(|session| {
+            crate::PromptQueueTarget::observed(session, session_id, registration.as_ref())
+        }),
+        registration,
         intended_codex_thread_id: intended_codex_thread_id.clone(),
         persona: target_persona.clone(),
         prompt: prompt_text.clone(),
@@ -8717,18 +8781,29 @@ fn handle_post_session_prompt(
         #[cfg(test)]
         false,
     );
-    if let Err(OperatorPromptError::CodexClaimDeferred { thread }) = &delivery_res {
+    if let Err(OperatorPromptError::AdmissionRefused(error)) = &delivery_res {
+        claim.finish();
+        cleanup_undelivered_attachments();
+        return operator_prompt_refusal(
+            &canonical_session_id,
+            error.status(),
+            admission_refusal_reason(error),
+            &error.to_string(),
+        );
+    }
+    if let Err(OperatorPromptError::CodexClaimDeferred { registration }) = &delivery_res {
+        let thread = registration.session_id();
         if payload.send_now {
             claim.finish();
             cleanup_undelivered_attachments();
             return operator_prompt_refusal(
-                thread,
+                &thread,
                 409,
                 "dispatch_busy",
                 "Another prompt is being dispatched to this session. Wait and try again.",
             );
         }
-        let deferred = claim.defer_codex_prompt(thread, input);
+        let deferred = claim.defer_codex_prompt(registration, input);
         claim.finish();
         return match deferred {
             Ok((item, queue)) => {
@@ -8737,7 +8812,7 @@ fn handle_post_session_prompt(
             }
             Err(error) => {
                 cleanup_undelivered_attachments();
-                direct_prompt_queue_refusal(thread, error)
+                direct_prompt_queue_refusal(&thread, error)
             }
         };
     }

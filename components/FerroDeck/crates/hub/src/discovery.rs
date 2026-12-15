@@ -256,6 +256,31 @@ pub fn discover_route_sessions_without_model_info(
     discover_sessions_impl(snap, home_override, false)
 }
 
+/// Discovery and dispatch must address the same window before its first transcript.
+pub(crate) fn route_session_id(persona: &str, route: &VendorRoute) -> String {
+    match route {
+        VendorRoute::Claude {
+            pid, session_id, ..
+        } if session_id.trim().is_empty() => {
+            format!("claude-{persona}-{pid}")
+        }
+        VendorRoute::Grok { session_id, .. } if session_id.trim().is_empty() => {
+            format!("grok-{persona}")
+        }
+        VendorRoute::Muse { session_id, .. } if session_id.trim().is_empty() => {
+            format!("muse-{persona}")
+        }
+        VendorRoute::Claude { session_id, .. }
+        | VendorRoute::Grok { session_id, .. }
+        | VendorRoute::Muse { session_id, .. } => session_id.clone(),
+        VendorRoute::Agy {
+            conversation_id, ..
+        } => conversation_id.clone(),
+        VendorRoute::Codex { thread_id, .. } => thread_id.clone(),
+        VendorRoute::Webhook { .. } => format!("webhook-{persona}"),
+    }
+}
+
 /// Shared body of [`discover_sessions_from_snapshot`]. `with_model_info` is false for
 /// callers that only look a session up by id, so they never read model files or wait on
 /// a language server.
@@ -296,20 +321,19 @@ pub(crate) fn discover_sessions_with_routes(
     });
 
     for (persona, entry) in ordered_routes {
-        let (adapter, raw_id, cwd, transcript_path) = match &entry.route {
-            VendorRoute::Claude {
-                pid, session_id, ..
-            } => {
-                let id = if session_id.trim().is_empty() {
-                    format!("claude-{persona}-{pid}")
-                } else {
-                    session_id.clone()
-                };
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, &id));
-                ("claude", id, None, tpath)
-            }
+        if persona != &entry.persona {
+            continue;
+        }
+        let raw_id = route_session_id(persona, &entry.route);
+        if raw_id.trim().is_empty() {
+            continue;
+        }
+        let transcript = || {
+            home.as_deref()
+                .and_then(|h| find_transcript_file_in_home(h, &raw_id))
+        };
+        let (adapter, cwd, transcript_path) = match &entry.route {
+            VendorRoute::Claude { .. } => ("claude", None, transcript()),
             VendorRoute::Agy {
                 conversation_id,
                 ls_address,
@@ -334,51 +358,26 @@ pub(crate) fn discover_sessions_with_routes(
                             .join("transcript.jsonl");
                         p.is_file().then(|| p.display().to_string())
                     });
-                ("antigravity", conversation_id.clone(), None, tpath)
+                ("antigravity", None, tpath)
             }
-            VendorRoute::Codex { thread_id, cwd } => {
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, thread_id));
-                (
-                    "codex",
-                    thread_id.clone(),
-                    cwd.as_ref().map(|p| p.display().to_string()),
-                    tpath,
-                )
-            }
-            VendorRoute::Muse {
-                session_id, cwd, ..
-            } => {
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, session_id));
-                (
-                    "muse",
-                    session_id.clone(),
-                    cwd.as_ref().map(|p| p.display().to_string()),
-                    tpath,
-                )
-            }
-            VendorRoute::Grok {
-                session_id, cwd, ..
-            } => {
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, session_id));
-                (
-                    "grok",
-                    session_id.clone(),
-                    cwd.as_ref().map(|p| p.display().to_string()),
-                    tpath,
-                )
-            }
-            VendorRoute::Webhook { socket_path } => (
-                "webhook",
-                format!("webhook-{persona}"),
-                Some(socket_path.display().to_string()),
-                None,
+            VendorRoute::Codex { cwd, .. } => (
+                "codex",
+                cwd.as_ref().map(|p| p.display().to_string()),
+                transcript(),
             ),
+            VendorRoute::Muse { cwd, .. } => (
+                "muse",
+                cwd.as_ref().map(|p| p.display().to_string()),
+                transcript(),
+            ),
+            VendorRoute::Grok { cwd, .. } => (
+                "grok",
+                cwd.as_ref().map(|p| p.display().to_string()),
+                transcript(),
+            ),
+            VendorRoute::Webhook { socket_path } => {
+                ("webhook", Some(socket_path.display().to_string()), None)
+            }
         };
 
         if seen_ids.insert(raw_id.clone()) {

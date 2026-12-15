@@ -646,7 +646,13 @@ pub(crate) fn save_route_scan(
     scanned: &RouteTable,
     started: Instant,
 ) -> RouteTable {
-    if scanned.same_routes(base) {
+    if scanned.entries.len() == base.entries.len()
+        && scanned.entries.iter().all(|(key, entry)| {
+            base.entries
+                .get(key)
+                .is_some_and(|old| old.same_registration_identity(entry))
+        })
+    {
         // Even an unchanged scan can race a new registration. Do not rewrite
         // timestamps, but never return the snapshot from before the scan.
         note_route_file_scan(files, started);
@@ -729,30 +735,37 @@ pub(crate) fn merge_route_scan(live: &mut RouteTable, base: &RouteTable, scanned
         !unchanged || live.entries.contains_key(key)
     });
     live.merge_dispatch_result(base, learned);
-    // Wire fills in a missing Antigravity executable without advancing the
-    // registration stamp. A timestamp tie keeps the old row. Complete that
-    // row only if the original registration still owns it after the merge.
+    // A timestamp tie can hide PID reuse or a newly resolved Antigravity
+    // executable. Apply only those observations to the original registration,
+    // never to a replacement published while the scan was running.
     for (key, entry) in &mut live.entries {
-        if let VendorRoute::Agy {
-            agentapi_exe: None, ..
-        } = &entry.route
-            && base
+        let Some(found) = scanned.entries.get(key) else {
+            continue;
+        };
+        if entry.same_registration_identity(found)
+            || !base
                 .entries
                 .get(key)
                 .is_some_and(|old| old.same_registration_identity(entry))
-            && let Some(found) = scanned.entries.get(key)
-            && let VendorRoute::Agy {
-                agentapi_exe: Some(exe),
-                ..
-            } = &found.route
         {
-            let mut enriched = entry.clone();
-            if let VendorRoute::Agy { agentapi_exe, .. } = &mut enriched.route {
-                *agentapi_exe = Some(exe.clone());
-            }
-            if enriched.same_registration_identity(found) {
-                *entry = enriched;
-            }
+            continue;
+        }
+        let mut enriched = entry.clone();
+        if found.pid_start_time.is_some() {
+            enriched.pid_start_time = found.pid_start_time;
+        }
+        if let (
+            VendorRoute::Agy { agentapi_exe, .. },
+            VendorRoute::Agy {
+                agentapi_exe: exe, ..
+            },
+        ) = (&mut enriched.route, &found.route)
+            && agentapi_exe.is_none()
+        {
+            agentapi_exe.clone_from(exe);
+        }
+        if enriched.same_registration_identity(found) {
+            *entry = enriched;
         }
     }
 }

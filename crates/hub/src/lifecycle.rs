@@ -7081,6 +7081,10 @@ impl std::fmt::Debug for RouteRegistration {
 }
 
 impl RouteRegistration {
+    pub(crate) fn from_entry(entry: &RouteEntry) -> Self {
+        Self(std::sync::Arc::new(entry.clone()))
+    }
+
     pub(crate) fn persona(&self) -> &str {
         &self.0.persona
     }
@@ -7111,7 +7115,7 @@ impl RouteRegistration {
                 self.0
                     .route
                     .session_identity()
-                    .is_none_or(|(_, id)| id == native)
+                    .is_some_and(|(_, id)| id == native)
             })
     }
 }
@@ -7178,8 +7182,7 @@ impl<'a> RouteQuery<'a> {
     }
 
     pub(crate) fn registration(self, routes: &RouteTable) -> Option<RouteRegistration> {
-        self.select(routes)
-            .map(|entry| RouteRegistration(std::sync::Arc::new(entry.clone())))
+        self.select(routes).map(RouteRegistration::from_entry)
     }
 
     fn select(self, routes: &RouteTable) -> Option<&RouteEntry> {
@@ -7384,6 +7387,16 @@ fn tmux_target_exists(target: &str) -> bool {
     command_succeeds_within(&mut cmd, TMUX_TIMEOUT)
 }
 
+/// A lifecycle refusal occurs before transport. Only a transport failure can
+/// carry a retryable connection error or an uncertain delivery.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RouteDispatchError {
+    #[error("{0}")]
+    Admission(LifecycleError),
+    #[error("{0}")]
+    Push(PushError),
+}
+
 /// Send to the session's route; `None` when the session has no route.
 ///
 /// Nothing `send` delivers is ever delivered again. A route from the saved table first passes
@@ -7400,8 +7413,8 @@ fn tmux_target_exists(target: &str) -> bool {
 pub(crate) fn dispatch_with_rediscovery_typed<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
-    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
-) -> Option<Result<T, PushError>> {
+    send: impl FnMut(&RouteEntry) -> Result<T, PushError>,
+) -> Option<Result<T, RouteDispatchError>> {
     dispatch_with_route_scan(files, query, RouteScan::Persist, send)
 }
 
@@ -7409,8 +7422,8 @@ fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
-    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
-) -> Option<Result<T, PushError>> {
+    mut send: impl FnMut(&RouteEntry) -> Result<T, PushError>,
+) -> Option<Result<T, RouteDispatchError>> {
     let (selected, from_saved) = lookup_route_with_scan(files, query, scan)?;
     let exact = query.session_id.is_some();
     let rescan = || {
@@ -7421,7 +7434,7 @@ fn dispatch_with_route_scan<T>(
     };
     let mut admit = |entry: &RouteEntry| {
         if !exact {
-            return Some(send(&entry.route));
+            return Some(send(entry).map_err(RouteDispatchError::Push));
         }
         // External rebind and hosted lifecycle operations take this same
         // persona fence. The sidecars serialize the final read with Wire
@@ -7440,10 +7453,10 @@ fn dispatch_with_route_scan<T>(
                         current.persona == entry.persona
                             && entry.same_registration_identity(current)
                     })
-                    .map(|_| send(&entry.route)))
+                    .map(|current| send(current).map_err(RouteDispatchError::Push)))
             },
         )
-        .unwrap_or_else(|error| Some(Err(PushError::NotConnected(error.to_string()))))
+        .unwrap_or_else(|error| Some(Err(RouteDispatchError::Admission(error))))
     };
     if from_saved && undeliverable(&selected.route).is_some() {
         return match rescan() {
@@ -7453,10 +7466,10 @@ fn dispatch_with_route_scan<T>(
         };
     }
     Some(match admit(&selected)? {
-        Err(PushError::NotConnected(refused)) if from_saved => {
+        Err(error @ RouteDispatchError::Push(PushError::NotConnected(_))) if from_saved => {
             match rescan().filter(|fresh| fresh.route != selected.route) {
                 Some(fresh) => admit(&fresh)?,
-                None => Err(PushError::NotConnected(refused)),
+                None => Err(error),
             }
         }
         sent => sent,
@@ -7466,9 +7479,10 @@ fn dispatch_with_route_scan<T>(
 pub(crate) fn dispatch_with_rediscovery<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
-    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, String>> {
-    dispatch_with_rediscovery_typed(files, query, send).map(|result| result.map_err(String::from))
+    dispatch_with_rediscovery_typed(files, query, |entry| send(&entry.route))
+        .map(|result| result.map_err(|error| error.to_string()))
 }
 
 /// Run `send` once on the route [`lookup_route`] finds, with no pre-delivery check and no second
@@ -7502,7 +7516,7 @@ impl HydrationOutcome {
         }
     }
 
-    fn from_delivery(delivery: Option<Result<OperatorPromptOutcome, PushError>>) -> Self {
+    fn from_delivery(delivery: Option<Result<OperatorPromptOutcome, RouteDispatchError>>) -> Self {
         let dispatched = matches!(&delivery, Some(Ok(_)));
         let status = match delivery {
             Some(Ok(OperatorPromptOutcome::AppServerAccepted { .. })) => HydrationStatus::Confirmed,
@@ -7511,8 +7525,10 @@ impl HydrationOutcome {
                 | OperatorPromptOutcome::TransportAccepted
                 | OperatorPromptOutcome::CompactionAccepted,
             ))
-            | Some(Err(PushError::Failed(_))) => HydrationStatus::Unconfirmed,
-            None | Some(Err(PushError::NotConnected(_))) => HydrationStatus::Failed,
+            | Some(Err(RouteDispatchError::Push(PushError::Failed(_)))) => {
+                HydrationStatus::Unconfirmed
+            }
+            None | Some(Err(_)) => HydrationStatus::Failed,
         };
         Self { dispatched, status }
     }
@@ -7550,7 +7566,8 @@ fn deliver_prompt_matching(
         env.route_files(),
         RouteQuery::persona(persona, session_id),
         scan,
-        |route| {
+        |entry| {
+            let route = &entry.route;
             if !accepts(route) {
                 return Err(PushError::NotConnected(
                     "route belongs to a different vendor".into(),

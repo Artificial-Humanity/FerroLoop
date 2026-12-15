@@ -572,12 +572,27 @@ fn discover_route(
     let before = load();
     let mut routes = before.clone();
     routes.discover_routes(home_override, stamp::now());
-    let entry = routes.get(persona.unwrap_or(session_id)).or_else(|| {
-        routes
+    let (key, entry) = if let Some(name) = persona {
+        let name = fl_wire::identity::normalize_persona(name)?;
+        routes.entries.get_key_value(&name)?
+    } else {
+        let mut matches = routes
             .entries
-            .values()
-            .find(|entry| route_matches_session_id(&entry.route, session_id))
-    })?;
+            .iter()
+            .filter(|(key, entry)| serves_session(&entry.route, key, session_id));
+        let (key, entry) = matches.next()?;
+        if matches.next().is_some()
+            || before.entries.values().any(|old| {
+                old.persona != entry.persona && serves_session(&old.route, &old.persona, session_id)
+            })
+        {
+            return None;
+        }
+        (key, entry)
+    };
+    if key != &entry.persona {
+        return None;
+    }
     if exact {
         if !serves_session(&entry.route, &entry.persona, session_id) {
             return None;
@@ -592,13 +607,15 @@ fn discover_route(
         }
     }
     let current = load();
-    if before.get(&entry.persona) != current.get(&entry.persona) {
-        return None;
+    match (before.get(&entry.persona), current.get(&entry.persona)) {
+        (None, None) => {}
+        (Some(old), Some(now)) if old.persona == now.persona && old.route == now.route => {}
+        _ => return None,
     }
     Some(entry.route.clone())
 }
 
-fn same_registration(saved: &VendorRoute, found: &VendorRoute) -> bool {
+pub(crate) fn same_registration(saved: &VendorRoute, found: &VendorRoute) -> bool {
     let mut expected = saved.clone();
     // Discovery supplies the missing CLI path for older Antigravity rows.
     if let (
@@ -619,18 +636,20 @@ fn serves_session(route: &VendorRoute, persona: &str, requested: &str) -> bool {
     if id.is_empty() {
         return false;
     }
-    match route {
-        VendorRoute::Webhook { .. } => id == format!("webhook-{persona}"),
-        VendorRoute::Claude {
-            pid, session_id, ..
-        } if session_id.trim().is_empty() => id == format!("claude-{persona}-{pid}"),
-        VendorRoute::Grok { session_id, .. } if session_id.is_empty() => {
-            id == format!("grok-{persona}")
-        }
-        VendorRoute::Muse { session_id, .. } if session_id.is_empty() => {
-            id == format!("muse-{persona}")
-        }
-        _ => route_matches_session_id(route, id),
+    let native = match route {
+        VendorRoute::Claude { session_id, .. }
+        | VendorRoute::Grok { session_id, .. }
+        | VendorRoute::Muse { session_id, .. } => session_id,
+        VendorRoute::Agy {
+            conversation_id, ..
+        } => conversation_id,
+        VendorRoute::Codex { thread_id, .. } => thread_id,
+        VendorRoute::Webhook { .. } => "",
+    };
+    if native.trim().is_empty() {
+        crate::discovery::route_session_id(persona, route) == id
+    } else {
+        route_matches_session_id(route, id)
     }
 }
 
@@ -1288,6 +1307,88 @@ mod tests {
         routes.save(Some(&path)).unwrap();
         assert!(find("original").is_none());
         assert_eq!(find("grok-successor"), Some(successor));
+    }
+
+    #[test]
+    fn exact_route_never_follows_another_persona_with_the_same_id() {
+        let home = TempDir::new().unwrap();
+        let path = webhook_route_file(home.path(), "ada");
+        let mut routes = RouteTable::default();
+        let original = VendorRoute::Grok {
+            session_id: "same".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: Some("%1".into()),
+        };
+        routes.upsert("bob", original.clone(), At::from_unix_millis(2));
+        routes.save(Some(&path)).unwrap();
+        let find = |persona| find_route(Some(home.path()), persona, "same");
+        assert_eq!(find(Some("ada")), None);
+        assert_eq!(find(None), Some(original.clone()));
+
+        let mut replacement = original.clone();
+        if let VendorRoute::Grok { tmux_pane, .. } = &mut replacement {
+            *tmux_pane = Some("%2".into());
+        }
+        routes.upsert("ada", replacement, At::from_unix_millis(3));
+        routes.save(Some(&path)).unwrap();
+        let found = find(Some("ada")).unwrap();
+        assert!(!same_registration(&original, &found));
+        assert_eq!(find(None), None, "ambiguous native ID");
+        routes.entries.remove("bob");
+        routes.entries.get_mut("ada").unwrap().persona = "bob".into();
+        routes.save(Some(&path)).unwrap();
+        assert_eq!(find(Some("ada")), None, "inconsistent registration name");
+    }
+
+    #[test]
+    fn exact_route_provisional_ids_round_trip_through_discovery() {
+        let home = TempDir::new().unwrap();
+        let path = webhook_route_file(home.path(), "ada");
+        let mut routes = RouteTable::default();
+        let cases = [
+            (
+                "ada",
+                "grok-ada",
+                VendorRoute::Grok {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some("%1".into()),
+                },
+            ),
+            (
+                "bob",
+                "muse-bob",
+                VendorRoute::Muse {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some("%2".into()),
+                },
+            ),
+        ];
+        for (name, _, route) in &cases {
+            routes.upsert(name, route.clone(), At::from_unix_millis(1));
+        }
+        routes.save(Some(&path)).unwrap();
+        let sessions = crate::discovery::discover_route_sessions_without_model_info(
+            &Default::default(),
+            Some(home.path()),
+        );
+        assert_eq!(sessions.len(), cases.len());
+        for (name, id, route) in cases {
+            let session = sessions
+                .iter()
+                .find(|s| s.persona.as_deref() == Some(name))
+                .unwrap();
+            assert_eq!(session.id, id);
+            let find = |id| find_route(Some(home.path()), Some(name), id);
+            assert_eq!(find(&session.id), Some(route));
+            assert_eq!(find(""), None);
+            assert_eq!(find(id.trim_end_matches(name)), None);
+            assert_eq!(find("unrelated"), None);
+        }
     }
 
     #[test]

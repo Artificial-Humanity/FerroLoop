@@ -1040,6 +1040,12 @@ fn removed_route_alias_falls_back_to_original_queue_and_refuses_send_now() {
     assert_eq!(queued.json_value().unwrap()["session_id"], "conv-ferris-1");
     assert_eq!(state.session_queue("conv-ferris-1").len(), 1);
     assert!(state.session_queue("ferris").is_empty());
+    let view = get(&state, "/api/v1/sessions/ferris/queue")
+        .0
+        .json_value()
+        .unwrap();
+    assert_eq!(view["session_id"], "conv-ferris-1");
+    assert_eq!(view["queue"][0]["prompt"], "hi");
     let (forced, _) = post_prompt(&state, true);
     assert_eq!(forced.json_value().unwrap()["delivered"], false);
     assert!(state.session_in_flight_unconfirmed("conv-ferris-1"));
@@ -1118,7 +1124,7 @@ fn replacement_admission_checks_queue_created_after_its_discovery() {
         claude_terminal: false,
         claude_binding: None,
         intended_vendor: None,
-        queue_target: crate::PromptQueueTarget::observed(session, "ferris"),
+        queue_target: crate::PromptQueueTarget::observed(session, "ferris", None),
         intended_codex_thread_id: None,
         persona: Some("ferris".into()),
         prompt: "prompt".into(),
@@ -1196,7 +1202,7 @@ fn ambiguous_queued_alias_records_delivery_error_without_push() {
     replacement.id = "conv-replacement".into();
     for session in [&original, &replacement] {
         let mut guard = state.prompt_queues.lock().unwrap();
-        guard.remember_target(crate::PromptQueueTarget::observed(session, "ferris"));
+        guard.remember_target(crate::PromptQueueTarget::observed(session, "ferris", None));
         drop(guard);
         state.mark_session_in_flight_from_observation(&session.id, None);
     }
@@ -1228,6 +1234,88 @@ fn ambiguous_queued_alias_records_delivery_error_without_push() {
             .contains("ambiguous queued session alias")
     );
     assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+}
+
+#[test]
+fn retained_queue_starts_a_new_binding_after_the_previous_queue_empties() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub_with_ferris(&tmp, 3);
+    let native = "conv-ferris-1";
+    let enqueue = || {
+        state
+            .enqueue_session_prompt(
+                native,
+                Some("ferris".into()),
+                "queued".into(),
+                "queued".into(),
+                "owner".into(),
+                vec![],
+            )
+            .0
+    };
+    let first = enqueue();
+    state.remove_queued_prompt(native, &first.id).unwrap();
+    let files = state.route_files();
+    let mut routes = files.load();
+    routes.upsert_explicit(
+        "ferris",
+        route_lookup::agy(native),
+        fl_core::at::At::from_unix_millis(4_000_000_000_000),
+    );
+    routes.save(Some(&files.primary())).unwrap();
+    let second = enqueue();
+    assert_ne!(first.registration, second.registration);
+    let target = state.prompt_queue_target("ferris").unwrap().unwrap();
+    assert_eq!(target.registration, second.registration);
+}
+
+#[test]
+fn retained_queue_refuses_same_conversation_at_a_replacement_endpoint() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub_with_ferris(&tmp, 3);
+    let path = tmp.path().join(
+        ".gemini/antigravity-cli/brain/conv-ferris-1/.system_generated/logs/transcript.jsonl",
+    );
+    crate::api::after_next_prompt_dispatch(move || fs::remove_file(path).unwrap());
+    post_prompt(&state, false);
+    let (queued, _) = post_prompt(&state, false);
+    let queued = queued.json_value().unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let id = queued["queued_prompt"]["id"].as_str().unwrap();
+    let native = "conv-ferris-1";
+    write_ferris_transcript(tmp.path(), 4);
+    let files = state.route_files();
+    let mut routes = files.load();
+    routes.upsert_explicit(
+        "ferris",
+        fl_wire::identity::VendorRoute::Agy {
+            conversation_id: native.into(),
+            ls_pid: None,
+            ls_address: Some("127.0.0.1:2".into()),
+            csrf_token: None,
+            agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
+        },
+        fl_core::at::At::from_unix_millis(4_000_000_000_000),
+    );
+    routes.save(Some(&files.primary())).unwrap();
+    state.clear_session_in_flight(native);
+    let _stub = crate::api::stub_queued_delivery_success();
+    crate::api::reset_queued_delivery_calls();
+    let response = handle_http_request(
+        &state,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/{native}/queue/{id}/send-now"),
+        )
+        .with_header("Authorization", OWNER),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(crate::api::queued_delivery_calls(), 0, "{response}");
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    let drafts = state.session_prompt_queue_view(native, Some("ferris"), true);
+    assert_eq!(drafts[0].prompt, "hi");
+    assert!(drafts[0].retained_as_draft);
 }
 
 #[test]
@@ -1271,17 +1359,26 @@ fn retained_queue_refuses_replacement_route_even_when_changed_before_dispatch() 
         } else {
             replace();
         }
+        crate::api::reset_queued_delivery_calls();
         crate::api::drain_ready_session_queues(&state);
-        let pending = state.session_queue("conv-ferris-1");
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert!(state.session_queue("conv-ferris-1").is_empty());
+        let drafts = state.session_prompt_queue_view("conv-ferris-1", Some("ferris"), true);
         assert_eq!(
-            pending.len(),
+            drafts.len(),
             1,
             "replacement must never receive old queue (race={during_dispatch})"
         );
         assert_eq!(
-            pending[0].delivery_state,
-            crate::QueuedDeliveryState::Pending
+            drafts[0].delivery_state,
+            crate::QueuedDeliveryState::Refused
         );
+        assert_eq!(
+            drafts[0].refusal_reason.as_deref(),
+            Some("session_replaced")
+        );
+        assert!(drafts[0].retained_as_draft);
+        assert_eq!(drafts[0].prompt, "hi");
         assert!(state.session_queue("conv-replacement").is_empty());
     }
 }
@@ -1399,7 +1496,7 @@ fn retained_alias_is_ambiguous_until_its_original_queue_and_flight_are_gone() {
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
-                queue_target: crate::PromptQueueTarget::observed(session, "ferris"),
+                queue_target: crate::PromptQueueTarget::observed(session, "ferris", None),
                 intended_codex_thread_id: None,
                 persona: Some("ferris".into()),
                 prompt: "one".into(),
@@ -2309,6 +2406,90 @@ mod route_lookup {
     }
 
     #[test]
+    fn exact_route_non_codex_alias_can_read_edit_delete_and_send_queued_prompts() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let native = "original";
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Grok {
+                session_id: native.into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        state.mark_session_in_flight_from_turns(native, &[]);
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let request = |method, suffix: &str| {
+            let url = format!("/api/v1/sessions/grok-original/{suffix}");
+            let prompt = if method == "PATCH" { "edited" } else { "draft" };
+            let response = super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(method, &url)
+                    .with_header("Authorization", super::OWNER)
+                    .with_json_body(&serde_json::json!({"prompt": prompt})),
+            );
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 200, "{method} {suffix} {body}");
+            assert_eq!(body["session_id"], native, "{method} {suffix} {body}");
+            body
+        };
+        let first = request("POST", "prompt");
+        let second = request("POST", "prompt");
+        let first = first["queued_prompt"]["id"].as_str().unwrap();
+        let second = second["queued_prompt"]["id"].as_str().unwrap();
+        assert_eq!(request("GET", "queue")["queue"][0]["id"], first);
+        assert_eq!(
+            request("PATCH", &format!("queue/{first}"))["queued_prompt"]["prompt"],
+            "edited"
+        );
+        request("DELETE", &format!("queue/{second}"));
+        assert_eq!(
+            request("POST", &format!("queue/{first}/send-now"))["delivered"],
+            true
+        );
+        assert!(state.session_queue(native).is_empty());
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
+    }
+
+    #[test]
+    fn exact_route_contention_refuses_before_send_without_flight_or_sent_event() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let mut events = state.subscribe();
+        std::thread::scope(|scope| {
+            crate::lifecycle::with_lifecycle_fence(
+                &crate::api::lifecycle_env(&state),
+                "ferris",
+                "replace",
+                |_| {
+                    let result = scope
+                        .spawn(|| super::post_prompt(&state, false).0)
+                        .join()
+                        .unwrap();
+                    let body = result.json_value().unwrap();
+                    assert_eq!(result.status, 409, "{body}");
+                    assert_eq!(body["refusal_reason"], "dispatch_busy", "{body}");
+                    assert_eq!(body["delivery_stage"], "refused", "{body}");
+                    assert_eq!(body["delivered"], false, "{body}");
+                    assert_ne!(body["status"], "sent");
+                    assert_ne!(body["is_busy"], true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        assert!(!state.is_session_busy_from_turns("conv-ferris-1", &[]));
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event.event, "prompt_sent");
+        }
+        assert!(!home.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
     fn exact_route_alias_stop_reports_the_canonical_session() {
         let home = TempDir::new().unwrap();
         let state = super::hub_with_ferris(&home, 2);
@@ -2658,6 +2839,34 @@ mod route_lookup {
         );
         assert_eq!(tried.into_inner(), vec!["old-sid".to_string()]);
         assert_eq!(costs.route_scans, 0);
+    }
+
+    #[test]
+    fn exact_route_scan_persists_pid_start_time_but_skips_timestamp_refreshes() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        save_route(home.path(), "ada", claude("native", u32::MAX));
+        let base = files.load();
+        let mut scan = base.clone();
+        scan.entries.get_mut("ada").unwrap().updated_at = At::from_unix_millis(2);
+        let save = |scan: &RouteTable| {
+            crate::discovery::save_route_scan(files, &base, scan, Instant::now())
+        };
+        assert_eq!(save(&scan).get("ada"), base.get("ada"));
+        scan.entries.get_mut("ada").unwrap().pid_start_time = Some(123);
+        assert_eq!(save(&scan).get("ada"), scan.get("ada"));
+        assert_eq!(files.load().get("ada"), scan.get("ada"));
+
+        // Even a new process observed in the same millisecond must supersede
+        // the saved PID evidence, unless another writer already replaced it.
+        let base = scan.clone();
+        scan.entries.get_mut("ada").unwrap().pid_start_time = Some(456);
+        let effective = crate::discovery::save_route_scan(files, &base, &scan, Instant::now());
+        assert_eq!(effective.get("ada"), scan.get("ada"));
+        let mut racing = base.clone();
+        racing.entries.get_mut("ada").unwrap().pid_start_time = Some(789);
+        let stale = crate::discovery::save_route_scan(files, &base, &racing, Instant::now());
+        assert_eq!(stale.get("ada"), scan.get("ada"));
     }
 
     #[test]
