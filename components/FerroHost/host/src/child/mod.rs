@@ -24,6 +24,15 @@ pub struct DescendantExit {
     pub adopted: bool,
 }
 
+/// A consistent snapshot of descendant exit diagnostics for one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescendantExitHistory {
+    /// Retained reports in the order the supervisor reported them.
+    pub exits: Vec<DescendantExit>,
+    /// Number of older reports evicted, saturating at `u64::MAX`.
+    pub truncated: u64,
+}
+
 #[derive(Clone)]
 pub struct SessionHandle {
     pub(crate) inner: std::sync::Arc<crate::session::Session>,
@@ -82,8 +91,14 @@ impl SessionHandle {
         self.inner.wait_cleanup(timeout)
     }
 
+    /// Return the retained descendant exits in report order.
     pub fn descendants(&self) -> Vec<DescendantExit> {
-        self.inner.descendants()
+        self.descendant_exit_history().exits
+    }
+
+    /// Return the retained descendant exits and the eviction count together.
+    pub fn descendant_exit_history(&self) -> DescendantExitHistory {
+        self.inner.descendant_exit_history()
     }
 
     pub fn request_cleanup(&self) -> Result<(), HostError> {

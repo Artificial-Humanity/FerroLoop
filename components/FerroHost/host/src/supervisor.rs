@@ -9,7 +9,6 @@
 //! Control EOF requests TERM-to-KILL cleanup. It does not prove the subtree exited.
 //! Leader exit is reported on its own and does not drop this owner.
 
-use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -190,9 +189,6 @@ fn supervise(
         pgid,
         reaped: false,
     };
-    let mut reported_leader = false;
-    let mut reported: BTreeSet<u32> = BTreeSet::new();
-    reported.insert(vendor_pid);
     let mut leader_exited_at: Option<Instant> = None;
     let mut cleanup_started = failed_handoff.then(Instant::now);
     let mut control_buf = Vec::new();
@@ -215,10 +211,7 @@ fn supervise(
             && leader_exited_at.is_some_and(|t| t.elapsed() >= HOSTED_LEADER_EXIT_GRACE)
         {
             cleanup_started = Some(Instant::now());
-            let direct_children = direct_children()
-                .into_iter()
-                .filter(|&pid| pid != vendor_pid)
-                .count();
+            let direct_children = direct_children().len();
             if direct_children > 0 {
                 let _ = write_msg(&SupervisorMsg::HostedLeaderExitCleanup { direct_children });
             }
@@ -234,20 +227,21 @@ fn supervise(
             if !anchor.reaped {
                 let _ = signal_anchored_group(Some(&anchor), signal);
             }
-            signal_children(vendor_pid, signal);
+            signal_children((!anchor.reaped).then_some(vendor_pid), signal);
         }
         match wait_one() {
             Wait::Status { pid, code, signal } => {
                 saw_child = true;
                 empty_streak = 0;
-                if pid == vendor_pid && !reported_leader {
-                    reported_leader = true;
+                if pid == vendor_pid && !anchor.reaped {
                     anchor.reaped = true;
                     if hosted_owner {
                         leader_exited_at = Some(Instant::now());
                     }
                     let _ = write_msg(&SupervisorMsg::Leader { code, signal });
-                } else if reported.insert(pid) {
+                } else {
+                    // A terminal wait reaps the child exactly once. A later
+                    // child can reuse its PID and has a distinct exit report.
                     let _ = write_msg(&SupervisorMsg::Descendant {
                         pid,
                         code,
@@ -331,15 +325,12 @@ fn wait_one() -> Wait {
             Wait::Again
         };
     }
-    let code = if libc::WIFEXITED(status) {
-        Some(libc::WEXITSTATUS(status))
+    let (code, signal) = if libc::WIFEXITED(status) {
+        (Some(libc::WEXITSTATUS(status)), None)
+    } else if libc::WIFSIGNALED(status) {
+        (None, Some(libc::WTERMSIG(status)))
     } else {
-        None
-    };
-    let signal = if libc::WIFSIGNALED(status) {
-        Some(libc::WTERMSIG(status))
-    } else {
-        None
+        return Wait::Again;
     };
     Wait::Status {
         pid: pid as u32,
@@ -424,9 +415,9 @@ fn signal_command(anchor: &LeaderAnchor, signal: i32, deadline_ms: u64) -> Resul
     }
 }
 
-fn signal_children(vendor_pid: u32, signal: i32) {
+fn signal_children(unreaped_vendor: Option<u32>, signal: i32) {
     for pid in direct_children() {
-        if pid == vendor_pid {
+        if Some(pid) == unreaped_vendor {
             continue;
         }
         signal_owned(pid, signal);

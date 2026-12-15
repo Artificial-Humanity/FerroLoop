@@ -879,6 +879,70 @@ fn linux_known_and_adopted_exits_report_exact_status_once() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_descendant_exit_history_stays_bounded_and_retains_cleanup_exit() {
+    const CHURN_EXITS: u64 = 80;
+
+    let (_dir, endpoint) = harness();
+    let host = open_host(&endpoint);
+    let session = host
+        .spawn(&spec("churn", &["orphan-exit-churn"]))
+        .expect("spawn");
+    let output = session
+        .read_stdout_until(b" END", Duration::from_secs(5))
+        .expect("lingering child");
+    let survivor = child_pid(&String::from_utf8_lossy(&output));
+    let start = process_identity(survivor).expect("survivor identity").start;
+    let leader = session.wait_leader(Duration::from_secs(5)).expect("leader");
+    assert_eq!(leader.code, Some(0));
+    assert_eq!(
+        process_identity(survivor).expect("adopted survivor").ppid,
+        session.supervisor_pid()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let history = loop {
+        let history = session.descendant_exit_history();
+        assert!(history.exits.len() <= fl_host::MAX_DESCENDANT_EXITS);
+        if history.exits.len() as u64 + history.truncated >= CHURN_EXITS {
+            break history;
+        }
+        assert!(Instant::now() < deadline, "churn exits: {history:?}");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(history.exits.len(), fl_host::MAX_DESCENDANT_EXITS);
+    assert_eq!(
+        history.truncated,
+        CHURN_EXITS - fl_host::MAX_DESCENDANT_EXITS as u64
+    );
+    assert_eq!(session.descendants(), history.exits);
+    assert!(history.exits.iter().all(|exit| exit.adopted
+        && exit.pid != session.vendor_pid()
+        && exit.code == Some(3)
+        && exit.signal.is_none()));
+
+    session.request_cleanup().expect("request cleanup");
+    assert!(
+        session
+            .wait_cleanup(CLEANUP_DEADLINE + Duration::from_secs(2))
+            .expect("cleanup")
+            .complete
+    );
+    assert!(wait_gone(survivor, start, Duration::from_secs(2)));
+    let cleaned = session.descendant_exit_history();
+    assert_eq!(cleaned.exits.len(), fl_host::MAX_DESCENDANT_EXITS);
+    assert_eq!(cleaned.truncated, history.truncated + 1);
+    let last = cleaned.exits.last().expect("cleanup exit");
+    assert!(last.adopted);
+    assert_eq!(last.pid, survivor);
+    assert!(matches!(last.signal, Some(libc::SIGTERM | libc::SIGKILL)));
+    assert_eq!(
+        &cleaned.exits[..cleaned.exits.len() - 1],
+        &history.exits[1..]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn term_ignoring_child_is_killed_within_deadline() {

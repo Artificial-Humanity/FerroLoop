@@ -16,3 +16,6 @@ pub const STARTUP_CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Bound for the publication handshake (identity, durable replace, exec ack).
 pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Number of recent descendant exit reports retained per session.
+pub const MAX_DESCENDANT_EXITS: usize = 64;

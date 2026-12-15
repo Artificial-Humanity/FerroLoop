@@ -173,6 +173,8 @@ fn main() {
         "orphan-linger" => orphan(true, rest.first().map(String::as_str)),
         "term-ignore" => term_ignore(),
         "dual-exit" => dual_exit(),
+        #[cfg(target_os = "linux")]
+        "orphan-exit-churn" => orphan_exit_churn(),
         "survive-eof" => {
             ready();
             park();
@@ -762,6 +764,39 @@ fn term_ignore() {
     unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     ready();
     park();
+}
+
+#[cfg(target_os = "linux")]
+fn orphan_exit_churn() {
+    // The vendor reaps each generator. Its children are reaped by the subreaper.
+    for _ in 0..4 {
+        // SAFETY: The fixture is single-threaded. Generator children use only libc.
+        let generator = unsafe { libc::fork() };
+        assert!(generator >= 0, "fork generator");
+        if generator == 0 {
+            for _ in 0..20 {
+                match unsafe { libc::fork() } {
+                    0 => unsafe { libc::_exit(3) },
+                    -1 => unsafe { libc::_exit(2) },
+                    _ => {}
+                }
+            }
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        loop {
+            let waited = unsafe { libc::waitpid(generator, &mut status, 0) };
+            if waited == generator {
+                break;
+            }
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+    orphan(false, None);
 }
 
 #[cfg(not(unix))]

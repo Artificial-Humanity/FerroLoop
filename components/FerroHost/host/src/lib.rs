@@ -48,14 +48,14 @@ pub use refusal::ContainmentRefusal;
 use session::{Session, SessionParts};
 use survivor_registry::{clean_stale_publish_temps, load_registry, publish, registry_path};
 
-pub use child::{CleanupReport, DescendantExit};
+pub use child::{CleanupReport, DescendantExit, DescendantExitHistory};
 pub use identity::{
     LeaderAnchor, ProcessIdentity, check_pidfd_support, process_identity,
     set_pidfd_kill_unavailable, set_pidfd_probe_unavailable, signal_anchored_group,
 };
 pub use limits::{
-    CLEANUP_DEADLINE, HANDOFF_TIMEOUT, HOSTED_LEADER_EXIT_GRACE, STARTUP_CLEANUP_DEADLINE,
-    TERM_GRACE,
+    CLEANUP_DEADLINE, HANDOFF_TIMEOUT, HOSTED_LEADER_EXIT_GRACE, MAX_DESCENDANT_EXITS,
+    STARTUP_CLEANUP_DEADLINE, TERM_GRACE,
 };
 pub use refusal::refusal;
 pub use survivor_registry::{

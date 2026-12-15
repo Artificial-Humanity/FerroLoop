@@ -1,5 +1,6 @@
 //! In-memory owner for one session. Disk updates are applied by the host before waiters wake.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,9 +12,11 @@ use fl_host_proto::{
     InputState, MAX_STDOUT_BACKLOG, STDERR_TAIL_BYTES, SessionEpoch, SessionId, SpawnKind,
 };
 
-use crate::child::{CleanupReport, DescendantExit};
+use crate::child::{CleanupReport, DescendantExit, DescendantExitHistory};
 use crate::exit_evidence::TerminalTail;
 use crate::input::WriterHandle;
+#[cfg(unix)]
+use crate::limits::MAX_DESCENDANT_EXITS;
 use crate::projection::CursorReports;
 
 // A total completion order, independent of map iteration and session names.
@@ -46,7 +49,7 @@ pub struct Session {
     cleanup: Mutex<Option<CleanupReport>>,
     cleanup_cv: Condvar,
     completion_order: AtomicU64,
-    descendants: Mutex<Vec<DescendantExit>>,
+    descendants: Mutex<DescendantHistory>,
     stdout: Mutex<OutBuf>,
     stdout_cv: Condvar,
     stderr: Mutex<Vec<u8>>,
@@ -68,6 +71,12 @@ pub struct Session {
     pub job: Mutex<Option<std::os::windows::io::OwnedHandle>>,
     #[cfg(windows)]
     pub process: Mutex<Option<std::os::windows::io::OwnedHandle>>,
+}
+
+#[derive(Default)]
+struct DescendantHistory {
+    exits: VecDeque<DescendantExit>,
+    truncated: u64,
 }
 
 struct OutBuf {
@@ -316,7 +325,7 @@ impl Session {
             cleanup: Mutex::new(None),
             cleanup_cv: Condvar::new(),
             completion_order: AtomicU64::new(0),
-            descendants: Mutex::new(Vec::new()),
+            descendants: Mutex::new(DescendantHistory::default()),
             stdout: Mutex::new(OutBuf {
                 bytes: Vec::new(),
                 eof: false,
@@ -467,10 +476,15 @@ impl Session {
 
     #[cfg(unix)]
     pub fn note_descendant(&self, exit: DescendantExit) {
-        self.descendants
+        let mut history = self
+            .descendants
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .push(exit);
+            .unwrap_or_else(|err| err.into_inner());
+        if history.exits.len() == MAX_DESCENDANT_EXITS {
+            history.exits.pop_front();
+            history.truncated = history.truncated.saturating_add(1);
+        }
+        history.exits.push_back(exit);
     }
 
     pub fn note_cleanup(&self, report: CleanupReport) {
@@ -715,11 +729,15 @@ impl Session {
         }
     }
 
-    pub fn descendants(&self) -> Vec<DescendantExit> {
-        self.descendants
+    pub fn descendant_exit_history(&self) -> DescendantExitHistory {
+        let history = self
+            .descendants
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
+            .unwrap_or_else(|err| err.into_inner());
+        DescendantExitHistory {
+            exits: history.exits.iter().cloned().collect(),
+            truncated: history.truncated,
+        }
     }
 
     pub(crate) fn take_stdin(&self) -> Option<File> {
