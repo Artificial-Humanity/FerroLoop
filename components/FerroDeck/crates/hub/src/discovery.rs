@@ -374,12 +374,9 @@ pub(crate) fn discover_sessions_with_routes(
         if raw_id.trim().is_empty() {
             continue;
         }
-        let transcript = || {
-            home.as_deref()
-                .and_then(|h| find_transcript_file_in_home(h, &raw_id))
-        };
-        let (adapter, cwd, transcript_path) = match &entry.route {
-            VendorRoute::Claude { .. } => ("claude", None, transcript()),
+        let adapter = crate::session_actions::route_vendor(&entry.route);
+        let cwd = match &entry.route {
+            VendorRoute::Claude { .. } => None,
             VendorRoute::Agy {
                 conversation_id,
                 ls_address,
@@ -390,43 +387,18 @@ pub(crate) fn discover_sessions_with_routes(
                     conversation_id.clone(),
                     (ls_address.clone(), csrf_token.clone()),
                 );
-                let tpath = home
-                    .as_deref()
-                    .filter(|_| is_safe_path_component(conversation_id))
-                    .and_then(|h| {
-                        let p = h
-                            .join(".gemini")
-                            .join("antigravity-cli")
-                            .join("brain")
-                            .join(conversation_id)
-                            .join(".system_generated")
-                            .join("logs")
-                            .join("transcript.jsonl");
-                        p.is_file().then(|| p.display().to_string())
-                    });
-                ("antigravity", None, tpath)
+                None
             }
-            VendorRoute::Codex { cwd, .. } => (
-                "codex",
-                cwd.as_ref().map(|p| p.display().to_string()),
-                transcript(),
-            ),
-            VendorRoute::Muse { cwd, .. } => (
-                "muse",
-                cwd.as_ref().map(|p| p.display().to_string()),
-                transcript(),
-            ),
-            VendorRoute::Grok { cwd, .. } => (
-                "grok",
-                cwd.as_ref().map(|p| p.display().to_string()),
-                transcript(),
-            ),
-            VendorRoute::Webhook { socket_path } => {
-                ("webhook", Some(socket_path.display().to_string()), None)
-            }
+            VendorRoute::Codex { cwd, .. }
+            | VendorRoute::Muse { cwd, .. }
+            | VendorRoute::Grok { cwd, .. } => cwd.as_ref().map(|p| p.display().to_string()),
+            VendorRoute::Webhook { socket_path } => Some(socket_path.display().to_string()),
         };
 
         if seen_ids.insert(raw_id.clone()) {
+            let transcript_path = home
+                .as_deref()
+                .and_then(|home| find_adapter_transcript(home, &raw_id, Some(adapter)));
             out.push(DiscoveredSessionSummary {
                 id: raw_id,
                 source: "route".to_string(),
@@ -1336,9 +1308,30 @@ fn grok_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessio
 }
 
 fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String> {
+    find_adapter_transcript(home, session_id, None)
+}
+
+// A rollout is rollout-YYYY-MM-DDTHH-MM-SS-<thread>.jsonl. The thread
+// itself can contain dashes, so compare the complete ID after the timestamp.
+fn rollout_thread(stem: &str) -> Option<&str> {
+    let rest = stem.strip_prefix("rollout-")?;
+    let pattern = b"0000-00-00T00-00-00-";
+    let timestamp = rest.get(..pattern.len())?;
+    timestamp
+        .bytes()
+        .zip(pattern)
+        .all(|(byte, &expected)| match expected {
+            b'0' => byte.is_ascii_digit(),
+            _ => byte == expected,
+        })
+        .then(|| &rest[pattern.len()..])
+}
+
+fn find_adapter_transcript(home: &Path, session_id: &str, adapter: Option<&str>) -> Option<String> {
     if !is_safe_path_component(session_id) {
         return None;
     }
+    let allow = |vendor| adapter.is_none_or(|a| a == vendor);
     let agy = home
         .join(".gemini")
         .join("antigravity-cli")
@@ -1347,7 +1340,7 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
         .join(".system_generated")
         .join("logs")
         .join("transcript.jsonl");
-    if agy.is_file() {
+    if allow("antigravity") && agy.is_file() {
         return Some(agy.display().to_string());
     }
 
@@ -1358,12 +1351,12 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
         .join("sessions")
         .join(session_id)
         .join("session.jsonl");
-    if muse.is_file() {
+    if allow("muse") && muse.is_file() {
         return Some(muse.display().to_string());
     }
 
     let grok_sessions = home.join(".grok").join("sessions");
-    if grok_sessions.is_dir() {
+    if allow("grok") && grok_sessions.is_dir() {
         let direct_chat = grok_sessions.join(session_id).join("chat_history.jsonl");
         if direct_chat.is_file() {
             return Some(direct_chat.display().to_string());
@@ -1382,13 +1375,13 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
         }
     }
 
-    for sub in [
-        home.join(".claude"),
-        home.join(".codex"),
-        home.join(".local").join("share").join("muse"),
-        home.join(".grok"),
+    for (vendor, sub) in [
+        ("claude", home.join(".claude")),
+        ("codex", home.join(".codex")),
+        ("muse", home.join(".local").join("share").join("muse")),
+        ("grok", home.join(".grok")),
     ] {
-        if !sub.is_dir() {
+        if !allow(vendor) || !sub.is_dir() {
             continue;
         }
         for entry in WalkDir::new(&sub)
@@ -1418,20 +1411,18 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
             if ext != "jsonl" {
                 continue;
             }
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                && (stem == session_id || stem.ends_with(&format!("-{session_id}")))
-            {
-                return Some(p.display().to_string());
-            }
-            if matches!(
-                p.file_name().and_then(|s| s.to_str()),
-                Some("session.jsonl" | "chat_history.jsonl")
-            ) && p
-                .parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|s| s.to_str())
-                == Some(session_id)
-            {
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let native = match (vendor, stem) {
+                ("codex", _) => rollout_thread(stem),
+                ("muse", "session") | ("grok", "chat_history") => p
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str()),
+                _ => Some(stem),
+            };
+            if native == Some(session_id) {
                 return Some(p.display().to_string());
             }
         }
@@ -1937,19 +1928,33 @@ pub fn read_session_context_usage_from_snapshot(
     }
 
     let sessions = discover_sessions_impl(snap, home_override, false);
-    let path = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-        .and_then(|s| s.transcript_path.clone());
-    match path {
-        Some(path) => context_usage_from_path(path.into()),
-        None => read_native_context_usage(trimmed, home_override),
-    }
+    read_native_context_usage(
+        trimmed,
+        home_override,
+        transcript_session(&sessions, trimmed),
+    )
 }
 
-// Prompt targets already resolved the caller's alias. Never reinterpret the
-// native ID as a persona, even if its own transcript is absent or unreadable.
-fn native_transcript_path(id: &str, home_override: Option<&Path>) -> Option<PathBuf> {
+fn transcript_session<'a>(
+    sessions: &'a [DiscoveredSessionSummary],
+    key: &str,
+) -> Option<&'a DiscoveredSessionSummary> {
+    sessions
+        .iter()
+        .find(|s| s.id == key)
+        .or_else(|| sessions.iter().find(|s| s.persona.as_deref() == Some(key)))
+}
+
+// Discovery already selected an adapter. A missing file on that route
+// cannot authorize a fallback to another vendor with the same native ID.
+fn native_transcript_path(
+    id: &str,
+    home_override: Option<&Path>,
+    session: Option<&DiscoveredSessionSummary>,
+) -> Option<PathBuf> {
+    if let Some(session) = session {
+        return session.transcript_path.as_deref().map(PathBuf::from);
+    }
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
@@ -1959,8 +1964,9 @@ fn native_transcript_path(id: &str, home_override: Option<&Path>) -> Option<Path
 pub(crate) fn read_native_context_usage(
     id: &str,
     home_override: Option<&Path>,
+    session: Option<&DiscoveredSessionSummary>,
 ) -> Option<SessionContextUsage> {
-    context_usage_from_path(native_transcript_path(id, home_override)?)
+    context_usage_from_path(native_transcript_path(id, home_override, session)?)
 }
 
 fn context_usage_from_path(tpath: PathBuf) -> Option<SessionContextUsage> {
@@ -2179,27 +2185,21 @@ pub fn read_session_transcript_from_snapshot(
     }
 
     let sessions = discover_sessions_impl(snap, home_override, false);
-    for s in &sessions {
-        if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-            && let Some(ref tpath) = s.transcript_path
-            && let Ok(raw) = read_transcript(tpath)
-        {
-            let turns = parse_jsonl_transcript(&raw);
-            if !turns.is_empty() {
-                return turns;
-            }
-        }
-    }
-
-    read_native_transcript(trimmed, snap, home_override)
+    read_native_transcript(
+        trimmed,
+        snap,
+        home_override,
+        transcript_session(&sessions, trimmed),
+    )
 }
 
 pub(crate) fn read_native_transcript(
     id: &str,
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
+    session: Option<&DiscoveredSessionSummary>,
 ) -> Vec<TranscriptTurn> {
-    if let Some(tpath) = native_transcript_path(id, home_override)
+    if let Some(tpath) = native_transcript_path(id, home_override, session)
         && let Ok(raw) = read_transcript(tpath)
     {
         let turns = parse_jsonl_transcript(&raw);

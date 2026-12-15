@@ -21,7 +21,9 @@ use fl_wire::dispatcher::dispatch_operator_prompt_to_route;
 use fl_wire::identity::{RouteTable, VendorRoute, default_routes_path, legacy_routes_path};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{canonical_reforge_prompt, reforge_role_label, synthesize_decommission_prompt};
+use crate::api::{
+    canonical_reforge_prompt, reforge_role_label, route_identity, synthesize_decommission_prompt,
+};
 use crate::discovery::matches_native_id;
 
 /// Roles `spin-up` accepts (the FerroDeck role list).
@@ -669,9 +671,9 @@ fn route_table_paths(home_override: Option<&Path>) -> Vec<PathBuf> {
     }
 }
 
-/// Drop every route keyed by one of `personas` or matching one of `session_ids`; returns the count.
-fn remove_routes(home_override: Option<&Path>, personas: &[&str], session_ids: &[&str]) -> usize {
-    let mut removed = 0;
+/// Remove only this session's routes. Report whether a different session
+/// still uses the persona, including a route without a hosted record.
+fn remove_routes(home_override: Option<&Path>, target: &SessionTarget, mut shared: bool) -> bool {
     for path in route_table_paths(home_override) {
         if !path.is_file() {
             continue;
@@ -679,18 +681,23 @@ fn remove_routes(home_override: Option<&Path>, personas: &[&str], session_ids: &
         let mut table = RouteTable::load(Some(&path));
         let before = table.entries.len();
         table.entries.retain(|key, entry| {
-            let by_key = personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()));
-            let by_id = session_ids
-                .iter()
-                .any(|id| matches_native_id(&entry.route, id));
-            !(by_key || by_id)
+            let by_key = key.eq_ignore_ascii_case(&target.persona);
+            let by_id = route_identity(&entry.route)
+                .is_some_and(|(_, id)| !id.is_empty() && id == target.discovered_id);
+            if !by_key && !by_id {
+                return true;
+            }
+            let keep = !target.matches_route(&entry.route)
+                || (shared && matches!(entry.route, VendorRoute::Webhook { .. }));
+            shared |= by_key && keep;
+            keep
         });
         let dropped = before - table.entries.len();
-        if dropped > 0 && table.save(Some(&path)).is_ok() {
-            removed += dropped;
+        if dropped > 0 {
+            let _ = table.save(Some(&path));
         }
     }
-    removed
+    shared
 }
 
 /// Spin up a session: register the agent, persist its record, open its tmux runtime, hydrate it.
@@ -878,6 +885,23 @@ impl SessionTarget {
                 }
             }
         })
+    }
+
+    /// A hosted ID names one vendor. A native ID also has to match the
+    /// registration. Webhooks carry only a persona, no native ID.
+    pub(crate) fn matches_route(&self, route: &VendorRoute) -> bool {
+        if matches!(route, VendorRoute::Webhook { .. }) {
+            return true;
+        }
+        if let Some((vendor, _)) = split_vendor_id(&self.session_id) {
+            if crate::session_actions::route_vendor(route) != vendor {
+                return false;
+            }
+            if self.session_id == self.discovered_id {
+                return true;
+            }
+        }
+        route_identity(route).is_some_and(|(_, id)| id == self.discovered_id)
     }
 
     /// Distinct ids that can key this session in a queue or route table.
@@ -1126,14 +1150,17 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
     let agent = store.agent_by_name(&target.persona)?;
     // The tmux session name is the capitalised persona, so `claude:ada` and `codex:ada` share
     // session `Ada`. Killing it would end the other, still-live session.
+    let others: Vec<_> = list_hosted_sessions(store)?
+        .into_iter()
+        .filter(|r| r.session_id != record.session_id && is_live_hosted(r))
+        .collect();
+    let shared_persona = others.iter().any(|r| r.persona == target.persona);
     let sharing: Vec<HostedSessionRecord> = match record.tmux_target.as_deref() {
-        Some(tmux_target) => list_hosted_sessions(store)?
+        Some(tmux_target) => others
             .into_iter()
             .filter(|r| {
-                r.session_id != record.session_id
-                    && !is_decommissioned(r)
-                    && r.tmux_target.as_deref().map(tmux_session_name)
-                        == Some(tmux_session_name(tmux_target))
+                r.tmux_target.as_deref().map(tmux_session_name)
+                    == Some(tmux_session_name(tmux_target))
             })
             .collect(),
         None => Vec::new(),
@@ -1150,14 +1177,12 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         record.runtime_spawned = false;
     }
 
+    let shared_persona = remove_routes(env.home_override, target, shared_persona);
     for key in target.keys() {
-        clear_queue(key);
+        if !shared_persona || !key.eq_ignore_ascii_case(&target.persona) {
+            clear_queue(key);
+        }
     }
-    remove_routes(
-        env.home_override,
-        &[target.persona.as_str()],
-        &[target.session_id.as_str(), target.raw_id.as_str()],
-    );
 
     let runtime_stopped = match (&record.tmux_target, record.runtime_spawned) {
         (Some(tmux_target), true) if env.spawn_runtime => {
@@ -1172,7 +1197,8 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         _ => true,
     };
 
-    if let Some(agent) = agent
+    if !shared_persona
+        && let Some(agent) = agent
         && agent.status == AgentStatus::Active
     {
         store.retire_agent(&agent.id, stamp::now(), by)?;
@@ -1188,7 +1214,7 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         mode: DecommissionMode::Teardown,
         status: STATUS_DECOMMISSIONED.to_string(),
         handshake_dispatched: false,
-        unregistered: true,
+        unregistered: !shared_persona,
         runtime_stopped,
         prompt: None,
     })

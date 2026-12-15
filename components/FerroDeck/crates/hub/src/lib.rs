@@ -167,10 +167,17 @@ impl PromptTarget {
     }
 }
 
+fn recovery_id() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
+}
+
 /// A queued operator chat prompt waiting for a busy session to become idle (or for "Send Now").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedOperatorPrompt {
     pub id: String,
+    // A review covers one version. Keep the existing public prompt ID stable.
+    #[serde(skip, default = "recovery_id")]
+    recovery_id: String,
     #[serde(skip)]
     admission_seq: u64,
     #[serde(skip)]
@@ -247,6 +254,11 @@ enum QueueMutationError {
     Conflict,
 }
 
+enum RecoveryError {
+    Missing,
+    Claimed,
+}
+
 enum QueueChange {
     Edit(String),
     Remove,
@@ -280,7 +292,7 @@ impl PromptQueueState {
     fn unconfirmed(&self, target: &PromptTarget) -> bool {
         self.in_flight
             .iter()
-            .any(|(key, flight)| flight.unconfirmed && target.matches_key(key))
+            .any(|(key, flight)| !flight.unconfirmed.is_empty() && key.matches(target))
             || self
                 .rows(target)
                 .any(|row| row.delivery_state == QueuedDeliveryState::Unconfirmed)
@@ -291,7 +303,39 @@ impl PromptQueueState {
     }
 
     fn in_flight(&self, target: &PromptTarget) -> bool {
-        self.in_flight.keys().any(|key| target.matches_key(key))
+        self.in_flight.keys().any(|key| key.matches(target))
+    }
+
+    // Match the reviewed version under the same lock that protects claims.
+    // Never resolve a physical queue or marker key against today's routes.
+    fn dismiss_recovery(&mut self, id: &str) -> Result<(), RecoveryError> {
+        for (key, queue) in &mut self.queues {
+            if let Some(pos) = queue.iter().position(|row| row.recovery_id == id) {
+                if self.active_sends.contains(key)
+                    || queue[pos].delivery_state == QueuedDeliveryState::Sending
+                {
+                    return Err(RecoveryError::Claimed);
+                }
+                queue.remove(pos);
+                return Ok(());
+            }
+        }
+        if let Some((key, marker)) = self
+            .in_flight
+            .iter_mut()
+            .find(|(_, marker)| marker.unconfirmed.iter().any(|review| review == id))
+        {
+            if self.active_sends.contains(&key.session_id) {
+                return Err(RecoveryError::Claimed);
+            }
+            marker.unconfirmed.retain(|review| review != id);
+            if marker.unconfirmed.is_empty() && marker.accepted.is_none() {
+                let key = key.clone();
+                self.in_flight.remove(&key);
+            }
+            return Ok(());
+        }
+        Err(RecoveryError::Missing)
     }
 
     fn reservation_keys(&self, target: &PromptTarget) -> BTreeSet<String> {
@@ -299,10 +343,12 @@ impl PromptQueueState {
         let spellings = self
             .rows(target)
             .map(|row| row.admitted_as.as_ref().unwrap_or(&row.session_id));
-        for key in spellings
-            .chain(&target.persona)
-            .chain(self.in_flight.keys())
-        {
+        for key in spellings.chain(&target.persona).chain(
+            self.in_flight
+                .keys()
+                .filter(|key| key.matches(target))
+                .map(|key| &key.session_id),
+        ) {
             if target.matches_key(key) {
                 keys.insert(key.clone());
             }
@@ -381,6 +427,7 @@ impl<'a> PromptClaim<'a> {
             }
             Err(error) => {
                 let row = &mut queue[pos];
+                row.recovery_id = recovery_id();
                 row.delivery_error = Some(error.to_string());
                 match error {
                     PromptDeliveryError::Refused(_) => {
@@ -412,7 +459,7 @@ impl<'a> PromptClaim<'a> {
         let unconfirmed = matches!(result, Err(PromptDeliveryError::Unconfirmed(_)));
         if result.is_ok() || unconfirmed {
             self.state
-                .record_prompt_dispatch(&self.target.canonical, turns, unconfirmed);
+                .record_prompt_dispatch(self.target, turns, unconfirmed);
         }
         self.direct_started = false;
         result
@@ -423,8 +470,7 @@ impl Drop for PromptClaim<'_> {
     fn drop(&mut self) {
         // A panic after the transport was entered cannot prove zero submission.
         if self.direct_started {
-            self.state
-                .record_prompt_dispatch(&self.target.canonical, &[], true);
+            self.state.record_prompt_dispatch(self.target, &[], true);
         } else if self.item.is_some() {
             self.finish_queued(&Err(PromptDeliveryError::Unconfirmed(
                 "Dispatch interrupted. Check the session before resubmitting.".into(),
@@ -441,9 +487,31 @@ impl Drop for PromptClaim<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+// Like queued rows, a marker admitted on a native ID cannot follow a new
+// persona of that name. Only legacy, unresolved keys can acquire aliases.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct InFlightKey {
+    session_id: String,
+    resolved: bool,
+}
+
+impl InFlightKey {
+    fn matches(&self, target: &PromptTarget) -> bool {
+        self.session_id == target.canonical
+            || (!self.resolved && target.matches_key(&self.session_id))
+    }
+}
+
+// Each direct Send Now can have its own lost receipt. Dismissing one
+// must preserve both the others and any accepted turn still in progress.
+#[derive(Debug, Default)]
 struct InFlightPrompt {
-    unconfirmed: bool,
+    unconfirmed: Vec<String>,
+    accepted: Option<AcceptedPrompt>,
+}
+
+#[derive(Debug)]
+struct AcceptedPrompt {
     baseline_turn_count: usize,
     baseline_busy: bool,
     dispatched_at_ms: i64,
@@ -453,7 +521,7 @@ struct InFlightPrompt {
 struct PromptQueueState {
     active_sends: BTreeSet<String>,
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
-    in_flight: BTreeMap<String, InFlightPrompt>,
+    in_flight: BTreeMap<InFlightKey, InFlightPrompt>,
     next_seq: u64,
 }
 
@@ -696,8 +764,12 @@ impl HubState {
     /// Forget the in-flight marker for `session_key`, so the session no longer reads as busy
     /// because of a prompt the operator just interrupted. Queued prompts stay queued.
     pub fn clear_session_in_flight(&self, session_key: &str) {
+        self.clear_interrupted(&PromptTarget::unresolved(session_key));
+    }
+
+    fn clear_interrupted(&self, target: &PromptTarget) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight.remove(session_key);
+        guard.in_flight.retain(|key, _| !key.matches(target));
     }
 
     pub fn session_queue(&self, session_key: &str) -> Vec<QueuedOperatorPrompt> {
@@ -778,6 +850,7 @@ impl HubState {
         let seq = guard.next_seq;
         let item = QueuedOperatorPrompt {
             id: format!("qp-{now_ms}-{seq}"),
+            recovery_id: recovery_id(),
             admission_seq: seq,
             route: target.route.clone(),
             admitted_as: target.discovery.as_ref().map(|_| target.requested.clone()),
@@ -882,9 +955,13 @@ impl HubState {
                 row.delivery_state != QueuedDeliveryState::Pending || !target.includes(row)
             });
         }
-        guard
-            .in_flight
-            .retain(|key, marker| marker.unconfirmed || !target.matches_key(key));
+        guard.in_flight.retain(|key, marker| {
+            if !key.matches(target) {
+                return true;
+            }
+            marker.accepted = None;
+            !marker.unconfirmed.is_empty()
+        });
     }
 
     fn change_queued_prompt(
@@ -915,6 +992,7 @@ impl HubState {
                     ));
                 }
                 item.prompt = prompt;
+                item.recovery_id = recovery_id();
                 item.clone()
             }
         };
@@ -932,32 +1010,40 @@ impl HubState {
 
     /// Busy check from turns already read. Does not open the store or the transcript file.
     pub fn is_session_busy_from_turns(&self, session_id: &str, turns: &[TranscriptTurn]) -> bool {
-        self.busy_from_turns(|key| key == session_id, turns)
+        self.busy_from_turns(|key| key.session_id == session_id, turns)
     }
 
     fn prompt_busy(&self, target: &PromptTarget, turns: &[TranscriptTurn]) -> bool {
-        self.busy_from_turns(|key| target.matches_key(key), turns)
+        self.busy_from_turns(|key| key.matches(target), turns)
     }
 
-    fn busy_from_turns(&self, matches: impl Fn(&str) -> bool, turns: &[TranscriptTurn]) -> bool {
+    fn busy_from_turns(
+        &self,
+        matches: impl Fn(&InFlightKey) -> bool,
+        turns: &[TranscriptTurn],
+    ) -> bool {
         let transcript_busy = is_transcript_busy(turns);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let mut busy = transcript_busy;
         // Visit every marker even when another spelling already proves the session busy.
-        guard.in_flight.retain(|key, in_flight| {
+        guard.in_flight.retain(|key, marker| {
             if !matches(key) {
                 return true;
             }
             // Pinned transports cannot correlate a later idle turn with an
             // interrupted send. Only explicit recovery can resolve that marker.
-            let expired = now_ms - in_flight.dispatched_at_ms > 300_000;
-            // An empty slice is not a transcript observation. Do not clear in-flight
-            // just because the caller has no turns yet.
-            let completed = !turns.is_empty()
-                && (turns.len() > in_flight.baseline_turn_count || in_flight.baseline_busy)
-                && !transcript_busy;
-            let held = in_flight.unconfirmed || !(expired || completed);
+            if let Some(accepted) = &marker.accepted {
+                let expired = now_ms - accepted.dispatched_at_ms > 300_000;
+                // An empty slice is not a transcript observation.
+                let completed = !turns.is_empty()
+                    && (turns.len() > accepted.baseline_turn_count || accepted.baseline_busy)
+                    && !transcript_busy;
+                if expired || completed {
+                    marker.accepted = None;
+                }
+            }
+            let held = !marker.unconfirmed.is_empty() || marker.accepted.is_some();
             busy |= held;
             held
         });
@@ -990,34 +1076,32 @@ impl HubState {
 
     /// Record an in-flight prompt from turns already read. Does not touch the store.
     pub fn mark_session_in_flight_from_turns(&self, session_key: &str, turns: &[TranscriptTurn]) {
-        self.record_prompt_dispatch(session_key, turns, false);
+        self.record_prompt_dispatch(&PromptTarget::unresolved(session_key), turns, false);
     }
 
     fn record_prompt_dispatch(
         &self,
-        session_key: &str,
+        target: &PromptTarget,
         turns: &[TranscriptTurn],
         unconfirmed: bool,
     ) {
         let baseline_busy = is_transcript_busy(turns);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .in_flight
-            .get(session_key)
-            .is_some_and(|flight| flight.unconfirmed)
-        {
-            return;
-        }
-        guard.in_flight.insert(
-            session_key.to_string(),
-            InFlightPrompt {
-                unconfirmed,
+        let key = InFlightKey {
+            session_id: target.canonical.clone(),
+            resolved: target.discovery.is_some(),
+        };
+        let marker = guard.in_flight.entry(key).or_default();
+        if unconfirmed {
+            marker.unconfirmed.push(recovery_id());
+        } else {
+            marker.accepted = Some(AcceptedPrompt {
                 baseline_turn_count: turns.len(),
                 baseline_busy,
                 dispatched_at_ms: now_ms,
-            },
-        );
+            });
+        }
     }
 
     /// Open the store, snapshot, drop the guard, then read the transcript and mark in-flight.
@@ -2885,6 +2969,31 @@ mod tests {
         }
     }
 
+    const RECOVERY: &str = "/api/v1/prompt-recovery";
+
+    fn recovery_items(state: &HubState) -> Vec<Value> {
+        let response = call(state, "GET", RECOVERY, OWNER, &json!({}));
+        assert_eq!(response.status, 200);
+        let body = response.json_value().unwrap();
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(body, json!({"items": items}));
+        for item in items {
+            let id = item["id"].as_str().unwrap();
+            assert!(!id.is_empty() && !id.contains('/'));
+        }
+        items.clone()
+    }
+
+    fn dismiss(state: &HubState, item: &Value, token: &str) -> u16 {
+        let path = format!("{RECOVERY}/{}", item["id"].as_str().unwrap());
+        let response = call(state, "DELETE", &path, token, &json!({}));
+        if response.status >= 400 {
+            assert!(error_text(&response).contains("Refresh"));
+            assert!(response.json_value().unwrap().get("dismissed").is_none());
+        }
+        response.status
+    }
+
     #[test]
     fn queue_offline_native_id_cannot_be_rebound_as_a_persona() {
         let tmp = TempDir::new().unwrap();
@@ -2907,6 +3016,329 @@ mod tests {
         assert_eq!(read["queue"], json!([]));
         state.clear_session_prompt_queue("three");
         assert_eq!(state.session_queue("one"), [row]);
+        let other = queue_fixture(&state, "three");
+        let items = recovery_items(&state);
+        assert_eq!(items.len(), 2);
+        let orphan = items
+            .iter()
+            .find(|item| item["session_id"] == "one")
+            .unwrap();
+        assert_eq!(
+            orphan,
+            &json!({
+                "id": orphan["id"], "session_id": "one", "kind": "queued",
+                "delivery_state": "pending", "prompt": "draft"
+            })
+        );
+        assert_eq!(call(&state, "GET", RECOVERY, PEER, &json!({})).status, 403);
+        assert_eq!(dismiss(&state, orphan, PEER), 403);
+        assert_eq!(recovery_items(&state), items);
+        assert!((200..300).contains(&dismiss(&state, orphan, OWNER)));
+        assert!(state.session_queue("one").is_empty());
+        assert_eq!(state.session_queue("three"), [other]);
+        assert_eq!(dismiss(&state, orphan, OWNER), 404);
+    }
+
+    #[test]
+    fn queue_recovery_rejects_edits_claims_and_stale_outcomes() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("native", None));
+        let row = queue_fixture(&state, "ada");
+        let url = format!("/api/v1/sessions/native/queue/{}", row.id);
+        let pending = recovery_items(&state).remove(0);
+        assert_ne!(pending["id"], row.id);
+        assert_eq!(dismiss(&state, &json!({"id":row.id}), OWNER), 404);
+        let edited = call(&state, "PATCH", &url, OWNER, &json!({"prompt":"edited"}));
+        assert_eq!(edited.status, 200);
+        assert_eq!(dismiss(&state, &pending, OWNER), 404);
+        let current = recovery_items(&state).remove(0);
+        assert_eq!(current["prompt"], "edited");
+        let other = state.clone();
+        let claimed = current.clone();
+        api::stub_prompt_transport_with(move || {
+            assert!(recovery_items(&other).is_empty());
+            assert_eq!(dismiss(&other, &claimed, OWNER), 409);
+            Err("lost receipt".into())
+        });
+        let sent = call(
+            &state,
+            "POST",
+            &format!("{url}/send-now"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(sent.json_value().unwrap()["delivery_stage"], "unconfirmed");
+        assert_eq!(dismiss(&state, &current, OWNER), 404);
+        let uncertain = recovery_items(&state).remove(0);
+        assert_eq!(uncertain["delivery_state"], "unconfirmed");
+        assert_eq!(uncertain["prompt"], "edited");
+        let refused = queue_fixture(&state, "offline");
+        let path = format!("/api/v1/sessions/offline/queue/{}/send-now", refused.id);
+        assert_eq!(call(&state, "POST", &path, OWNER, &json!({})).status, 200);
+        let ready = queue_fixture(&state, "ada");
+        api::stub_prompt_transport_with(|| panic!("recovery must not drain"));
+        assert!((200..300).contains(&dismiss(&state, &uncertain, OWNER)));
+        let items = recovery_items(&state);
+        let draft = items
+            .iter()
+            .find(|item| item["session_id"] == "offline")
+            .unwrap();
+        assert_eq!(draft["delivery_state"], "refused");
+        assert!((200..300).contains(&dismiss(&state, draft, OWNER)));
+        assert_eq!(state.session_queue("native"), [ready]);
+        assert!(state.session_queue("offline").is_empty());
+    }
+
+    #[test]
+    fn queue_recovery_dismisses_only_the_reviewed_direct_marker() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let socket = tmp.path().join("ada.sock");
+        install_route(tmp.path(), "ada", webhook_route(&socket));
+        let send = || {
+            api::stub_prompt_transport(Err("lost receipt".into()));
+            let body = json!({"prompt":"direct", "send_now":true});
+            let receipt = post_prompt(&state, "ada", OWNER, None, &body);
+            assert_eq!(receipt["delivery_stage"], "unconfirmed");
+        };
+        send();
+        let first = recovery_items(&state).remove(0);
+        assert_eq!(
+            first,
+            json!({
+                "id": first["id"], "session_id":"webhook-ada", "kind":"direct",
+                "delivery_state":"unconfirmed"
+            })
+        );
+        let lines = collect_webhook_lines(socket, 1);
+        let clear = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/ada/clear",
+            OWNER,
+            &json!({"mode":"clear"}),
+        );
+        assert_eq!(clear.status, 200);
+        lines.join().unwrap();
+        assert_eq!(recovery_items(&state), std::slice::from_ref(&first));
+        send();
+        let items = recovery_items(&state);
+        assert_eq!(items.len(), 2);
+        let second = items.iter().find(|item| **item != first).unwrap();
+        assert_eq!(dismiss(&state, &first, PEER), 403);
+        let target = api::resolve_prompt_target(&state, &Default::default(), "ada");
+        let claim = state.claim_direct_prompt(&target, true).unwrap().unwrap();
+        assert_eq!(dismiss(&state, &first, OWNER), 409);
+        drop(claim);
+        let ready = queue_fixture(&state, "ada");
+        api::stub_prompt_transport_with(|| panic!("recovery must not retry"));
+        assert!((200..300).contains(&dismiss(&state, &first, OWNER)));
+        assert_eq!(dismiss(&state, &first, OWNER), 404);
+        assert!(state.queue_snapshot(&target).unconfirmed);
+        assert!((200..300).contains(&dismiss(&state, second, OWNER)));
+        assert!(!state.queue_snapshot(&target).unconfirmed);
+        assert!(!state.is_session_busy_from_turns("webhook-ada", &[]));
+        assert_eq!(state.session_queue("webhook-ada"), [ready]);
+    }
+
+    #[test]
+    fn queue_recovery_keeps_independent_evidence_on_the_same_session() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("native", None));
+        let row = queue_fixture(&state, "ada");
+        let path = format!("/api/v1/sessions/native/queue/{}/send-now", row.id);
+        api::stub_prompt_transport(Err("queued receipt lost".into()));
+        assert_eq!(call(&state, "POST", &path, OWNER, &json!({})).status, 200);
+        let body = json!({"prompt":"direct", "send_now":true});
+        api::stub_prompt_transport(Err("direct receipt lost".into()));
+        post_prompt(&state, "ada", OWNER, None, &body);
+        api::stub_prompt_transport(Ok(()));
+        let accepted = post_prompt(&state, "ada", OWNER, None, &body);
+        assert_eq!(accepted["delivered"], true);
+        let items = recovery_items(&state);
+        assert_eq!(items.len(), 2);
+        let queued = items.iter().find(|i| i["kind"] == "queued").unwrap();
+        let direct = items.iter().find(|i| i["kind"] == "direct").unwrap();
+        assert!((200..300).contains(&dismiss(&state, queued, OWNER)));
+        assert_eq!(recovery_items(&state), std::slice::from_ref(direct));
+        assert!((200..300).contains(&dismiss(&state, direct, OWNER)));
+        assert!(recovery_items(&state).is_empty());
+        assert!(state.is_session_busy_from_turns("native", &[]));
+    }
+
+    #[test]
+    fn queue_recovery_direct_marker_stays_with_the_offline_native_session() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("one", None));
+        api::stub_prompt_transport(Err("lost receipt".into()));
+        let direct = post_prompt(&state, "ada", OWNER, None, &json!({"prompt":"first"}));
+        assert_eq!(direct["delivery_stage"], "unconfirmed");
+        let first = recovery_items(&state).remove(0);
+        install_route(tmp.path(), "ada", muse_route("two", None));
+        install_route(tmp.path(), "one", muse_route("three", Some("muse:one")));
+        let url = "/api/v1/sessions/one/queue";
+        let read = call(&state, "GET", url, OWNER, &json!({}))
+            .json_value()
+            .unwrap();
+        assert_eq!(read["session_id"], "three");
+        assert_eq!(read["in_flight_unconfirmed"], false);
+        assert_eq!(read["is_busy"], false);
+        let stop = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/one/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(stop.status, 200);
+        assert_eq!(recovery_items(&state), std::slice::from_ref(&first));
+        api::stub_prompt_transport(Err("lost receipt".into()));
+        let later = post_prompt(&state, "one", OWNER, None, &json!({"prompt":"second"}));
+        assert_eq!(later["delivery_stage"], "unconfirmed");
+        assert!((200..300).contains(&dismiss(&state, &first, OWNER)));
+        let items = recovery_items(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["session_id"], "three");
+        assert_eq!(dismiss(&state, &first, OWNER), 404);
+    }
+
+    #[test]
+    fn queue_busy_codex_rollout_wins_over_overlapping_transcript_names() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "one".into(),
+                cwd: None,
+            },
+        );
+        let claude = tmp.path().join(".claude/projects/p");
+        let codex = tmp.path().join(".codex/sessions/2026/10/29");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        let idle = r#"{"role":"assistant","content":"done"}"#;
+        fs::write(claude.join("other-one.jsonl"), idle).unwrap();
+        fs::write(
+            codex.join("rollout-2026-10-29T01-39-41-other-one.jsonl"),
+            idle,
+        )
+        .unwrap();
+        let rollout = codex.join("rollout-2026-10-29T01-39-41-one.jsonl");
+        fs::write(&rollout, r#"{"role":"user","content":"busy"}"#).unwrap();
+        let pending = queue_fixture(&state, "ada");
+        api::stub_prompt_transport_with(|| panic!("drained a busy Codex session"));
+        for key in ["ada", "codex-one", "one"] {
+            let url = format!("/api/v1/sessions/{key}/transcript");
+            let response = call(&state, "GET", &url, OWNER, &json!({}))
+                .json_value()
+                .unwrap();
+            assert_eq!(response["turns"][0]["content"], "busy");
+            assert_eq!(response["is_busy"], true);
+            assert_eq!(response["queue"][0]["id"], pending.id);
+            // Even an exact filename in a different adapter is unrelated.
+            fs::write(claude.join("one.jsonl"), idle).unwrap();
+        }
+        fs::write(&rollout, idle).unwrap();
+        api::stub_prompt_transport(Ok(()));
+        let response = call(
+            &state,
+            "GET",
+            "/api/v1/sessions/one/queue",
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.json_value().unwrap()["queue"], json!([]));
+    }
+
+    #[test]
+    fn queue_teardown_preserves_the_other_vendor_sharing_a_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        body["vendor"] = json!("codex");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "one".into(),
+                cwd: None,
+            },
+        );
+        queue_fixture(&state, "claude:ada");
+        let other = queue_fixture(&state, "ada");
+        state.mark_session_in_flight_from_turns("one", &[]);
+        let torn = decommission_as(&state, OWNER, "claude%3Aada", "teardown");
+        assert_eq!(torn.status, 200);
+        assert!(state.session_queue("claude:ada").is_empty());
+        assert_eq!(state.session_queue("one"), std::slice::from_ref(&other));
+        assert_eq!(torn.json_value().unwrap()["unregistered"], false);
+        api::stub_prompt_transport_with(|| panic!("survivor was drained"));
+        let response = call(
+            &state,
+            "GET",
+            "/api/v1/sessions/ada/queue",
+            OWNER,
+            &json!({}),
+        );
+        let read = response.json_value().unwrap();
+        assert_eq!(read["session_id"], "one");
+        assert_eq!(read["is_busy"], true);
+        assert_eq!(read["queue"][0]["id"], other.id);
+        // Cleanup still reaches the intended native queue on its own teardown.
+        assert_eq!(
+            decommission_as(&state, OWNER, "codex:ada", "teardown").status,
+            200
+        );
+        assert!(state.session_queue("one").is_empty());
+        assert!(!state.is_session_busy_from_turns("one", &[]));
+    }
+
+    #[test]
+    fn queue_teardown_native_id_does_not_remove_a_matching_qualified_alias() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("codex-one", None));
+        install_route(
+            tmp.path(),
+            "bob",
+            VendorRoute::Codex {
+                thread_id: "one".into(),
+                cwd: None,
+            },
+        );
+        let other = queue_fixture(&state, "bob");
+        queue_fixture(&state, "ada");
+        let torn = decommission_as(&state, OWNER, "codex-one", "teardown");
+        assert_eq!(torn.status, 200);
+        assert!(state.session_queue("codex-one").is_empty());
+        assert_eq!(state.session_queue("one"), [other]);
+        let target = api::resolve_prompt_target(&state, &Default::default(), "bob");
+        assert_eq!(target.canonical, "one");
+    }
+
+    #[test]
+    fn queue_teardown_stale_hosted_id_preserves_reassigned_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        queue_fixture(&state, "claude:ada");
+        install_route(tmp.path(), "ada", muse_route("two", None));
+        let other = queue_fixture(&state, "ada");
+        state.mark_session_in_flight_from_turns("two", &[]);
+        let torn = decommission_as(&state, OWNER, "claude:ada", "teardown");
+        assert_eq!(torn.status, 200);
+        assert!(state.session_queue("claude:ada").is_empty());
+        assert_eq!(state.session_queue("two"), [other]);
+        let target = api::resolve_prompt_target(&state, &Default::default(), "ada");
+        assert_eq!(target.canonical, "two");
+        assert!(state.is_session_busy_from_turns("two", &[]));
     }
 
     #[test]
@@ -2937,7 +3369,7 @@ mod tests {
         let path = format!("/api/v1/sessions/one/queue/{}", row.id);
         assert_eq!(call(&state, "DELETE", &path, OWNER, &json!({})).status, 200);
         // Markers can also arrive under a spelling absent at discovery.
-        state.record_prompt_dispatch("aDA", &[], true);
+        state.record_prompt_dispatch(&PromptTarget::unresolved("aDA"), &[], true);
         assert!(state.claim_direct_prompt(&target, false).unwrap().is_none());
         assert!(state.queue_snapshot(&target).unconfirmed);
     }
@@ -2955,7 +3387,7 @@ mod tests {
         assert_eq!(call(&state, "POST", &path, OWNER, &json!({})).status, 200);
         queue_fixture(&state, "aDA");
         queue_fixture(&state, "muse-one");
-        state.record_prompt_dispatch("one", &[], true);
+        state.record_prompt_dispatch(&PromptTarget::unresolved("one"), &[], true);
         state.mark_session_in_flight_from_turns("ADA", &[]);
         state.clear_session_prompt_queue("one");
         let target = api::resolve_prompt_target(&state, &Default::default(), "ada");
@@ -3038,9 +3470,11 @@ mod tests {
         let row = queue_fixture(&state, "native");
         state.mark_session_in_flight_from_turns("ada", &[]);
         state.mark_session_in_flight_from_turns("muse-native", &[]);
-        state.record_prompt_dispatch("Ada", &[], true);
+        state.record_prompt_dispatch(&PromptTarget::unresolved("Ada"), &[], true);
         for marker in state.prompt_queues.lock().unwrap().in_flight.values_mut() {
-            marker.dispatched_at_ms = 0;
+            if let Some(accepted) = &mut marker.accepted {
+                accepted.dispatched_at_ms = 0;
+            }
         }
         api::stub_prompt_transport(Ok(()));
         let read = call(
