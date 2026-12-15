@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 pub use ferrohost_claude_terminal::{effort_command, model_command};
 pub use ferrohost_grok_terminal::context_window_command;
+use fl_core::TurnDeliveryOutcome;
 use fl_wire::dispatcher::{plan_interrupt, run_interrupt};
-use fl_wire::identity::VendorRoute;
+use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute};
 
 use crate::discovery::DiscoveredSessionSummary;
 use crate::lifecycle::LifecycleEnv;
@@ -16,6 +17,8 @@ use crate::lifecycle::LifecycleEnv;
 pub const MAX_MODEL_CHARS: usize = 128;
 /// `method` reported when the interrupt was planned but real dispatch is switched off.
 pub const METHOD_NOOP_TEST: &str = "noop-test";
+/// Native transport for an already validated external thread. The optional home is hermetic.
+pub type CodexInterrupt = fn(Option<&std::path::Path>, &str) -> TurnDeliveryOutcome;
 /// `method` reported when the model was recorded and the vendor CLI was sent `/model <id>`.
 pub const METHOD_OPERATOR_PROMPT: &str = "operator-prompt";
 /// `method` reported when the model was recorded but nothing reached a CLI.
@@ -242,6 +245,60 @@ pub fn route_vendor(route: &VendorRoute) -> &'static str {
         },
         VendorRoute::Webhook { .. } => "webhook",
     }
+}
+
+/// A native Stop cannot follow a replacement registration, fall back to a pane, or retry
+/// a possibly submitted RPC. Serialize admission with external rebind for this persona.
+pub(crate) fn interrupt_external_codex(
+    state: &crate::HubState,
+    env: &LifecycleEnv<'_>,
+    selected: Option<&RouteEntry>,
+    route: &VendorRoute,
+    thread: &str,
+) -> TurnDeliveryOutcome {
+    use crate::lifecycle::{self, LifecycleError};
+    let rejected = |reason: &str| TurnDeliveryOutcome::Rejected {
+        reason: reason.into(),
+    };
+    let Some(selected) = selected.filter(|entry| {
+        !thread.is_empty()
+            && thread.trim() == thread
+            && entry.external_codex_thread_id() == Some(thread)
+            && &entry.route == route
+    }) else {
+        return rejected("Stop requires the selected external Codex thread registration");
+    };
+    let Some(interrupt) = state.codex_interrupt else {
+        return rejected("native Codex interrupt is unavailable");
+    };
+    let persona = &selected.persona;
+    lifecycle::with_lifecycle_fence(env, persona, "interrupt", |_| {
+        // Do not keep a store guard across native I/O. A new hosted launch owns the
+        // persona even when the previous external thread still accepts commands.
+        {
+            let store = state.try_open_lifecycle_store()?;
+            let id = format!("{}:{persona}", ferrohost_codex_route_evidence::VENDOR_ID);
+            if lifecycle::get_hosted_session_by_id(&*store, &id)?
+                .is_some_and(|record| record.hosted && lifecycle::is_live_hosted(&record))
+            {
+                return Err(LifecycleError::Conflict(
+                    "Codex thread is now hosted".into(),
+                ));
+            }
+        }
+        let current = RouteTable::load_for_write(Some(&state.route_files().primary()))
+            .map_err(|_| LifecycleError::Conflict("cannot verify Codex registration".into()))?;
+        if !current
+            .get(persona)
+            .is_some_and(|entry| entry.same_registration_identity(selected))
+        {
+            return Err(LifecycleError::Conflict(
+                "Codex thread registration changed".into(),
+            ));
+        }
+        Ok(interrupt(env.home_override, thread))
+    })
+    .unwrap_or_else(|e| rejected(&e.to_string()))
 }
 
 /// Interrupt the turn running on `route` and return the `method` label.

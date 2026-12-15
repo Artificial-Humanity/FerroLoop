@@ -9534,7 +9534,8 @@ fn handle_post_session_interrupt(
         &routes,
         None,
     );
-    let (canonical_id, persona) = operator_session_target(&sessions, &routes, session_id)
+    let target = operator_session_target(&sessions, &routes, session_id);
+    let (canonical_id, persona) = target
         .map(|s| (s.id.clone(), s.persona.clone()))
         .unwrap_or_else(|| resolve_session_target_in(&sessions, session_id));
     let mut query = session_route_query(persona.as_deref(), &canonical_id);
@@ -9545,9 +9546,47 @@ fn handle_post_session_interrupt(
         );
     };
     query.registration = Some(&registration);
+    let codex = target
+        .is_some_and(|s| s.adapter == codex_route::VENDOR_ID);
     let hosted = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref());
+    let hosted_codex = hosted.as_ref().filter(|record| {
+        record.hosted
+            && record.vendor == codex_route::VENDOR_ID
+            && lifecycle::is_live_hosted(record)
+    });
+    let external = persona
+        .as_deref()
+        .filter(|_| codex && hosted_codex.is_none())
+        .and_then(|name| load_hub_wire_route_table(state).get(name).cloned());
     let env = lifecycle_env(state);
-    let interrupted = dispatch_to_session_route(state, query, |route| {
+    let interrupted =
+        dispatch_to_session_route(state, query, |route| {
+            if codex || route.codex_binding().is_some() {
+                if !codex || route.codex_binding().map(|b| b.raw_thread_id()) != Some(&canonical_id)
+                {
+                    return Err(PushError::Failed(
+                        "Stop target changed during discovery".into(),
+                    ));
+                }
+                if let Some(record) = hosted_codex {
+                    if record
+                        .vendor_session_id
+                        .as_deref()
+                        .is_some_and(|id| id != canonical_id)
+                    {
+                        return Err(PushError::Failed("hosted Codex thread changed".into()));
+                    }
+                } else {
+                    let receipt = session_actions::interrupt_external_codex(
+                        state,
+                        &env,
+                        external.as_ref(),
+                        route,
+                        &canonical_id,
+                    );
+                    return Ok(("codex-app-server", route_vendor(route), Some(receipt)));
+                }
+            }
         let current = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref());
         if hosted != current
             || current.as_ref().is_some_and(|record| {
@@ -9563,26 +9602,42 @@ fn handle_post_session_interrupt(
             .and_then(|record| record.tmux_target)
             .or_else(|| fl_wire::dispatcher::claude_route_live_pane(route));
         session_actions::interrupt_route(&env, route, pane.as_deref())
-            .map(|method| (method, route_vendor(route)))
+            .map(|method| (method, route_vendor(route), None))
             .map_err(PushError::Failed)
     });
-    let (method, vendor) = match interrupted {
+    let (method, vendor, receipt) = match interrupted {
         Ok(Ok(done)) => done,
         Ok(Err(e)) => return HttpResponse::json(502, json!({ "error": e })),
         Err(e) => return HttpResponse::json(404, json!({ "error": e })),
     };
-    // Whatever prompt was in flight is no longer running, so the session stops reading as busy.
-    // Queued prompts stay queued and drain as usual once the session is idle.
+    let mut data = receipt.as_ref().map_or_else(|| json!({}), |out| json!(out));
+    data["session_id"] = json!(canonical_id);
+    data["vendor"] = json!(vendor);
+    data["method"] = json!(method);
+    data["interrupted"] = json!(
+        receipt
+            .as_ref()
+            .is_none_or(fl_core::TurnDeliveryOutcome::is_accepted)
+    );
+    if let Some(receipt) = receipt {
+        use fl_core::TurnDeliveryOutcome;
+        match receipt {
+            TurnDeliveryOutcome::Accepted { .. } => {}
+            TurnDeliveryOutcome::Rejected { reason } => {
+                data["error"] = json!(reason);
+                return HttpResponse::json(502, data);
+            }
+            TurnDeliveryOutcome::OutcomeUnknown { message, .. } => {
+                data["error"] = json!(format!("Codex interrupt outcome unknown: {message}"));
+                return HttpResponse::json(502, data);
+            }
+        }
+    }
+    // Refused and uncertain interrupts must not unblock the queue or emit success.
     state.clear_session_in_flight(&canonical_id);
     if session_id != canonical_id {
         state.clear_session_in_flight(session_id);
     }
-    let data = json!({
-        "session_id": canonical_id,
-        "interrupted": true,
-        "vendor": vendor,
-        "method": method,
-    });
     let mut event = data.clone();
     event["persona"] = json!(persona);
     event["reason"] = json!(reason);

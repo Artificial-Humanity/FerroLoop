@@ -1107,6 +1107,8 @@ pub struct HubState {
     pub(crate) wire_socket: Arc<Mutex<Option<PathBuf>>>,
     /// Route table selected by the Wire CLI's daemon path policy.
     pub(crate) wire_routes_path: Option<PathBuf>,
+    /// Native Stop transport supplied by the executable, never a terminal fallback.
+    codex_interrupt: Option<session_actions::CodexInterrupt>,
     /// The ONE persistent gate-governor store shared by every hub governed
     /// gate path, built lazily on first use (see [`GateGovernorStoreCache`]).
     pub(crate) gate_governor_store: GateGovernorStoreCache,
@@ -1267,6 +1269,7 @@ impl HubState {
             vault_consumers: Arc::default(),
             wire_socket: Arc::new(Mutex::new(None)),
             wire_routes_path: None,
+            codex_interrupt: None,
             gate_governor_store: GateGovernorStoreCache::default(),
             hosted_blocker_evidence: Arc::default(),
             vendor_catalogs: Arc::default(),
@@ -9578,6 +9581,160 @@ mod tests {
         // Only the Owner's two calls reached the route.
         let delivered = lines.join().unwrap();
         assert_eq!(delivered.len(), 3);
+    }
+
+    #[test]
+    fn interrupt_endpoint_keeps_hosted_codex_on_its_pane() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _| panic!("hosted Stop must use its own pane"));
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!("codex");
+        let started = spin_up(&state, &body).json_value().unwrap();
+        let thread = started["vendor_session_id"]
+            .as_str()
+            .unwrap_or("hosted-thread");
+        install_route(
+            tmp.path(),
+            "ada",
+            fl_wire::identity::VendorRoute::codex(thread.into(), None),
+        );
+        let resp = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(resp.status, 200, "{:?}", resp.json_value());
+        assert_eq!(resp.json_value().unwrap()["method"], "noop-test");
+    }
+
+    #[tokio::test]
+    async fn interrupt_endpoint_uses_the_exact_external_codex_thread_and_reports_native_outcomes() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        use std::os::unix::net::UnixListener;
+        const THREAD: &str = "019d9000-0000-7000-8000-000000000888";
+        for outcome in ["accepted", "rejected", "outcome_unknown"] {
+            let tmp = TempDir::new().unwrap();
+            let server = HubServer::bind(test_hub_state(&tmp).config)
+                .await
+                .unwrap()
+                .with_codex_interrupt(fl_vendor_adapter_compat::codex::interrupt_external_turn);
+            let state = server.state();
+            let path = state.route_files().primary();
+            let mut table = RouteTable::default();
+            table.upsert_explicit(
+                "ada",
+                VendorRoute::codex(THREAD.into(), None),
+                fl_exec::stamp::now(),
+            );
+            table.save(Some(&path)).unwrap();
+            let socket = tmp
+                .path()
+                .join(".codex")
+                .join(fl_vendor_adapter_compat::codex::CODEX_CONTROL_SOCKET_REL);
+            fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let listener = UnixListener::bind(&socket).unwrap();
+            let probe = listener.try_clone().unwrap();
+            let check = state.clone();
+            let native = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_mock_codex_control_raw(stream, |request| {
+                    let id = &request["id"];
+                    let reply = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"id":id, "result":{}}),
+                        "turn/interrupt" => {
+                            assert!(check.store_lock.try_lock().is_ok());
+                            assert_eq!(request["params"], json!({"threadId":THREAD}));
+                            match outcome {
+                                "accepted" => json!({"id":id, "result":{}}),
+                                "rejected" => {
+                                    json!({"id":id, "error":{"code":-32602, "message":"turn gone"}})
+                                }
+                                _ => return None,
+                            }
+                        }
+                        other => panic!("unexpected method {other}"),
+                    };
+                    Some(serde_json::to_vec(&reply).unwrap())
+                })
+            });
+            let url = format!("/api/v1/sessions/codex-{THREAD}/interrupt");
+            assert_eq!(call(state, "POST", &url, PEER, &json!({})).status, 403);
+            state.mark_session_in_flight_from_turns(THREAD, &[]);
+            let mut events = state.subscribe();
+            let response = call(state, "POST", &url, OWNER, &json!({}));
+            let receipt = response.json_value().unwrap();
+            assert_eq!(receipt["outcome"], outcome, "{receipt}");
+            assert_eq!(receipt["session_id"], THREAD);
+            assert_eq!(receipt["method"], "codex-app-server");
+            assert_eq!(
+                native.join().unwrap(),
+                ["initialize", "initialized", "turn/interrupt"]
+            );
+            probe.set_nonblocking(true).unwrap();
+            assert_eq!(
+                probe.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let accepted = outcome == "accepted";
+            assert_eq!(receipt["interrupted"], accepted);
+            assert_eq!(state.is_session_busy_from_turns(THREAD, &[]), !accepted);
+            if accepted {
+                assert_eq!(response.status, 200);
+                let event = events.try_recv().unwrap();
+                assert_eq!(event.event, "session.interrupted");
+                assert_eq!(event.data["outcome"], "accepted");
+            } else {
+                assert_eq!(response.status, 502);
+                assert!(receipt["error"].is_string());
+                if outcome == "outcome_unknown" {
+                    assert_eq!(receipt["stage"], "turn/interrupt");
+                } else {
+                    assert!(receipt["reason"].as_str().unwrap().contains("turn gone"));
+                }
+                assert!(events.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_endpoint_refuses_passive_and_replaced_external_codex_bindings() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _| panic!("unverified thread reached the transport"));
+        let route = VendorRoute::codex("selected".into(), None);
+        install_route(tmp.path(), "ada", route.clone());
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/selected/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 502);
+        assert_eq!(response.json_value().unwrap()["outcome"], "rejected");
+
+        // Replacement between selection and admission must send to neither thread, even
+        // if rediscovery returns the selected route from an older scan.
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit("ada", route.clone(), fl_exec::stamp::now());
+        let selected = routes.get("ada").unwrap().clone();
+        let successor = VendorRoute::codex("successor".into(), None);
+        routes.upsert_explicit("ada", successor.clone(), fl_exec::stamp::now());
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        for candidate in [&route, &successor] {
+            let result = session_actions::interrupt_external_codex(
+                &state,
+                &api::lifecycle_env(&state),
+                Some(&selected),
+                candidate,
+                "selected",
+            );
+            assert!(result.is_rejected());
+        }
     }
 
     #[test]

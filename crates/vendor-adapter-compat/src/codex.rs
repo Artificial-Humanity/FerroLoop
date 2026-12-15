@@ -19,6 +19,17 @@ use fl_core::vendor_adapter::{
     VendorRuntimeFacts, VendorUpdateStatus,
 };
 
+/// Interrupt only the caller's verified external thread, without queue or terminal fallback.
+pub fn interrupt_external_turn(
+    home: Option<&Path>,
+    thread_id: &str,
+) -> fl_core::TurnDeliveryOutcome {
+    match resolve_hosted_control_socket(None, home) {
+        Ok(socket) => interrupt_codex_turn(&socket, thread_id, None, CODEX_RPC_TIMEOUT),
+        Err(reason) => fl_core::TurnDeliveryOutcome::Rejected { reason },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CodexHostAdapter {
     rpc_timeout: Duration,

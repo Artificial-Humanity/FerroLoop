@@ -499,6 +499,7 @@ fn cmd_serve(
             .await
             .map_err(|e| (2, format!("failed to bind Hub server: {e}")))?
             .with_wire_routes_path(crate::cmd::wire::resolve_routes_path_for(env))
+            .with_codex_interrupt(fl_vendor_adapters::codex::interrupt_external_turn)
             .with_boot_reconcile();
         server
             .state()

@@ -214,6 +214,16 @@ impl HubServer {
         self
     }
 
+    /// Install the native transport for Stop on a verified external Codex thread.
+    #[must_use]
+    pub fn with_codex_interrupt(
+        mut self,
+        interrupt: crate::session_actions::CodexInterrupt,
+    ) -> Self {
+        self.state.codex_interrupt = Some(interrupt);
+        self
+    }
+
     /// Make [`HubServer::serve`] reconcile the host's restored tmux panes with the agent registry
     /// and tell each active agent once per boot that the host restarted (see
     /// [`crate::boot_reconcile`]). Off by default: it reads the host's tmux and route table, so
