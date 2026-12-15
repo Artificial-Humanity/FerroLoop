@@ -52,9 +52,21 @@ A coding agent that is busy, restarted or on another machine still has to receiv
 - After the handshake the peers exchange `SyncBatch` catch-up frames keyed by per-stream sequence numbers (messages, receipts, registry events), then live `Publish`, `ReceiptUpdate` and `RegistryUpdate` frames. Pings run every 15 seconds and an idle peer is dropped after 45.
 - Inbound peer connections are capped at 64. A daemon that listens for or dials peers refuses to start without a non-empty pre-shared key.
 
+**Direct mail across builds.** Proof-aware integrated and standalone receivers accept v2
+catch-up and live envelopes as mailbox data. Automatic direct delivery requires current
+first-delivery evidence for the exact receipt and a successful Store claim. A pending receipt
+alone carries no delivery authority. A receiver that first stored a copy without evidence
+keeps it in the mailbox even if a later copy brings a proof. An ambiguous local transport
+attempt leaves the item available for reconciliation through the mailbox.
+
+The evidence fields are optional in v2, so older senders can still synchronize mailbox data.
+A receiver running an older standalone build may automatically submit proofless history.
+Upgrade those receivers or keep them outside the peer topology used for automatic delivery
+before connecting them to proof-aware peers.
+
 ### Push delivery to five vendor CLIs
 
-The dispatcher keeps a route table (persona → live vendor session) and pushes each new message to the recipient's session. Routes are registered explicitly or discovered passively from the host.
+The dispatcher keeps a route table (persona → live vendor session) and pushes eligible messages to the recipient's session. Routes are registered explicitly or discovered passively from the host.
 
 | Vendor | Route kind |
 | --- | --- |

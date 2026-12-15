@@ -1,6 +1,6 @@
 //! Local Unix domain socket server/client (`fl-wire.sock`) and multi-peer WebSocket relay daemon (spec §3.3, §3.4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dispatcher::dispatch_message_for_store;
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
-use crate::peer::{PeerFrame, handshake_peer};
+use crate::peer::{DirectDeliveryProof, PeerFrame, handshake_peer};
 use crate::ws::{WsError, WsStream};
 
 pub const DEFAULT_LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -429,6 +429,23 @@ where
         });
     }
 
+    fn publish_frame(&self, message: &WireMessage, receipts: &[DeliveryReceipt]) -> PeerFrame {
+        let direct_delivery_proof = message.to.is_direct().then(|| {
+            self.store
+                .wire_unattempted_delivery_proofs(&[&message.id])
+                .unwrap_or_default()
+                .pop()
+                .map_or(DirectDeliveryProof::Ambiguous, |receipt| {
+                    DirectDeliveryProof::Unattempted(Box::new(receipt))
+                })
+        });
+        PeerFrame::Publish {
+            message: message.clone(),
+            receipts: receipts.to_vec(),
+            direct_delivery_proof,
+        }
+    }
+
     fn dispatch_and_propagate(&self, msg: &WireMessage, now: At) {
         // One dispatch at a time, so two threads cannot both push the same pending message. The
         // `routes` lock is held only to copy the table out and to merge it back: pushing runs
@@ -476,16 +493,15 @@ where
                 if args.sender_host.is_none() {
                     args.sender_host = Some(self.config.host.clone());
                 }
-                match self.store.send_wire(args) {
+                let accepted = if args.to.is_direct() {
+                    self.store.send_wire_awaiting_daemon(args)
+                } else {
+                    self.store.send_wire(args)
+                };
+                match accepted {
                     Ok((msg, receipts)) => {
                         self.notify_subscribers_message(&msg, &receipts);
-                        self.broadcast_to_peers(
-                            None,
-                            &PeerFrame::Publish {
-                                message: msg.clone(),
-                                receipts: receipts.clone(),
-                            },
-                        );
+                        self.broadcast_to_peers(None, &self.publish_frame(&msg, &receipts));
                         self.dispatch_and_propagate(&msg, now);
                         let latest_receipts =
                             self.store.list_wire_receipts(&msg.id).unwrap_or(receipts);
@@ -672,10 +688,24 @@ where
             .map(|(_, r)| r)
             .collect();
 
+        let direct_ids: Vec<_> = messages
+            .iter()
+            .filter(|message| message.to.is_direct())
+            .map(|message| &message.id)
+            .collect();
+        let direct_delivery_proofs = if direct_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .wire_unattempted_delivery_proofs(&direct_ids)
+                .unwrap_or_default()
+        };
+
         ws.send_json(&PeerFrame::SyncBatch {
             registry_events,
             messages,
             receipts,
+            direct_delivery_proofs: Some(direct_delivery_proofs),
         })?;
 
         let (tx, rx) = mpsc::channel::<PeerFrame>();
@@ -750,6 +780,36 @@ where
         }
     }
 
+    fn announce_imported_messages(
+        &self,
+        from_peer_id: u64,
+        messages: &[WireMessage],
+        report: &WireImportReport,
+        now: &At,
+    ) {
+        let mut announced = BTreeSet::new();
+        for message in messages {
+            let new = report.new_legacy.contains(&message.id)
+                || report
+                    .tree
+                    .get(&message.id)
+                    .is_some_and(|entry| entry.new_message);
+            if !new || report.rejects_message(&message.id) || !announced.insert(&message.id) {
+                continue;
+            }
+
+            let receipts = self
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap_or_default();
+            self.notify_subscribers_message(message, &receipts);
+            self.broadcast_to_peers(Some(from_peer_id), &self.publish_frame(message, &receipts));
+            if !message.to.is_direct() || report.hosted_delivery.contains(&message.id) {
+                self.dispatch_and_propagate(message, now.clone());
+            }
+        }
+    }
+
     fn process_incoming_peer_frame(&self, from_peer_id: u64, frame: PeerFrame) {
         let now = now_at();
         match frame {
@@ -757,6 +817,7 @@ where
                 registry_events,
                 messages,
                 receipts,
+                direct_delivery_proofs,
             } => {
                 if !registry_events.is_empty()
                     && let Err(e) = self.store.import_registry_events(&registry_events)
@@ -766,31 +827,15 @@ where
                         "SyncBatch from {peer}: registry import failed: {e}"
                     ));
                 }
-                let mut new_msgs = Vec::new();
-                for m in &messages {
-                    if self.store.get_wire_message(&m.id).ok().flatten().is_none() {
-                        new_msgs.push(m.clone());
-                    }
-                }
-                let imported = self.store.import_wire_batch(&messages, &receipts);
+                let imported = self.store.import_peer_wire_batch(
+                    &messages,
+                    &receipts,
+                    direct_delivery_proofs.as_deref().unwrap_or_default(),
+                    now.clone(),
+                );
                 self.warn_on_import(from_peer_id, "SyncBatch", &imported);
-                // One bad item no longer drops the batch, so what is announced and dispatched
-                // is exactly what was stored: a message the store refused is never forwarded
-                // to subscribers or peers and never dispatched to a vendor CLI.
                 if let Ok(report) = imported {
-                    new_msgs.retain(|m| !report.rejects_message(&m.id));
-                    for m in new_msgs {
-                        let rcpts = self.store.list_wire_receipts(&m.id).unwrap_or_default();
-                        self.notify_subscribers_message(&m, &rcpts);
-                        self.broadcast_to_peers(
-                            Some(from_peer_id),
-                            &PeerFrame::Publish {
-                                message: m.clone(),
-                                receipts: rcpts,
-                            },
-                        );
-                        self.dispatch_and_propagate(&m, now.clone());
-                    }
+                    self.announce_imported_messages(from_peer_id, &messages, &report, &now);
                     for r in receipts {
                         if !report.rejects(&r.message_id) {
                             self.notify_subscribers_receipt(&r);
@@ -798,37 +843,24 @@ where
                     }
                 }
             }
-            PeerFrame::Publish { message, receipts } => {
-                let known = self
-                    .store
-                    .get_wire_message(&message.id)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                let imported = self
-                    .store
-                    .import_wire_batch(std::slice::from_ref(&message), &receipts);
+            PeerFrame::Publish {
+                message,
+                receipts,
+                direct_delivery_proof,
+            } => {
+                let proof = match &direct_delivery_proof {
+                    Some(DirectDeliveryProof::Unattempted(receipt)) => {
+                        std::slice::from_ref(receipt.as_ref())
+                    }
+                    Some(DirectDeliveryProof::Ambiguous) | None => &[],
+                };
+                let messages = std::slice::from_ref(&message);
+                let imported =
+                    self.store
+                        .import_peer_wire_batch(messages, &receipts, proof, now.clone());
                 self.warn_on_import(from_peer_id, "Publish", &imported);
-                // A message the store refused is neither forwarded nor dispatched. A receipt
-                // the store refused (already warned about) does not stop the message itself:
-                // it is stored, and a later copy would see it as known and never dispatch it.
-                let message_stored = imported
-                    .as_ref()
-                    .is_ok_and(|report| !report.rejects_message(&message.id));
-                if message_stored && !known {
-                    let rcpts = self
-                        .store
-                        .list_wire_receipts(&message.id)
-                        .unwrap_or(receipts);
-                    self.notify_subscribers_message(&message, &rcpts);
-                    self.broadcast_to_peers(
-                        Some(from_peer_id),
-                        &PeerFrame::Publish {
-                            message: message.clone(),
-                            receipts: rcpts,
-                        },
-                    );
-                    self.dispatch_and_propagate(&message, now);
+                if let Ok(report) = imported {
+                    self.announce_imported_messages(from_peer_id, messages, &report, &now);
                 }
             }
             PeerFrame::ReceiptUpdate { receipt } => {
@@ -1198,6 +1230,180 @@ mod tests {
     }
 
     #[test]
+    fn proofless_v2_direct_frames_remain_inbox_only_when_a_route_registers() {
+        let rig = rig();
+        let (history, history_receipts) = rig
+            .source
+            .send_wire(mail("test-recipient", "proofless catch-up"))
+            .unwrap();
+        let (relay, relay_receipts) = rig
+            .source
+            .send_wire(mail("test-recipient", "proofless live relay"))
+            .unwrap();
+        for frame in [
+            serde_json::json!({
+                "type": "sync_batch",
+                "registry_events": [],
+                "messages": [&history],
+                "receipts": &history_receipts,
+            }),
+            serde_json::json!({
+                "type": "publish",
+                "message": &relay,
+                "receipts": &relay_receipts,
+            }),
+        ] {
+            rig.inner
+                .process_incoming_peer_frame(rig.sender, serde_json::from_value(frame).unwrap());
+        }
+
+        let store = &rig.inner.store;
+        assert_eq!(
+            store
+                .wire_peer_inbox_only_messages(&[&history.id, &relay.id])
+                .unwrap(),
+            [history.id.clone(), relay.id.clone()].into_iter().collect()
+        );
+
+        let socket_path = rig._tmp.path().join("webhook.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        rig.inner.handle_local_request(LocalRequest::RegisterRoute {
+            persona: "test-recipient".into(),
+            route: VendorRoute::Webhook { socket_path },
+        });
+
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            store.list_wire_receipts(&history.id).unwrap(),
+            history_receipts
+        );
+        assert_eq!(store.list_wire_receipts(&relay.id).unwrap(), relay_receipts);
+    }
+
+    #[test]
+    fn a_pending_receipt_with_an_attempt_blocks_stale_first_delivery_evidence() {
+        let rig = rig();
+        let (message, receipts) = rig
+            .source
+            .send_wire_awaiting_daemon(mail("test-recipient", "attempted delivery"))
+            .unwrap();
+        let [proof] = rig
+            .source
+            .wire_unattempted_delivery_proofs(&[&message.id])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(proof, receipts[0]);
+        assert!(rig.source.claim_wire_delivery(&proof).unwrap());
+        let attempted = rig
+            .source
+            .update_wire_receipt(
+                &message.id,
+                "test-recipient",
+                DeliveryStatus::Pending,
+                true,
+                now_at(),
+            )
+            .unwrap()
+            .unwrap();
+
+        let frame = PeerFrame::SyncBatch {
+            registry_events: vec![],
+            messages: vec![message.clone()],
+            receipts: vec![attempted.clone()],
+            direct_delivery_proofs: Some(vec![proof]),
+        };
+        rig.inner.process_incoming_peer_frame(rig.sender, frame);
+
+        let store = &rig.inner.store;
+        assert_eq!(store.list_wire_receipts(&message.id).unwrap(), [attempted]);
+        assert!(
+            store
+                .wire_peer_inbox_only_messages(&[&message.id])
+                .unwrap()
+                .contains(&message.id)
+        );
+        assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v2_direct_proof_allows_one_submission_on_late_route_registration() {
+        for catch_up in [false, true] {
+            let rig = rig();
+            let (message, receipts) = rig
+                .source
+                .send_wire_awaiting_daemon(mail("test-recipient", "first delivery"))
+                .unwrap();
+            let proof = rig
+                .source
+                .wire_unattempted_delivery_proofs(&[&message.id])
+                .unwrap();
+            assert_eq!(proof, receipts);
+            let frame = if catch_up {
+                serde_json::json!({
+                    "type": "sync_batch",
+                    "registry_events": [],
+                    "messages": [&message],
+                    "receipts": &receipts,
+                    "direct_delivery_proofs": proof,
+                })
+            } else {
+                serde_json::json!({
+                    "type": "publish",
+                    "message": &message,
+                    "receipts": &receipts,
+                    "direct_delivery_proof": { "unattempted": &proof[0] },
+                })
+            };
+            let receive = || {
+                rig.inner.process_incoming_peer_frame(
+                    rig.sender,
+                    serde_json::from_value(frame.clone()).unwrap(),
+                );
+            };
+            receive();
+            let store = &rig.inner.store;
+            assert_eq!(
+                store
+                    .wire_unattempted_delivery_proofs(&[&message.id])
+                    .unwrap(),
+                receipts
+            );
+
+            let socket_path = rig._tmp.path().join("webhook.sock");
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let register = || {
+                rig.inner.handle_local_request(LocalRequest::RegisterRoute {
+                    persona: "test-recipient".into(),
+                    route: VendorRoute::Webhook {
+                        socket_path: socket_path.clone(),
+                    },
+                })
+            };
+            assert!(matches!(register().0, LocalResponse::RouteRegistered));
+            let (stream, _) = listener.accept().unwrap();
+            let mut body = String::new();
+            BufReader::new(stream).read_line(&mut body).unwrap();
+            assert_eq!(serde_json::from_str::<WireMessage>(&body).unwrap(), message);
+
+            receive();
+            register();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let delivered = store.list_wire_receipts(&message.id).unwrap();
+            assert_eq!(delivered[0].status, DeliveryStatus::Acked);
+            assert_eq!(delivered[0].attempts, 1);
+        }
+    }
+
+    #[test]
     fn a_bad_message_in_a_sync_batch_is_skipped_warned_and_never_forwarded() {
         let rig = rig();
         let store = &rig.inner.store;
@@ -1225,6 +1431,7 @@ mod tests {
                 registry_events: vec![],
                 messages: vec![good_a.clone(), tampered, invalid.clone(), good_b.clone()],
                 receipts: vec![],
+                direct_delivery_proofs: None,
             },
         );
 
@@ -1268,6 +1475,7 @@ mod tests {
                 registry_events: vec![],
                 messages: vec![a.clone(), b.clone()],
                 receipts: vec![],
+                direct_delivery_proofs: None,
             },
         );
         assert!(rig.inner.store.get_wire_message(&a.id).unwrap().is_some());
@@ -1287,6 +1495,7 @@ mod tests {
             PeerFrame::Publish {
                 message: invalid.clone(),
                 receipts: vec![],
+                direct_delivery_proof: None,
             },
         );
         assert!(
@@ -1335,6 +1544,7 @@ mod tests {
         let publish = PeerFrame::Publish {
             message: m.clone(),
             receipts: vec![stray],
+            direct_delivery_proof: None,
         };
 
         rig.inner
@@ -1396,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn two_daemons_sync_over_websocket_push_to_webhook_and_propagate_ack_and_reply() {
+    fn two_daemons_keep_history_and_push_live_mail_with_proof() {
         let tmp = TempDir::new().unwrap();
         let store_a = Arc::new(RedbStore::open(&tmp.path().join("a.redb")).unwrap());
         let store_b = Arc::new(RedbStore::open(&tmp.path().join("b.redb")).unwrap());
@@ -1465,7 +1675,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        // Register the recipient's webhook route on daemon B (which also dispatches pending messages)
+        // Register the webhook after receiving history. It can only deliver an admitted row.
         let mut client_b = LocalClient::connect(&sock_b, Duration::from_secs(1)).unwrap();
         client_b
             .request(&LocalRequest::RegisterRoute {
@@ -1476,26 +1686,12 @@ mod tests {
             })
             .unwrap();
 
-        // Accept the pushed boot_msg on the recipient's webhook socket
-        let (wh_stream, _) = webhook_listener.accept().unwrap();
-        let mut wh_line = String::new();
-        BufReader::new(wh_stream).read_line(&mut wh_line).unwrap();
-        let pushed: WireMessage = serde_json::from_str(&wh_line).unwrap();
-        assert_eq!(pushed.id, boot_msg.id);
-
-        // Verify Acked receipt propagated back to store_a over WebSocket!
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let rcpts = store_a.list_wire_receipts(&boot_msg.id).unwrap();
-            if rcpts[0].status == DeliveryStatus::Acked {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for Acked receipt propagation to store_a"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        webhook_listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            webhook_listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(store_b.list_wire_receipts(&boot_msg.id).unwrap()[0].is_unattempted());
 
         // Now test live Ask -> Subscribe -> Reply across the two daemons
         let mut client_a = LocalClient::connect(&sock_a, Duration::from_secs(1)).unwrap();
@@ -1525,8 +1721,33 @@ mod tests {
             panic!("expected Sent");
         };
 
-        // Drain webhook push for ask_msg
-        let _ = webhook_listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stream = loop {
+            match webhook_listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for the live Ask"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("failed to accept webhook: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<WireMessage>(&line).unwrap(), ask_msg);
+        while store_a.list_wire_receipts(&ask_msg.id).unwrap()[0].status != DeliveryStatus::Acked {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Acked receipt"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // Subscribe on daemon A for replies correlated to ask_msg.id
         let mut sub_a = LocalClient::connect(&sock_a, Duration::from_secs(1)).unwrap();

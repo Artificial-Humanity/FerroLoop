@@ -6584,33 +6584,9 @@ where
         proofs: &[DeliveryReceipt],
         now: &At,
     ) -> Result<WireImportReport, StoreError> {
-        let mut proved = BTreeSet::new();
-        let mut repeated = BTreeSet::new();
-        let mut combined = receipts.to_vec();
-        for proof in proofs {
-            if !proof.is_unattempted()
-                || !messages
-                    .iter()
-                    .any(|message| message.id == proof.message_id && message.to.is_direct())
-            {
-                continue;
-            }
-            if !proved.insert(proof.message_id.clone()) {
-                repeated.insert(proof.message_id.clone());
-            }
-            if !receipts.contains(proof) {
-                combined.push(proof.clone());
-            }
-        }
-        for id in repeated {
-            proved.remove(&id);
-        }
-        let imported = self.store.import_wire_batch_with_delivery(
-            messages,
-            &combined,
-            Some(now.clone()),
-            &proved,
-        );
+        let imported = self
+            .store
+            .import_peer_wire_batch(messages, receipts, proofs, now.clone());
         if imported.is_ok()
             && receipts
                 .iter()

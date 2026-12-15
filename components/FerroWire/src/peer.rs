@@ -6,6 +6,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fl_core::agent::RegistryEvent;
+pub use fl_core::ferrowire::DirectDeliveryProof;
 use fl_core::ferrowire::{DeliveryReceipt, WireMessage};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -38,10 +39,17 @@ pub enum PeerFrame {
         registry_events: Vec<RegistryEvent>,
         messages: Vec<WireMessage>,
         receipts: Vec<DeliveryReceipt>,
+        /// Current proofs for direct envelopes in this batch. Only `receipts`
+        /// advances the receipt journal cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_delivery_proofs: Option<Vec<DeliveryReceipt>>,
     },
     Publish {
         message: WireMessage,
         receipts: Vec<DeliveryReceipt>,
+        /// Absence indicates a legacy peer or an envelope outside direct delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_delivery_proof: Option<DirectDeliveryProof>,
     },
     ReceiptUpdate {
         receipt: DeliveryReceipt,

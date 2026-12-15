@@ -6,6 +6,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fl_core::agent::RegistryEvent;
+pub use fl_core::ferrowire::DirectDeliveryProof;
 use fl_core::ferrowire::{DeliveryReceipt, WireMessage};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -18,15 +19,6 @@ pub const WIRE_PROTOCOL_VERSION: u32 = 2;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PEER_PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const PEER_READ_TIMEOUT: Duration = Duration::from_secs(45);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DirectDeliveryProof {
-    /// The sender still held a first-delivery admission for this exact receipt.
-    Unattempted(Box<DeliveryReceipt>),
-    /// The sender has no proof the message is safe to deliver automatically.
-    Ambiguous,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

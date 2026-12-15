@@ -25,7 +25,10 @@ use crate::state::{
     StateSyncCursor, UpsertStateArgs,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub fn check_wire_queue_guard_batch(len: usize) -> Result<(), StoreError> {
     if len > crate::ferrowire::WIRE_QUEUE_GUARD_BATCH_LIMIT {
@@ -1315,6 +1318,39 @@ pub trait MessageStore {
             ));
         }
         self.import_wire_batch(messages, receipts)
+    }
+
+    /// Import peer journal data with current direct-delivery evidence. A proof
+    /// describes its exact envelope and is independent of receipt journal offsets.
+    fn import_peer_wire_batch(
+        &self,
+        messages: &[WireMessage],
+        receipts: &[DeliveryReceipt],
+        proofs: &[DeliveryReceipt],
+        queued_at: At,
+    ) -> Result<WireImportReport, StoreError> {
+        let mut proved = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        let mut combined = Cow::Borrowed(receipts);
+        for proof in proofs {
+            if !proof.is_unattempted()
+                || !messages
+                    .iter()
+                    .any(|message| message.id == proof.message_id && message.to.is_direct())
+            {
+                continue;
+            }
+            if !proved.insert(proof.message_id.clone()) {
+                repeated.insert(proof.message_id.clone());
+            }
+            if !receipts.contains(proof) {
+                combined.to_mut().push(proof.clone());
+            }
+        }
+        for id in repeated {
+            proved.remove(&id);
+        }
+        self.import_wire_batch_with_delivery(messages, &combined, Some(queued_at), &proved)
     }
 
     /// Delete transient (`durable == false`) messages whose receipts are all `Acked` or

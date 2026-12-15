@@ -342,6 +342,16 @@ pub struct DeliveryReceipt {
     pub acked_at: Option<At>,
 }
 
+/// A v2 peer's current evidence for automatic delivery of a direct envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectDeliveryProof {
+    /// The sender still held a first-delivery admission for this exact receipt.
+    Unattempted(Box<DeliveryReceipt>),
+    /// The sender has no proof the message is safe to deliver automatically.
+    Ambiguous,
+}
+
 impl DeliveryReceipt {
     /// A receipt that can still be claimed before the first transport attempt.
     pub fn is_unattempted(&self) -> bool {

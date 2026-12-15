@@ -1571,9 +1571,9 @@ pub fn dispatch_operator_prompt_to_route(
     }
 }
 
-/// Attempt push delivery for all pending recipients of `msg` on this host,
-/// updating `store` receipts (`Acked` on verified push, `Pending` with `attempts + 1` on failure)
-/// and returning any modified `DeliveryReceipt`s.
+/// Push pending mail and return the changed receipts. Direct delivery must
+/// claim the persisted first-delivery admission before transport. Group
+/// delivery can retry up to `MAX_DELIVER`.
 pub fn dispatch_message_for_store<S: MessageStore>(
     store: &S,
     routes: &mut RouteTable,
@@ -1596,6 +1596,9 @@ pub fn dispatch_message_for_store<S: MessageStore>(
         let Some(entry) = routes.get(&rcpt.recipient_name).cloned() else {
             continue;
         };
+        if msg.to.is_direct() && !matches!(store.claim_wire_delivery(&rcpt), Ok(true)) {
+            continue;
+        }
         let target_status = match dispatch_to_route(&entry.route, msg) {
             Ok(()) => DeliveryStatus::Acked,
             Err(_) => DeliveryStatus::Pending,
@@ -1660,7 +1663,7 @@ mod tests {
 
         let store = MemStore::default();
         let (msg, _) = store
-            .send_wire(SendWireArgs {
+            .send_wire_awaiting_daemon(SendWireArgs {
                 id: None,
                 sender_id: None,
                 sender_name: "test-sender".into(),
@@ -1717,13 +1720,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_push_increments_attempts_and_stops_at_max_deliver() {
+    fn failed_direct_push_consumes_the_first_delivery_admission() {
         let tmp = TempDir::new().unwrap();
         let dead_sock = tmp.path().join("dead.sock");
 
         let store = MemStore::default();
         let (msg, _) = store
-            .send_wire(SendWireArgs {
+            .send_wire_awaiting_daemon(SendWireArgs {
                 id: None,
                 sender_id: None,
                 sender_name: "test-sender".into(),
@@ -1762,7 +1765,7 @@ mod tests {
 
         let rcpts = store.list_wire_receipts(&msg.id).unwrap();
         assert_eq!(rcpts[0].status, DeliveryStatus::Pending);
-        assert_eq!(rcpts[0].attempts, MAX_DELIVER);
+        assert_eq!(rcpts[0].attempts, 1);
     }
 
     #[test]
