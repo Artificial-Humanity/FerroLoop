@@ -1636,7 +1636,10 @@ fn events_connection_is_stream_only() {
         .expect_err("stream connection accepted another rpc");
     assert!(matches!(
         err,
-        HostError::Protocol(_) | HostError::Io(_) | HostError::FrameTimeout
+        HostError::Protocol(_)
+            | HostError::Io(_)
+            | HostError::FrameTimeout
+            | HostError::RpcOutcomeUnknown { .. }
     ));
 }
 

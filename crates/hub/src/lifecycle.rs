@@ -2474,6 +2474,11 @@ fn query_host_exit(
         {
             Ok(Ok(status)) => status,
             Err(_) | Ok(Err(HostError::FrameTimeout)) => Evidence::Pending,
+            Ok(Err(HostError::RpcOutcomeUnknown { source, .. }))
+                if matches!(*source, HostError::FrameTimeout) =>
+            {
+                Evidence::Pending
+            }
             Ok(Err(_)) => Evidence::Unavailable,
         }
     })
