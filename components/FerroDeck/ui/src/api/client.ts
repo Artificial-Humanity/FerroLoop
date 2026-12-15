@@ -879,6 +879,24 @@ export class HubApiClient {
     );
   }
 
+  public async getQueuedPromptAttachment(url: string): Promise<Blob> {
+    const prefix = "/api/v1/attachments/";
+    const name = url.startsWith(prefix) ? url.slice(prefix.length) : "";
+    if (!name || name === "." || name === ".." || /[/\\]/.test(name)) {
+      throw new Error("Invalid queued attachment reference");
+    }
+    const headers = new Headers();
+    const token = this.getToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const response = await this.fetchImpl(`${this.baseUrl}${prefix}${encodeURIComponent(name)}`, {
+      headers,
+      credentials: "same-origin",
+      redirect: "error",
+    });
+    if (!response.ok) throw new HubApiError(response.status, "Queued attachment unavailable");
+    return response.blob();
+  }
+
   public async clearSession(
     sessionId: string,
     mode: ClearSessionMode,

@@ -236,6 +236,36 @@ describe("estimateSessionContextUsage", () => {
   });
 });
 
+describe("queue authority", () => {
+  it("keeps a shared peer's queue visible without mutation controls, even when the label matches", () => {
+    const { rerender } = render(
+      <ChatPane
+        authority={{ tier: "owner", login: "owner" }}
+        agentName="queue-fixture"
+        adapter="claude"
+        sessionId="queue-authority-fixture"
+        queue={[{ id: "queue-auth", session_id: "queue-authority-fixture", by: "owner", prompt: "Visible queued work", created_at: "now" }]}
+        turns={[]}
+      />,
+    );
+    expect(screen.getByTestId("queued-edit-queue-auth")).toBeInTheDocument();
+    rerender(
+      <ChatPane
+        authority={{ tier: "peer", agent: "owner" }}
+        agentName="queue-fixture"
+        adapter="claude"
+        sessionId="queue-authority-fixture"
+        queue={[{ id: "queue-auth", session_id: "queue-authority-fixture", by: "owner", prompt: "Visible queued work", created_at: "now" }]}
+        turns={[]}
+      />,
+    );
+    expect(screen.getByText("Visible queued work")).toBeInTheDocument();
+    expect(screen.queryByTestId("queued-edit-queue-auth")).toBeNull();
+    expect(screen.queryByTestId("queued-send-now-queue-auth")).toBeNull();
+    expect(screen.queryByTestId("queued-cancel-queue-auth")).toBeNull();
+  });
+});
+
 describe("Compact Context button", () => {
   it("shows the meter and keeps compact disabled below 50%", () => {
     const { rerender } = render(
@@ -292,7 +322,7 @@ describe("Compact Context button", () => {
     const apiClient = new HubApiClient({
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
-    const onSendPrompt = vi.fn(async () => undefined);
+    const onSendPrompt = vi.fn(async () => ({ session_id: "sess-ferris-01", delivered: true }));
 
     render(
       <ChatPane
@@ -322,6 +352,36 @@ describe("Compact Context button", () => {
     });
     expect(checkpointCalls).toEqual(["/api/v1/state/checkpoint"]);
     expect(await screen.findByTestId("compact-feedback")).toHaveTextContent("Sent /compact");
+  });
+
+  it.each([
+    ["callback", "refused"], ["callback", "unconfirmed"], ["callback", undefined],
+    ["HTTP", "refused"], ["HTTP", "unconfirmed"], ["HTTP", undefined],
+  ] as const)("does not show compaction success for a %s receipt without acceptance (%s)", async (route, stage) => {
+    const receipt = {
+      session_id: "compact-receipt-fixture",
+      ...(stage ? { delivery_stage: stage, delivered: false } : {}),
+      ...(stage === "refused" ? { delivery_error: "Adapter refused compaction" } : {}),
+    };
+    const apiClient = new HubApiClient();
+    vi.spyOn(apiClient, "createStateCheckpoint").mockResolvedValue({} as never);
+    vi.spyOn(apiClient, "sendSessionPrompt").mockResolvedValue(receipt);
+    render(
+      <ChatPane
+        agentName="compact-fixture"
+        adapter="claude"
+        sessionId="compact-receipt-fixture"
+        contextUsage={{ used_tokens: 150_000, max_tokens: 200_000, source: "reported" }}
+        agentSettingsOpen
+        turns={[]}
+        apiClient={apiClient}
+        onSendPrompt={route === "callback" ? async () => receipt : undefined}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("compact-context-btn"));
+    await screen.findByText(stage === "refused" ? "Adapter refused compaction" : /Delivery unconfirmed/);
+    expect(screen.queryByText("Sent /compact")).toBeNull();
+    expect(screen.queryByTestId("turn-card-0")).toBeNull();
   });
 
   it("still dispatches /compact when the checkpoint call fails", async () => {
@@ -1506,7 +1566,8 @@ describe("Agent switch transcript isolation", () => {
       }
       if (url.includes("/prompt") && init?.method === "POST") {
         return json({
-          status: "delivered",
+          status: "sent",
+          delivered: true,
           queued: false,
           is_busy: true,
           effective_body: "Fast operator prompt",
@@ -1839,7 +1900,8 @@ describe("Agent switch transcript isolation", () => {
       }
       if (url.includes("/queue/q-1/send") && init?.method === "POST") {
         return json({
-          status: "delivered",
+          status: "sent",
+          delivered: true,
           prompt: "Force-sent queued prompt",
           effective_body: "Force-sent queued prompt",
           queue: [],
@@ -1943,6 +2005,7 @@ describe("Agent switch transcript isolation", () => {
           session_id: "sess-ferris",
           persona: "ferris",
           effective_body: "Auto-drained queue prompt via WS",
+          delivered: true,
         },
       });
     });

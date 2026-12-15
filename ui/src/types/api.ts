@@ -1061,15 +1061,41 @@ export interface PromptResponse {
 export type OperatorPromptResponse = PromptResponse;
 
 /** Explicit uncertainty is handled without restoring a draft that might deliver twice. */
-export function isPromptDeliveryFailure(response?: PromptResponse): boolean {
+export function isPromptDeliveryFailure(response?: Partial<PromptResponse>): boolean {
   if (!response) return false;
+  if (response.status === "queued" && !response.delivery_stage) return false;
   if (response.delivery_stage === "held") {
     // A zero-key hold only retains the submission if it entered the queue.
     return response.queued === false && response.status !== "queued";
   }
-  if (["vendor_queued", "app_server_accepted", "compaction_accepted", "unconfirmed"].includes(response.delivery_stage ?? "")) return false;
-  return response.delivery_stage === "refused" || response.delivery_stage === "not_connected" || response.delivered === false;
+  if (["transport_accepted", "vendor_queued", "app_server_accepted", "compaction_accepted", "unconfirmed"].includes(response.delivery_stage ?? "")) return false;
+  return response.delivery_stage === "refused" || response.delivery_stage === "not_connected" ||
+    response.status === "delivery_failed" || response.delivered === false;
 }
+
+export function isPromptQueued(response?: Partial<PromptResponse>): boolean {
+  return response?.queued === true || response?.status === "queued";
+}
+
+/** Only positive transport or vendor evidence can create an optimistic turn. */
+export function hasPromptDeliveryAcceptance(response?: Partial<PromptResponse>): boolean {
+  if (!response || isPromptQueued(response) || isPromptDeliveryFailure(response)) return false;
+  switch (response.delivery_stage) {
+    case "unconfirmed":
+    case "held":
+      return false;
+    case "transport_accepted":
+    case "vendor_queued":
+    case "app_server_accepted":
+    case "compaction_accepted":
+      return true;
+    default:
+      return response.delivered === true;
+  }
+}
+
+export const UNCONFIRMED_PROMPT_DELIVERY =
+  "Delivery unconfirmed. Check the session before resending; no automatic retry was made.";
 
 /** Explicit steering needs a receipt stage; legacy/malformed replies prove no acceptance. */
 export function codexSendNowReceipt(sessionId: string, response?: PromptResponse): PromptResponse {
@@ -1093,7 +1119,7 @@ export function promptDeliveryStatus(response?: PromptResponse): string | null {
   switch (response?.delivery_stage) {
     case "vendor_queued": return "Submitted to Codex queue.";
     case "app_server_accepted": return "Codex app server accepted the submission for the targeted turn. This receipt does not confirm model consumption.";
-    case "unconfirmed": return "Delivery unconfirmed. Check the session before resending; no automatic retry was made.";
+    case "unconfirmed": return UNCONFIRMED_PROMPT_DELIVERY;
     case "held": {
       const detail = composerHoldDetail(response.hold_reason);
       if (isPromptDeliveryFailure(response)) {

@@ -24,32 +24,32 @@ describe("optimistic prompt submission", () => {
   it("keeps an in-flight turn and prevents a duplicate after remount", async () => {
     const pending = deferred<unknown>();
     const handler = vi.fn(() => pending.promise);
-    const first = render(<ChatPane {...props(handler)} />);
+    const first = render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(handler)} />);
     fireEvent.change(input(), { target: { value: "first" } });
     send();
     first.unmount();
-    render(<ChatPane {...props(handler)} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(handler)} />);
     expect(within(screen.getByTestId("optimistic-user-turn")).getByText("Sending...")).toBeInTheDocument();
     fireEvent.change(input(), { target: { value: "second" } });
     fireEvent.keyDown(input(), { key: "Enter" });
     expect(handler).toHaveBeenCalledTimes(1);
     await act(async () => { pending.resolve({ status: "sent", delivered: true }); await pending.promise; });
   });
-  it("explains an unconfirmed send and offers queued work for deliberate send", () => {
-    const onSendQueuedNow = vi.fn();
-    render(<ChatPane {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now" }]} onSendQueuedNow={onSendQueuedNow} />);
+  it("explains an unconfirmed send and offers queued work for deliberate send", async () => {
+    const onSendQueuedNow = vi.fn(async () => ({ session_id: "a", delivered: true }));
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now" }]} onSendQueuedNow={onSendQueuedNow} />);
     expect(screen.getByText(/Previous send could not be confirmed/)).toBeInTheDocument();
     expect(screen.getByText(/Check the session before sending queued messages/)).toBeInTheDocument();
     const warning = screen.getByText(/Previous send could not be confirmed/);
     expect(warning).toHaveAttribute("role", "status");
     expect(warning).toHaveClass("fd-composer-unconfirmed-warning");
     expect(warning.textContent).toContain("Send Now sends that item immediately and may overlap the previous turn.");
-    fireEvent.click(screen.getByTestId("queued-send-now-q1"));
+    await act(async () => fireEvent.click(screen.getByTestId("queued-send-now-q1")));
     expect(onSendQueuedNow).toHaveBeenCalledWith("q1");
   });
   it("shows failed queued delivery without adding a sent turn", async () => {
     const handler = vi.fn(async () => ({ delivered: false, delivery_error: "delivery uncertain" }));
-    render(<ChatPane {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now" }]} onSendQueuedNow={handler} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now" }]} onSendQueuedNow={handler} />);
     fireEvent.click(screen.getByTestId("queued-send-now-q1"));
     expect(await screen.findByText("delivery uncertain")).toBeInTheDocument();
     expect(screen.getByTestId("queued-prompt-item-q1")).toBeInTheDocument();
@@ -62,7 +62,7 @@ describe("optimistic prompt submission", () => {
       return new Response(JSON.stringify({ turns: [], queue: [] }), { status: 200 });
     });
     const apiClient = new HubApiClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
-    render(<ChatPane agentName="alpha" sessionId="a" turns={[]} apiClient={apiClient} queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now" }]} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="alpha" sessionId="a" turns={[]} apiClient={apiClient} queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now" }]} />);
     fireEvent.click(screen.getByTestId("queued-send-now-q1"));
     expect(await screen.findByText("receiver unavailable")).toBeInTheDocument();
     expect(screen.getByTestId("queued-prompt-item-q1")).toBeInTheDocument();
@@ -78,7 +78,7 @@ describe("optimistic prompt submission", () => {
         : { turns: [], queue: [item], is_busy: true }), { status: 200 });
     });
     const apiClient = new HubApiClient({ fetchImpl: fetchImpl as typeof fetch });
-    render(<ChatPane agentName="alpha" sessionId="held-session" apiClient={apiClient} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="alpha" sessionId="held-session" apiClient={apiClient} />);
     fireEvent.click(await screen.findByTestId("queued-send-now-held-q"));
     fireEvent.change(input(), { target: { value: "keep my draft" } });
     expect(await screen.findByText(/Delivery refused/)).toBeInTheDocument();
@@ -98,7 +98,7 @@ describe("optimistic prompt submission", () => {
     const item = { id: "target-q", session_id: "submitted", prompt: "queued prompt", by: "owner", created_at: "now" };
     const apiClient = new HubApiClient({ fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) =>
       new Response(JSON.stringify(init?.method === "POST" ? await pending.promise : { turns: [], queue: [item], is_busy: false }), { status: 200 })) as typeof fetch });
-    const pane = (target: string) => <ChatPane agentName="alpha" sessionId={target}
+    const pane = (target: string) => <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="alpha" sessionId={target}
       {...(useApi ? { apiClient } : { turns: [], queue: [item], onSendQueuedNow: () => pending.promise })} />;
     const view = render(pane("submitted"));
     fireEvent.click(await screen.findByTestId("queued-send-now-target-q"));
@@ -116,7 +116,7 @@ describe("optimistic prompt submission", () => {
   });
   it("keeps unconfirmed queue evidence visible and blocks another send", () => {
     const handler = vi.fn();
-    render(<ChatPane {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now", delivery_state: "unconfirmed", delivery_error: "partial write" }]} onSendQueuedNow={handler} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now", delivery_state: "unconfirmed", delivery_error: "partial write" }]} onSendQueuedNow={handler} />);
     expect(screen.getByTestId("queued-diagnostics-q1")).toHaveTextContent(
       "Delivery unconfirmed. Check the session before removing this item.",
     );
@@ -127,7 +127,7 @@ describe("optimistic prompt submission", () => {
   it("requires confirmation before removing unconfirmed delivery evidence", async () => {
     const onCancelQueued = vi.fn();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    render(<ChatPane {...props(() => Promise.resolve())} queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now", delivery_state: "unconfirmed" }]} onCancelQueued={onCancelQueued} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => Promise.resolve())} queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now", delivery_state: "unconfirmed" }]} onCancelQueued={onCancelQueued} />);
     fireEvent.click(screen.getByTestId("queued-cancel-q1"));
     expect(confirm).toHaveBeenCalledOnce();
     expect(onCancelQueued).not.toHaveBeenCalled();
@@ -137,20 +137,20 @@ describe("optimistic prompt submission", () => {
     confirm.mockRestore();
   });
   it("does not suggest Send Now when no queued action exists", () => {
-    render(<ChatPane {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[]} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[]} />);
     expect(screen.getByText(/Previous send could not be confirmed/)).toBeInTheDocument();
     expect(screen.queryByText(/Send Now sends that item/)).toBeNull();
   });
   it("clears immediately and displays the sending turn, then reconciles a real-time transcript without duplication", async () => {
     const pending = deferred<unknown>();
     const onSendPrompt = vi.fn(() => pending.promise);
-    const { rerender } = render(<ChatPane {...props(onSendPrompt)} />);
+    const { rerender } = render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(onSendPrompt)} />);
     fireEvent.change(input(), { target: { value: "hello world" } });
     send();
     expect(input().value).toBe("");
     expect(within(screen.getByTestId("optimistic-user-turn")).getByText("hello world")).toBeInTheDocument();
     expect(within(screen.getByTestId("optimistic-user-turn")).getByText("Sending...")).toBeInTheDocument();
-    rerender(<ChatPane {...props(onSendPrompt)} turns={[turn("hello world")]} />);
+    rerender(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(onSendPrompt)} turns={[turn("hello world")]} />);
     expect(screen.queryByTestId("turn-card-0")).toBeNull();
     await act(async () => { pending.resolve({ status: "sent", delivered: true }); await pending.promise; });
     expect(within(screen.getByTestId("turn-card-0")).getByText("hello world")).toBeInTheDocument();
@@ -159,7 +159,7 @@ describe("optimistic prompt submission", () => {
   it("restores text and attachments when sending rejects and composer is still empty", async () => {
     const pending = deferred<unknown>();
     sessionDraftMemory.set("a", { promptText: " original ", attachments: [{ name: "note.txt", media_type: "text/plain", data_base64: "eA==" }] });
-    render(<ChatPane {...props(() => pending.promise)} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     expect(screen.getByText("note.txt")).toBeInTheDocument();
     send();
     expect(input().value).toBe("");
@@ -172,7 +172,7 @@ describe("optimistic prompt submission", () => {
   });
   it("does not overwrite a new draft on failed or successful sends", async () => {
     const pending = deferred<unknown>();
-    render(<ChatPane {...props(() => pending.promise)} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     fireEvent.change(input(), { target: { value: "first" } }); send();
     fireEvent.change(input(), { target: { value: "new draft" } });
     await act(async () => { pending.reject(new Error("not sent")); await pending.promise.catch(() => {}); });
@@ -182,7 +182,7 @@ describe("optimistic prompt submission", () => {
   it("preserves newly attached files instead of restoring an old draft", async () => {
     const pending = deferred<unknown>();
     sessionDraftMemory.set("a", { promptText: "old", attachments: [{ name: "old.txt", media_type: "text/plain", data_base64: "eA==" }] });
-    render(<ChatPane {...props(() => pending.promise)} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     send();
     fireEvent.change(screen.getByTestId("prompt-file-input"), { target: { files: [new File(["new"], "new.txt", { type: "text/plain" })] } });
     await screen.findByText("new.txt");
@@ -193,7 +193,7 @@ describe("optimistic prompt submission", () => {
   });
   it("keeps a new draft when a send succeeds", async () => {
     const pending = deferred<unknown>();
-    render(<ChatPane {...props(() => pending.promise)} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     fireEvent.change(input(), { target: { value: "first" } }); send();
     fireEvent.change(input(), { target: { value: "next" } });
     await act(async () => { pending.resolve({ status: "sent", delivered: true }); await pending.promise; });
@@ -202,10 +202,10 @@ describe("optimistic prompt submission", () => {
   });
   it("keeps a newer target draft on an old failure after unmount", async () => {
     const pending = deferred<unknown>();
-    const first = render(<ChatPane {...props(() => pending.promise)} />);
+    const first = render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     fireEvent.change(input(), { target: { value: "old" } }); send();
     first.unmount();
-    render(<ChatPane {...props(vi.fn(async () => {}))} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(vi.fn(async () => {}))} />);
     fireEvent.change(input(), { target: { value: "new" } });
     await act(async () => { pending.reject(new Error("old send failed")); await pending.promise.catch(() => {}); });
     expect(input().value).toBe("new");
@@ -214,9 +214,9 @@ describe("optimistic prompt submission", () => {
   it("restores a failed send to an already remounted empty composer", async () => {
     const pending = deferred<unknown>();
     sessionDraftMemory.set("a", { promptText: "old", attachments: [{ name: "old.txt", media_type: "text/plain", data_base64: "eA==" }] });
-    const first = render(<ChatPane {...props(() => pending.promise)} />);
+    const first = render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     send(); first.unmount();
-    render(<ChatPane {...props(vi.fn(async () => {}))} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(vi.fn(async () => {}))} />);
     await act(async () => { pending.reject(new Error("old send failed")); await pending.promise.catch(() => {}); });
     expect(input().value).toBe("old");
     expect(screen.getByText("old.txt")).toBeInTheDocument();
@@ -235,7 +235,7 @@ describe("optimistic prompt submission", () => {
     vi.stubGlobal("FileReader", DelayedReader);
     try {
       sessionDraftMemory.set("a", { promptText: "old", attachments: [{ name: "old.txt", media_type: "text/plain", data_base64: "eA==" }] });
-      render(<ChatPane {...props(() => pending.promise)} />);
+      render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
       send();
       fireEvent.change(screen.getByTestId("prompt-file-input"), { target: { files: [new File(["new"], "new.txt", { type: "text/plain" })] } });
       await act(async () => { pending.reject(new Error("failed")); await pending.promise.catch(() => {}); });
@@ -262,22 +262,22 @@ describe("optimistic prompt submission", () => {
     vi.stubGlobal("FileReader", DelayedReader);
     try {
       const handler = vi.fn(async () => {});
-      const { rerender } = render(<ChatPane {...props(handler)} />);
+      const { rerender } = render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(handler)} />);
       fireEvent.change(screen.getByTestId("prompt-file-input"), { target: { files: [new File(["x"], "alpha.txt", { type: "text/plain" })] } });
-      rerender(<ChatPane agentName="beta" sessionId="b" turns={[]} onSendPrompt={handler} />);
+      rerender(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="beta" sessionId="b" turns={[]} onSendPrompt={handler} />);
       await act(async () => {
         const reader = readers[0];
         Object.defineProperty(reader, "result", { value: "data:text/plain;base64,eA==" });
         reader.onload?.call(reader, new ProgressEvent("load") as ProgressEvent<FileReader>);
       });
       expect(screen.queryByText("alpha.txt")).toBeNull();
-      rerender(<ChatPane {...props(handler)} />);
+      rerender(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(handler)} />);
       expect(screen.getByText("alpha.txt")).toBeInTheDocument();
     } finally { vi.stubGlobal("FileReader", OriginalReader); }
   });
   it("does not hide an identical earlier transcript turn while sending", async () => {
     const pending = deferred<unknown>();
-    render(<ChatPane {...props(() => pending.promise)} turns={[turn("same")]} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} turns={[turn("same")]} />);
     fireEvent.change(input(), { target: { value: "same" } }); send();
     expect(screen.getByTestId("turn-card-0")).toBeInTheDocument();
     expect(screen.getByTestId("optimistic-user-turn")).toBeInTheDocument();
@@ -286,20 +286,20 @@ describe("optimistic prompt submission", () => {
   it("restores an inactive target draft after failure without leaking it to the current target", async () => {
     const pending = deferred<unknown>();
     const handler = vi.fn(() => pending.promise);
-    const { rerender } = render(<ChatPane {...props(handler)} />);
+    const { rerender } = render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(handler)} />);
     fireEvent.change(input(), { target: { value: "alpha draft" } }); send();
-    rerender(<ChatPane agentName="beta" sessionId="b" turns={[]} onSendPrompt={handler} />);
+    rerender(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="beta" sessionId="b" turns={[]} onSendPrompt={handler} />);
     fireEvent.change(input(), { target: { value: "beta draft" } });
     await act(async () => { pending.reject(new Error("alpha failed")); await pending.promise.catch(() => {}); });
     expect(input().value).toBe("beta draft");
     expect(screen.queryByText("alpha failed")).toBeNull();
-    rerender(<ChatPane {...props(handler)} />);
+    rerender(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(handler)} />);
     expect(input().value).toBe("alpha draft");
     expect(screen.getByText("alpha failed")).toBeInTheDocument();
   });
   it("treats an explicit delivery failure as a failure and restores the draft", async () => {
     const pending = deferred<unknown>();
-    render(<ChatPane {...props(() => pending.promise)} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     fireEvent.change(input(), { target: { value: "hello" } }); send();
     await act(async () => { pending.resolve({ status: "sent", delivered: false, delivery_error: "route unavailable" }); await pending.promise; });
     await waitFor(() => expect(input().value).toBe("hello"));
@@ -342,7 +342,7 @@ describe("optimistic prompt submission", () => {
     "restores the submitted draft after a direct hold during a same-auth %s", async (navigation) => {
       const pending = deferred<PromptResponse>();
       const handler = () => pending.promise;
-      const pane = (sessionId: string) => <ChatPane {...props(handler)} sessionId={sessionId} adapter="claude" />;
+      const pane = (sessionId: string) => <ChatPane authority={{ tier: "owner", login: "owner" }} {...props(handler)} sessionId={sessionId} adapter="claude" />;
       const first = render(pane("a"));
       fireEvent.change(input(), { target: { value: " draft text " } });
       fireEvent.change(screen.getByTestId("prompt-file-input"), {
@@ -373,7 +373,7 @@ describe("optimistic prompt submission", () => {
   );
   it("removes the in-flight turn when the request is queued", async () => {
     const pending = deferred<unknown>();
-    render(<ChatPane {...props(() => pending.promise)} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} {...props(() => pending.promise)} />);
     fireEvent.change(input(), { target: { value: "queued message" } }); send();
     expect(screen.getByTestId("optimistic-user-turn")).toBeInTheDocument();
     await act(async () => { pending.resolve({ status: "queued", queued: true }); await pending.promise; });

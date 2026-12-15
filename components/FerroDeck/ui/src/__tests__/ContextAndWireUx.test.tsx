@@ -21,7 +21,7 @@ import {
 } from "../components/ChatPane";
 import { ThinkingBlock } from "../components/ThinkingBlock";
 import { summarizeWireContent } from "../components/TurnCard";
-import type { TranscriptTurn } from "../types/api";
+import type { PromptResponse, QueuedOperatorPrompt, TranscriptTurn } from "../types/api";
 
 function turn(partial: Partial<TranscriptTurn> & { index: number }): TranscriptTurn {
   return {
@@ -239,6 +239,163 @@ describe("estimateSessionContextUsage", () => {
   });
 });
 
+describe("queue authority", () => {
+  it("keeps a shared peer's queue visible without mutation controls, even when the label matches", () => {
+    const { rerender } = render(
+      <ChatPane
+        authority={{ tier: "owner", login: "owner" }}
+        agentName="queue-fixture"
+        adapter="claude"
+        sessionId="queue-authority-fixture"
+        queue={[{ id: "queue-auth", session_id: "queue-authority-fixture", by: "owner", prompt: "Visible queued work", created_at: "now" }]}
+        turns={[]}
+      />,
+    );
+    expect(screen.getByTestId("queued-edit-queue-auth")).toBeInTheDocument();
+    rerender(
+      <ChatPane
+        authority={{ tier: "peer", agent: "owner" }}
+        agentName="queue-fixture"
+        adapter="claude"
+        sessionId="queue-authority-fixture"
+        queue={[{ id: "queue-auth", session_id: "queue-authority-fixture", by: "owner", prompt: "Visible queued work", created_at: "now" }]}
+        turns={[]}
+      />,
+    );
+    expect(screen.getByText("Visible queued work")).toBeInTheDocument();
+    expect(screen.queryByTestId("queued-edit-queue-auth")).toBeNull();
+    expect(screen.queryByTestId("queued-send-now-queue-auth")).toBeNull();
+    expect(screen.queryByTestId("queued-cancel-queue-auth")).toBeNull();
+  });
+});
+
+describe("session queue receipts", () => {
+  const queued = (session: string, id: string, prompt: string): QueuedOperatorPrompt =>
+    ({ id, session_id: session, by: "owner", prompt, created_at: "now" });
+
+  it("retains a refused Send Now as a draft and restores it without another send", async () => {
+    const session = "queue-recovery-fixture";
+    const item = queued(session, "refused-item", "Restore this refused work");
+    const api = new HubApiClient();
+    vi.spyOn(api, "getSessionTranscript").mockResolvedValue({
+      session_id: session, turns: [], is_busy: false, queue: [item],
+    });
+    const send = vi.spyOn(api, "sendQueuedPromptNow").mockResolvedValue({
+      session_id: session, delivery_stage: "refused", delivered: false,
+      delivery_error: "The original session refused the prompt",
+      queue: [{ ...item, retained_as_draft: true, delivery_state: "refused" }],
+    });
+    const cancel = vi.spyOn(api, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: session, status: "canceled", prompt_id: item.id, is_busy: false, queue: [],
+    });
+    render(<ChatPane adapter="claude" agentName="ferris" sessionId={session}
+      authority={{ tier: "owner", login: "operator" }} apiClient={api} />);
+    fireEvent.click(await screen.findByTestId("queued-send-now-refused-item"));
+    expect(await screen.findByText("The original session refused the prompt")).toBeInTheDocument();
+    expect(screen.queryByTestId("turn-card-0")).toBeNull();
+    expect(screen.queryByTestId("queued-send-now-refused-item")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Restore Draft" }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledExactlyOnceWith(session, item.id));
+    expect(screen.getByRole("searchbox", { name: "Message" })).toHaveValue(item.prompt);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks another Send Now when the result is unconfirmed", async () => {
+    const session = "queue-unconfirmed-fixture";
+    const item = queued(session, "unconfirmed-item", "Confirm before retrying");
+    const send = vi.fn(async () => ({
+      session_id: session, delivery_stage: "unconfirmed", delivered: false, queued: true,
+    }));
+    render(<ChatPane adapter="claude" agentName="ferris" sessionId={session} turns={[]}
+      queue={[item]} authority={{ tier: "owner", login: "operator" }} onSendQueuedNow={send} />);
+
+    const button = screen.getByTestId("queued-send-now-unconfirmed-item");
+    fireEvent.click(button);
+    await screen.findByRole("alert");
+    expect(screen.getByRole("alert")).toHaveTextContent(/Delivery unconfirmed/);
+    expect(button).toBeDisabled();
+    expect(screen.getByText(item.prompt)).toBeInTheDocument();
+    fireEvent.click(button);
+    expect(send).toHaveBeenCalledOnce();
+    expect(screen.queryByTestId("turn-card-0")).toBeNull();
+  });
+
+  it("keeps a refused ordinary HTTP prompt in the composer without an optimistic turn", async () => {
+    const session = "compose-refusal-fixture";
+    const api = new HubApiClient();
+    vi.spyOn(api, "sendSessionPrompt").mockResolvedValue({
+      session_id: session, delivery_stage: "refused", delivered: false, delivery_error: "Prompt refused",
+    });
+    render(<ChatPane adapter="claude" agentName="ferris" sessionId={session} apiClient={api} turns={[]} />);
+    const composer = screen.getByRole("searchbox", { name: "Message" });
+    fireEvent.change(composer, { target: { value: "Keep this composer draft" } });
+    fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
+    await screen.findByText("Prompt refused");
+    expect(composer).toHaveValue("Keep this composer draft");
+    expect(screen.queryByTestId("turn-card-0")).toBeNull();
+  });
+
+  it.each(["edit", "cancel"] as const)("keeps the successor's queue after a delayed %s and old or refused socket events", async (action) => {
+    let session = "old-queue-session";
+    let isBusy = false;
+    let queue = [queued(session, "old-row", "Predecessor queue")];
+    let listen: ((frame: unknown) => void) | undefined;
+    const api = new HubApiClient({
+      fetchImpl: vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        const json = (body: unknown) => new Response(JSON.stringify(body));
+        if (url.endsWith("/auth/session")) return json({ authenticated: true, authority: { tier: "owner", login: "owner" } });
+        if (url.endsWith("/sessions")) return json({ sessions: [{ id: session, persona: "ferris", adapter: "claude", status: "active", source: "route" }] });
+        if (url.endsWith("/transcript")) return json({ session_id: session, queue, turns: [], is_busy: isBusy });
+        return json({});
+      }),
+    });
+    const socket = { setToken() {}, connect() {}, disconnect() {}, onStatusChange: () => () => {},
+      subscribe(topic: string, callback: (frame: unknown) => void) {
+        if (topic === "session") listen = callback;
+        return () => {};
+      },
+    } as unknown as HubWsClient;
+    let release!: (receipt: never) => void;
+    const pending = new Promise<never>((resolve) => { release = resolve; });
+    const mutate = vi.spyOn(api, action === "edit" ? "updateQueuedPrompt" : "cancelQueuedPrompt").mockReturnValue(pending);
+    const queueRead = vi.spyOn(api, "getSessionQueue");
+    render(<App apiClient={api} wsClient={socket} />);
+    await screen.findByText("Predecessor queue");
+    if (action === "edit") {
+      fireEvent.click(screen.getByTestId("queued-edit-old-row"));
+      fireEvent.change(screen.getByTestId("queued-edit-input-old-row"), { target: { value: "Delayed edit" } });
+      fireEvent.click(screen.getByTestId("queued-save-old-row"));
+    } else {
+      fireEvent.click(screen.getByTestId("queued-cancel-old-row"));
+    }
+    await waitFor(() => expect(mutate).toHaveBeenCalledOnce());
+
+    session = "new-queue-session";
+    queue = [queued(session, "new-row", "Successor queue")];
+    isBusy = true;
+    act(() => listen?.({ type: "event", topic: "session", event: "session_changed", data: {} }));
+    await screen.findByText("Successor queue");
+    const emit = (event: string, data: Partial<PromptResponse>) =>
+      listen?.({ type: "event", topic: "session", event, data });
+    await act(async () => {
+      const oldData = { session_id: "old-queue-session", persona: "ferris",
+        effective_body: "Stale optimistic content", delivered: true, queue: [], is_busy: false };
+      emit("prompt_sent", oldData);
+      emit("queue_updated", oldData);
+      emit("prompt_sent", { session_id: session, persona: "ferris", effective_body: "Refused optimistic content",
+        delivery_stage: "refused", delivered: false, is_busy: true, queue });
+      release({ session_id: "old-queue-session", queue: [], is_busy: false } as never);
+      await pending;
+    });
+    expect(queueRead).not.toHaveBeenCalled();
+    expect(screen.getByText("Successor queue")).toBeInTheDocument();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+    expect(screen.queryByText("Stale optimistic content")).toBeNull();
+    expect(screen.queryByText("Refused optimistic content")).toBeNull();
+  });
+});
+
 describe("Compact Context button", () => {
   it("shows the meter and keeps compact disabled below 50%", () => {
     const { rerender } = render(
@@ -294,7 +451,7 @@ describe("Compact Context button", () => {
     const apiClient = new HubApiClient({
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
-    const onSendPrompt = vi.fn(async () => undefined);
+    const onSendPrompt = vi.fn(async () => ({ session_id: "sess-ferris-01", delivered: true }));
 
     render(
       <ChatPane
@@ -323,6 +480,36 @@ describe("Compact Context button", () => {
     });
     expect(checkpointCalls).toEqual(["/api/v1/state/checkpoint"]);
     expect(await screen.findByTestId("compact-feedback")).toHaveTextContent("Sent /compact");
+  });
+
+  it.each([
+    ["callback", "refused"], ["callback", "unconfirmed"], ["callback", undefined],
+    ["HTTP", "refused"], ["HTTP", "unconfirmed"], ["HTTP", undefined],
+  ] as const)("does not show compaction success for a %s receipt without acceptance (%s)", async (route, stage) => {
+    const receipt = {
+      session_id: "compact-receipt-fixture",
+      ...(stage ? { delivery_stage: stage, delivered: false } : {}),
+      ...(stage === "refused" ? { delivery_error: "Adapter refused compaction" } : {}),
+    };
+    const apiClient = new HubApiClient();
+    vi.spyOn(apiClient, "createStateCheckpoint").mockResolvedValue({} as never);
+    vi.spyOn(apiClient, "sendSessionPrompt").mockResolvedValue(receipt);
+    render(
+      <ChatPane
+        agentName="compact-fixture"
+        adapter="claude"
+        sessionId="compact-receipt-fixture"
+        contextUsage={{ used_tokens: 150_000, max_tokens: 200_000 }}
+        agentSettingsOpen
+        turns={[]}
+        apiClient={apiClient}
+        onSendPrompt={route === "callback" ? async () => receipt : undefined}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("compact-context-btn"));
+    await screen.findByText(stage === "refused" ? "Adapter refused compaction" : /Delivery unconfirmed/);
+    expect(screen.queryByText("Sent /compact")).toBeNull();
+    expect(screen.queryByTestId("turn-card-0")).toBeNull();
   });
 
   it("still dispatches /compact when the checkpoint call fails", async () => {
@@ -905,7 +1092,8 @@ describe("Agent switch transcript isolation", () => {
       }
       if (url.includes("/prompt") && init?.method === "POST") {
         return json({
-          status: "delivered",
+          status: "sent",
+          delivered: true,
           queued: false,
           is_busy: true,
           effective_body: "Fast operator prompt",
@@ -1070,7 +1258,9 @@ describe("Agent switch transcript isolation", () => {
       }
       if (url.includes("/queue/q-1/send") && init?.method === "POST") {
         return json({
-          status: "delivered",
+          session_id: "sess-ferris",
+          status: "sent",
+          delivered: true,
           prompt: "Force-sent queued prompt",
           effective_body: "Force-sent queued prompt",
           queue: [],
@@ -1148,6 +1338,7 @@ describe("Agent switch transcript isolation", () => {
           session_id: "sess-ferris",
           persona: "ferris",
           effective_body: "Auto-drained queue prompt via WS",
+          delivered: true,
         },
       });
     });

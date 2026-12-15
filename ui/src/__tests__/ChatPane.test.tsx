@@ -68,7 +68,7 @@ describe("ChatPane", () => {
         { ...prompt, id: "unconfirmed", prompt: "Fifth: outcome unclear", delivery_state: "unconfirmed", created_at: "2026-12-06T03:00:00Z" },
         { ...prompt, id: "sending", prompt: "Sixth: dispatching", delivery_state: "sending" },
       ];
-      render(<ChatPane agentName="ferris" sessionId={prompt.session_id} turns={[]} queue={queue} />);
+      render(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="ferris" sessionId={prompt.session_id} turns={[]} queue={queue} />);
       const row = (id: string) => within(screen.getByTestId(`queued-prompt-item-${id}`));
 
       for (const item of queue) {
@@ -102,7 +102,7 @@ describe("ChatPane", () => {
       created_at: "2026-12-06T03:00:00Z", delivery_state: "unconfirmed",
     };
     const view = (queue: QueuedOperatorPrompt[], queueEpoch: string | undefined, scope: string, current = true) =>
-      <ChatPane agentName="ferris" sessionId="diagnostics" turns={[]} queue={queue} queueEpoch={queueEpoch}
+      <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="ferris" sessionId="diagnostics" turns={[]} queue={queue} queueEpoch={queueEpoch}
         queueObservationCurrent={current} queueDiagnosticScope={scope} />;
     const { rerender } = render(view([item], "epoch-a", "route-a"));
     const diagnostics = () => screen.getByTestId("queued-diagnostics-opaque-queue-id");
@@ -133,7 +133,7 @@ describe("ChatPane", () => {
       created_at: "2026-12-06T03:00:00Z", delivery_state: "refused",
       codex_thread_unavailable: reason, delivery_error: privateDetail,
     }]));
-    render(<ChatPane agentName="ferris" sessionId="codex-queue-reload" turns={[]} queue={queue} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="ferris" sessionId="codex-queue-reload" turns={[]} queue={queue} />);
     const row = within(screen.getByTestId("queued-prompt-item-refused-on-reload"));
     expect(row.getByRole("status")).toHaveTextContent(message);
     expect(row.queryByText(privateDetail)).not.toBeInTheDocument();
@@ -183,7 +183,7 @@ describe("ChatPane", () => {
     } });
     const rejectCallback = async () => { sends++; await pending; throw new Error("fixture refusal"); };
     window.localStorage.setItem(ALWAYS_SEND_NOW_STORAGE_KEY, "true");
-    const pane = (sessionId: string) => <ChatPane agentName="freya" adapter="codex" sessionId={sessionId} turns={[]}
+    const pane = (sessionId: string) => <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="freya" adapter="codex" sessionId={sessionId} turns={[]}
       queue={queued && sessionId === target ? [{ id: "lost-queued", session_id: target, prompt: "submitted once", by: "ferris", created_at: "2026-11-06T00:00:00Z" }] : []}
       {...(callback ? {
         onSendPrompt: failure === "callback" ? rejectCallback : (id, payload) => apiClient.sendSessionPrompt(id, payload),
@@ -261,7 +261,7 @@ describe("ChatPane", () => {
         }), { status: refusal === "http403" ? 403 : 200 });
       } });
       window.localStorage.setItem(ALWAYS_SEND_NOW_STORAGE_KEY, "true");
-      const pane = <ChatPane agentName="freya" adapter="codex" sessionId={target} turns={[]}
+      const pane = <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="freya" adapter="codex" sessionId={target} turns={[]}
         queue={queued ? ["first", "second"].map((id) => ({ id, session_id: target, prompt: `${id} input`,
           by: "ferris", created_at: "2026-11-06T00:00:00Z" })) : []}
         {...(callback ? {
@@ -317,7 +317,7 @@ describe("ChatPane", () => {
     const onSendQueuedNow = vi.fn().mockResolvedValue({
       session_id: target, queued: false, delivered: true, delivery_stage,
     });
-    const pane = (turns: TranscriptTurn[]) => <ChatPane agentName="ferris" adapter="codex" sessionId={target}
+    const pane = (turns: TranscriptTurn[]) => <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="ferris" adapter="codex" sessionId={target}
       turns={turns} onSendPrompt={onSendPrompt} onSendQueuedNow={onSendQueuedNow}
       queue={queued && turns.length === 0 ? [{ id: "historical-prompt", session_id: target,
         prompt: "Check messaging progress.", by: "operator", created_at: "2026-11-06T14:01:21Z" }] : []} />;
@@ -381,7 +381,7 @@ describe("ChatPane", () => {
           return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
         });
         const apiClient = new HubApiClient({ fetchImpl: fetchImpl as typeof fetch });
-        const pane = (sessionId: string) => <ChatPane agentName="freya" adapter="codex" sessionId={sessionId} turns={[]}
+        const pane = (sessionId: string) => <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="freya" adapter="codex" sessionId={sessionId} turns={[]}
           queue={queued && sessionId === target ? [{ id: "pending-receipt", session_id: target, prompt: "queued fixture", by: "ferris", created_at: "2026-11-06T00:00:00Z" }] : []}
           {...(useApi ? { apiClient } : { onSendPrompt, onSendQueuedNow })} />;
         const view = render(pane(target));
@@ -421,7 +421,7 @@ describe("ChatPane", () => {
     const response = new Promise<unknown>((resolve) => { resolveSend = resolve; });
     const onSendPrompt = vi.fn(() => response);
     const onSendQueuedNow = vi.fn(() => response);
-    const pane = <ChatPane agentName="freya" adapter="codex" sessionId={target} turns={[]} onSendPrompt={onSendPrompt} onSendQueuedNow={onSendQueuedNow}
+    const pane = <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="freya" adapter="codex" sessionId={target} turns={[]} onSendPrompt={onSendPrompt} onSendQueuedNow={onSendQueuedNow}
       queue={queued ? [{ id: "unmounted-receipt", session_id: target, prompt: "queued fixture", by: "ferris", created_at: "2026-11-06T00:00:00Z" }] : []} />;
     const view = render(pane);
     if (queued) fireEvent.click(screen.getByTestId("queued-send-now-unmounted-receipt"));
@@ -474,7 +474,7 @@ describe("ChatPane", () => {
   it.each(["vendor_queued", "app_server_accepted", "unconfirmed"])("shows explicit queued Send now %s outcome without retry", async (delivery_stage) => {
     const onSendQueuedNow = vi.fn().mockResolvedValue({ session_id: "codex-queued", queued: delivery_stage === "unconfirmed",
       delivered: delivery_stage !== "unconfirmed", delivery_stage });
-    render(<ChatPane agentName="freya" adapter="codex" sessionId="codex-queued" turns={[]}
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="freya" adapter="codex" sessionId="codex-queued" turns={[]}
       queue={[{ id: "fixture-queue", session_id: "codex-queued", prompt: "queued fixture", by: "ferris", created_at: "2026-11-06T00:00:00Z" }]}
       onSendQueuedNow={onSendQueuedNow} />);
     fireEvent.click(screen.getByTestId("queued-send-now-fixture-queue"));
@@ -1137,7 +1137,7 @@ describe("ChatPane", () => {
     ];
 
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="ferris"
         agentDisplayName="Ferris"
         adapter="antigravity"
@@ -1342,7 +1342,7 @@ describe("ChatPane", () => {
   it("allows editing a queued message in-place before it leaves the queue", async () => {
     const onUpdateQueued = vi.fn().mockResolvedValue(undefined);
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="ferris"
         agentDisplayName="Ferris"
         adapter="antigravity"
@@ -2289,20 +2289,20 @@ describe("standalone transcript ownership and availability", () => {
   });
   it.each(["refusal", "hold", "cancel", "edit"] as const)("keeps a newer independent %s observation when an older transcript completes", async (operation) => {
     const { pane, reads, client, body } = setup();
-    const item = { id: "guarded", session_id: "session-a", prompt: "Original queue", by: "owner", created_at: "now" };
+    const item = { id: `guarded-${operation}`, session_id: "session-a", prompt: "Original queue", by: "owner", created_at: "now" };
     const reply = deferred<import("../types/api").PromptResponse>();
     if (operation === "cancel") vi.spyOn(client, "cancelQueuedPrompt").mockReturnValue(reply.promise as never);
     else if (operation === "edit") vi.spyOn(client, "updateQueuedPrompt").mockReturnValue(reply.promise as never);
     else vi.spyOn(client, "sendQueuedPromptNow").mockReturnValue(reply.promise);
-    render(pane());
+    render(pane("session-a", "freya", { tier: "owner", login: "owner" }));
     await act(async () => reads[0].resolve(body(history, { queue: [item], is_busy: false })));
     fireEvent.click(screen.getByTestId("chat-refresh-btn"));
     expect(screen.getByTestId("chat-refresh-btn")).toBeDisabled();
     if (operation === "edit") {
-      fireEvent.click(screen.getByTestId("queued-edit-guarded"));
-      fireEvent.change(screen.getByTestId("queued-edit-input-guarded"), { target: { value: "Edited queue" } });
-      fireEvent.click(screen.getByTestId("queued-save-guarded"));
-    } else fireEvent.click(screen.getByTestId(operation === "cancel" ? "queued-cancel-guarded" : "queued-send-now-guarded"));
+      fireEvent.click(screen.getByTestId(`queued-edit-${item.id}`));
+      fireEvent.change(screen.getByTestId(`queued-edit-input-${item.id}`), { target: { value: "Edited queue" } });
+      fireEvent.click(screen.getByTestId(`queued-save-${item.id}`));
+    } else fireEvent.click(screen.getByTestId(`queued-${operation === "cancel" ? "cancel" : "send-now"}-${item.id}`));
     const queue = operation === "cancel" ? [] : [{ ...item, prompt: operation === "edit" ? "Edited queue" : item.prompt,
       ...(operation === "refusal" || operation === "hold" ? { delivery_state: operation === "refusal" ? "refused" : "unconfirmed" } : {}) }];
     await act(async () => reply.resolve({ session_id: "session-a", delivered: false, delivery_stage: operation === "refusal" ? "refused" : "unconfirmed",
@@ -2316,7 +2316,7 @@ describe("standalone transcript ownership and availability", () => {
     expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
     if (operation === "cancel") expect(screen.queryByText("Original queue")).toBeNull();
     else if (operation === "edit") expect(screen.getByText("Edited queue")).toBeInTheDocument();
-    else expect(screen.getByTestId("queued-send-now-guarded")).toBeDisabled();
+    else expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled();
   });
   it("keeps a confirmed optimistic send before any successful transcript through an unavailable followup", async () => {
     const { pane, reads, client, body } = setup();

@@ -563,6 +563,9 @@ export interface SavedPromptAttachment {
 }
 
 export interface QueuedOperatorPrompt {
+  delivery_state?: "pending" | "sending" | "unconfirmed" | "refused";
+  delivery_error?: string | null;
+  retained_as_draft?: boolean;
   id: string;
   session_id: string;
   persona?: string | null;
@@ -731,10 +734,14 @@ export interface PromptRequest {
 export interface PromptResponse {
   session_id: string;
   persona?: string | null;
-  status?: "sent" | "queued";
+  status?: "sent" | "queued" | "delivery_failed";
   queued?: boolean;
   is_busy?: boolean;
+  /** Transport compatibility only; never proof of model consumption. */
   delivered?: boolean;
+  delivery_stage?: "transport_accepted" | "vendor_queued" | "app_server_accepted" | "compaction_accepted" | "refused" | "unconfirmed" | "not_connected" | "held";
+  hold_reason?: string | null;
+  delivery_error?: string | null;
   prompt_id?: string;
   prompt?: string;
   effective_body?: string;
@@ -744,6 +751,71 @@ export interface PromptResponse {
   message?: WireMessage;
   receipts?: WireReceipt[];
   attachments?: SavedPromptAttachment[];
+}
+
+/** Explicit uncertainty is handled without restoring a draft that might deliver twice. */
+export function isPromptDeliveryFailure(response?: Partial<PromptResponse>): boolean {
+  if (!response) return false;
+  if (response.status === "queued" && !response.delivery_stage) return false;
+  if (response.delivery_stage === "held") {
+    // A zero-key hold only retains the submission if it entered the queue.
+    return response.queued === false && response.status !== "queued";
+  }
+  if (["transport_accepted", "vendor_queued", "app_server_accepted", "compaction_accepted", "unconfirmed"].includes(response.delivery_stage ?? "")) return false;
+  return response.delivery_stage === "refused" || response.delivery_stage === "not_connected" ||
+    response.status === "delivery_failed" || response.delivered === false;
+}
+
+export function isPromptQueued(response?: Partial<PromptResponse>): boolean {
+  return response?.queued === true || response?.status === "queued";
+}
+
+/** Only positive transport or vendor evidence can create an optimistic turn. */
+export function hasPromptDeliveryAcceptance(response?: Partial<PromptResponse>): boolean {
+  if (!response || isPromptQueued(response) || isPromptDeliveryFailure(response)) return false;
+  switch (response.delivery_stage) {
+    case "unconfirmed":
+    case "held":
+      return false;
+    case "transport_accepted":
+    case "vendor_queued":
+    case "app_server_accepted":
+    case "compaction_accepted":
+      return true;
+    default:
+      return response.delivered === true;
+  }
+}
+
+export const UNCONFIRMED_PROMPT_DELIVERY =
+  "Delivery unconfirmed. Check the session before resending; no automatic retry was made.";
+
+export function composerHoldDetail(reason?: string | null): string {
+  switch (reason) {
+    case "session_busy": return "the session is busy";
+    case "composer_unlocated": return "the session composer could not be located";
+    case "composer_suggestion": return "the session composer shows an inline suggestion";
+    default: return "the session composer is occupied";
+  }
+}
+
+/** Historical submission evidence, not the current queue or model-consumption state. */
+export function promptDeliveryStatus(response?: PromptResponse): string | null {
+  switch (response?.delivery_stage) {
+    case "vendor_queued": return "Submitted to Codex queue.";
+    case "app_server_accepted": return "Codex app server accepted the submission for the targeted turn. This receipt does not confirm model consumption.";
+    case "unconfirmed": return UNCONFIRMED_PROMPT_DELIVERY;
+    case "held": {
+      const detail = composerHoldDetail(response.hold_reason);
+      if (isPromptDeliveryFailure(response)) {
+        return response.hold_reason
+          ? `Nothing was sent or queued because ${detail}. Check the session and try again.`
+          : "FerroDeck could not use the session composer. Nothing was sent or queued.";
+      }
+      return `Held: ${detail}, so nothing was sent.`;
+    }
+    default: return null;
+  }
 }
 
 export type SessionPromptResponse = PromptResponse;

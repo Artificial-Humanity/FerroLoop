@@ -61,6 +61,7 @@ import {
 } from "./lib/accessibility";
 import {
   DEFAULT_WORKSPACE_AGENTS,
+  hasPromptDeliveryAcceptance,
   type AgentLivenessItem,
   type AgentRecord,
   type AuthSessionResponse,
@@ -142,10 +143,20 @@ export {
   type ThemeMode,
 };
 
+interface PromptSelection {
+  client: HubApiClient;
+  token: string | null;
+  authority: HubAuthority | null;
+  agentKey: string;
+  explicitSession: string | null;
+  sessionId: string | null;
+}
+
 export interface OptimisticPrompt {
   content: string;
   sentAt: number;
   agentKey?: string;
+  sessionId?: string | null;
 }
 
 export const OPTIMISTIC_PROMPT_TTL_MS = 60_000;
@@ -168,13 +179,15 @@ export function pruneOptimisticPrompts(
   turns: TranscriptTurn[],
   nowMs: number = Date.now(),
   currentAgentKey?: string | null,
+  currentSessionId?: string | null,
 ): OptimisticPrompt[] {
   const activeKey = (currentAgentKey ?? "").trim().toLowerCase();
   return prompts.filter((p) => {
     if (!p || !p.content?.trim()) return false;
     if (nowMs - p.sentAt > OPTIMISTIC_PROMPT_TTL_MS) return false;
     const promptKey = (p.agentKey ?? "").trim().toLowerCase();
-    const matchesActive = !activeKey || !promptKey || promptKey === activeKey;
+    const matchesActive = (!activeKey || !promptKey || promptKey === activeKey) &&
+      (currentSessionId === undefined || p.sessionId === undefined || p.sessionId === currentSessionId);
     if (matchesActive && isPromptOnDisk(turns, p.content)) {
       return false;
     }
@@ -193,6 +206,7 @@ export function preserveOptimisticTurn(
   optimistic: OptimisticPrompt | OptimisticPrompt[] | null | undefined,
   nowMs: number = Date.now(),
   currentAgentKey?: string | null,
+  currentSessionId?: string | null,
 ): TranscriptTurn[] {
   const rawList: OptimisticPrompt[] = Array.isArray(optimistic)
     ? optimistic
@@ -211,6 +225,7 @@ export function preserveOptimisticTurn(
     if (activeKey && itemKey && itemKey !== activeKey) {
       continue;
     }
+    if (currentSessionId !== undefined && item.sessionId !== undefined && item.sessionId !== currentSessionId) continue;
     if (isPromptOnDisk(turns, item.content)) {
       continue;
     }
@@ -657,6 +672,29 @@ export const App: React.FC<AppProps> = ({
   const refreshInFlightRef = useRef<boolean>(false);
   const tornDownTargetsRef = useRef<Set<string>>(new Set());
   const loggedOutRef = useRef<boolean>(false);
+  const selectionRef = useRef<PromptSelection | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const editedQueueSelections = useRef(new WeakSet<PromptSelection>());
+  const queueObservationRef = useRef(0);
+  const ownsSelection = useCallback((selection: PromptSelection | null) =>
+    Boolean(selection && selectionRef.current === selection && mountedRef.current && !loggedOutRef.current &&
+      selection.token === selection.client.getToken() &&
+      selection.agentKey === selectedAgentNameRef.current.trim().toLowerCase() &&
+      selection.explicitSession === selectedSessionIdRef.current), []);
+  const updateQueue = useCallback((
+    observation: { queue?: unknown; is_busy?: unknown },
+    selection: PromptSelection | null,
+  ) => {
+    if (!ownsSelection(selection)) return;
+    if (!Array.isArray(observation.queue) && typeof observation.is_busy !== "boolean") return;
+    queueObservationRef.current += 1;
+    if (Array.isArray(observation.queue)) setSessionQueue(observation.queue as QueuedOperatorPrompt[]);
+    if (typeof observation.is_busy === "boolean") setIsSessionBusy(observation.is_busy);
+  }, [ownsSelection]);
   const pairInFlightRef = useRef<Promise<AuthSessionResponse> | null>(null);
   const [lastSeenAssistantTurnIndex, setLastSeenAssistantTurnIndex] =
     useState<Record<string, number>>(readInitialLastSeenAssistantTurn);
@@ -711,7 +749,7 @@ export const App: React.FC<AppProps> = ({
   );
 
   const recordOptimisticPrompt = useCallback(
-    (content: string, agentKey?: string | null, sentAt: number = Date.now()) => {
+    (content: string, agentKey: string | null, sessionId: string | null, sentAt: number = Date.now()) => {
       const trimmed = (content || "").trim();
       if (!trimmed) return;
       const normalizedKey = (agentKey ?? "").trim().toLowerCase();
@@ -722,13 +760,14 @@ export const App: React.FC<AppProps> = ({
         (p) =>
           p.content.trim() === trimmed &&
           (p.agentKey ?? "").trim().toLowerCase() === normalizedKey &&
-          Math.abs(sentAt - p.sentAt) < 3_000,
+          p.sessionId === sessionId && Math.abs(sentAt - p.sentAt) < 3_000,
       );
       if (!duplicate) {
         current.push({
           content,
           sentAt,
           agentKey: normalizedKey || undefined,
+          sessionId,
         });
       }
       optimisticPromptRef.current = current;
@@ -776,12 +815,14 @@ export const App: React.FC<AppProps> = ({
       optimisticPromptRef.current,
       nowMs,
       activeKey,
+      selectionRef.current?.sessionId ?? null,
     );
     optimisticPromptRef.current = pruneOptimisticPrompts(
       optimisticPromptRef.current,
       turns,
       nowMs,
       activeKey,
+      selectionRef.current?.sessionId ?? null,
     );
     setTranscriptTurns(merged);
   }, []);
@@ -952,11 +993,11 @@ export const App: React.FC<AppProps> = ({
       try {
         const requestedAgentName = selectedAgentNameRef.current;
         const requestedAgentKey = requestedAgentName.trim().toLowerCase();
-        const requestedSessionId = selectedSessionIdRef.current;
+        const selection = selectionRef.current;
+        const observedQueue = queueObservationRef.current;
+        const requestedSessionId = selection?.sessionId;
         const sessRes = await apiClient.getSessions().catch(() => null);
-        if (loggedOutRef.current) {
-          return;
-        }
+        if (!ownsSelection(selection)) return;
         const rawList = sessRes?.sessions ?? [];
         const list = rawList.filter(
           (s) =>
@@ -979,48 +1020,18 @@ export const App: React.FC<AppProps> = ({
             : null;
         if (targetId) {
           const trRes = await apiClient.getSessionTranscript(targetId).catch(() => null);
-          if (loggedOutRef.current) {
-            return;
-          }
-          if (trRes) {
-            const targetPersona =
-              list.find((session) => session.id === targetId)?.persona ??
-              (list.some(
-                (session) =>
-                  (session.persona ?? "").toLowerCase() ===
-                  targetId.toLowerCase(),
-              )
-                ? targetId
-                : requestedAgentKey);
-            if (trRes.turns) {
-              recordTranscript(targetPersona, trRes.turns);
-            }
-            if (trRes.context_usage !== undefined) {
-              recordAgentContextUsage(targetPersona, trRes.context_usage);
-            }
-            recordAgentBusy(
-              targetPersona,
-              typeof trRes.is_busy === "boolean"
-                ? trRes.is_busy
-                : hasTrailingIncompleteWork(trRes.turns ?? []),
-            );
-            const stillSameTarget =
-              selectedAgentNameRef.current.trim().toLowerCase() === requestedAgentKey &&
-              selectedSessionIdRef.current === requestedSessionId &&
-              targetPersona.trim().toLowerCase() === selectedAgentNameRef.current.trim().toLowerCase();
-            if (stillSameTarget) {
-              if (trRes.turns) {
-                applyTranscriptTurns(trRes.turns);
-              }
-              setSessionContextUsage(trRes.context_usage ?? null);
-              setSessionQuotaUsage(trRes.quota_usage ?? null);
-              if (typeof trRes.is_busy === "boolean") {
-                setIsSessionBusy(trRes.is_busy);
-              }
-              if (Array.isArray(trRes.queue)) {
-                setSessionQueue(trRes.queue);
-              }
-            }
+          if (!ownsSelection(selection)) return;
+          if (trRes && (!selection?.sessionId || (
+            targetId === selection.sessionId && trRes.session_id === selection.sessionId
+          ))) {
+            if (trRes.turns) recordTranscript(requestedAgentKey, trRes.turns);
+            if (trRes.context_usage !== undefined) recordAgentContextUsage(requestedAgentKey, trRes.context_usage);
+            recordAgentBusy(requestedAgentKey, typeof trRes.is_busy === "boolean"
+              ? trRes.is_busy : hasTrailingIncompleteWork(trRes.turns ?? []));
+            if (trRes.turns) applyTranscriptTurns(trRes.turns);
+            setSessionContextUsage(trRes.context_usage ?? null);
+            setSessionQuotaUsage(trRes.quota_usage ?? null);
+            if (queueObservationRef.current === observedQueue) updateQueue(trRes, selection);
           }
         }
       } catch {
@@ -1043,6 +1054,8 @@ export const App: React.FC<AppProps> = ({
       recordTranscript,
       recordAgentBusy,
       recordAgentContextUsage,
+      ownsSelection,
+      updateQueue,
     ],
   );
   refreshSessionsAndTranscriptRef.current = refreshSessionsAndTranscript;
@@ -1080,6 +1093,9 @@ export const App: React.FC<AppProps> = ({
   const loadAllInitialState = useCallback(async () => {
     loggedOutRef.current = false;
     setLoading(true);
+    const clientToken = apiClient.getToken();
+    const ownsLoad = () => mountedRef.current && !loggedOutRef.current && apiClient.getToken() === clientToken &&
+      selectionRef.current?.client === apiClient;
     try {
       const [
         agentsRes,
@@ -1108,6 +1124,8 @@ export const App: React.FC<AppProps> = ({
         apiClient.fetchNodes().catch(() => null),
         apiClient.getSettings().catch(() => null),
       ]);
+
+      if (!ownsLoad()) return;
 
       if (settingsRes?.timezone) {
         setActiveTimeZone(settingsRes.timezone);
@@ -1156,54 +1174,41 @@ export const App: React.FC<AppProps> = ({
         setStats(statsRes);
       }
 
-      const initialAgentName = selectedAgentNameRef.current;
-      const initialKey = initialAgentName.trim().toLowerCase();
-      const initialSessionId = selectedSessionIdRef.current;
-      const matchedSessionId =
-        initialSessionId ??
-        sessionsRes?.sessions?.find((s) => (s.persona ?? "").toLowerCase() === initialKey)?.id ??
-        agentsRes?.routes?.find((r) => (r.persona ?? "").toLowerCase() === initialKey)?.id ??
-        initialAgentName;
-      if (
-        matchedSessionId &&
-        !tornDownTargetsRef.current.has(matchedSessionId.trim().toLowerCase()) &&
-        !tornDownTargetsRef.current.has(initialKey)
-      ) {
-        const trRes = await apiClient.getSessionTranscript(matchedSessionId).catch(() => null);
-        if (
-          trRes &&
-          !loggedOutRef.current &&
-          !tornDownTargetsRef.current.has(matchedSessionId.trim().toLowerCase()) &&
-          !tornDownTargetsRef.current.has(initialKey)
-        ) {
-          recordTranscript(initialAgentName, trRes.turns ?? []);
-          if (trRes.context_usage !== undefined) {
-            recordAgentContextUsage(initialAgentName, trRes.context_usage);
-          }
-          recordAgentBusy(
-            initialAgentName,
-            typeof trRes.is_busy === "boolean"
-              ? trRes.is_busy
-              : hasTrailingIncompleteWork(trRes.turns ?? []),
-          );
-          if (
-            selectedAgentNameRef.current.trim().toLowerCase() === initialKey &&
-            selectedSessionIdRef.current === initialSessionId
-          ) {
-            applyTranscriptTurns(trRes.turns ?? []);
-            setSessionQueue(trRes.queue ?? []);
-            setIsSessionBusy(Boolean(trRes.is_busy));
-            setSessionContextUsage(trRes.context_usage ?? null);
-            setSessionQuotaUsage(trRes.quota_usage ?? null);
-          }
-        }
+      const selection = selectionRef.current;
+      if (!selection || !ownsSelection(selection)) return;
+      const observedQueue = queueObservationRef.current;
+      const { agentKey, sessionId } = selection;
+      const matchedSessionId = sessionId ??
+        sessionsRes?.sessions?.find((session) => session.persona?.toLowerCase() === agentKey)?.id ??
+        agentsRes?.routes?.find((route) => route.persona?.toLowerCase() === agentKey)?.id ??
+        agentKey;
+      if (!matchedSessionId || tornDownTargetsRef.current.has(matchedSessionId.toLowerCase()) ||
+        tornDownTargetsRef.current.has(agentKey)) return;
+      const transcript = await apiClient.getSessionTranscript(matchedSessionId).catch(() => null);
+      if (!transcript || !ownsSelection(selection) ||
+        (sessionId && transcript.session_id && transcript.session_id !== sessionId) ||
+        tornDownTargetsRef.current.has(matchedSessionId.toLowerCase()) ||
+        tornDownTargetsRef.current.has(agentKey)) return;
+
+      recordTranscript(agentKey, transcript.turns ?? []);
+      if (transcript.context_usage !== undefined) {
+        recordAgentContextUsage(agentKey, transcript.context_usage);
       }
+      recordAgentBusy(agentKey, transcript.is_busy ?? hasTrailingIncompleteWork(transcript.turns ?? []));
+      applyTranscriptTurns(transcript.turns ?? []);
+      if (queueObservationRef.current === observedQueue) {
+        updateQueue({ queue: transcript.queue ?? [], is_busy: Boolean(transcript.is_busy) }, selection);
+      }
+      setSessionContextUsage(transcript.context_usage ?? null);
+      setSessionQuotaUsage(transcript.quota_usage ?? null);
     } finally {
-      setLoading(false);
+      if (ownsLoad()) setLoading(false);
     }
   }, [
     apiClient,
     applyTranscriptTurns,
+    ownsSelection,
+    updateQueue,
     scanBackgroundTranscripts,
     recordTranscript,
     recordAgentBusy,
@@ -1301,52 +1306,29 @@ export const App: React.FC<AppProps> = ({
     const unsubWire = wsClient.subscribe("wire", () => {
       void refreshWireAndRoster();
     });
+    const subscribedClient = apiClient;
     const unsubSession = wsClient.subscribe("session", (frame) => {
-      if (
-        frame?.event === "prompt_sent" &&
-        frame.data &&
-        typeof frame.data === "object"
-      ) {
+      const selection = selectionRef.current;
+      if (selection?.client !== subscribedClient || !selection.authority || !ownsSelection(selection)) return;
+      if ((frame?.event === "prompt_sent" || frame?.event === "queue_updated") &&
+        frame.data && typeof frame.data === "object") {
         const data = frame.data as Record<string, unknown>;
-        const rawContent = (
-          typeof data.effective_body === "string" && data.effective_body.trim()
-            ? data.effective_body
-            : typeof data.prompt === "string"
-              ? data.prompt
-              : ""
-        ).trim();
-        const rawPersona =
-          typeof data.persona === "string"
-            ? data.persona.trim().toLowerCase()
-            : "";
-        const rawSessionId =
-          typeof data.session_id === "string" ? data.session_id.trim() : "";
-        const activeKey = selectedAgentNameRef.current.trim().toLowerCase();
-        const targetAgentKey =
-          rawPersona ||
-          (rawSessionId && rawSessionId === selectedSessionIdRef.current
-            ? activeKey
-            : "");
-        if (rawContent) {
-          recordOptimisticPrompt(rawContent, targetAgentKey || activeKey);
-          if (!targetAgentKey || targetAgentKey === activeKey) {
-            setTranscriptTurns((prev) =>
-              preserveOptimisticTurn(
-                prev,
-                optimisticPromptRef.current,
-                Date.now(),
-                activeKey,
-              ),
-            );
+        const sessionId = typeof data.session_id === "string" ? data.session_id.trim() : "";
+        const persona = typeof data.persona === "string" ? data.persona.trim().toLowerCase() : "";
+        const matches = sessionId
+          ? sessionId === selection.sessionId && (!persona || persona === selection.agentKey)
+          : !selection.sessionId && Boolean(persona) && persona === selection.agentKey;
+        if (matches) {
+          if (frame.event === "prompt_sent" && hasPromptDeliveryAcceptance(data)) {
+            const content = typeof data.effective_body === "string" && data.effective_body.trim()
+              ? data.effective_body : typeof data.prompt === "string" ? data.prompt : "";
+            recordOptimisticPrompt(content, selection.agentKey, selection.sessionId);
+            setTranscriptTurns((previous) => preserveOptimisticTurn(
+              previous, optimisticPromptRef.current, Date.now(), selection.agentKey, selection.sessionId,
+            ));
           }
-        }
-        if (!targetAgentKey || targetAgentKey === activeKey) {
-          if (Array.isArray(data.queue)) {
-            setSessionQueue(data.queue as QueuedOperatorPrompt[]);
-          }
-          if (typeof data.is_busy === "boolean") {
-            setIsSessionBusy(data.is_busy);
-          }
+          // After an edit or removal, buffered frames cannot supersede a fresh queue read.
+          if (!editedQueueSelections.current.has(selection)) updateQueue(data, selection);
         }
       }
       void refreshSessionsAndTranscript();
@@ -1368,7 +1350,7 @@ export const App: React.FC<AppProps> = ({
       unsubWorkflow();
       wsClient.disconnect();
     };
-  }, [wsClient, apiClient, refreshWireAndRoster, refreshSessionsAndTranscript, refreshWorkflows]);
+  }, [wsClient, apiClient, refreshWireAndRoster, refreshSessionsAndTranscript, refreshWorkflows, ownsSelection, recordOptimisticPrompt, updateQueue]);
 
   // Load worktree diff when selectedWorktreeId changes
   useEffect(() => {
@@ -1416,13 +1398,9 @@ export const App: React.FC<AppProps> = ({
   const activeSession = useMemo(() => {
     const key = (selectedAgent?.name_key ?? "").toLowerCase();
     if (selectedSessionId) {
-      const explicit = sessions.find((s) => s.id === selectedSessionId);
-      if (
-        explicit &&
-        (!key || !explicit.persona || explicit.persona.toLowerCase() === key)
-      ) {
-        return explicit;
-      }
+      const explicit = sessions.find((session) => session.id === selectedSessionId);
+      return explicit && (!key || !explicit.persona || explicit.persona.toLowerCase() === key)
+        ? explicit : null;
     }
     if (!key) {
       return null;
@@ -1452,6 +1430,16 @@ export const App: React.FC<AppProps> = ({
     [liveness, activeAgentKey],
   );
   const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
+  const exactSessionId = selectedSessionId ?? activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  const activeToken = apiClient.getToken();
+  const priorSelection = selectionRef.current;
+  if (!priorSelection || priorSelection.client !== apiClient || priorSelection.token !== activeToken ||
+    priorSelection.authority !== authority || priorSelection.agentKey !== activeAgentKey ||
+    priorSelection.explicitSession !== selectedSessionId || priorSelection.sessionId !== exactSessionId) {
+    selectionRef.current = { client: apiClient, token: activeToken, authority, agentKey: activeAgentKey,
+      explicitSession: selectedSessionId, sessionId: exactSessionId };
+  }
+
   const activeAdapter = useMemo(() => {
     const candidates = [
       activeSession?.adapter,
@@ -1492,7 +1480,9 @@ export const App: React.FC<AppProps> = ({
   // Load transcript when activeSession or selectedAgentName changes
   useEffect(() => {
     const nextAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const selection = selectionRef.current;
+    const observedQueue = queueObservationRef.current;
+    const targetId = selection?.sessionId || selectedAgent?.name_key;
     if (
       loggedOutRef.current ||
       !targetId ||
@@ -1517,7 +1507,7 @@ export const App: React.FC<AppProps> = ({
       setIsSessionBusy(false);
       setSessionContextUsage(null);
       setSessionQuotaUsage(null);
-    } else if (selectedSessionIdRef.current !== null) {
+    } else {
       setTranscriptTurns([]);
       setSessionQueue([]);
       setIsSessionBusy(false);
@@ -1527,7 +1517,7 @@ export const App: React.FC<AppProps> = ({
     apiClient
       .getSessionTranscript(targetId)
       .then((res) => {
-        if (!cancelled && !loggedOutRef.current) {
+        if (!cancelled && ownsSelection(selection) && (!selection?.sessionId || res.session_id === selection.sessionId)) {
           applyTranscriptTurns(res.turns ?? []);
           recordTranscript(selectedAgent?.name_key, res.turns ?? []);
           recordAgentBusy(
@@ -1536,8 +1526,9 @@ export const App: React.FC<AppProps> = ({
               ? res.is_busy
               : hasTrailingIncompleteWork(res.turns ?? []),
           );
-          setSessionQueue(res.queue ?? []);
-          setIsSessionBusy(Boolean(res.is_busy));
+          if (observedQueue === queueObservationRef.current) {
+            updateQueue({ queue: res.queue ?? [], is_busy: Boolean(res.is_busy) }, selection);
+          }
           setSessionContextUsage(res.context_usage ?? null);
           if (res.context_usage !== undefined) {
             recordAgentContextUsage(selectedAgent?.name_key, res.context_usage);
@@ -1546,7 +1537,7 @@ export const App: React.FC<AppProps> = ({
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && ownsSelection(selection) && observedQueue === queueObservationRef.current) {
           setTranscriptTurns([]);
           setSessionQueue([]);
           setIsSessionBusy(false);
@@ -1557,7 +1548,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, activeSession?.id, selectedAgent?.name_key, authority?.tier, applyTranscriptTurns, recordTranscript, recordAgentContextUsage]);
+  }, [apiClient, exactSessionId, selectedAgent?.name_key, authority, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, ownsSelection, updateQueue]);
 
   // The hub emits no WebSocket event for raw transcript.jsonl appends, so
   // poll the active transcript while the chat is on screen.
@@ -1707,83 +1698,73 @@ export const App: React.FC<AppProps> = ({
     setPairingOpen(true);
   };
 
+  const matchesPromptReceipt = (selection: PromptSelection, sessionId?: string) =>
+    ownsSelection(selection) && (!selection.sessionId || !sessionId || selection.sessionId === sessionId);
+
+  const showAcceptedPrompt = (content: string, selection: PromptSelection) => {
+    recordOptimisticPrompt(content, selection.agentKey, selection.sessionId);
+    setTranscriptTurns((previous) => preserveOptimisticTurn(
+      previous, optimisticPromptRef.current, Date.now(), selection.agentKey, selection.sessionId,
+    ));
+  };
+
   const handleSendPrompt = async (targetId: string, payload: PromptRequest) => {
-    const res = await apiClient.sendSessionPrompt(targetId, payload);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
+    const selection = selectionRef.current;
+    const receipt = await apiClient.sendSessionPrompt(targetId, payload);
+    if (selection && matchesPromptReceipt(selection, receipt.session_id)) {
+      updateQueue(receipt, selection);
+      if (hasPromptDeliveryAcceptance(receipt)) {
+        showAcceptedPrompt(receipt.effective_body || payload.prompt, selection);
+      }
+      void refreshSessionsAndTranscript();
     }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
-    }
-    if (!res.queued && res.status !== "queued") {
-      const content = res.effective_body || payload.prompt;
-      const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
-        .trim()
-        .toLowerCase();
-      recordOptimisticPrompt(content, agentKey);
-      setTranscriptTurns((prev) =>
-        preserveOptimisticTurn(
-          prev,
-          optimisticPromptRef.current,
-          Date.now(),
-          selectedAgentNameRef.current,
-        ),
-      );
-    }
-    void refreshSessionsAndTranscript(targetId);
-    return res;
+    return receipt;
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) return;
-    const res = await apiClient.sendQueuedPromptNow(targetId, promptId);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
+    const selection = selectionRef.current;
+    const targetId = selection?.sessionId || selection?.agentKey;
+    if (!selection || selection.authority?.tier !== "owner" || !ownsSelection(selection) || !targetId) return;
+    const receipt = await apiClient.sendQueuedPromptNow(targetId, promptId);
+    if (matchesPromptReceipt(selection, receipt.session_id)) {
+      updateQueue(receipt, selection);
+      const content = receipt.effective_body || receipt.prompt;
+      if (content && hasPromptDeliveryAcceptance(receipt)) showAcceptedPrompt(content, selection);
+      void refreshSessionsAndTranscript();
     }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
+    return receipt;
+  };
+
+  const reconcileQueueMutation = async (selection: PromptSelection, sessionId?: string) => {
+    if (!matchesPromptReceipt(selection, sessionId)) return;
+    const target = selection.sessionId || sessionId || selection.agentKey;
+    const observationId = ++queueObservationRef.current;
+    const response = await apiClient.getSessionQueue(target).catch(() => null);
+    if (response && response.session_id === target && observationId === queueObservationRef.current) {
+      updateQueue(response, selection);
+    } else if (!response && ownsSelection(selection)) {
+      void refreshSessionsAndTranscript();
     }
-    const content = res.effective_body || res.prompt;
-    if (content) {
-      const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
-        .trim()
-        .toLowerCase();
-      recordOptimisticPrompt(content, agentKey);
-      setTranscriptTurns((prev) =>
-        preserveOptimisticTurn(
-          prev,
-          optimisticPromptRef.current,
-          Date.now(),
-          selectedAgentNameRef.current,
-        ),
-      );
-    }
-    void refreshSessionsAndTranscript(targetId);
   };
 
   const handleCancelQueued = async (promptId: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) return;
-    const res = await apiClient.cancelQueuedPrompt(targetId, promptId);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
-    }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
-    }
+    const selection = selectionRef.current;
+    const targetId = selection?.sessionId || selection?.agentKey;
+    if (!selection || selection.authority?.tier !== "owner" || !ownsSelection(selection) || !targetId) return;
+    editedQueueSelections.current.add(selection);
+    const receipt = await apiClient.cancelQueuedPrompt(targetId, promptId);
+    void reconcileQueueMutation(selection, receipt.session_id);
+    return receipt;
   };
 
   const handleUpdateQueued = async (promptId: string, prompt: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) return;
-    const res = await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
-    }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
-    }
+    const selection = selectionRef.current;
+    const targetId = selection?.sessionId || selection?.agentKey;
+    if (!selection || selection.authority?.tier !== "owner" || !ownsSelection(selection) || !targetId) return;
+    editedQueueSelections.current.add(selection);
+    const receipt = await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
+    void reconcileQueueMutation(selection, receipt.session_id);
+    return receipt;
   };
 
   const handleReviewPr = async (number: number, payload: PrReviewRequest) => {
@@ -1995,6 +1976,7 @@ export const App: React.FC<AppProps> = ({
                     optimisticPromptRef.current,
                     Date.now(),
                     nextKey,
+                    null,
                   ),
                 );
                 setSessionQueue([]);
@@ -2167,7 +2149,8 @@ export const App: React.FC<AppProps> = ({
             executionMode={
               activeSession?.execution_mode ?? activeRoute?.execution_mode
             }
-            sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+            sessionId={exactSessionId}
+            authority={authority}
             turns={transcriptTurns}
             contextUsage={sessionContextUsage}
             quotaUsage={sessionQuotaUsage ?? activeSession?.quota_usage ?? null}
@@ -2265,6 +2248,7 @@ export const App: React.FC<AppProps> = ({
               optimisticPromptRef.current,
               Date.now(),
               nextKey,
+              null,
             ),
           );
           setSessionQueue([]);
@@ -2439,6 +2423,7 @@ export const App: React.FC<AppProps> = ({
                   optimisticPromptRef.current,
                   Date.now(),
                   nextKey,
+                  null,
                 ),
               );
               setSessionQueue([]);
@@ -2503,7 +2488,8 @@ export const App: React.FC<AppProps> = ({
             executionMode={
               activeSession?.execution_mode ?? activeRoute?.execution_mode
             }
-            sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+            sessionId={exactSessionId}
+            authority={authority}
             turns={transcriptTurns}
             contextUsage={sessionContextUsage}
             quotaUsage={sessionQuotaUsage ?? activeSession?.quota_usage ?? null}

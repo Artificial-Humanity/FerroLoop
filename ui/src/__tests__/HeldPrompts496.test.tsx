@@ -64,7 +64,7 @@ describe("held operator prompts (#496 defect 1)", () => {
       effective_body: effectiveBody,
       queue,
     });
-    render(<ChatPane agentName="kayla" adapter="claude" sessionId={target} apiClient={client} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="kayla" adapter="claude" sessionId={target} apiClient={client} />);
     await screen.findByTestId("chat-empty-state");
 
     const composer = screen.getByLabelText("Message");
@@ -90,7 +90,7 @@ describe("held operator prompts (#496 defect 1)", () => {
     ["composer_unlocated", "the session composer could not be located"],
     ["composer_suggestion", "the session composer shows an inline suggestion"],
   ])("shows the specific %s reason on the removable queue item", (hold_reason, detail) => {
-    render(<ChatPane sessionId="claude-619-reason" turns={[]} queue={[heldItem({ hold_reason })]} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} sessionId="claude-619-reason" turns={[]} queue={[heldItem({ hold_reason })]} />);
     expect(screen.getByTestId("queued-hold-reason-held-1")).toHaveTextContent(detail);
     expect(screen.getByTestId("queued-cancel-held-1")).toBeEnabled();
   });
@@ -280,7 +280,7 @@ describe("held operator prompts (#496 defect 1)", () => {
     vi.spyOn(client, "getSessionTranscript").mockResolvedValue({ session_id: target, turns: [] });
     vi.spyOn(client, "sendSessionPrompt").mockRejectedValue(new HubApiError(409,
       "The prompt queue is full. Remove an item or wait for delivery.", undefined, undefined, { refusal_reason: "queue_full" }));
-    render(<ChatPane sessionId={target} adapter="claude" apiClient={client} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} sessionId={target} adapter="claude" apiClient={client} />);
     const composer = screen.getByLabelText("Message");
     fireEvent.change(composer, { target: { value: "Keep this draft" } });
     fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
@@ -443,7 +443,7 @@ describe("held operator prompts (#496 defect 1)", () => {
       effective_body: "Queued text awaiting delivery",
       queue,
     });
-    render(<ChatPane agentName="kayla" adapter="claude" sessionId={target} apiClient={client} />);
+    render(<ChatPane authority={{ tier: "owner", login: "owner" }} agentName="kayla" adapter="claude" sessionId={target} apiClient={client} />);
 
     fireEvent.click(await screen.findByTestId("queued-send-now-manual-hold"));
     expect(await screen.findByText("Held: the session composer is occupied, so nothing was sent.")).toBeInTheDocument();
@@ -455,7 +455,7 @@ describe("held operator prompts (#496 defect 1)", () => {
 
   it("shows the owner's text and sender with the hold reason as a separate status line", () => {
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="kayla"
         sessionId="sess-kayla-496"
         turns={[]}
@@ -487,7 +487,7 @@ describe("held operator prompts (#496 defect 1)", () => {
     const onCancelQueued = vi.fn(async () => {});
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const { rerender } = render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="kayla"
         sessionId="sess-kayla-del-busy"
         turns={[]}
@@ -500,7 +500,7 @@ describe("held operator prompts (#496 defect 1)", () => {
     expect(screen.getByTestId("queued-cancel-held-busy")).toBeEnabled();
 
     rerender(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="kayla"
         sessionId="sess-kayla-del-busy"
         turns={[]}
@@ -526,7 +526,7 @@ describe("held operator prompts (#496 defect 1)", () => {
   it("enables Send now when idle with an empty composer and re-runs it through the send-now path", async () => {
     const onSendQueuedNow = vi.fn(async () => {});
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="kayla"
         sessionId="sess-kayla-send-idle"
         turns={[]}
@@ -545,7 +545,7 @@ describe("held operator prompts (#496 defect 1)", () => {
   it.each(["session_busy", "composer_occupied", "composer_unlocated", "composer_suggestion"])(
     "keeps Send Now and Remove enabled for a %s hold while busy", (hold_reason) => {
       render(
-        <ChatPane
+        <ChatPane authority={{ tier: "owner", login: "owner" }}
           agentName="kayla"
           sessionId="sess-kayla-send-busy"
           turns={[]}
@@ -563,7 +563,7 @@ describe("held operator prompts (#496 defect 1)", () => {
   it("sends a held prompt without changing the local composer draft", async () => {
     const sendQueued = vi.fn();
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="kayla"
         sessionId="sess-kayla-send-composer"
         turns={[]}
@@ -586,7 +586,7 @@ describe("held operator prompts (#496 defect 1)", () => {
 
   it("S7: Delete is disabled while a non-held prompt is sending", () => {
     render(
-      <ChatPane agentName="kayla" sessionId="sess-kayla-sending" turns={[]} isBusy={false}
+      <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="kayla" sessionId="sess-kayla-sending" turns={[]} isBusy={false}
         queue={[heldItem({ id: "sending-1", session_id: "sess-kayla-sending", hold_reason: null, delivery_error: null, delivery_state: "sending" })]}
         onSendQueuedNow={vi.fn()} onCancelQueued={vi.fn()} />,
     );
@@ -601,10 +601,10 @@ describe("held operator prompts (#496 defect 1)", () => {
       queue: [heldItem({ id: "lost-held", session_id: "sess-kayla-lost" })],
       onSendQueuedNow, onCancelQueued: vi.fn(),
     };
-    const { rerender } = render(<ChatPane sessionId="sess-kayla-lost" {...props} />);
+    const { rerender } = render(<ChatPane authority={{ tier: "owner", login: "owner" }} sessionId="sess-kayla-lost" {...props} />);
     fireEvent.click(screen.getByTestId("queued-send-now-lost-held"));
     await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
-    rerender(<ChatPane sessionId="sess-kayla-lost" {...props} />);
+    rerender(<ChatPane authority={{ tier: "owner", login: "owner" }} sessionId="sess-kayla-lost" {...props} />);
     const item = screen.getByTestId("queued-prompt-item-lost-held");
     expect(within(item).queryByText(/Delivery unconfirmed/)).toBeNull();
     expect(screen.getByTestId("queued-hold-reason-lost-held")).toBeInTheDocument();
@@ -616,7 +616,7 @@ describe("held operator prompts (#496 defect 1)", () => {
 
   it("S5: retries-exhausted held prompt says retries stopped", () => {
     render(
-      <ChatPane agentName="kayla" sessionId="sess-kayla-exhausted" turns={[]} isBusy={false}
+      <ChatPane authority={{ tier: "owner", login: "owner" }} agentName="kayla" sessionId="sess-kayla-exhausted" turns={[]} isBusy={false}
         queue={[heldItem({ id: "exh-1", session_id: "sess-kayla-exhausted", retries_exhausted: true })]}
         onSendQueuedNow={vi.fn()} onCancelQueued={vi.fn()} />,
     );
@@ -627,7 +627,7 @@ describe("held operator prompts (#496 defect 1)", () => {
   it("keeps non-held queue behaviour unchanged while busy", async () => {
     const onSendQueuedNow = vi.fn(async () => {});
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="kayla"
         sessionId="sess-kayla-plain"
         turns={[]}

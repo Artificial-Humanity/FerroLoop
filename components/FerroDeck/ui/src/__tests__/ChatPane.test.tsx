@@ -140,7 +140,7 @@ describe("ChatPane", () => {
   });
 
   it("submits prompt via Send Prompt button and Ctrl+Enter, then clears input", async () => {
-    const onSendPrompt = vi.fn(async () => {});
+    const onSendPrompt = vi.fn(async () => ({ session_id: "sess-ferris-01", delivered: true }));
 
     const { rerender } = render(
       <ChatPane
@@ -328,7 +328,7 @@ describe("ChatPane", () => {
   });
 
   it("attaches a file via prompt-file-input, shows attachment chip, and submits attachments in PromptRequest", async () => {
-    const onSendPrompt = vi.fn(async () => {});
+    const onSendPrompt = vi.fn(async () => ({ session_id: "sess-ferris-01", delivered: true }));
 
     render(
       <ChatPane
@@ -663,7 +663,7 @@ describe("ChatPane", () => {
     ];
 
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="ferris"
         agentDisplayName="Ferris"
         adapter="antigravity"
@@ -868,7 +868,7 @@ describe("ChatPane", () => {
   it("allows editing a queued message in-place before it leaves the queue", async () => {
     const onUpdateQueued = vi.fn().mockResolvedValue(undefined);
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="ferris"
         agentDisplayName="Ferris"
         adapter="antigravity"

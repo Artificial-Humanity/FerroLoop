@@ -1,6 +1,7 @@
 import { useRoles } from "./hooks/useRoles";
 import {
   codexSendNowReceipt,
+  hasPromptDeliveryAcceptance,
   isPromptDeliveryFailure,
   resolveLivenessState,
 } from "./types/api";
@@ -2239,7 +2240,7 @@ export const App: React.FC<AppProps> = ({
       void refreshWireAndRoster();
     });
     const unsubSession = wsClient.subscribe("session", (frame) => {
-      if (loggedOutRef.current || !mountedRef.current) return;
+      if (!ownsSnapshot(ownerRef.current.authEpoch)) return;
       if (
         frame?.event === "prompt_sent" &&
         frame.data &&
@@ -2266,7 +2267,7 @@ export const App: React.FC<AppProps> = ({
         const matchesActive = rawSessionId
           ? rawSessionId === activeSessionId && (!rawPersona || rawPersona === activeKey)
           : !activeSessionId && Boolean(rawPersona) && rawPersona === activeKey;
-        if (matchesActive && rawContent && data.delivered !== false) {
+        if (matchesActive && rawContent && hasPromptDeliveryAcceptance(data)) {
           const acceptedAtMs = parseAcceptedAtMs(data.accepted_at);
           recordOptimisticPrompt(
             rawContent,
@@ -2980,8 +2981,8 @@ export const App: React.FC<AppProps> = ({
     const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" && payload.send_now
       ? codexSendNowReceipt(targetId, response) : response;
     if (
-      !mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
-      (res.delivery_stage === "held" && apiClient.getToken() !== submittedToken) ||
+      !ownsSnapshot(submittedOwner.authEpoch) || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
+      apiClient.getToken() !== submittedToken ||
       (!res.queued && res.status !== "queued" && res.delivery_stage !== "held" && isPromptDeliveryFailure(res)) ||
       selectedAgentNameRef.current !== submittedAgent ||
       selectedSessionIdRef.current !== submittedSession ||
@@ -2996,8 +2997,7 @@ export const App: React.FC<AppProps> = ({
         setUnconfirmedBySession((prev) => ({ ...prev, [targetId]: unconfirmed }));
       }
     }
-    if (!res.queued && res.status !== "queued" &&
-        res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
+    if (hasPromptDeliveryAcceptance(res)) {
       const content = res.effective_body || payload.prompt;
       const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
         .trim()
@@ -3017,6 +3017,7 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
+    if (authority?.tier !== "owner" || loggedOutRef.current) return;
     const targetId = activeSession?.id || selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
@@ -3025,8 +3026,8 @@ export const App: React.FC<AppProps> = ({
     const submittedSession = activeSessionIdRef.current;
     const submittedAgent = selectedAgentNameRef.current;
     const response = await apiClient.sendQueuedPromptNow(targetId, promptId);
-    const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" ? codexSendNowReceipt(targetId, response) : response;
-    if (!mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
+    const res = activeAdapter === CODEX_ADAPTER ? codexSendNowReceipt(targetId, response) : response;
+    if (!ownsSnapshot(submittedOwner.authEpoch) || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
       activeSessionIdRef.current !== submittedSession || selectedAgentNameRef.current !== submittedAgent) {
       return res;
     }
@@ -3035,7 +3036,7 @@ export const App: React.FC<AppProps> = ({
       return res;
     }
     const content = res.effective_body || res.prompt;
-    if (content && res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
+    if (content && hasPromptDeliveryAcceptance(res)) {
       const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
         .trim()
         .toLowerCase();
@@ -3095,6 +3096,7 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleCancelQueued = async (promptId: string) => {
+    if (authority?.tier !== "owner" || loggedOutRef.current) return;
     const targetId = activeSession?.id || selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
@@ -3103,6 +3105,7 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleUpdateQueued = async (promptId: string, prompt: string) => {
+    if (authority?.tier !== "owner" || loggedOutRef.current) return;
     const targetId = activeSession?.id || selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };

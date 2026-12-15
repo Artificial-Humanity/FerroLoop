@@ -1,7 +1,13 @@
 import React from "react";
-import type { HubApiClient } from "../api/client";
+import { HubApiError, type HubApiClient } from "../api/client";
 import {
   DEFAULT_SLASH_COMMANDS,
+  hasPromptDeliveryAcceptance,
+  isPromptDeliveryFailure,
+  isPromptQueued,
+  promptDeliveryStatus,
+  UNCONFIRMED_PROMPT_DELIVERY,
+  type HubAuthority,
   type ClearSessionMode,
   type DecommissionMode,
   type DecommissionSessionResponse,
@@ -904,6 +910,19 @@ function loadSessionDraft(targetKey: string): SessionDraft {
   return { promptText: storedText, attachments: [] };
 }
 
+function saveSessionDraft(targetKey: string, draft: SessionDraft): void {
+  sessionDraftMemory.set(targetKey, draft);
+  try {
+    window.localStorage.setItem(DRAFT_STORAGE_PREFIX + targetKey, draft.promptText);
+  } catch {
+    // The draft remains available in memory when storage is unavailable.
+  }
+}
+
+function isKnownPromptRefusal(error: unknown): error is HubApiError {
+  return error instanceof HubApiError && [400, 401, 403, 404, 409, 413, 415].includes(error.status);
+}
+
 function clearSessionDraft(targetKey: string): void {
   if (!targetKey) {
     return;
@@ -966,6 +985,7 @@ export interface ChatPaneProps {
   ) => Promise<SetSessionModelResponse | unknown> | void;
   onOpenArtifact?: (pathOrUrl: string) => void;
   onOpenHelpTopic?: (topic: HelpTopicId) => void;
+  authority?: HubAuthority | null;
   apiClient?: HubApiClient;
 }
 
@@ -1022,6 +1042,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onSetSessionModel,
   onOpenArtifact,
   onOpenHelpTopic,
+  authority,
   apiClient,
 }) => {
   const [internalTurns, setInternalTurns] = React.useState<TranscriptTurn[]>([]);
@@ -1095,6 +1116,40 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   // still belongs to the agent/session they were started for.
   const currentTargetRef = React.useRef<string>(targetSessionOrAgent);
   currentTargetRef.current = targetSessionOrAgent;
+  const token = apiClient?.getToken();
+  const principal = authority?.tier === "owner" ? authority.login : authority?.agent;
+  const operationRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, agentName, sessionId });
+  const pendingQueueDispatches = React.useRef(new Set<string>());
+  const unconfirmedQueueDispatches = React.useRef(new Set<string>());
+  const previousOperation = operationRef.current;
+  const authenticationChanged = previousOperation.apiClient !== apiClient ||
+    previousOperation.token !== token || previousOperation.tier !== authority?.tier ||
+    previousOperation.principal !== principal;
+  if (authenticationChanged) {
+    pendingQueueDispatches.current = new Set();
+    unconfirmedQueueDispatches.current = new Set();
+  }
+  if (authenticationChanged || previousOperation.agentName !== agentName || previousOperation.sessionId !== sessionId) {
+    operationRef.current = { apiClient, token, tier: authority?.tier, principal, agentName, sessionId };
+  }
+  const operation = operationRef.current;
+  const mountedRef = React.useRef(false);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const isCurrentOperation = React.useCallback(() =>
+    mountedRef.current && operationRef.current === operation && apiClient?.getToken() === token,
+  [operation, apiClient, token]);
+  const receiptForSession = (receipt?: PromptResponse) =>
+    sessionId && receipt?.session_id && receipt.session_id !== sessionId ? undefined : receipt;
+  const [, refreshQueueDispatches] = React.useReducer((revision: number) => revision + 1, 0);
+  const [restoringQueuedDraft, setRestoringQueuedDraft] = React.useState(false);
+  const canManageQueue = authority?.tier === "owner";
+  const queueDispatchKey = (id: string) => JSON.stringify([targetSessionOrAgent, id]);
+  const draftRef = React.useRef({ promptText, attachments });
+  draftRef.current = { promptText, attachments };
+
   const [submittingByTarget, setSubmittingByTarget] = React.useState<
     Record<string, number>
   >({});
@@ -1121,6 +1176,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   }, []);
   const [submitError, setSubmitError] = React.useState<string | null>(null);
 
+  React.useEffect(() => {
+    setCompacting(false);
+    setCompactFeedback(null);
+    setSubmitError(null);
+    setEditingQueueId(null);
+    setEditingQueueText("");
+    setRestoringQueuedDraft(false);
+    setInternalQueue([]);
+    setInternalIsBusy(false);
+    setInternalTurns([]);
+  }, [operation]);
+
+
   const scrollContainerRef = React.useRef<HTMLDivElement | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -1146,17 +1214,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       clearSessionDraft(targetSessionOrAgent);
       return;
     }
-    sessionDraftMemory.set(targetSessionOrAgent, { promptText, attachments });
-    try {
-      if (typeof window !== "undefined" && window.localStorage) {
-        window.localStorage.setItem(
-          DRAFT_STORAGE_PREFIX + targetSessionOrAgent,
-          promptText,
-        );
-      }
-    } catch {
-      // Ignore storage errors.
-    }
+    saveSessionDraft(targetSessionOrAgent, { promptText, attachments });
   }, [promptText, attachments, targetSessionOrAgent]);
 
   const contextEstimate = React.useMemo(
@@ -1612,66 +1670,46 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleCompactContext = async () => {
-    if (!canCompact) {
-      return;
-    }
+    if (!canCompact) return;
     const submittedTarget = targetSessionOrAgent;
     setCompacting(true);
     setCompactFeedback(null);
     setSubmitError(null);
-    // Best effort only: a missing checkpoint must not block compaction.
-    if (apiClient) {
-      try {
-        await apiClient.createStateCheckpoint({
-          summary: "Pre-compaction automatic checkpoint from FerroDeck",
-        });
-      } catch {
-        // Ignore checkpoint failures.
-      }
-    }
-    const payload: PromptRequest = { prompt: "/compact", send_now: true };
     try {
-      if (onSendPrompt) {
-        await onSendPrompt(submittedTarget, payload);
-      } else if (apiClient) {
-        const res = await apiClient.sendSessionPrompt(submittedTarget, payload);
-        if (currentTargetRef.current === submittedTarget) {
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-          if (!res.queued && res.status !== "queued") {
-            const content = res.effective_body || payload.prompt;
-            setInternalTurns((prev) => [
-              ...prev,
-              {
-                index: prev.length,
-                role: "user",
-                content,
-                thinking: null,
-                tool_calls: [],
-                created_at: new Date().toISOString(),
-              },
-            ]);
-          }
-          void fetchTranscript();
-        }
-      } else {
-        throw new Error("No message route is configured for this session.");
+      // A checkpoint is best-effort. Do not dispatch if selection changes while it runs.
+      await apiClient?.createStateCheckpoint({
+        summary: "Pre-compaction automatic checkpoint from FerroDeck",
+      }).catch(() => {});
+      if (!isCurrentOperation()) return;
+      const payload: PromptRequest = { prompt: "/compact", send_now: true };
+      const receipt = receiptForSession(onSendPrompt
+        ? (await onSendPrompt(submittedTarget, payload)) as PromptResponse | undefined
+        : await apiClient?.sendSessionPrompt(submittedTarget, payload));
+      if (!isCurrentOperation()) return;
+      if (receipt && !onSendPrompt) {
+        applyQueueMetadata(receipt);
+        if (hasPromptDeliveryAcceptance(receipt)) appendConfirmedPrompt(receipt.effective_body || payload.prompt);
+        void fetchTranscript();
       }
-      if (currentTargetRef.current === submittedTarget) {
-        setCompactFeedback("Sent /compact");
+      if (isPromptDeliveryFailure(receipt)) {
+        setSubmitError(promptDeliveryStatus(receipt) || receipt?.delivery_error || "Compaction was refused.");
+        return;
+      }
+      const accepted = hasPromptDeliveryAcceptance(receipt);
+      setCompactFeedback(promptDeliveryStatus(receipt) ?? (
+        isPromptQueued(receipt) ? "Queued /compact"
+          : !accepted ? UNCONFIRMED_PROMPT_DELIVERY
+            : receipt?.delivery_stage === "compaction_accepted" ? "Compaction accepted."
+              : "Sent /compact"
+      ));
+      if (accepted) {
         scrollToBottom("smooth");
-        requestAnimationFrame(() => scrollToBottom("smooth"));
+        requestAnimationFrame(() => { if (isCurrentOperation()) scrollToBottom("smooth"); });
       }
     } catch (err) {
-      if (currentTargetRef.current === submittedTarget) {
-        setSubmitError(err instanceof Error ? err.message : "Failed to send /compact");
-      }
+      if (isCurrentOperation()) setSubmitError(isKnownPromptRefusal(err) ? err.message : UNCONFIRMED_PROMPT_DELIVERY);
     } finally {
-      setCompacting(false);
+      if (isCurrentOperation()) setCompacting(false);
     }
   };
 
@@ -1741,7 +1779,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setInternalError(null);
     try {
       const response = await apiClient.getSessionTranscript(targetId);
-      if (currentTargetRef.current === targetId) {
+      if (isCurrentOperation()) {
         setInternalTurns(response.turns ?? []);
         setInternalIsBusy(Boolean(response.is_busy));
         setInternalQueue(response.queue ?? []);
@@ -1749,17 +1787,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         setInternalQuotaUsage(response.quota_usage ?? null);
       }
     } catch (err) {
-      if (currentTargetRef.current === targetId) {
+      if (isCurrentOperation()) {
         setInternalError(
           err instanceof Error ? err.message : "Failed to load transcript",
         );
       }
     } finally {
-      if (currentTargetRef.current === targetId) {
+      if (isCurrentOperation()) {
         setInternalLoading(false);
       }
     }
-  }, [apiClient, turns, sessionId, agentName]);
+  }, [apiClient, turns, sessionId, agentName, isCurrentOperation]);
 
   React.useEffect(() => {
     void fetchTranscript();
@@ -1933,119 +1971,133 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
   };
 
+  const applyQueueMetadata = ({ queue, is_busy }: { queue?: QueuedOperatorPrompt[]; is_busy?: boolean }) => {
+    if (Array.isArray(queue)) setInternalQueue(queue);
+    if (typeof is_busy === "boolean") setInternalIsBusy(is_busy);
+  };
+
+  const appendConfirmedPrompt = (content: string) => {
+    setInternalTurns((previous) => [...previous, {
+      index: previous.length,
+      role: "user",
+      content,
+      thinking: null,
+      tool_calls: [],
+      created_at: new Date().toISOString(),
+    }]);
+  };
+
   const handleSendQueuedNow = async (promptId: string) => {
-    if (!targetSessionOrAgent) return;
-    const submittedTarget = targetSessionOrAgent;
+    if (!canManageQueue || !targetSessionOrAgent) return;
+    const item = effectiveQueue.find((row) => row.id === promptId);
+    const key = queueDispatchKey(promptId);
+    const pending = pendingQueueDispatches.current;
+    const unconfirmed = unconfirmedQueueDispatches.current;
+    if (!item || item.retained_as_draft || (item.delivery_state && item.delivery_state !== "pending") ||
+      pending.has(key) || unconfirmed.has(key)) return;
+    pending.add(key);
+    refreshQueueDispatches();
+    setSubmitError(null);
     try {
-      if (onSendQueuedNow) {
-        await onSendQueuedNow(promptId);
-      } else if (apiClient) {
-        const res = await apiClient.sendQueuedPromptNow(submittedTarget, promptId);
-        if (currentTargetRef.current === submittedTarget) {
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-          const content = res.effective_body || res.prompt;
-          if (content) {
-            setInternalTurns((prev) => [
-              ...prev,
-              {
-                index: prev.length,
-                role: "user",
-                content,
-                thinking: null,
-                tool_calls: [],
-                created_at: new Date().toISOString(),
-              },
-            ]);
-          }
-        }
+      const receipt = receiptForSession(onSendQueuedNow
+        ? (await onSendQueuedNow(promptId)) as PromptResponse | undefined
+        : await apiClient?.sendQueuedPromptNow(targetSessionOrAgent, promptId));
+      if (!isCurrentOperation()) {
+        if (!hasPromptDeliveryAcceptance(receipt) && !isPromptDeliveryFailure(receipt)) unconfirmed.add(key);
+        return;
       }
-      if (currentTargetRef.current === submittedTarget) {
-        scrollToBottom("smooth");
+      if (receipt && !onSendQueuedNow) applyQueueMetadata(receipt);
+      if (isPromptDeliveryFailure(receipt)) {
+        setSubmitError(promptDeliveryStatus(receipt) || receipt?.delivery_error || "Queued message delivery was refused.");
+        return;
       }
+      if (receipt?.delivery_stage === "unconfirmed" ||
+        (!hasPromptDeliveryAcceptance(receipt) && !isPromptQueued(receipt))) {
+        unconfirmed.add(key);
+        setSubmitError(promptDeliveryStatus(receipt) || UNCONFIRMED_PROMPT_DELIVERY);
+        return;
+      }
+      const content = receipt?.effective_body || receipt?.prompt;
+      if (!onSendQueuedNow && content && hasPromptDeliveryAcceptance(receipt)) appendConfirmedPrompt(content);
+      scrollToBottom("smooth");
     } catch (err) {
-      if (currentTargetRef.current === submittedTarget) {
-        setSubmitError(
-          err instanceof Error ? err.message : "Failed to send queued message",
-        );
-      }
+      if (!isKnownPromptRefusal(err)) unconfirmed.add(key);
+      if (isCurrentOperation()) setSubmitError(isKnownPromptRefusal(err) ? err.message : UNCONFIRMED_PROMPT_DELIVERY);
+    } finally {
+      pending.delete(key);
+      if (mountedRef.current && pendingQueueDispatches.current === pending) refreshQueueDispatches();
     }
   };
 
   const handleCancelQueued = async (promptId: string) => {
-    if (!targetSessionOrAgent) return;
-    const submittedTarget = targetSessionOrAgent;
-    if (editingQueueId === promptId) {
-      setEditingQueueId(null);
-      setEditingQueueText("");
-    }
+    if (!canManageQueue || !targetSessionOrAgent) return;
+    const item = effectiveQueue.find((row) => row.id === promptId);
+    const key = queueDispatchKey(promptId);
+    if (pendingQueueDispatches.current.has(key) || item?.delivery_state === "sending") return;
+    if ((item?.delivery_state === "unconfirmed" || unconfirmedQueueDispatches.current.has(key)) &&
+      !window.confirm("Delivery may have succeeded. Check the session before removing this record. Remove it anyway?")) return;
     try {
-      if (onCancelQueued) {
-        await onCancelQueued(promptId);
-      } else if (apiClient) {
-        const res = await apiClient.cancelQueuedPrompt(submittedTarget, promptId);
-        if (currentTargetRef.current === submittedTarget) {
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-        }
+      const response = onCancelQueued
+        ? (await onCancelQueued(promptId)) as { queue?: QueuedOperatorPrompt[]; is_busy?: boolean } | undefined
+        : await apiClient?.cancelQueuedPrompt(targetSessionOrAgent, promptId);
+      if (!isCurrentOperation()) return;
+      if (response && !onCancelQueued) applyQueueMetadata(response);
+      unconfirmedQueueDispatches.current.delete(key);
+      if (editingQueueId === promptId) {
+        setEditingQueueId(null);
+        setEditingQueueText("");
       }
     } catch (err) {
-      if (currentTargetRef.current === submittedTarget) {
-        setSubmitError(
-          err instanceof Error ? err.message : "Failed to cancel queued message",
-        );
-      }
+      if (isCurrentOperation()) setSubmitError(err instanceof Error ? err.message : "Failed to cancel queued message");
     }
   };
 
   const handleSaveEditedQueued = async (promptId: string) => {
     const trimmed = editingQueueText.trim();
-    if (!targetSessionOrAgent || !trimmed) return;
-    const submittedTarget = targetSessionOrAgent;
+    if (!canManageQueue || !targetSessionOrAgent || !trimmed) return;
     try {
       if (onUpdateQueued) {
         await onUpdateQueued(promptId, trimmed);
       } else if (apiClient) {
-        const res = await apiClient.updateQueuedPrompt(
-          submittedTarget,
-          promptId,
-          trimmed,
-        );
-        if (currentTargetRef.current === submittedTarget) {
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-        }
-      } else {
-        setInternalQueue((prev) =>
-          prev.map((item) =>
-            item.id === promptId
-              ? { ...item, prompt: trimmed, effective_body: trimmed }
-              : item,
-          ),
-        );
+        const response = await apiClient.updateQueuedPrompt(targetSessionOrAgent, promptId, trimmed);
+        if (isCurrentOperation()) applyQueueMetadata(response);
       }
-      if (currentTargetRef.current === submittedTarget) {
+      if (isCurrentOperation()) {
         setEditingQueueId(null);
         setEditingQueueText("");
       }
     } catch (err) {
-      if (currentTargetRef.current === submittedTarget) {
-        setSubmitError(
-          err instanceof Error ? err.message : "Failed to update queued message",
-        );
+      if (isCurrentOperation()) setSubmitError(err instanceof Error ? err.message : "Failed to update queued message");
+    }
+  };
+
+  const handleRestoreQueuedDraft = async (item: QueuedOperatorPrompt) => {
+    const composerAvailable = () => !draftRef.current.promptText && !draftRef.current.attachments.length;
+    if (!canManageQueue || !item.retained_as_draft || !targetSessionOrAgent ||
+      !apiClient || !composerAvailable() || submitting || restoringQueuedDraft) return;
+    setRestoringQueuedDraft(true);
+    setSubmitError(null);
+    try {
+      const files = await Promise.all((item.attachments ?? []).map(async (file) => {
+        const blob = await apiClient.getQueuedPromptAttachment(file.url);
+        return fileToPromptAttachment(new File([blob], file.name, { type: file.media_type }));
+      }));
+      if (!isCurrentOperation() || !composerAvailable()) return;
+      const restored = { promptText: item.prompt, attachments: files };
+      // Persist the draft before a DELETE whose response may be lost.
+      saveSessionDraft(targetSessionOrAgent, restored);
+      draftRef.current = restored;
+      setPromptText(restored.promptText);
+      setAttachments(restored.attachments);
+      if (onCancelQueued) await onCancelQueued(item.id);
+      else {
+        const response = await apiClient.cancelQueuedPrompt(targetSessionOrAgent, item.id);
+        if (isCurrentOperation()) applyQueueMetadata(response);
       }
+    } catch (err) {
+      if (isCurrentOperation()) setSubmitError(err instanceof Error ? err.message : "Could not restore the queued draft.");
+    } finally {
+      if (isCurrentOperation()) setRestoringQueuedDraft(false);
     }
   };
 
@@ -2056,10 +2108,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const submitPrompt = async () => {
     const trimmedPrompt = promptText.trim();
-    if ((!trimmedPrompt && attachments.length === 0) || submitting || !targetSessionOrAgent) {
-      return;
-    }
-
+    if ((!trimmedPrompt && attachments.length === 0) || submitting || !targetSessionOrAgent) return;
     const payload: PromptRequest = {
       prompt: trimmedPrompt || "Attached file(s).",
       urgency: "normal",
@@ -2067,67 +2116,33 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(alwaysSendNow ? { send_now: true } : {}),
     };
-
     const submittedTarget = targetSessionOrAgent;
     beginTargetSubmitting(submittedTarget);
     setSubmitError(null);
     try {
-      let wasQueued = false;
-      if (onSendPrompt) {
-        const res = (await onSendPrompt(submittedTarget, payload)) as
-          | PromptResponse
-          | undefined;
-        if (res && (res.queued || res.status === "queued")) {
-          wasQueued = true;
-        }
-      } else if (apiClient) {
-        const res = await apiClient.sendSessionPrompt(submittedTarget, payload);
-        if (res.queued || res.status === "queued") {
-          wasQueued = true;
-        }
-        if (currentTargetRef.current === submittedTarget) {
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-          if (!wasQueued) {
-            const content = res.effective_body || payload.prompt;
-            setInternalTurns((prev) => [
-              ...prev,
-              {
-                index: prev.length,
-                role: "user",
-                content,
-                thinking: null,
-                tool_calls: [],
-                created_at: new Date().toISOString(),
-              },
-            ]);
-          }
-          await fetchTranscript();
-        }
+      const receipt = receiptForSession(onSendPrompt
+        ? (await onSendPrompt(submittedTarget, payload)) as PromptResponse | undefined
+        : await apiClient?.sendSessionPrompt(submittedTarget, payload));
+      if (!isCurrentOperation()) return;
+      if (receipt && !onSendPrompt) applyQueueMetadata(receipt);
+      if (isPromptDeliveryFailure(receipt)) {
+        setSubmitError(promptDeliveryStatus(receipt) || receipt?.delivery_error || "Message delivery was refused.");
+        return;
       }
+      const accepted = hasPromptDeliveryAcceptance(receipt);
+      if (receipt?.delivery_stage === "unconfirmed" || (!accepted && !isPromptQueued(receipt))) {
+        setSubmitError(promptDeliveryStatus(receipt) || UNCONFIRMED_PROMPT_DELIVERY);
+        return;
+      }
+      if (!onSendPrompt && accepted) appendConfirmedPrompt(receipt?.effective_body || payload.prompt);
       clearSessionDraft(submittedTarget);
-      // The operator may have switched agents while the request was in
-      // flight: the composer now holds another target's draft, which must
-      // not be wiped (or scrolled) on behalf of the finished send.
-      if (currentTargetRef.current === submittedTarget) {
-        setPromptText("");
-        setAttachments([]);
-        if (!wasQueued) {
-          scrollToBottom("smooth");
-          // Run again after the optimistic turn and live indicator render.
-          requestAnimationFrame(() => scrollToBottom("smooth"));
-        }
-      }
+      setPromptText("");
+      setAttachments([]);
+      if (accepted) scrollToBottom("smooth");
     } catch (err) {
-      if (currentTargetRef.current === submittedTarget) {
-        setSubmitError(err instanceof Error ? err.message : "Failed to send message");
-      }
+      if (isCurrentOperation()) setSubmitError(isKnownPromptRefusal(err) ? err.message : UNCONFIRMED_PROMPT_DELIVERY);
     } finally {
-      endTargetSubmitting(submittedTarget);
+      if (mountedRef.current) endTargetSubmitting(submittedTarget);
     }
   };
 
@@ -2938,7 +2953,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
               {effectiveQueue.map((item, idx) => {
-                const isEditing = editingQueueId === item.id;
+                const key = queueDispatchKey(item.id);
+                const uncertain = item.delivery_state === "unconfirmed" || unconfirmedQueueDispatches.current.has(key);
+                const pending = item.delivery_state === "sending" || pendingQueueDispatches.current.has(key);
+                const isEditing = canManageQueue && editingQueueId === item.id && !item.retained_as_draft;
                 return (
                   <div
                     key={item.id}
@@ -3028,39 +3046,61 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             {item.attachments.length} file{item.attachments.length === 1 ? "" : "s"}
                           </span>
                         )}
-                        <button
-                          type="button"
-                          className="fd-btn"
-                          data-testid={`queued-edit-${item.id}`}
-                          onClick={() => {
-                            setEditingQueueId(item.id);
-                            setEditingQueueText(item.prompt);
-                          }}
-                          style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
-                          title="Edit queued message"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          className="fd-btn fd-btn-primary"
-                          data-testid={`queued-send-now-${item.id}`}
-                          onClick={() => void handleSendQueuedNow(item.id)}
-                          style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
-                        >
-                          Send Now
-                        </button>
-                        <button
-                          type="button"
-                          className="fd-btn"
-                          aria-label="Remove"
-                          data-testid={`queued-cancel-${item.id}`}
-                          onClick={() => void handleCancelQueued(item.id)}
-                          style={{ fontSize: "11px", padding: "2px 6px", height: "24px" }}
-                          title="Remove from queue"
-                        >
-                          ✕
-                        </button>
+                        {item.retained_as_draft && (
+                          <span className="fd-badge">Retained draft</span>
+                        )}
+                        {uncertain && (
+                          <span role="status" className="fd-badge">Delivery unconfirmed. Check the session before resending.</span>
+                        )}
+                        {canManageQueue && <>
+                          {item.retained_as_draft ? (
+                            <button
+                              type="button"
+                              className="fd-btn"
+                              disabled={Boolean(promptText || attachments.length || submitting || restoringQueuedDraft || !apiClient)}
+                              onClick={() => void handleRestoreQueuedDraft(item)}
+                            >
+                              Restore Draft
+                            </button>
+                          ) : <>
+                              <button
+                                type="button"
+                                className="fd-btn"
+                                data-testid={`queued-edit-${item.id}`}
+                                disabled={uncertain || pending}
+                                onClick={() => {
+                                  setEditingQueueId(item.id);
+                                  setEditingQueueText(item.prompt);
+                                }}
+                                style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
+                                title="Edit queued message"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="fd-btn fd-btn-primary"
+                                data-testid={`queued-send-now-${item.id}`}
+                                disabled={uncertain || pending || item.delivery_state === "refused"}
+                                onClick={() => void handleSendQueuedNow(item.id)}
+                                style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
+                              >
+                                Send Now
+                              </button>
+                          </>}
+                          <button
+                            type="button"
+                            className="fd-btn"
+                            aria-label="Remove"
+                            data-testid={`queued-cancel-${item.id}`}
+                            disabled={pending}
+                            onClick={() => void handleCancelQueued(item.id)}
+                            style={{ fontSize: "11px", padding: "2px 6px", height: "24px" }}
+                            title="Remove from queue"
+                          >
+                            ✕
+                          </button>
+                        </>}
                       </>
                     )}
                   </div>
