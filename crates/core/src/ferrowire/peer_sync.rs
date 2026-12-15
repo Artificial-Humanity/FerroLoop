@@ -23,7 +23,7 @@ pub fn sanitize_for_warning(text: &str) -> String {
             out.push('\u{2026}');
             break;
         }
-        if c.is_control() {
+        if c.is_control() || c == '\\' {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -133,6 +133,21 @@ impl PeerSyncPosition {
                 batch.registry_events.len(),
             ),
         ];
+        if streams.iter().map(|&(_, _, rows)| rows).sum::<usize>() > MAX_SYNC_BATCH_ITEMS {
+            return Err(StoreError::InvalidState(
+                "peer catch-up exceeds the journal row limit".into(),
+            ));
+        }
+        // The sender can attach one proof per offered message. Proofs carry no journal position.
+        if batch
+            .direct_delivery_proofs
+            .as_ref()
+            .is_some_and(|proofs| proofs.len() > batch.messages.len())
+        {
+            return Err(StoreError::InvalidState(
+                "peer catch-up has more delivery proofs than messages".into(),
+            ));
+        }
         for (after, through, rows) in streams {
             let valid = if rows == 0 {
                 through == after
@@ -322,5 +337,93 @@ fn project_tree_receipts(snapshot: &mut WireReceiptSnapshot) {
     };
     for (index, last) in replacements {
         snapshot.rows[index].1 = snapshot.rows[last].1.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::RegistryEventKind;
+    use crate::at::At;
+    use crate::ferrowire::{DeliveryStatus, MessageKind, MessageUrgency, WireAddress};
+    use crate::ids::{MessageId, seq_iri};
+
+    #[test]
+    fn positioned_batch_bounds_all_journal_rows_and_delivery_proofs() {
+        let now = At::from_unix_millis(1);
+        let message = WireMessage {
+            id: MessageId(seq_iri(1)),
+            thread_id: MessageId(seq_iri(1)),
+            reply_to: None,
+            correlation_id: None,
+            sender_id: None,
+            sender_name: "sender".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("recipient".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: false,
+            subject: "subject".into(),
+            body: "body".into(),
+            created_at: now.clone(),
+            deadline_at: None,
+        };
+        let receipt = DeliveryReceipt {
+            message_id: message.id.clone(),
+            recipient_id: seq_iri(2),
+            recipient_name: "recipient".into(),
+            status: DeliveryStatus::Pending,
+            attempts: 0,
+            updated_at: now.clone(),
+            acked_at: None,
+        };
+        let registry_event = |index| RegistryEvent {
+            event_id: seq_iri(index),
+            at: now.clone(),
+            by: "owner".into(),
+            kind: RegistryEventKind::AreaDelete {
+                area_key: "example".into(),
+            },
+        };
+        let registrations = (MAX_SYNC_BATCH_ITEMS - 2) as u64;
+        let mut batch = PeerSyncBatch {
+            registry_events: (1..=registrations).map(registry_event).collect(),
+            messages: vec![message],
+            receipts: vec![receipt.clone()],
+            direct_delivery_proofs: Some(vec![receipt.clone()]),
+        };
+        let after = PeerJournalPositions::default();
+        let mut position = PeerSyncPosition {
+            after,
+            through: PeerJournalPositions {
+                messages: 1,
+                receipts: 1,
+                registrations,
+            },
+            receipt_message_through: 1,
+        };
+        position.verify(after, &batch).unwrap();
+
+        batch.direct_delivery_proofs = Some(vec![receipt.clone(), receipt]);
+        assert!(matches!(
+            position.verify(after, &batch),
+            Err(StoreError::InvalidState(reason)) if reason.contains("more delivery proofs")
+        ));
+
+        batch.direct_delivery_proofs = None;
+        batch
+            .registry_events
+            .push(registry_event(registrations + 1));
+        position.through.registrations += 1;
+        assert!(matches!(
+            position.verify(after, &batch),
+            Err(StoreError::InvalidState(reason)) if reason.contains("journal row limit")
+        ));
+    }
+
+    #[test]
+    fn warning_keys_distinguish_controls_from_literal_backslashes() {
+        assert_eq!(warning_row_key("row\t"), r"row\t");
+        assert_eq!(warning_row_key(r"row\t"), r"row\\t");
     }
 }
