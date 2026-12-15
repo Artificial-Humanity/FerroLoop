@@ -79,6 +79,50 @@ pub struct SavedPromptAttachment {
     pub url: String,
 }
 
+/// The peer token authenticates a tier only. Neither `by` nor the peer's chosen
+/// agent name is a principal. Keep this evidence process-local, including on reload.
+#[derive(Clone, Copy)]
+struct QueueActor<'a> {
+    owner: bool,
+    verified_id: Option<&'a str>,
+}
+
+impl<'a> From<&'a HubAuthority> for QueueActor<'a> {
+    fn from(authority: &'a HubAuthority) -> Self {
+        Self {
+            owner: authority.is_owner(),
+            verified_id: match authority {
+                HubAuthority::Owner { login } => Some(login.as_str()),
+                HubAuthority::Peer { .. } => None,
+            },
+        }
+    }
+}
+
+impl QueueActor<'_> {
+    fn can_manage(self, item: &QueuedOperatorPrompt) -> bool {
+        self.owner
+            || self
+                .verified_id
+                .is_some_and(|id| item.verified_submitter.as_deref() == Some(id))
+    }
+}
+
+#[derive(Clone)]
+struct PromptSender {
+    label: String,
+    verified_submitter: Option<String>,
+}
+
+impl PromptSender {
+    fn authenticated(label: String, authority: &HubAuthority) -> Self {
+        Self {
+            label,
+            verified_submitter: QueueActor::from(authority).verified_id.map(str::to_owned),
+        }
+    }
+}
+
 /// A queued operator chat prompt waiting for a busy session to become idle (or for "Send Now").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedOperatorPrompt {
@@ -89,13 +133,175 @@ pub struct QueuedOperatorPrompt {
     pub prompt: String,
     pub effective_body: String,
     pub by: String,
+    #[serde(skip)]
+    verified_submitter: Option<String>,
     #[serde(default)]
     pub attachments: Vec<SavedPromptAttachment>,
     pub created_at: String,
+    #[serde(default)]
+    pub delivery_state: QueuedDeliveryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_as_draft: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedDeliveryState {
+    #[default]
+    Pending,
+    Sending,
+    Unconfirmed,
+    Refused,
+}
+
+type PromptDelivery = Result<PromptAcceptance, PromptDeliveryError>;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PromptAcceptance {
+    TransportAccepted,
+    VendorQueued,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PromptDeliveryError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Unconfirmed(String),
+}
+
+#[derive(Debug)]
+enum QueueMutationError {
+    Missing,
+    Forbidden,
+    Conflict,
+}
+
+enum QueueChange {
+    Edit(String),
+    Remove,
+}
+
+impl PromptQueueState {
+    fn dispatching(&self, canonical: &str, raw: &str) -> bool {
+        self.active_sends.contains(canonical) || self.active_sends.contains(raw)
+    }
+
+    fn entry_mut(
+        &mut self,
+        canonical: &str,
+        raw: &str,
+        id: &str,
+        actor: QueueActor<'_>,
+    ) -> Result<(&mut Vec<QueuedOperatorPrompt>, usize), QueueMutationError> {
+        let (key, pos) = [canonical, raw]
+            .into_iter()
+            .find_map(|key| {
+                let queue = self.queues.get(key)?;
+                queue
+                    .iter()
+                    .position(|row| row.id == id)
+                    .map(|pos| (key, pos))
+            })
+            .ok_or(QueueMutationError::Missing)?;
+        let queue = self.queues.get_mut(key).unwrap();
+        if !actor.can_manage(&queue[pos]) {
+            return Err(QueueMutationError::Forbidden);
+        }
+        Ok((queue, pos))
+    }
+}
+
+/// Reserve both spellings without holding the queue mutex over route discovery or I/O.
+struct PromptClaim<'a> {
+    state: &'a HubState,
+    canonical: String,
+    raw: String,
+    item: Option<QueuedOperatorPrompt>,
+}
+
+impl<'a> PromptClaim<'a> {
+    fn reserve(
+        state: &'a HubState,
+        queues: &mut PromptQueueState,
+        canonical: &str,
+        raw: &str,
+        item: Option<QueuedOperatorPrompt>,
+    ) -> Self {
+        queues.active_sends.insert(canonical.into());
+        queues.active_sends.insert(raw.into());
+        Self {
+            state,
+            canonical: canonical.into(),
+            raw: raw.into(),
+            item,
+        }
+    }
+
+    fn finish_queued(&mut self, result: &PromptDelivery) -> Vec<QueuedOperatorPrompt> {
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let item = self.item.take().expect("queued dispatch");
+        let queue = queues
+            .queues
+            .get_mut(&item.session_id)
+            .expect("claimed queue");
+        let pos = queue
+            .iter()
+            .position(|row| row.id == item.id)
+            .expect("claimed row");
+        match result {
+            Ok(_) => {
+                queue.remove(pos);
+            }
+            Err(error) => {
+                let row = &mut queue[pos];
+                row.delivery_error = Some(error.to_string());
+                match error {
+                    PromptDeliveryError::Refused(_) => {
+                        row.delivery_state = QueuedDeliveryState::Refused;
+                        row.refusal_reason = Some("target_unverified".into());
+                        row.retained_as_draft = true;
+                    }
+                    PromptDeliveryError::Unconfirmed(_) => {
+                        row.delivery_state = QueuedDeliveryState::Unconfirmed;
+                    }
+                }
+            }
+        }
+        queue.clone()
+    }
+}
+
+impl Drop for PromptClaim<'_> {
+    fn drop(&mut self) {
+        // A panic after the transport was entered cannot prove zero submission.
+        if self.item.is_some() {
+            self.finish_queued(&Err(PromptDeliveryError::Unconfirmed(
+                "Dispatch interrupted. Check the session before resubmitting.".into(),
+            )));
+        }
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        queues.active_sends.remove(&self.canonical);
+        queues.active_sends.remove(&self.raw);
+    }
 }
 
 #[derive(Debug, Clone)]
 struct InFlightPrompt {
+    unconfirmed: bool,
     baseline_turn_count: usize,
     baseline_busy: bool,
     dispatched_at_ms: i64,
@@ -103,6 +309,7 @@ struct InFlightPrompt {
 
 #[derive(Debug, Default)]
 struct PromptQueueState {
+    active_sends: std::collections::BTreeSet<String>,
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     in_flight: BTreeMap<String, InFlightPrompt>,
     next_seq: u64,
@@ -352,9 +559,7 @@ impl HubState {
     }
 
     pub fn session_queue(&self, session_key: &str) -> Vec<QueuedOperatorPrompt> {
-        let Ok(guard) = self.prompt_queues.lock() else {
-            return Vec::new();
-        };
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.queues.get(session_key).cloned().unwrap_or_default()
     }
 
@@ -367,13 +572,14 @@ impl HubState {
     }
 
     pub fn queued_session_keys(&self) -> Vec<String> {
-        let Ok(guard) = self.prompt_queues.lock() else {
-            return Vec::new();
-        };
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .queues
             .iter()
-            .filter_map(|(k, v)| (!v.is_empty()).then_some(k.clone()))
+            // A dormant draft or an uncertain send needs an explicit action,
+            // not a periodic store open and transcript scan.
+            .filter(|(_, queue)| Self::next_drain_index(queue).is_some())
+            .map(|(key, _)| key.clone())
             .collect()
     }
 
@@ -384,6 +590,28 @@ impl HubState {
         prompt: String,
         effective_body: String,
         by: String,
+        attachments: Vec<SavedPromptAttachment>,
+    ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
+        self.enqueue_prompt(
+            session_key,
+            persona,
+            prompt,
+            effective_body,
+            PromptSender {
+                label: by,
+                verified_submitter: None,
+            },
+            attachments,
+        )
+    }
+
+    fn enqueue_prompt(
+        &self,
+        session_key: &str,
+        persona: Option<String>,
+        prompt: String,
+        effective_body: String,
+        sender: PromptSender,
         attachments: Vec<SavedPromptAttachment>,
     ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
         let now = stamp::now();
@@ -397,9 +625,14 @@ impl HubState {
             persona,
             prompt,
             effective_body,
-            by,
+            by: sender.label,
+            verified_submitter: sender.verified_submitter,
             attachments,
             created_at: now.to_string(),
+            delivery_state: QueuedDeliveryState::Pending,
+            delivery_error: None,
+            refusal_reason: None,
+            retained_as_draft: false,
         };
         let queue = guard.queues.entry(session_key.to_string()).or_default();
         queue.push(item.clone());
@@ -407,62 +640,141 @@ impl HubState {
         (item, snapshot)
     }
 
-    pub fn pop_next_queued_prompt(
+    fn claim_direct_prompt(
         &self,
-        session_key: &str,
-    ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
+        canonical: &str,
+        raw: &str,
+        send_now: bool,
+    ) -> Result<Option<PromptClaim<'_>>, QueueMutationError> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = guard.queues.get_mut(session_key)?;
-        if queue.is_empty() {
-            return None;
+        let active = guard.dispatching(canonical, raw);
+        if !send_now
+            && (active
+                || [canonical, raw].into_iter().any(|key| {
+                    guard.in_flight.contains_key(key)
+                        || guard
+                            .queues
+                            .get(key)
+                            .is_some_and(|q| q.iter().any(|row| !row.retained_as_draft))
+                }))
+        {
+            return Ok(None);
         }
-        let item = queue.remove(0);
-        let snapshot = queue.clone();
-        Some((item, snapshot))
+        if active {
+            return Err(QueueMutationError::Conflict);
+        }
+        Ok(Some(PromptClaim::reserve(
+            self, &mut guard, canonical, raw, None,
+        )))
     }
 
-    /// Drop queued operator prompts and the in-flight marker for `session_key`.
-    /// A clear or reforge must not drain prompts that were waiting on the old context.
+    fn next_drain_index(queue: &[QueuedOperatorPrompt]) -> Option<usize> {
+        if queue
+            .iter()
+            .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed)
+        {
+            return None;
+        }
+        queue
+            .iter()
+            .position(|item| !item.retained_as_draft)
+            .filter(|&index| queue[index].delivery_state == QueuedDeliveryState::Pending)
+    }
+
+    fn claim_queued_prompt(
+        &self,
+        canonical: &str,
+        raw: &str,
+        manual: Option<(&HubAuthority, &str)>,
+    ) -> Result<PromptClaim<'_>, QueueMutationError> {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.dispatching(canonical, raw);
+        let row = if let Some((authority, id)) = manual {
+            let (queue, pos) = guard.entry_mut(canonical, raw, id, authority.into())?;
+            &mut queue[pos]
+        } else {
+            // Recheck idle under the claim lock in case another send finished
+            // between the transcript observation and this admission.
+            if guard.in_flight.contains_key(canonical) {
+                return Err(QueueMutationError::Conflict);
+            }
+            let queue = guard
+                .queues
+                .get_mut(canonical)
+                .ok_or(QueueMutationError::Missing)?;
+            let pos = Self::next_drain_index(queue).ok_or(QueueMutationError::Conflict)?;
+            &mut queue[pos]
+        };
+        if active || row.delivery_state != QueuedDeliveryState::Pending || row.retained_as_draft {
+            return Err(QueueMutationError::Conflict);
+        }
+        row.delivery_state = QueuedDeliveryState::Sending;
+        let item = row.clone();
+        Ok(PromptClaim::reserve(
+            self,
+            &mut guard,
+            canonical,
+            raw,
+            Some(item),
+        ))
+    }
+
+    /// A context reset discards pending work. Preserve dispatch evidence and
+    /// recoverable drafts until the owner explicitly dismisses them.
     pub fn clear_session_prompt_queue(&self, session_key: &str) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.queues.remove(session_key);
+        if let Some(queue) = guard.queues.get_mut(session_key) {
+            queue.retain(|item| item.delivery_state != QueuedDeliveryState::Pending);
+        }
         guard.in_flight.remove(session_key);
     }
 
-    pub fn remove_queued_prompt(
+    fn change_queued_prompt(
         &self,
-        session_key: &str,
+        authority: &HubAuthority,
+        canonical: &str,
+        raw: &str,
         prompt_id: &str,
-    ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
+        change: QueueChange,
+    ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), QueueMutationError> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = guard.queues.get_mut(session_key)?;
-        let pos = queue.iter().position(|item| item.id == prompt_id)?;
-        let item = queue.remove(pos);
-        let snapshot = queue.clone();
-        Some((item, snapshot))
+        let active = guard.dispatching(canonical, raw);
+        let (queue, pos) = guard.entry_mut(canonical, raw, prompt_id, authority.into())?;
+        let item = &mut queue[pos];
+        if active || item.delivery_state == QueuedDeliveryState::Sending {
+            return Err(QueueMutationError::Conflict);
+        }
+        let changed = match change {
+            QueueChange::Remove => queue.remove(pos),
+            QueueChange::Edit(prompt) => {
+                if item.delivery_state != QueuedDeliveryState::Pending || item.retained_as_draft {
+                    return Err(QueueMutationError::Conflict);
+                }
+                item.effective_body = prompt.clone();
+                for saved in &item.attachments {
+                    item.effective_body.push_str(&format!(
+                        "\n\n[Attached file: {} ({})]",
+                        saved.path, saved.url
+                    ));
+                }
+                item.prompt = prompt;
+                item.clone()
+            }
+        };
+        Ok((changed, queue.clone()))
     }
 
-    pub fn update_queued_prompt(
-        &self,
-        session_key: &str,
-        prompt_id: &str,
-        new_prompt: String,
-    ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = guard.queues.get_mut(session_key)?;
-        let item = queue.iter_mut().find(|item| item.id == prompt_id)?;
-        let mut effective_body = new_prompt.clone();
-        for saved in &item.attachments {
-            effective_body.push_str(&format!(
-                "\n\n[Attached file: {} ({})]",
-                saved.path, saved.url
-            ));
-        }
-        item.prompt = new_prompt;
-        item.effective_body = effective_body;
-        let updated = item.clone();
-        let snapshot = queue.clone();
-        Some((updated, snapshot))
+    fn session_in_flight_unconfirmed(&self, key: &str) -> bool {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .get(key)
+            .is_some_and(|flight| flight.unconfirmed)
+            || guard.queues.get(key).is_some_and(|queue| {
+                queue
+                    .iter()
+                    .any(|row| row.delivery_state == QueuedDeliveryState::Unconfirmed)
+            })
     }
 
     pub fn is_session_busy(&self, store: &RedbStore, session_id: &str) -> bool {
@@ -480,7 +792,7 @@ impl HubState {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let in_flight_active = if let Some(in_flight) = guard.in_flight.get(session_id) {
-            let expired = now_ms - in_flight.dispatched_at_ms > 300_000;
+            let expired = !in_flight.unconfirmed && now_ms - in_flight.dispatched_at_ms > 300_000;
             // An empty slice is not a transcript observation. Do not clear in-flight
             // just because the caller has no turns yet.
             let completed = !turns.is_empty()
@@ -524,12 +836,22 @@ impl HubState {
 
     /// Record an in-flight prompt from turns already read. Does not touch the store.
     pub fn mark_session_in_flight_from_turns(&self, session_key: &str, turns: &[TranscriptTurn]) {
+        self.record_prompt_dispatch(session_key, turns, false);
+    }
+
+    fn record_prompt_dispatch(
+        &self,
+        session_key: &str,
+        turns: &[TranscriptTurn],
+        unconfirmed: bool,
+    ) {
         let baseline_busy = is_transcript_busy(turns);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight.insert(
             session_key.to_string(),
             InFlightPrompt {
+                unconfirmed,
                 baseline_turn_count: turns.len(),
                 baseline_busy,
                 dispatched_at_ms: now_ms,
@@ -1802,7 +2124,10 @@ mod tests {
         let effective_body = body_json["effective_body"].as_str().unwrap();
         assert!(effective_body.contains("Check this screenshot"));
         assert!(effective_body.contains(&format!("({att_url})]")));
-        assert_eq!(body_json["status"], "sent");
+        assert_eq!(body_json["status"], "delivery_failed");
+        assert_eq!(body_json["delivered"], false);
+        assert_eq!(body_json["delivery_stage"], "refused");
+        assert_eq!(body_json["is_busy"], false);
         assert_eq!(body_json["queued"], false);
 
         // Verify that operator prompts do NOT create FerroWire messages in GET /api/v1/wire/messages
@@ -1826,6 +2151,349 @@ mod tests {
         assert_eq!(get_att_resp.status, 200);
         assert_eq!(get_att_resp.content_type, "image/png");
         assert_eq!(get_att_resp.body, png_bytes);
+    }
+
+    #[test]
+    fn queue_submitter_is_private_and_only_verified_ids_can_match() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let (mut item, _) = state.enqueue_session_prompt(
+            "session",
+            None,
+            "draft".into(),
+            "draft".into(),
+            "display".into(),
+            vec![],
+        );
+        let actor = QueueActor {
+            owner: false,
+            verified_id: Some("verified-id"),
+        };
+        let other = QueueActor {
+            owner: false,
+            verified_id: Some("display"),
+        };
+        assert!(!other.can_manage(&item));
+        item.verified_submitter = Some("verified-id".into());
+        assert!(actor.can_manage(&item));
+        assert!(!other.can_manage(&item));
+        let mut row = serde_json::to_value(&item).unwrap();
+        assert!(row.get("verified_submitter").is_none());
+        row["verified_submitter"] = json!("verified-id");
+        let legacy: QueuedOperatorPrompt = serde_json::from_value(row).unwrap();
+        assert!(!actor.can_manage(&legacy));
+        assert!(
+            QueueActor::from(&HubAuthority::Owner {
+                login: "owner".into()
+            })
+            .can_manage(&legacy)
+        );
+    }
+
+    #[test]
+    fn shared_peer_queue_labels_and_legacy_rows_are_owner_managed() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let key = "queue-fixture";
+        state.mark_session_in_flight_from_turns(key, &[]);
+        let (legacy, _) = state.enqueue_session_prompt(
+            key,
+            None,
+            "legacy".into(),
+            "legacy".into(),
+            "ada".into(),
+            vec![],
+        );
+        let mut ids = vec![legacy.id];
+        for token in ["peer-tok-secret", "owner-tok-secret"] {
+            let response = handle_http_request(
+                &state,
+                &HttpRequest::new("POST", format!("/api/v1/sessions/{key}/prompt"))
+                    .with_header("Authorization", format!("Bearer {token}"))
+                    .with_header("X-Fl-Agent", "ada")
+                    .with_json_body(
+                        &json!({"prompt":"original","by":"ada","verified_submitter":"ada"}),
+                    ),
+            );
+            let body = response.json_value().unwrap();
+            assert_eq!(body["queued_prompt"]["by"], "ada", "{body}");
+            assert!(body["queued_prompt"].get("verified_submitter").is_none());
+            let rows = state.session_queue(key);
+            assert_eq!(
+                rows.last().unwrap().verified_submitter.as_deref(),
+                (token == "owner-tok-secret").then_some("lmcfarlin"),
+            );
+            ids.push(body["queued_prompt"]["id"].as_str().unwrap().to_owned());
+        }
+        for id in ids {
+            let url = format!("/api/v1/sessions/{key}/queue/{id}");
+            let before = state.session_queue(key);
+            let mut events = state.subscribe();
+            for (method, suffix) in [
+                ("PATCH", ""),
+                ("PUT", ""),
+                ("DELETE", ""),
+                ("POST", "/send-now"),
+            ] {
+                let response = handle_http_request(
+                    &state,
+                    &HttpRequest::new(method, format!("{url}{suffix}?agent=ada"))
+                        .with_header("Authorization", "Bearer peer-tok-secret")
+                        .with_header("X-Fl-Agent", "ada")
+                        .with_json_body(&json!({"prompt":"replacement","by":"ada"})),
+                );
+                assert_eq!(response.status, 403, "{method} {url}");
+                assert_eq!(state.session_queue(key), before);
+                assert!(events.try_recv().is_err());
+            }
+            for method in ["PATCH", "DELETE"] {
+                let response = handle_http_request(
+                    &state,
+                    &HttpRequest::new(method, &url)
+                        .with_header("Authorization", "Bearer owner-tok-secret")
+                        .with_json_body(&json!({"prompt":"owner edit"})),
+                );
+                assert_eq!(response.status, 200, "{method} {url}");
+            }
+        }
+        assert!(state.session_queue(key).is_empty());
+    }
+
+    #[test]
+    fn queue_refusal_preserves_the_draft_without_a_sent_event_or_busy_marker() {
+        for automatic in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let key = "offline";
+            let (item, _) = state.enqueue_session_prompt(
+                key,
+                None,
+                "original".into(),
+                "original with attachment".into(),
+                "owner".into(),
+                vec![SavedPromptAttachment {
+                    name: "draft.txt".into(),
+                    media_type: "text/plain".into(),
+                    path: "draft.txt".into(),
+                    url: "/api/v1/attachments/draft.txt".into(),
+                }],
+            );
+            let url = format!("/api/v1/sessions/{key}/queue/{}", item.id);
+            let mut frames = state.subscribe();
+            if automatic {
+                drain_ready_session_queues(&state);
+            } else {
+                let receipt = call(
+                    &state,
+                    "POST",
+                    &format!("{url}/send-now"),
+                    OWNER,
+                    &json!({}),
+                )
+                .json_value()
+                .unwrap();
+                assert_eq!(receipt["status"], "delivery_failed");
+                assert_eq!(receipt["delivered"], false);
+                assert_eq!(receipt["delivery_stage"], "refused");
+                assert_eq!(receipt["queued"], true);
+                assert_eq!(receipt["is_busy"], false);
+            }
+            let frame = frames.try_recv().unwrap();
+            assert_eq!(frame.event, "queue_updated");
+            assert_eq!(frame.data["delivery_stage"], "refused");
+            assert_eq!(frame.data["delivered"], false);
+            let draft = &frame.data["queue"][0];
+            assert_eq!(draft["id"], item.id);
+            assert_eq!(draft["delivery_state"], "refused");
+            assert_eq!(draft["retained_as_draft"], true);
+            assert_eq!(draft["prompt"], item.prompt);
+            assert_eq!(draft["effective_body"], item.effective_body);
+            assert_eq!(draft["attachments"][0]["name"], "draft.txt");
+            assert_eq!(draft["refusal_reason"], "target_unverified");
+            assert_eq!(
+                call(&state, "PATCH", &url, OWNER, &json!({"prompt":"changed"})).status,
+                409
+            );
+            assert!(draft["delivery_error"].is_string());
+            assert!(!state.is_session_busy_from_turns(key, &[]));
+            let read = call(
+                &state,
+                "GET",
+                &format!("/api/v1/sessions/{key}/queue"),
+                OWNER,
+                &json!({}),
+            )
+            .json_value()
+            .unwrap();
+            assert_eq!(read["queue"][0], *draft);
+            assert_eq!(
+                call(
+                    &state,
+                    "POST",
+                    &format!("{url}/send-now"),
+                    OWNER,
+                    &json!({})
+                )
+                .status,
+                409
+            );
+            assert!(frames.try_recv().is_err());
+            assert_eq!(call(&state, "DELETE", &url, OWNER, &json!({})).status, 200);
+            assert!(state.session_queue(key).is_empty());
+        }
+    }
+
+    #[test]
+    fn queue_claim_fences_aliases_and_preserves_uncertainty_on_unwind() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let (item, _) = state.enqueue_session_prompt(
+            "alias",
+            None,
+            "keep".into(),
+            "keep".into(),
+            "display".into(),
+            vec![],
+        );
+        let url = format!("/api/v1/sessions/alias/queue/{}", item.id);
+        let claim = state
+            .claim_queued_prompt("native", "alias", Some((&owner, &item.id)))
+            .unwrap();
+        let other = state.clone();
+        let other_url = url.clone();
+        std::thread::spawn(move || {
+            for (method, suffix) in [("PATCH", ""), ("DELETE", ""), ("POST", "/send-now")] {
+                assert_eq!(
+                    call(
+                        &other,
+                        method,
+                        &format!("{other_url}{suffix}"),
+                        OWNER,
+                        &json!({"prompt":"change"})
+                    )
+                    .status,
+                    409
+                );
+            }
+            drain_ready_session_queues(&other);
+            assert_eq!(
+                other.session_queue("alias")[0].delivery_state,
+                QueuedDeliveryState::Sending
+            );
+            assert!(other.claim_direct_prompt("native", "native", true).is_err());
+        })
+        .join()
+        .unwrap();
+        drop(claim);
+        let read = call(
+            &state,
+            "GET",
+            "/api/v1/sessions/alias/queue",
+            OWNER,
+            &json!({}),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(read["in_flight_unconfirmed"], true);
+        assert_eq!(read["queue"][0]["delivery_state"], "unconfirmed");
+        assert_eq!(read["queue"][0]["prompt"], "keep");
+        assert_eq!(call(&state, "DELETE", &url, OWNER, &json!({})).status, 200);
+        assert!(state.session_queue("alias").is_empty());
+    }
+
+    #[test]
+    fn queue_vendor_acceptance_is_distinct_from_transport_acceptance() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "ada",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: "thread-fixture".into(),
+                cwd: None,
+            },
+        );
+        let mut frames = state.subscribe();
+        api::stub_prompt_transport(Ok(()));
+        let direct = post_prompt(
+            &state,
+            "ada",
+            OWNER,
+            None,
+            &json!({"prompt":"direct","send_now":true}),
+        );
+        assert_eq!(direct["delivery_stage"], "vendor_queued", "{direct}");
+        assert_eq!(direct["delivered"], true);
+        assert_eq!(frames.try_recv().unwrap().data, direct);
+    }
+
+    #[test]
+    fn queue_unconfirmed_receipts_prevent_replay_until_dismissed() {
+        for automatic in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let (item, _) = state.enqueue_session_prompt(
+                "ada",
+                None,
+                "keep".into(),
+                "keep".into(),
+                "display".into(),
+                vec![],
+            );
+            let mut frames = state.subscribe();
+            let url = format!("/api/v1/sessions/ada/queue/{}", item.id);
+            install_route(tmp.path(), "ada", muse_route("ada", None));
+            api::stub_prompt_transport(Err("write interrupted".into()));
+            if automatic {
+                drain_ready_session_queues(&state);
+            } else {
+                let response = call(
+                    &state,
+                    "POST",
+                    &format!("{url}/send-now"),
+                    OWNER,
+                    &json!({}),
+                );
+                let receipt = response.json_value().unwrap();
+                assert_eq!(receipt["delivered"], false);
+                assert_eq!(receipt["delivery_stage"], "unconfirmed");
+                assert_eq!(receipt["queue"][0]["delivery_state"], "unconfirmed");
+            }
+            let frame = frames.try_recv().unwrap();
+            assert_eq!(frame.event, "queue_updated");
+            assert_eq!(frame.data["delivery_stage"], "unconfirmed");
+            assert_eq!(frame.data["in_flight_unconfirmed"], true);
+            assert_eq!(
+                frame.data["queue"][0]["delivery_error"],
+                "write interrupted"
+            );
+            assert_eq!(
+                call(
+                    &state,
+                    "POST",
+                    &format!("{url}/send-now"),
+                    OWNER,
+                    &json!({})
+                )
+                .status,
+                409
+            );
+            drain_ready_session_queues(&state);
+            assert!(frames.try_recv().is_err());
+            assert_eq!(call(&state, "DELETE", &url, OWNER, &json!({})).status, 200);
+
+            api::stub_prompt_transport(Err("lost receipt".into()));
+            let direct = post_prompt(&state, "ada", OWNER, None, &json!({"prompt":"direct"}));
+            assert_eq!(direct["delivery_stage"], "unconfirmed");
+            assert_eq!(direct["delivered"], false);
+            assert_eq!(direct["queued"], false);
+            while let Ok(frame) = frames.try_recv() {
+                assert_ne!(frame.event, "prompt_sent");
+            }
+        }
     }
 
     #[test]
@@ -1946,6 +2614,18 @@ mod tests {
         assert_eq!(patch_json["queue"].as_array().unwrap().len(), 2);
 
         // 4. Send qp1 now via POST /api/v1/sessions/ferris/queue/:prompt_id/send-now
+        install_route(
+            tmp.path(),
+            "ferris",
+            fl_wire::identity::VendorRoute::Agy {
+                conversation_id: conv_id.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+        );
+        api::stub_prompt_transport(Ok(()));
         let send_now_resp = handle_http_request(
             &state,
             &HttpRequest::new(
@@ -1957,11 +2637,14 @@ mod tests {
         assert_eq!(send_now_resp.status, 200);
         let sn_json = send_now_resp.json_value().unwrap();
         assert_eq!(sn_json["status"], "sent");
+        assert_eq!(sn_json["delivery_stage"], "transport_accepted");
+        assert_eq!(sn_json["delivered"], true);
         assert_eq!(sn_json["prompt_id"], qp1_id);
         assert_eq!(sn_json["queue"].as_array().unwrap().len(), 1);
         assert_eq!(sn_json["queue"][0]["id"], qp3_id);
 
         // 5. Direct POST with send_now=true bypasses the queue even while busy
+        api::stub_prompt_transport(Ok(()));
         let bypass_resp = handle_http_request(
             &state,
             &HttpRequest::new("POST", "/api/v1/sessions/ferris/prompt")
@@ -1974,6 +2657,8 @@ mod tests {
         assert_eq!(bypass_resp.status, 200);
         let bypass_json = bypass_resp.json_value().unwrap();
         assert_eq!(bypass_json["status"], "sent");
+        assert_eq!(bypass_json["delivery_stage"], "transport_accepted");
+        assert_eq!(bypass_json["delivered"], true);
         assert_eq!(bypass_json["queued"], false);
         assert_eq!(bypass_json["queue"].as_array().unwrap().len(), 1);
 
@@ -1988,6 +2673,8 @@ mod tests {
         .to_string();
         fs::write(&transcript_path, format!("{turn0}\n{turn1}\n")).unwrap();
 
+        api::stub_prompt_transport(Ok(()));
+        let mut frames = state.subscribe();
         let tr_resp = handle_http_request(
             &state,
             &HttpRequest::new("GET", "/api/v1/sessions/ferris/transcript")
@@ -2004,6 +2691,11 @@ mod tests {
             "session should now be marked in_flight after draining qp3"
         );
         assert_eq!(tr_json["total_turns"], 2);
+        let sent = frames.try_recv().unwrap();
+        assert_eq!(sent.event, "prompt_sent");
+        assert_eq!(sent.data["delivery_stage"], "transport_accepted");
+        assert_eq!(sent.data["delivered"], true);
+        assert_eq!(sent.data["prompt_id"], qp3_id);
 
         // 7. Verify ?limit=<N> and ?limit=all tail slicing on GET /api/v1/sessions/ferris/transcript
         let tr_limit_1 = handle_http_request(

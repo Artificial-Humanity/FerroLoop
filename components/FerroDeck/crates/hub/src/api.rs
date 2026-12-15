@@ -98,6 +98,9 @@ use crate::session_actions::{
 };
 use crate::settings;
 pub use crate::{HubState, QueuedOperatorPrompt, SavedPromptAttachment};
+use crate::{
+    PromptAcceptance, PromptDelivery, PromptDeliveryError, QueueChange, QueueMutationError,
+};
 
 /// Parsed HTTP/1.1 request passed to [`handle_http_request`].
 #[derive(Debug, Clone)]
@@ -3916,6 +3919,7 @@ fn handle_dynamic_api_routes(
                         "total_turns": total_turns,
                         "is_busy": is_busy,
                         "queue": queue,
+                        "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
                         "context_usage": context_usage,
                         "quota_usage": quota_usage,
                     }),
@@ -3931,6 +3935,7 @@ fn handle_dynamic_api_routes(
                     json!({
                         "session_id": canonical_id,
                         "is_busy": is_busy,
+                        "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
                         "queue": queue,
                     }),
                 );
@@ -3972,16 +3977,22 @@ fn handle_dynamic_api_routes(
         && segments[2] == "sessions"
         && segments[4] == "queue"
     {
+        // A shared credential cannot manage any row. Reject before alias
+        // resolution, body parsing, or any queue maintenance.
+        let actor = crate::QueueActor::from(authority);
+        if !actor.owner && actor.verified_id.is_none() {
+            return queue_error(QueueMutationError::Forbidden);
+        }
         let session_id = percent_decode(segments[3]);
         let prompt_id = percent_decode(segments[5]);
         if segments.len() == 7 && segments[6] == "send-now" && method == "POST" {
-            return handle_post_queued_prompt_send_now(state, &session_id, &prompt_id);
+            return handle_post_queued_prompt_send_now(state, authority, &session_id, &prompt_id);
         }
         if segments.len() == 6 && (method == "PATCH" || method == "PUT") {
-            return handle_patch_queued_prompt(state, &session_id, &prompt_id, req);
+            return handle_patch_queued_prompt(state, authority, &session_id, &prompt_id, req);
         }
         if segments.len() == 6 && method == "DELETE" {
-            return handle_delete_queued_prompt(state, &session_id, &prompt_id);
+            return handle_delete_queued_prompt(state, authority, &session_id, &prompt_id);
         }
     }
 
@@ -4190,19 +4201,144 @@ fn vendor_route_for_session(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static NEXT_PROMPT_TRANSPORT: std::cell::RefCell<Option<Result<(), String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn stub_prompt_transport(result: Result<(), String>) {
+    NEXT_PROMPT_TRANSPORT.with(|next| *next.borrow_mut() = Some(result));
+}
+
 fn dispatch_operator_prompt_for_session(
     state: &HubState,
     persona: Option<&str>,
     fallback_session_id: &str,
     sender_name: &str,
     effective_body: &str,
-) -> Result<(), String> {
-    let route = vendor_route_for_session(state, persona, fallback_session_id)?;
-    dispatch_operator_prompt_to_route(&route, sender_name, effective_body)
+) -> PromptDelivery {
+    let route = vendor_route_for_session(state, persona, fallback_session_id)
+        .map_err(PromptDeliveryError::Refused)?;
+    let dispatch = || dispatch_operator_prompt_to_route(&route, sender_name, effective_body);
+    #[cfg(test)]
+    let dispatch = || {
+        NEXT_PROMPT_TRANSPORT
+            .with(|next| next.borrow_mut().take())
+            .unwrap_or_else(dispatch)
+    };
+    // Compatibility Wire returns strings and cannot prove zero submission
+    // after a transport error. Never infer retry safety from error text.
+    dispatch().map_err(PromptDeliveryError::Unconfirmed)?;
+    Ok(match route {
+        fl_wire::identity::VendorRoute::Codex { .. } => PromptAcceptance::VendorQueued,
+        _ => PromptAcceptance::TransportAccepted,
+    })
 }
 
-/// Automatically drain and dispatch the next queued operator prompt for any session whose
-/// transcript/in-flight state has transitioned from busy to idle.
+fn with_operator_delivery(mut data: Value, result: &PromptDelivery) -> Value {
+    data["delivery_stage"] = match result {
+        Ok(accepted) => json!(accepted),
+        Err(PromptDeliveryError::Refused(_)) => {
+            data["refusal_reason"] = json!("target_unverified");
+            json!("refused")
+        }
+        Err(PromptDeliveryError::Unconfirmed(_)) => json!("unconfirmed"),
+    };
+    data["status"] = json!(if result.is_ok() {
+        "sent"
+    } else {
+        "delivery_failed"
+    });
+    data["delivered"] = json!(result.is_ok());
+    data["delivery_error"] = json!(result.as_ref().err().map(ToString::to_string));
+    data
+}
+
+fn queue_error(error: QueueMutationError) -> HttpResponse {
+    let (status, message) = match error {
+        QueueMutationError::Missing => (404, "queued prompt not found"),
+        QueueMutationError::Forbidden => (
+            403,
+            "only the owner or verified submitter may change this queued prompt",
+        ),
+        QueueMutationError::Conflict => (
+            409,
+            "A send is in progress or the prompt needs review. Check the session before resubmitting.",
+        ),
+    };
+    HttpResponse::json(status, json!({ "error": message }))
+}
+
+/// Send Now and auto-drain finish the same reservation. Keep the row and both
+/// alias fences until the outcome (including any in-flight marker) is recorded.
+fn dispatch_claimed_prompt(
+    mut claim: crate::PromptClaim<'_>,
+    target_persona: Option<&str>,
+    turns: &[crate::TranscriptTurn],
+) -> Value {
+    let state = claim.state;
+    let item = claim.item.as_ref().expect("queued dispatch");
+    let persona = item.persona.as_deref().or(target_persona);
+    let accepted_at = stamp::now().to_string();
+    let result = dispatch_operator_prompt_for_session(
+        state,
+        persona,
+        &claim.canonical,
+        &item.by,
+        &item.effective_body,
+    );
+    let busy = if result.is_ok() {
+        state.mark_session_in_flight_from_turns(&claim.canonical, turns);
+        true
+    } else {
+        state.is_session_busy_from_turns(&claim.canonical, turns)
+    };
+    let mut data = with_operator_delivery(
+        json!({
+            "session_id": claim.canonical,
+            "persona": persona,
+            "queued": result.is_err(),
+            "is_busy": busy,
+            "accepted_at": accepted_at,
+            "queued_at": item.created_at,
+            "prompt_id": item.id,
+            "prompt": item.prompt,
+            "effective_body": item.effective_body,
+            "by": item.by,
+            "attachments": item.attachments,
+        }),
+        &result,
+    );
+    let queue = claim.finish_queued(&result);
+    data["queue"] = json!(queue);
+    data["in_flight_unconfirmed"] = json!(
+        state.session_in_flight_unconfirmed(&claim.canonical)
+            || queue
+                .iter()
+                .any(|row| row.delivery_state == crate::QueuedDeliveryState::Unconfirmed)
+    );
+    if result.is_ok() {
+        state.broadcast("session", "prompt_sent", data.clone());
+    }
+    let update = json!({
+        "session_id": claim.canonical,
+        "persona": data["persona"],
+        "queue": data["queue"],
+        "is_busy": busy,
+        "prompt_id": data["prompt_id"],
+        "in_flight_unconfirmed": data["in_flight_unconfirmed"],
+    });
+    state.broadcast(
+        "session",
+        "queue_updated",
+        with_operator_delivery(update, &result),
+    );
+    data
+}
+
+/// Automatically drain at most one ready prompt per session.
 pub fn drain_ready_session_queues(state: &HubState) {
     let keys = state.queued_session_keys();
     if keys.is_empty() {
@@ -4218,100 +4354,44 @@ pub fn drain_ready_session_queues(state: &HubState) {
     for session_id in keys {
         let turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
         if !state.is_session_busy_from_turns(&session_id, &turns)
-            && let Some((item, queue)) = state.pop_next_queued_prompt(&session_id)
+            && let Ok(claim) = state.claim_queued_prompt(&session_id, &session_id, None)
         {
-            let delivery_res = dispatch_operator_prompt_for_session(
-                state,
-                item.persona.as_deref(),
-                &item.session_id,
-                &item.by,
-                &item.effective_body,
-            );
-            let after = read_session_transcript_from_snapshot(&session_id, &snap, home);
-            state.mark_session_in_flight_from_turns(&session_id, &after);
-            let sent_data = json!({
-                "session_id": item.session_id,
-                "persona": item.persona,
-                "status": "sent",
-                "queued": false,
-                "is_busy": true,
-                "delivered": delivery_res.is_ok(),
-                "delivery_error": delivery_res.as_ref().err(),
-                "prompt_id": item.id,
-                "prompt": item.prompt,
-                "effective_body": item.effective_body,
-                "by": item.by,
-                "queue": queue,
-                "attachments": item.attachments,
-            });
-            state.broadcast("session", "prompt_sent", sent_data);
-            state.broadcast(
-                "session",
-                "queue_updated",
-                json!({
-                    "session_id": item.session_id,
-                    "persona": item.persona,
-                    "is_busy": true,
-                    "queue": queue,
-                }),
-            );
+            dispatch_claimed_prompt(claim, None, &turns);
         }
     }
 }
 
 fn handle_post_queued_prompt_send_now(
     state: &HubState,
+    authority: &HubAuthority,
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
-    let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let removed = state
-        .remove_queued_prompt(&canonical_id, prompt_id)
-        .or_else(|| state.remove_queued_prompt(raw_session_id, prompt_id));
-    let Some((item, queue)) = removed else {
-        return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
-    };
-
-    let delivery_res = dispatch_operator_prompt_for_session(
-        state,
-        item.persona.as_deref().or(target_persona.as_deref()),
+    let snap = load_discovery_snapshot(state);
+    let (canonical_id, target_persona) =
+        resolve_session_target_from_snapshot(state, &snap, raw_session_id);
+    let claim = match state.claim_queued_prompt(
         &canonical_id,
-        &item.by,
-        &item.effective_body,
+        raw_session_id,
+        Some((authority, prompt_id)),
+    ) {
+        Ok(claim) => claim,
+        Err(error) => return queue_error(error),
+    };
+    let turns = read_session_transcript_from_snapshot(
+        &canonical_id,
+        &snap,
+        state.config.home_override.as_deref(),
     );
-    state.mark_session_in_flight_released(&canonical_id);
-
-    let data = json!({
-        "session_id": canonical_id,
-        "persona": item.persona.clone().or(target_persona.clone()),
-        "status": "sent",
-        "queued": false,
-        "is_busy": true,
-        "delivered": delivery_res.is_ok(),
-        "delivery_error": delivery_res.as_ref().err(),
-        "prompt_id": prompt_id,
-        "prompt": item.prompt,
-        "effective_body": item.effective_body,
-        "by": item.by,
-        "queue": queue,
-        "attachments": item.attachments,
-    });
-    state.broadcast("session", "prompt_sent", data.clone());
-    state.broadcast(
-        "session",
-        "queue_updated",
-        json!({
-            "session_id": canonical_id,
-            "persona": item.persona.or(target_persona),
-            "is_busy": true,
-            "queue": queue,
-        }),
-    );
-    HttpResponse::json(200, data)
+    HttpResponse::json(
+        200,
+        dispatch_claimed_prompt(claim, target_persona.as_deref(), &turns),
+    )
 }
 
 fn handle_patch_queued_prompt(
     state: &HubState,
+    authority: &HubAuthority,
     raw_session_id: &str,
     prompt_id: &str,
     req: &HttpRequest,
@@ -4332,14 +4412,19 @@ fn handle_patch_queued_prompt(
     }
 
     let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let updated = state
-        .update_queued_prompt(&canonical_id, prompt_id, trimmed.clone())
-        .or_else(|| state.update_queued_prompt(raw_session_id, prompt_id, trimmed));
-    let Some((item, queue)) = updated else {
-        return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
+    let (item, queue) = match state.change_queued_prompt(
+        authority,
+        &canonical_id,
+        raw_session_id,
+        prompt_id,
+        QueueChange::Edit(trimmed),
+    ) {
+        Ok(updated) => updated,
+        Err(error) => return queue_error(error),
     };
 
     let is_busy = state.is_session_busy_released(&canonical_id);
+    let unconfirmed = state.session_in_flight_unconfirmed(&canonical_id);
     state.broadcast(
         "session",
         "queue_updated",
@@ -4347,6 +4432,7 @@ fn handle_patch_queued_prompt(
             "session_id": canonical_id,
             "persona": item.persona.clone().or(target_persona),
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     );
@@ -4358,6 +4444,7 @@ fn handle_patch_queued_prompt(
             "prompt_id": prompt_id,
             "queued_prompt": item,
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     )
@@ -4365,18 +4452,24 @@ fn handle_patch_queued_prompt(
 
 fn handle_delete_queued_prompt(
     state: &HubState,
+    authority: &HubAuthority,
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
     let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let removed = state
-        .remove_queued_prompt(&canonical_id, prompt_id)
-        .or_else(|| state.remove_queued_prompt(raw_session_id, prompt_id));
-    let Some((item, queue)) = removed else {
-        return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
+    let (item, queue) = match state.change_queued_prompt(
+        authority,
+        &canonical_id,
+        raw_session_id,
+        prompt_id,
+        QueueChange::Remove,
+    ) {
+        Ok(removed) => removed,
+        Err(error) => return queue_error(error),
     };
 
     let is_busy = state.is_session_busy_released(&canonical_id);
+    let unconfirmed = state.session_in_flight_unconfirmed(&canonical_id);
     state.broadcast(
         "session",
         "queue_updated",
@@ -4384,6 +4477,7 @@ fn handle_delete_queued_prompt(
             "session_id": canonical_id,
             "persona": item.persona.or(target_persona),
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     );
@@ -4394,6 +4488,7 @@ fn handle_delete_queued_prompt(
             "status": "cancelled",
             "prompt_id": prompt_id,
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     )
@@ -4516,19 +4611,33 @@ fn handle_post_session_prompt(
     let sender_name = resolve_prompt_sender(authority, payload.by.as_deref());
 
     drain_ready_session_queues(state);
-    let (canonical_session_id, target_persona) = resolve_session_target(state, session_id);
-    let busy = state.is_session_busy_released(&canonical_session_id);
-    let has_queued = !state.session_queue(&canonical_session_id).is_empty();
-
-    if !payload.send_now && (busy || has_queued) {
-        let (item, queue) = state.enqueue_session_prompt(
+    let snap = load_discovery_snapshot(state);
+    let (canonical_session_id, target_persona) =
+        resolve_session_target_from_snapshot(state, &snap, session_id);
+    let turns = read_session_transcript_from_snapshot(
+        &canonical_session_id,
+        &snap,
+        state.config.home_override.as_deref(),
+    );
+    let busy = state.is_session_busy_from_turns(&canonical_session_id, &turns);
+    let claim = if !payload.send_now && busy {
+        None
+    } else {
+        match state.claim_direct_prompt(&canonical_session_id, session_id, payload.send_now) {
+            Ok(claim) => claim,
+            Err(error) => return queue_error(error),
+        }
+    };
+    let Some(_claim) = claim else {
+        let (item, queue) = state.enqueue_prompt(
             &canonical_session_id,
             target_persona.clone(),
             prompt_text,
             effective_body,
-            sender_name,
+            crate::PromptSender::authenticated(sender_name, authority),
             saved_attachments.clone(),
         );
+        let unconfirmed = state.session_in_flight_unconfirmed(&canonical_session_id);
         state.broadcast(
             "session",
             "queue_updated",
@@ -4536,6 +4645,7 @@ fn handle_post_session_prompt(
                 "session_id": canonical_session_id,
                 "persona": target_persona,
                 "is_busy": true,
+                "in_flight_unconfirmed": unconfirmed,
                 "queue": queue,
             }),
         );
@@ -4547,38 +4657,47 @@ fn handle_post_session_prompt(
                 "status": "queued",
                 "queued": true,
                 "is_busy": true,
+                "in_flight_unconfirmed": unconfirmed,
+                "prompt_id": item.id,
                 "queued_prompt": item,
                 "queue": queue,
                 "attachments": saved_attachments,
             }),
         );
-    }
+    };
 
-    let delivery_res = dispatch_operator_prompt_for_session(
+    let accepted_at = stamp::now().to_string();
+    let result = dispatch_operator_prompt_for_session(
         state,
         target_persona.as_deref(),
         &canonical_session_id,
         &sender_name,
         &effective_body,
     );
-    state.mark_session_in_flight_released(&canonical_session_id);
-    let queue = state.session_queue(&canonical_session_id);
-
-    let data = json!({
-        "session_id": canonical_session_id,
-        "persona": target_persona,
-        "status": "sent",
-        "queued": false,
-        "is_busy": true,
-        "delivered": delivery_res.is_ok(),
-        "delivery_error": delivery_res.as_ref().err(),
-        "prompt": prompt_text,
-        "effective_body": effective_body,
-        "by": sender_name,
-        "queue": queue,
-        "attachments": saved_attachments,
-    });
-    state.broadcast("session", "prompt_sent", data.clone());
+    let unconfirmed = matches!(result, Err(PromptDeliveryError::Unconfirmed(_)));
+    if result.is_ok() || unconfirmed {
+        state.record_prompt_dispatch(&canonical_session_id, &turns, unconfirmed);
+    }
+    let data = with_operator_delivery(
+        json!({
+            "session_id": canonical_session_id,
+            "persona": target_persona,
+            "queued": false,
+            "accepted_at": accepted_at,
+            "prompt_id": uuid::Uuid::now_v7().to_string(),
+            "is_busy": busy || result.is_ok() || unconfirmed,
+            "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_session_id),
+            "prompt": prompt_text,
+            "effective_body": effective_body,
+            "by": sender_name,
+            "queue": state.session_queue(&canonical_session_id),
+            "attachments": saved_attachments,
+        }),
+        &result,
+    );
+    if result.is_ok() {
+        state.broadcast("session", "prompt_sent", data.clone());
+    }
     HttpResponse::json(200, data)
 }
 
@@ -5032,7 +5151,8 @@ fn compact_session(
     session_id: &str,
     persona: Option<&str>,
 ) -> Result<(), String> {
-    dispatch_operator_prompt_for_session(state, persona, session_id, actor, "/compact")?;
+    dispatch_operator_prompt_for_session(state, persona, session_id, actor, "/compact")
+        .map_err(|error| error.to_string())?;
     state.mark_session_in_flight_released(session_id);
     Ok(())
 }
