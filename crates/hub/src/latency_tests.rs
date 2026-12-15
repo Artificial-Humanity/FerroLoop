@@ -1108,6 +1108,56 @@ fn replacement_session_cannot_overtake_fenced_queue_via_persona_alias() {
 }
 
 #[test]
+fn retained_queue_removal_between_offline_lookup_and_admission_fences_the_request() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub_with_ferris(&tmp, 3);
+    let native = "conv-ferris-1";
+    let (item, _) = state.enqueue_session_prompt(
+        native,
+        Some("ferris".into()),
+        "first".into(),
+        "first".into(),
+        "owner".into(),
+        vec![],
+    );
+    let retained = state.prompt_queue_target("ferris").unwrap().unwrap();
+    assert!(retained.registration.is_some());
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| state.remove_queued_prompt(native, &item.id).unwrap())
+            .join()
+            .unwrap();
+    });
+    let input = crate::DirectPromptInput {
+        registration: retained.registration,
+        queue_target: None,
+        claude_terminal: false,
+        claude_binding: None,
+        intended_vendor: None,
+        intended_codex_thread_id: None,
+        persona: retained.persona,
+        prompt: "offline".into(),
+        effective_body: "offline".into(),
+        by: "owner".into(),
+        attachments: vec![],
+    };
+    let decision = state.admit_direct_prompt_with_codex_alias(
+        native,
+        "ferris",
+        None,
+        false,
+        crate::DirectPromptActivity::Retained,
+        input,
+    );
+    assert!(matches!(
+        decision,
+        crate::DirectPromptDecision::FencedAlias(_)
+    ));
+    assert!(state.session_queue(native).is_empty());
+    assert!(state.prompt_queue_target("ferris").unwrap().is_none());
+}
+
+#[test]
 fn replacement_admission_checks_queue_created_after_its_discovery() {
     let tmp = TempDir::new().unwrap();
     let state = hub_with_ferris(&tmp, 3);
@@ -2621,6 +2671,365 @@ mod route_lookup {
         assert_eq!(call(owner, "PATCH", "grok:ada", &path).status, 200);
         assert_eq!(call(owner, "DELETE", "grok:ada", &path).status, 200);
         assert!(state.session_queue("original").is_empty());
+    }
+
+    #[test]
+    fn exact_route_legacy_contention_cannot_transfer_the_retry_to_a_new_pane() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let register = |pane: &str| {
+            save_route(
+                home.path(),
+                "ada",
+                VendorRoute::Grok {
+                    session_id: "same".into(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some(pane.into()),
+                },
+            );
+            scanned_just_now(home.path());
+        };
+        register("%1");
+        let (mut item, _) = state.enqueue_session_prompt(
+            "same",
+            Some("ada".into()),
+            "draft".into(),
+            "draft".into(),
+            "owner".into(),
+            vec![],
+        );
+        let original = item.registration.take().unwrap();
+        item.admitted_current = false;
+        item.intended_vendor = Some("grok".into());
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .queues
+            .insert("same".into(), vec![item]);
+        std::thread::scope(|scope| {
+            crate::lifecycle::with_lifecycle_fence(
+                &crate::api::lifecycle_env(&state),
+                "ada",
+                "replace",
+                |_| {
+                    scope
+                        .spawn(|| crate::drain_ready_session_queues(&state))
+                        .join()
+                        .unwrap();
+                    register("%2");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        let pending = state.session_queue("same");
+        assert_eq!(
+            pending[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        assert!(
+            pending[0]
+                .registration
+                .as_ref()
+                .is_some_and(|pin| pin.same_registration(&original))
+        );
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        let drafts = state.session_prompt_queue_view("same", Some("ada"), true);
+        assert!(drafts[0].retained_as_draft);
+        assert_eq!(drafts[0].prompt, "draft");
+    }
+
+    #[test]
+    fn exact_route_late_codex_contention_pins_the_first_discovered_registration() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let thread = "73000000-0000-4000-8000-000000000021";
+        let legacy = format!("codex-{thread}");
+        let (item, _) = state.enqueue_session_prompt(
+            &legacy,
+            None,
+            "late".into(),
+            "late".into(),
+            "owner".into(),
+            vec![],
+        );
+        assert!(item.registration.is_none());
+        std::thread::scope(|scope| {
+            crate::lifecycle::with_lifecycle_fence(
+                &crate::api::lifecycle_env(&state),
+                "seat",
+                "replace",
+                |_| {
+                    scope
+                        .spawn(|| {
+                            let path = home.path().to_owned();
+                            crate::api::before_next_prompt_dispatch(move || {
+                                save_route(
+                                    &path,
+                                    "seat",
+                                    VendorRoute::Codex {
+                                        thread_id: thread.into(),
+                                        cwd: Some(path.join("old")),
+                                    },
+                                );
+                                scanned_just_now(&path);
+                            });
+                            crate::drain_ready_session_queues(&state);
+                        })
+                        .join()
+                        .unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        let pending = state.session_queue(&legacy);
+        assert_eq!(
+            pending[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        assert_eq!(pending[0].registration.as_ref().unwrap().persona(), "seat");
+        save_route(
+            home.path(),
+            "seat",
+            VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(home.path().join("replacement")),
+            },
+        );
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert!(state.session_prompt_queue_view(&legacy, Some("seat"), true)[0].retained_as_draft);
+    }
+
+    #[test]
+    fn exact_route_unpinned_legacy_requires_consistent_identity() {
+        for (persona, vendor) in [
+            (None, "grok"),
+            (Some("other"), "grok"),
+            (Some("ada"), "muse"),
+        ] {
+            for send_now in [false, true] {
+                let home = TempDir::new().unwrap();
+                let state = super::hub_with_ferris(&home, 2);
+                save_route(
+                    home.path(),
+                    "ada",
+                    VendorRoute::Grok {
+                        session_id: "same".into(),
+                        cwd: None,
+                        tmux_target: None,
+                        tmux_pane: Some("%1".into()),
+                    },
+                );
+                let (mut item, _) = state.enqueue_session_prompt(
+                    "same",
+                    persona.map(str::to_owned),
+                    "legacy".into(),
+                    "legacy".into(),
+                    "owner".into(),
+                    vec![],
+                );
+                item.intended_vendor = Some(vendor.into());
+                let id = item.id.clone();
+                let legacy = serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap();
+                state
+                    .prompt_queues
+                    .lock()
+                    .unwrap()
+                    .queues
+                    .insert("same".into(), vec![legacy]);
+                let _stub = crate::api::stub_queued_delivery_success();
+                crate::api::reset_queued_delivery_calls();
+                if send_now {
+                    let response = super::handle_http_request(
+                        &state,
+                        &super::HttpRequest::new(
+                            "POST",
+                            format!("/api/v1/sessions/same/queue/{id}/send-now"),
+                        )
+                        .with_header("Authorization", super::OWNER),
+                    );
+                    assert_ne!(response.json_value().unwrap()["delivered"], true);
+                } else {
+                    crate::drain_ready_session_queues(&state);
+                }
+                assert_eq!(
+                    crate::api::queued_delivery_calls(),
+                    0,
+                    "{persona:?} {vendor}"
+                );
+                assert_eq!(
+                    state.session_queue("same")[0].delivery_state,
+                    crate::QueuedDeliveryState::Refused
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_route_qualified_queue_does_not_cross_a_shared_native_id() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let call = |method: &str, target: &str, suffix: &str| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(method, format!("/api/v1/sessions/{target}/{suffix}"))
+                    .with_header("Authorization", super::OWNER)
+                    .with_json_body(&serde_json::json!({"prompt":"changed"})),
+            )
+        };
+        save_route(
+            home.path(),
+            "zoe",
+            VendorRoute::Grok {
+                session_id: "shared".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: Some("%1".into()),
+            },
+        );
+        state.mark_session_in_flight_from_turns("shared", &[]);
+        let (item, _) = state.enqueue_session_prompt(
+            "shared",
+            Some("zoe".into()),
+            "original".into(),
+            "original".into(),
+            "owner".into(),
+            vec![],
+        );
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Muse {
+                session_id: "shared".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: Some("%2".into()),
+            },
+        );
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let path = format!("queue/{}", item.id);
+        for suffix in ["queue", "transcript"] {
+            let wrong = call("GET", "muse:ada", suffix).json_value().unwrap();
+            assert_eq!(wrong["queue"], serde_json::json!([]), "{wrong}");
+            let own = call("GET", "grok:zoe", suffix).json_value().unwrap();
+            assert_eq!(own["queue"][0]["id"], item.id, "{own}");
+        }
+        assert_eq!(call("PATCH", "muse:ada", &path).status, 404);
+        assert_eq!(
+            call("POST", "muse:ada", &format!("{path}/send-now")).status,
+            404
+        );
+        assert_eq!(call("DELETE", "muse:ada", &path).status, 404);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert_eq!(state.session_queue("shared"), vec![item.clone()]);
+        let added = super::handle_http_request(
+            &state,
+            &super::HttpRequest::new("POST", "/api/v1/sessions/muse:ada/prompt")
+                .with_header("Authorization", "Bearer peer-tok-secret")
+                .with_json_body(&serde_json::json!({"prompt":"muse"})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(added["queue"].as_array().unwrap().len(), 1, "{added}");
+        assert_eq!(added["queue"][0]["prompt"], "muse");
+        let edited = call("PATCH", "grok:zoe", &path).json_value().unwrap();
+        assert_eq!(edited["queue"].as_array().unwrap().len(), 1, "{edited}");
+        assert_eq!(edited["queue"][0]["id"], item.id);
+        let removed = call("DELETE", "grok:zoe", &path).json_value().unwrap();
+        assert_eq!(removed["queue"], serde_json::json!([]));
+        assert_eq!(state.session_queue("shared")[0].prompt, "muse");
+        // Matching the vendor and persona alone does not prove that this is
+        // still the registration that owns the queue.
+        let mut routes = state.route_files().load();
+        routes.entries.get_mut("ada").unwrap().hydration_generation = Some("second".into());
+        routes.save(Some(&routes_file(home.path()))).unwrap();
+        let stale = call("GET", "muse:ada", "queue").json_value().unwrap();
+        assert_eq!(stale["queue"], serde_json::json!([]));
+        let path = format!("queue/{}", added["queued_prompt"]["id"].as_str().unwrap());
+        assert_eq!(call("DELETE", "muse:ada", &path).status, 404);
+        assert_eq!(state.session_queue("shared")[0].prompt, "muse");
+    }
+
+    #[test]
+    fn exact_route_qualified_archived_draft_keeps_its_original_vendor_after_teardown() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Grok {
+                session_id: "old".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: Some("%1".into()),
+            },
+        );
+        let (item, _) = state.enqueue_session_prompt(
+            "old",
+            Some("ada".into()),
+            "draft".into(),
+            "draft".into(),
+            "owner".into(),
+            vec![],
+        );
+        let (_, claim) = state
+            .claim_queued_for_dispatch("old", "old", &item.id, false)
+            .unwrap();
+        state.hold_refused_queued_prompt(
+            "old",
+            &item.id,
+            "replaced".into(),
+            Some("session_replaced"),
+            None,
+            None,
+        );
+        claim.finish();
+        RouteTable::default()
+            .save(Some(&routes_file(home.path())))
+            .unwrap();
+        let call = |method: &str, target: &str, suffix: &str| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(
+                    method,
+                    format!("/api/v1/sessions/{target}/queue{suffix}"),
+                )
+                .with_header("Authorization", super::OWNER),
+            )
+        };
+        let path = format!("/{}", item.id);
+        for after_rebind in [false, true] {
+            if after_rebind {
+                save_route(
+                    home.path(),
+                    "ada",
+                    VendorRoute::Muse {
+                        session_id: "new".into(),
+                        cwd: None,
+                        tmux_target: None,
+                        tmux_pane: Some("%2".into()),
+                    },
+                );
+            }
+            let draft = call("GET", "grok:ada", "").json_value().unwrap();
+            assert_eq!(draft["queue"][0]["id"], item.id, "{draft}");
+            assert_eq!(
+                call("GET", "muse:ada", "").json_value().unwrap()["queue"],
+                serde_json::json!([])
+            );
+            assert_eq!(call("DELETE", "muse:ada", &path).status, 404);
+        }
+        assert_eq!(call("DELETE", "grok:ada", &path).status, 200);
     }
 
     #[test]

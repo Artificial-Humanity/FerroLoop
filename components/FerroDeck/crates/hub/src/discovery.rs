@@ -296,33 +296,39 @@ pub(crate) fn matches_native_id(route: &VendorRoute, requested: &str) -> bool {
     !native.trim().is_empty() && crate::api::route_matches_session_id(route, requested)
 }
 
-/// Resolve Stop against one discovery view, before revalidating the selected
-/// registration. A native ID wins outright. Ambiguous aliases must fail closed.
+/// Resolve Stop before summary deduplication can hide another pane. An exact
+/// window ID takes precedence over a persona or a prefixed native alias.
 pub(crate) fn interrupt_target<'a>(
-    sessions: &'a [DiscoveredSessionSummary],
     routes: &'a RouteTable,
     requested: &str,
-) -> Option<(&'a DiscoveredSessionSummary, &'a VendorRoute)> {
+) -> Option<&'a fl_wire::identity::RouteEntry> {
     let requested = requested.trim();
-    let session = if let Some(exact) = sessions.iter().find(|s| s.id == requested) {
-        exact
+    if requested.is_empty() {
+        return None;
+    }
+    let mut exact = routes
+        .entries
+        .iter()
+        .filter(|(name, entry)| route_session_id(name, &entry.route) == requested);
+    let (name, entry) = if let Some(first) = exact.next() {
+        exact.next().is_none().then_some(first)?
     } else {
         let persona = fl_wire::identity::normalize_persona(requested);
-        let mut candidates = sessions.iter().filter(|session| {
-            session.persona.as_deref().is_some_and(|name| {
-                persona.as_deref() == Some(name)
-                    || routes
-                        .get(name)
-                        .is_some_and(|entry| matches_native_id(&entry.route, requested))
-            })
+        let mut aliases = routes.entries.iter().filter(|(name, entry)| {
+            persona.as_ref() == Some(*name) || matches_native_id(&entry.route, requested)
         });
-        let first = candidates.next()?;
-        candidates.next().is_none().then_some(first)?
+        let first = aliases.next()?;
+        aliases.next().is_none().then_some(first)?
     };
-    let name = session.persona.as_deref()?;
-    let entry = routes.get(name)?;
-    (entry.persona == name && route_session_id(name, &entry.route) == session.id)
-        .then_some((session, &entry.route))
+    (name == &entry.persona && !route_session_id(name, &entry.route).trim().is_empty())
+        .then_some(entry)
+}
+
+pub(crate) fn discovered_route_table(home_override: Option<&Path>) -> RouteTable {
+    let path = home_override.map(|home| home.join(".cache/agent-bus/routes.json"));
+    let mut routes = RouteTable::load(path.as_deref());
+    routes.discover_routes(home_override, stamp::now());
+    routes
 }
 
 /// Shared body of [`discover_sessions_from_snapshot`]. `with_model_info` is false for
@@ -333,24 +339,11 @@ fn discover_sessions_impl(
     home_override: Option<&Path>,
     with_model_info: bool,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_with_routes(snap, home_override, with_model_info).0
-}
-
-/// Return the effective routes that produced these summaries. A second
-/// discovery to capture dispatch evidence could observe a replacement.
-pub(crate) fn discover_sessions_with_routes(
-    snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
-    with_model_info: bool,
-) -> (Vec<DiscoveredSessionSummary>, RouteTable) {
     let mut out = Vec::new();
     let mut agy_endpoints: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
 
-    let route_override =
-        home_override.map(|h| h.join(".cache").join("agent-bus").join("routes.json"));
-    let mut routes = RouteTable::load(route_override.as_deref());
-    routes.discover_routes(home_override, stamp::now());
+    let routes = discovered_route_table(home_override);
 
     let home = home_override
         .map(Path::to_path_buf)
@@ -490,7 +483,7 @@ pub(crate) fn discover_sessions_with_routes(
         }
     }
 
-    (out, routes)
+    out
 }
 
 // ---------------------------------------------------------------------------

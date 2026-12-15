@@ -353,6 +353,103 @@ impl PromptQueueTarget {
     }
 }
 
+/// Route evidence from the same snapshot that resolved the queue URL. This
+/// restricts the destination independently of who may manage the prompt.
+#[derive(Default)]
+pub(crate) struct QueueRoute {
+    pub qualified: Option<(String, String)>,
+    pub registration: Option<lifecycle::RouteRegistration>,
+}
+
+impl QueueRoute {
+    pub(crate) fn matches(&self, item: &QueuedOperatorPrompt) -> bool {
+        let Some((vendor, name)) = &self.qualified else {
+            return true;
+        };
+        if item.retained_as_draft {
+            return item.registered_as(vendor, name);
+        }
+        if let Some(binding) = &item.claude_binding {
+            return item.registered_as(vendor, name)
+                && self.registration.as_ref().is_none_or(|pin| {
+                    pin.vendor() == vendor
+                        && pin.persona() == name
+                        && pin.session_id() == binding.native_session()
+                });
+        }
+        self.registration.as_ref().is_some_and(|selected| {
+            selected.vendor() == vendor
+                && selected.persona() == name
+                && match &item.registration {
+                    Some(pin) => {
+                        pin.same_registration(selected) && item.registered_as(vendor, name)
+                    }
+                    None => item.persona.is_some() && item.can_bind(selected),
+                }
+        })
+    }
+
+    pub(crate) fn filter(&self, mut queue: Vec<QueuedOperatorPrompt>) -> Vec<QueuedOperatorPrompt> {
+        queue.retain(|item| self.matches(item));
+        queue
+    }
+}
+
+impl QueuedOperatorPrompt {
+    fn consistent_with(&self, vendor: &str, name: &str) -> bool {
+        self.persona
+            .as_deref()
+            .is_none_or(|p| p.eq_ignore_ascii_case(name))
+            && self
+                .intended_vendor
+                .as_deref()
+                .is_none_or(|v| fl_wire::identity::canonical_vendor_id(v) == vendor)
+            && (self.intended_codex_thread_id.is_none() || vendor == codex_route::VENDOR_ID)
+            && (!self.claude_terminal || vendor == "claude")
+    }
+
+    fn registered_as(&self, vendor: &str, name: &str) -> bool {
+        self.consistent_with(vendor, name)
+            && if let Some(binding) = &self.claude_binding {
+                vendor == "claude" && binding.persona_name() == name
+            } else {
+                self.registration.as_ref().is_some_and(|pin| {
+                    pin.vendor() == vendor
+                        && pin.persona() == name
+                        && self
+                            .intended_codex_thread_id
+                            .as_ref()
+                            .is_none_or(|id| *id == pin.session_id())
+                })
+            }
+    }
+
+    // An unpinned legacy row needs its own positive identity. Discovery
+    // alone cannot turn an opaque queue key into authority for a new pane.
+    fn can_bind(&self, pin: &lifecycle::RouteRegistration) -> bool {
+        if (!self.admitted_current && self.persona.is_none())
+            || !pin.matches_native_id(&self.session_id)
+            || !self.consistent_with(pin.vendor(), pin.persona())
+            || self.claude_terminal
+        {
+            return false;
+        }
+        if let Some(thread) = &self.intended_codex_thread_id {
+            return !thread.is_empty() && *thread == pin.session_id();
+        }
+        (self.persona.is_some() && self.intended_vendor.is_some() && pin.vendor() != "claude")
+            || (self.admitted_current
+                && pin.vendor() == codex_route::VENDOR_ID
+                && self.session_id == pin.session_id()
+                && uuid::Uuid::parse_str(&self.session_id).is_ok())
+    }
+
+    fn bind_registration(&mut self, pin: &lifecycle::RouteRegistration) {
+        self.registration = Some(pin.clone());
+        self.persona = Some(pin.persona().to_owned());
+    }
+}
+
 /// Bounded re-probe budget for a prompt held by an occupied composer: first probe is
 /// immediate, then 10s doubling to 120s (10, 20, 40, 80, 120, ...). A known busy
 /// session keeps probing; an obstructed or unlocated composer, or a Claude inline
@@ -439,6 +536,34 @@ pub(crate) struct SessionDispatchGuard<'a> {
 }
 
 impl SessionDispatchGuard<'_> {
+    /// A registration can first become visible after the queue claim. Keep
+    /// the proof on both the claim and its row before attempting admission.
+    fn bind_queued_registration(&mut self, pin: lifecycle::RouteRegistration) -> bool {
+        let Some(id) = self.prompt_id.as_deref() else {
+            return false;
+        };
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in [&self.canonical, &self.raw] {
+            if let Some(item) = queues.queues.get_mut(key).and_then(|queue| {
+                queue.iter_mut().find(|item| {
+                    item.id == id && item.delivery_state == QueuedDeliveryState::Sending
+                })
+            }) {
+                if item.registration.is_some() || !item.can_bind(&pin) {
+                    return false;
+                }
+                item.bind_registration(&pin);
+                self.registration = Some(pin);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn codex_queue_pair(&self) -> Option<(&str, &str)> {
         let peer = self.codex_peer.as_deref()?;
         let canonical = self.canonical.as_str();
@@ -612,6 +737,8 @@ impl DirectPromptInput {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectPromptActivity {
+    /// No live route. Admission depends on the previously observed queue or flight.
+    Retained,
     Idle,
     ObservedBusy,
     UnobservedBusy,
@@ -1406,6 +1533,9 @@ impl HubState {
         persona: Option<&str>,
     ) -> bool {
         if let Some(name) = persona {
+            if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(name) {
+                return item.registered_as(&vendor, &persona);
+            }
             item.claude_binding
                 .as_ref()
                 .map(|binding| binding.persona_name())
@@ -1558,6 +1688,7 @@ impl HubState {
             prompt_id,
             false,
             QueueActor::SYSTEM,
+            &QueueRoute::default(),
         )
     }
 
@@ -1569,6 +1700,7 @@ impl HubState {
         prompt_id: &str,
         require_idle: bool,
         actor: QueueActor<'_>,
+        route: &QueueRoute,
     ) -> Option<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
@@ -1609,8 +1741,16 @@ impl HubState {
                 return None;
             }
             let item = queue.iter_mut().find(|item| item.id == prompt_id)?;
-            if !actor.can_manage(item) || item.delivery_state != QueuedDeliveryState::Pending {
+            if !actor.can_manage(item) || item.delivery_state != QueuedDeliveryState::Pending || !route.matches(item) {
                 return None;
+            }
+            // Save the selection on the physical row before lifecycle admission
+            // can defer it. A later drain must use this same registration.
+            if item.registration.is_none()
+                && item.claude_binding.is_none()
+                && let Some(pin) = route.registration.as_ref().filter(|pin| item.can_bind(pin))
+            {
+                item.bind_registration(pin);
             }
             item.delivery_state = QueuedDeliveryState::Sending;
             item.delivery_error = None;
@@ -1651,6 +1791,7 @@ impl HubState {
             prompt_id,
             require_idle,
             QueueActor::SYSTEM,
+            &QueueRoute::default(),
         )
     }
 
@@ -1662,6 +1803,7 @@ impl HubState {
         prompt_id: &str,
         require_idle: bool,
         actor: QueueActor<'_>,
+        route: &QueueRoute,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
         let item = self.claim_queued_prompt_aliases_inner(
             canonical,
@@ -1670,6 +1812,7 @@ impl HubState {
             prompt_id,
             require_idle,
             actor,
+            route,
         )?;
         let registration = item.registration.clone();
         Some((
@@ -1747,7 +1890,12 @@ impl HubState {
         // Discovery can change while a prompt is being admitted. Check retained ownership
         // under the same lock as enqueue/claim so a persona cannot overtake its old queue.
         // An exact native session ID is an intentional, independent destination.
-        if guard.conflicts_with_target(canonical, input.registration.as_ref()) {
+        if guard.conflicts_with_target(canonical, input.registration.as_ref())
+            || (activity == DirectPromptActivity::Retained
+                && !guard.targets.get(canonical).is_some_and(|saved| {
+                    raw.trim() == canonical || saved.aliases.contains(raw.trim())
+                }))
+        {
             return DirectPromptDecision::FencedAlias(canonical.to_owned());
         }
         if raw.trim() != canonical
@@ -2311,7 +2459,7 @@ impl HubState {
         session_key: &str,
         prompt_id: &str,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        self.remove_queued_prompt_as(QueueActor::SYSTEM, session_key, prompt_id)
+        self.remove_queued_prompt_as(QueueActor::SYSTEM, session_key, prompt_id, &QueueRoute::default())
     }
 
     fn remove_queued_prompt_as(
@@ -2319,6 +2467,7 @@ impl HubState {
         actor: QueueActor<'_>,
         session_key: &str,
         prompt_id: &str,
+        route: &QueueRoute,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         // A dispatch remains in progress until its in-flight marker is recorded.
@@ -2330,6 +2479,7 @@ impl HubState {
             item.id == prompt_id
                 && actor.can_manage(item)
                 && item.delivery_state != QueuedDeliveryState::Sending
+                && route.matches(item)
         })?;
         let item = queue.remove(pos);
         let remaining = queue.clone();
@@ -2376,6 +2526,7 @@ impl HubState {
         session_key: &str,
         prompt_id: &str,
         new_prompt: String,
+        route: &QueueRoute,
     ) -> Result<Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)>, QueuedPromptTooLarge>
     {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -2386,6 +2537,7 @@ impl HubState {
             item.id == prompt_id
                 && actor.can_manage(item)
                 && item.delivery_state == QueuedDeliveryState::Pending
+                && route.matches(item)
         }) else {
             return Ok(None);
         };

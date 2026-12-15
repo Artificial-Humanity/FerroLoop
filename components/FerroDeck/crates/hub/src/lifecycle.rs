@@ -1325,6 +1325,74 @@ mod tests {
     }
 
     #[test]
+    fn exact_route_http_stop_rejects_duplicate_panes_and_reused_hosted_targets() {
+        let home = TempDir::new().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.redb"),
+            repo_root: home.path().to_owned(),
+            home_override: Some(home.path().to_owned()),
+            owner_token: Some("owner-test".into()),
+            ..Default::default()
+        });
+        let mut routes = RouteTable::default();
+        for (name, pane) in [("ada", "%1"), ("bob", "%2")] {
+            routes.upsert(
+                name,
+                VendorRoute::Grok {
+                    session_id: "shared".into(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some(pane.into()),
+                },
+                At::from_unix_millis(1),
+            );
+        }
+        routes.upsert(
+            "eve",
+            VendorRoute::Codex {
+                thread_id: "thread".into(),
+                cwd: None,
+            },
+            At::from_unix_millis(1),
+        );
+        routes
+            .save(Some(&home.path().join(".cache/agent-bus/routes.json")))
+            .unwrap();
+        let stop = |target| {
+            crate::handle_http_request(
+                &state,
+                &crate::HttpRequest::new("POST", format!("/api/v1/sessions/{target}/interrupt"))
+                    .with_header("Authorization", "Bearer owner-test"),
+            )
+        };
+        state.mark_session_in_flight_from_turns("shared", &[]);
+        for target in ["grok-shared", "shared"] {
+            assert_eq!(stop(target).status, 404);
+            assert!(state.is_session_busy_from_turns("shared", &[]));
+        }
+        state.mark_session_in_flight_from_turns("thread", &[]);
+        let mut reused = hosted_record("codex", "eve", STATUS_RUNNING, true);
+        reused.tmux_target = Some("Other:codex".into());
+        persist_hosted_session(&*state.open_store().unwrap(), &reused, "owner").unwrap();
+        assert_eq!(stop("codex-thread").status, 502);
+        assert!(state.is_session_busy_from_turns("thread", &[]));
+        for status in [
+            STATUS_DECOMMISSIONED,
+            STATUS_DECOMMISSIONING,
+            STATUS_RUNNING,
+        ] {
+            let record = hosted_record("codex", "eve", status, true);
+            persist_hosted_session(&*state.open_store().unwrap(), &record, "owner").unwrap();
+            let response = stop("codex-thread");
+            assert_eq!(response.status == 200, status == STATUS_RUNNING, "{status}");
+            assert_eq!(
+                state.is_session_busy_from_turns("thread", &[]),
+                status != STATUS_RUNNING
+            );
+        }
+    }
+
+    #[test]
     fn exact_route_http_stop_resolves_prefixed_native_id_and_rejects_empty_aliases() {
         let home = TempDir::new().unwrap();
         let state = crate::HubState::new(crate::HubServerConfig {

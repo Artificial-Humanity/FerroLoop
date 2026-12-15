@@ -7093,6 +7093,16 @@ impl RouteRegistration {
         crate::discovery::route_session_id(self.persona(), &self.0.route)
     }
 
+    pub(crate) fn vendor(&self) -> &str {
+        self.0.route.canonical_vendor()
+    }
+
+    pub(crate) fn matches_native_id(&self, id: &str) -> bool {
+        !id.trim().is_empty()
+            && self.0.route.session_identity().is_some()
+            && self.0.route.matches_session_id(id)
+    }
+
     fn matches(&self, entry: &RouteEntry) -> bool {
         self.persona() == entry.persona && self.0.same_registration_identity(entry)
     }
