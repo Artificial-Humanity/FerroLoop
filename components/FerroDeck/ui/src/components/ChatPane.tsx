@@ -27,6 +27,7 @@ import {
 import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
 import { AgentSettingsModal } from "./AgentSettingsModal";
 import { dispatchOpenHelp, type HelpTopicId } from "./HelpDrawer";
+import { PromptRecovery } from "./PromptRecovery";
 import { ThinkingBlock } from "./ThinkingBlock";
 import {
   EXPAND_TURN_EVENT,
@@ -2230,7 +2231,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "6px", maxWidth: "100%", flexWrap: "wrap" }}>
+          {authority?.tier === "owner" && apiClient && typeof authEpoch === "number" && (
+            <PromptRecovery
+              key={operationAuthGeneration}
+              apiClient={apiClient}
+              isCurrentAuthentication={isCurrentAuthentication}
+            />
+          )}
           {(onRefresh || apiClient) && (
             <button
               type="button"

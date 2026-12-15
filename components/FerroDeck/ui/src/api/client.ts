@@ -30,6 +30,7 @@ import {
   type PrMergeRequest,
   type PrMergeResponse,
   type PromptAttachment,
+  type PromptRecoveryItem,
   type PromptRequest,
   type PromptResponse,
   type PrReviewRequest,
@@ -902,6 +903,30 @@ export class HubApiClient {
     return this.request<SessionQueueResponse>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
     );
+  }
+
+  public async getPromptRecovery(signal?: AbortSignal): Promise<PromptRecoveryItem[]> {
+    const { items } = await this.request<{ items?: PromptRecoveryItem[] }>("/api/v1/prompt-recovery", {
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+    if (!Array.isArray(items) || items.some((item) => !item ||
+      typeof item.id !== "string" || !item.id || item.id === "." || item.id === ".." ||
+      typeof item.session_id !== "string" || (item.kind !== "queued" && item.kind !== "direct") ||
+      typeof item.delivery_state !== "string" || (item.prompt !== undefined && typeof item.prompt !== "string")) ||
+      new Set(items.map((item) => item.id)).size !== items.length) {
+      throw new Error("Invalid prompt recovery list");
+    }
+    return items;
+  }
+
+  public async dismissPromptRecovery(id: string): Promise<void> {
+    if (!id || id === "." || id === "..") throw new Error("Invalid prompt recovery ID");
+    await this.request(`/api/v1/prompt-recovery/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      redirect: "error",
+    });
   }
 
   public async getQueuedPromptAttachment(url: string): Promise<Blob> {

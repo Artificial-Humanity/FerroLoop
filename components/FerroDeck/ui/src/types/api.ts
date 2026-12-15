@@ -582,6 +582,14 @@ export interface SessionQueueResponse {
   queue: QueuedOperatorPrompt[];
 }
 
+export interface PromptRecoveryItem {
+  id: string;
+  session_id: string;
+  kind: "queued" | "direct";
+  delivery_state: string;
+  prompt?: string;
+}
+
 export type ClearSessionMode = "clear" | "reforge";
 
 export interface ClearSessionResponse {
