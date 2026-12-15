@@ -36,7 +36,13 @@ export interface FitAddonLike {
   fit: () => void;
 }
 
+export interface QuickCommandDraft {
+  input: string;
+  message: string;
+}
+
 export interface TerminalPaneProps {
+  quickCommandDraft?: QuickCommandDraft;
   authority?: HubAuthority | null;
   sessionId?: string | null;
   cwd?: string | null;
@@ -96,6 +102,7 @@ export function formatTerminalOutputLog(raw: string): string {
 }
 
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
+  quickCommandDraft,
   authority,
   sessionId,
   cwd,
@@ -127,11 +134,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const prevSessionForFramesRef = useRef<string>(effectiveSessionId);
 
   const [outputLog, setOutputLog] = useState<string>("");
-  const [commandInput, setCommandInput] = useState<string>("");
-  const [commandFeedback, setCommandFeedback] = useState({ pending: false, message: "" });
+  const [commandInput, setCommandInput] = useState(() => quickCommandDraft?.input ?? "");
+  const [commandFeedback, setCommandFeedback] = useState(() => ({
+    pending: false,
+    message: quickCommandDraft?.message ?? "",
+  }));
+  const updateCommandInput = useCallback((input: string) => {
+    if (quickCommandDraft) quickCommandDraft.input = input;
+    setCommandInput(input);
+  }, [quickCommandDraft]);
   const commandStatusId = useId();
   const commandDraftRevisionRef = useRef(0);
   const pendingQuickCommandRef = useRef<PendingQuickCommand | null>(null);
+  const commandReceiptLostRef = useRef(false);
   const [shellStatus, setShellStatus] = useState<string>("idle");
   const [colsRows, setColsRows] = useState<{ cols: number; rows: number }>({
     cols: 100,
@@ -161,18 +176,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     if (!pending) return;
     clearTimeout(pending.timeout);
     pendingQuickCommandRef.current = null;
+    if (quickCommandDraft) quickCommandDraft.message = message;
     setCommandFeedback({ pending: false, message });
-  }, []);
+  }, [quickCommandDraft]);
 
   useLayoutEffect(() => {
-    // Even when a replacement reuses the session ID, an old receipt
-    // must never consume the draft in the new shell.
-    finishQuickCommand(UNKNOWN_QUICK_COMMAND_OUTCOME);
+    if (commandReceiptLostRef.current) {
+      commandReceiptLostRef.current = false;
+      setCommandFeedback({ pending: false, message: UNKNOWN_QUICK_COMMAND_OUTCOME });
+    }
     return () => {
       const pending = pendingQuickCommandRef.current;
-      if (pending) clearTimeout(pending.timeout);
+      if (pending) {
+        clearTimeout(pending.timeout);
+        pendingQuickCommandRef.current = null;
+        commandReceiptLostRef.current = true;
+      }
     };
-  }, [isOwner, effectiveSessionId, effectiveCwd, wsClient, finishQuickCommand]);
+  }, [isOwner, effectiveSessionId, effectiveCwd, wsClient]);
 
   const handleIncomingFrame = useCallback(
     (frame: HubWsFrame) => {
@@ -188,7 +209,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         if (!pending || receipt.request_id !== pending.requestId ||
           receipt.session_id !== pending.sessionId || receipt.session_id !== effectiveSessionId) return;
         if (frame.event === "input_accepted") {
-          if (commandDraftRevisionRef.current === pending.draftRevision) setCommandInput("");
+          if (commandDraftRevisionRef.current === pending.draftRevision) updateCommandInput("");
           finishQuickCommand("Command queued for terminal input.");
         } else {
           const error = receipt as TerminalInputErrorPayload;
@@ -235,7 +256,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
       }
     },
-    [effectiveSessionId, finishQuickCommand],
+    [effectiveSessionId, finishQuickCommand, updateCommandInput],
   );
 
   // Subscribe to wsClient terminal channel
@@ -512,6 +533,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         QUICK_COMMAND_RECEIPT_TIMEOUT_MS,
       ),
     };
+    // A remounted pane has no request to match against incoming receipts.
+    if (quickCommandDraft) quickCommandDraft.message = UNKNOWN_QUICK_COMMAND_OUTCOME;
     setCommandFeedback({ pending: true, message: "Waiting for terminal input receipt." });
     try {
       if (!emitTerminalEvent("input", payload)) {
@@ -773,7 +796,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           value={commandInput}
           onChange={(e) => {
             commandDraftRevisionRef.current += 1;
-            setCommandInput(e.target.value);
+            updateCommandInput(e.target.value);
           }}
           style={{ flex: 1, width: "100%", minWidth: 0, boxSizing: "border-box" }}
         />

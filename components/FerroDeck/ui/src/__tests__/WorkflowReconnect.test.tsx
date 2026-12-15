@@ -5,7 +5,7 @@ import { HubApiClient } from "../api/client";
 import type { HubWsClient } from "../api/ws";
 import type { HubWsFrame, WorkflowRun } from "../types/api";
 
-function makeFixture() {
+function makeFixture(login = "operator") {
   const run: WorkflowRun = {
     id: "test-run",
     workflow_id: "test-flow",
@@ -24,14 +24,16 @@ function makeFixture() {
   const api = new HubApiClient({
     fetchImpl: vi.fn(async (input: RequestInfo | URL) =>
       Response.json(String(input).endsWith("/auth/session")
-        ? { authenticated: true, authority: { tier: "owner", login: "operator" } }
+        ? { authenticated: true, authority: { tier: "owner", login } }
         : {})),
   });
   const runs = vi.spyOn(api, "getWorkflowRuns").mockImplementation(async () => ({ runs: [{ ...run }] }));
   const workflows = vi.spyOn(api, "getWorkflows").mockResolvedValue({ workflows: [] });
   const handlers = new Map<string, (frame: HubWsFrame) => void>();
   let onStatus: ((connected: boolean) => void) | undefined;
+  const sendFrame = vi.fn<HubWsClient["sendFrame"]>(() => true);
   const ws = {
+    sendFrame,
     setToken: vi.fn(),
     connect: vi.fn(),
     disconnect: vi.fn(),
@@ -45,10 +47,10 @@ function makeFixture() {
     },
   } as unknown as HubWsClient;
   return {
-    run, api, ws, runs, workflows,
+    run, api, ws, runs, workflows, sendFrame,
     connection: (connected: boolean) => act(() => onStatus?.(connected)),
-    frame: (channel: string, event: string) =>
-      act(() => handlers.get(channel)?.({ channel, event, data: {} })),
+    frame: (channel: string, event: string, data: unknown = {}) =>
+      act(() => handlers.get(channel)?.({ channel, event, data })),
   };
 }
 
@@ -103,4 +105,65 @@ it("ignores a delayed workflow read after a newer resync or an API client replac
   await act(async () => returnOlder({ runs: [{ ...first.run, status: "stale" }] }));
   expect(screen.getByTestId("workflow-run-test-run")).toHaveTextContent("failed");
   expect(screen.queryByText("stale")).not.toBeInTheDocument();
+});
+
+it("clears the previous workflow snapshot during another owner's failed initial read", async () => {
+  const first = makeFixture();
+  const { rerender } = render(<App apiClient={first.api} wsClient={first.ws} />);
+  await openWorkflowList();
+
+  const second = makeFixture("another-operator");
+  second.run.id = "replacement-run";
+  let failRead = () => {};
+  second.runs.mockImplementationOnce(() => new Promise((_, reject) => {
+    failRead = () => reject(new Error("Workflow runs unavailable"));
+  }));
+  rerender(<App apiClient={second.api} wsClient={second.ws} />);
+  expect(screen.queryByTestId("workflow-run-test-run")).not.toBeInTheDocument();
+
+  await waitFor(() => expect(second.runs).toHaveBeenCalledTimes(1));
+  await act(async () => failRead());
+  expect(screen.queryByTestId("workflow-run-test-run")).not.toBeInTheDocument();
+
+  second.frame("system", "resync_required");
+  expect(await screen.findByTestId("workflow-run-replacement-run")).toBeInTheDocument();
+});
+
+it("retains an unconfirmed Quick Command through pane remounts for one owner", async () => {
+  const hub = makeFixture();
+  const { rerender } = render(<App apiClient={hub.api} wsClient={hub.ws} />);
+  fireEvent.click(screen.getByTestId("left-panel-tab-terminal"));
+  const input = await screen.findByRole("textbox", { name: "Shell Command" });
+  fireEvent.change(input, { target: { value: "printf retained" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send Command" }));
+
+  const inputFrames = () => hub.sendFrame.mock.calls.filter(
+    ([channel, event]) => channel === "terminal" && event === "input",
+  );
+  expect(inputFrames()).toHaveLength(1);
+  expect(screen.getByText("Waiting for terminal input receipt.")).toBeInTheDocument();
+
+  fireEvent.click(screen.getByTestId("left-panel-tab-roster"));
+  expect(screen.queryByRole("textbox", { name: "Shell Command" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByTestId("left-panel-tab-terminal"));
+  expect(screen.getByRole("textbox", { name: "Shell Command" })).toHaveValue("printf retained");
+  expect(screen.getByText("Command outcome unknown. Check terminal output before retrying.")).toBeInTheDocument();
+  hub.frame("terminal", "input_accepted", inputFrames()[0][2]);
+  expect(screen.getByRole("textbox", { name: "Shell Command" })).toHaveValue("printf retained");
+  expect(inputFrames()).toHaveLength(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Send Command" }));
+  expect(inputFrames()).toHaveLength(2);
+  hub.frame("terminal", "input_accepted", inputFrames()[1][2]);
+  fireEvent.click(screen.getByTestId("left-panel-tab-roster"));
+  fireEvent.click(screen.getByTestId("left-panel-tab-terminal"));
+  const reopened = screen.getByRole("textbox", { name: "Shell Command" });
+  expect(reopened).toHaveValue("");
+  expect(screen.getByText("Command queued for terminal input.")).toBeInTheDocument();
+
+  fireEvent.change(reopened, { target: { value: "previous owner's draft" } });
+  const nextOwner = makeFixture("another-operator");
+  rerender(<App apiClient={nextOwner.api} wsClient={nextOwner.ws} />);
+  expect(await screen.findByRole("textbox", { name: "Shell Command" })).toHaveValue("");
+  expect(screen.queryByText("Command queued for terminal input.")).not.toBeInTheDocument();
 });

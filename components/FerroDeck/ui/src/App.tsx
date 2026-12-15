@@ -30,7 +30,7 @@ import {
   executeScopedBulkSessionAction,
 } from "./components/SettingsModal";
 import { SpinUpAgentModal } from "./components/SpinUpAgentModal";
-import { TerminalPane } from "./components/TerminalPane";
+import { TerminalPane, type QuickCommandDraft } from "./components/TerminalPane";
 import { VaultGatePane } from "./components/VaultGatePane";
 import { FerroStatePane } from "./components/FerroStatePane";
 import { FerroWatchPane } from "./components/FerroWatchPane";
@@ -411,14 +411,45 @@ export const App: React.FC<AppProps> = ({
 
   // Auth & Pairing State
   const [authority, setAuthorityState] = useState<HubAuthority | null>(null);
+  const [workflows, setWorkflows] = useState<WorkflowDef[]>([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
+  const [stats, setStats] = useState<HubStatsResponse | null>(null);
+  const authenticatedPaneRef = useRef<{ generation: number; quickCommandDraft: QuickCommandDraft }>({
+    generation: 0,
+    quickCommandDraft: { input: "", message: "" },
+  });
   const workflowClientRef = useRef(apiClient);
   workflowClientRef.current = apiClient;
-  const workflowAuthRef = useRef<{ client: HubApiClient; token: string | null } | null>(null);
+  const workflowAuthRef = useRef<{ client: HubApiClient; token: string | null; principal: string } | null>(null);
+  const clearWorkflowAndTerminal = useCallback(() => {
+    setWorkflows([]);
+    setWorkflowRuns([]);
+    setStats(null);
+    authenticatedPaneRef.current = {
+      generation: authenticatedPaneRef.current.generation + 1,
+      quickCommandDraft: { input: "", message: "" },
+    };
+  }, []);
   const setAuthority = useCallback((next: HubAuthority | null) => {
     if (workflowClientRef.current !== apiClient) return;
-    workflowAuthRef.current = next ? { client: apiClient, token: apiClient.getToken() } : null;
+    const owner = workflowAuthRef.current;
+    const token = apiClient.getToken();
+    const principal = next?.tier === "owner" ? `owner:${next.login}`
+      : next?.tier === "peer" ? `peer:${next.agent ?? ""}` : null;
+    if (owner && (owner.client !== apiClient || owner.token !== token || owner.principal !== principal)) {
+      clearWorkflowAndTerminal();
+      workflowAuthRef.current = null;
+    }
+    if (principal !== null && !workflowAuthRef.current) {
+      workflowAuthRef.current = { client: apiClient, token, principal };
+    }
     setAuthorityState(next);
-  }, [apiClient]);
+  }, [apiClient, clearWorkflowAndTerminal]);
+
+  const workflowOwner = workflowAuthRef.current;
+  if (workflowOwner && (workflowOwner.client !== apiClient || workflowOwner.token !== apiClient.getToken())) {
+    setAuthority(null);
+  }
   const [pairingOpen, setPairingOpen] = useState<boolean>(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [nodesModalOpen, setNodesModalOpen] = useState<boolean>(false);
@@ -841,10 +872,7 @@ export const App: React.FC<AppProps> = ({
   const [prs, setPrs] = useState<PullRequestItem[]>([]);
 
   const [wireMessages, setWireMessages] = useState<WireInboxItem[]>([]);
-  const [workflows, setWorkflows] = useState<WorkflowDef[]>([]);
-  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [architecture, setArchitecture] = useState<ArchitectureResponse | null>(null);
-  const [stats, setStats] = useState<HubStatsResponse | null>(null);
 
   const [loading, setLoading] = useState<boolean>(false);
 
@@ -1280,7 +1308,7 @@ export const App: React.FC<AppProps> = ({
       if (pendingPair) {
         try {
           const pairRes = await pendingPair;
-          if (!cancelled) {
+          if (!cancelled && !loggedOutRef.current) {
             if (pairRes.authority) {
               setAuthority(pairRes.authority);
             }
@@ -1301,22 +1329,24 @@ export const App: React.FC<AppProps> = ({
 
       try {
         const authRes = await apiClient.getAuthSession();
-        if (!cancelled) {
+        if (!cancelled && !loggedOutRef.current) {
           if (authRes.authenticated && authRes.authority) {
             setAuthority(authRes.authority);
           } else {
+            setAuthority(null);
             setPairingOpen(true);
           }
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && !loggedOutRef.current) {
           if (err instanceof HubApiError && err.status === 401) {
+            setAuthority(null);
             setPairingOpen(true);
           }
         }
       }
 
-      if (!cancelled) {
+      if (!cancelled && !loggedOutRef.current) {
         await loadAllInitialState();
       }
     };
@@ -1685,9 +1715,7 @@ export const App: React.FC<AppProps> = ({
       void refreshWorkflows();
       throw error;
     });
-    if (res.authority) {
-      setAuthority(res.authority);
-    }
+    setAuthority(res.authority ?? null);
     wsClient.setToken(apiClient.getToken());
     wsClient.connect();
     setPairingOpen(false);
@@ -1696,9 +1724,8 @@ export const App: React.FC<AppProps> = ({
 
   const handleLogout = async () => {
     loggedOutRef.current = true;
-    workflowAuthRef.current = null;
-    await apiClient.logout().catch(() => {});
     setAuthority(null);
+    await apiClient.logout().catch(() => {});
     wsClient.setToken(null);
     wsClient.disconnect();
     // Drop everything fetched under the old identity so the next principal
@@ -1721,10 +1748,7 @@ export const App: React.FC<AppProps> = ({
     setWorktrees([]);
     setWorktreeDiff(null);
     setPrs([]);
-    setWorkflows([]);
-    setWorkflowRuns([]);
     setArchitecture(null);
-    setStats(null);
     setNodes([]);
     setAgentSettingsOpen(false);
     setPairingOpen(true);
@@ -2127,6 +2151,8 @@ export const App: React.FC<AppProps> = ({
       case "terminal":
         return (
           <TerminalPane
+            key={authenticatedPaneRef.current.generation}
+            quickCommandDraft={authenticatedPaneRef.current.quickCommandDraft}
             authority={authority}
             sessionId={activeSession?.id ?? selectedAgent?.name_key ?? "shell"}
             cwd={activeSession?.cwd ?? null}
@@ -2137,6 +2163,7 @@ export const App: React.FC<AppProps> = ({
       case "hub":
         return (
           <HubDrawer
+            key={authenticatedPaneRef.current.generation}
             workflows={workflows}
             workflowRuns={workflowRuns}
             architecture={architecture}
@@ -2611,9 +2638,7 @@ export const App: React.FC<AppProps> = ({
         onPairWithCode={(code) => handlePair({ code })}
         onPairWithToken={(token) => handlePair({ token })}
         onAuthenticated={(auth) => {
-          if (auth) {
-            setAuthority(auth);
-          }
+          setAuthority(auth ?? null);
           wsClient.setToken(apiClient.getToken());
           wsClient.connect();
           setPairingOpen(false);
