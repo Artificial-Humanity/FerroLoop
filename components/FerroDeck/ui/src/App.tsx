@@ -734,7 +734,16 @@ export const App: React.FC<AppProps> = ({
     if (Array.isArray(observation.queue)) setSessionQueue(observation.queue as QueuedOperatorPrompt[]);
     if (typeof observation.is_busy === "boolean") setIsSessionBusy(observation.is_busy);
   }, [ownsSelection]);
-  const pairInFlightRef = useRef<Promise<AuthSessionResponse> | null>(null);
+  // Cookie-backed sign-in can change the principal without changing the token.
+  const authGenerationRef = useRef(0);
+  const explicitAuthClientRef = useRef<HubApiClient | null>(null);
+  const urlPairRef = useRef<{
+    client: HubApiClient;
+    generation: number;
+    request: Promise<AuthSessionResponse>;
+  } | null>(null);
+  const isCurrentAuthOperation = useCallback((generation: number) =>
+    generation === authGenerationRef.current && apiClient === workflowClientRef.current, [apiClient]);
   const [lastSeenAssistantTurnIndex, setLastSeenAssistantTurnIndex] =
     useState<Record<string, number>>(readInitialLastSeenAssistantTurn);
   const [backgroundTranscripts, setBackgroundTranscripts] = useState<
@@ -968,7 +977,7 @@ export const App: React.FC<AppProps> = ({
   // moved, so roster badges track new assistant output without refetching
   // every window on every poll.
   const scanBackgroundTranscripts = useCallback(
-    async (list: DiscoveredSessionSummary[]) => {
+    async (list: DiscoveredSessionSummary[], canApply = () => !loggedOutRef.current) => {
       // Read through the ref so this callback stays referentially stable;
       // see the WebSocket effect, which depends on it.
       const selectedKey = selectedAgentNameRef.current.trim().toLowerCase();
@@ -986,7 +995,7 @@ export const App: React.FC<AppProps> = ({
         const bgRes = await apiClient
           .getSessionTranscript(session.id)
           .catch(() => null);
-        if (loggedOutRef.current) {
+        if (!canApply()) {
           return;
         }
         if (bgRes) {
@@ -1126,21 +1135,23 @@ export const App: React.FC<AppProps> = ({
   const ownsWorkflowSnapshot = useCallback((owner: typeof workflowAuthRef.current) =>
     owner !== null && owner === workflowAuthRef.current && owner.client === apiClient &&
     apiClient === workflowClientRef.current && owner.token === apiClient.getToken() &&
-    !pairInFlightRef.current && !loggedOutRef.current, [apiClient]);
+    urlPairRef.current?.client !== apiClient && explicitAuthClientRef.current !== apiClient &&
+    !loggedOutRef.current, [apiClient]);
 
   const refreshWorkflows = useCallback(async () => {
     const owner = workflowAuthRef.current;
     if (!ownsWorkflowSnapshot(owner)) return;
+    const generation = authGenerationRef.current;
     const sequence = ++workflowSnapshotRef.current.requested;
     const [wfRes, runsRes, statsRes] = await Promise.all([
       apiClient.getWorkflows().catch(() => null),
       apiClient.getWorkflowRuns().catch(() => null),
       apiClient.getStats().catch(() => null),
     ]);
-    if (ownsWorkflowSnapshot(owner)) {
+    if (isCurrentAuthOperation(generation) && ownsWorkflowSnapshot(owner)) {
       applyWorkflowSnapshot(sequence, wfRes?.workflows, runsRes?.runs, statsRes);
     }
-  }, [apiClient, ownsWorkflowSnapshot, applyWorkflowSnapshot]);
+  }, [apiClient, isCurrentAuthOperation, ownsWorkflowSnapshot, applyWorkflowSnapshot]);
 
   const refreshNodes = useCallback(async () => {
     try {
@@ -1151,14 +1162,17 @@ export const App: React.FC<AppProps> = ({
     }
   }, [apiClient]);
 
-  const loadAllInitialState = useCallback(async () => {
-    loggedOutRef.current = false;
+  const loadAllInitialState = useCallback(async (isCurrentBootstrap?: () => boolean) => {
+    const generation = authGenerationRef.current;
+    const clientToken = apiClient.getToken();
+    const canApply = () =>
+      mountedRef.current && isCurrentAuthOperation(generation) && !loggedOutRef.current &&
+      apiClient.getToken() === clientToken && selectionRef.current?.client === apiClient &&
+      explicitAuthClientRef.current !== apiClient && (isCurrentBootstrap?.() ?? true);
+    if (!canApply()) return;
     const workflowOwner = workflowAuthRef.current;
     const workflowSequence = ++workflowSnapshotRef.current.requested;
     setLoading(true);
-    const clientToken = apiClient.getToken();
-    const ownsLoad = () => mountedRef.current && !loggedOutRef.current && apiClient.getToken() === clientToken &&
-      selectionRef.current?.client === apiClient;
     try {
       const [
         agentsRes,
@@ -1187,8 +1201,7 @@ export const App: React.FC<AppProps> = ({
         apiClient.fetchNodes().catch(() => null),
         apiClient.getSettings().catch(() => null),
       ]);
-
-      if (!ownsLoad()) return;
+      if (!canApply()) return;
 
       if (settingsRes?.timezone) {
         setActiveTimeZone(settingsRes.timezone);
@@ -1211,7 +1224,7 @@ export const App: React.FC<AppProps> = ({
       }
       if (sessionsRes?.sessions) {
         setSessions(sessionsRes.sessions);
-        void scanBackgroundTranscripts(sessionsRes.sessions);
+        void scanBackgroundTranscripts(sessionsRes.sessions, canApply);
       }
       if (worktreesRes?.worktrees) {
         setWorktrees(worktreesRes.worktrees);
@@ -1242,7 +1255,7 @@ export const App: React.FC<AppProps> = ({
       if (!matchedSessionId || tornDownTargetsRef.current.has(matchedSessionId.toLowerCase()) ||
         tornDownTargetsRef.current.has(agentKey)) return;
       const transcript = await apiClient.getSessionTranscript(matchedSessionId).catch(() => null);
-      if (!transcript || !ownsSelection(selection) ||
+      if (!transcript || !canApply() || !ownsSelection(selection) ||
         (sessionId && transcript.session_id && transcript.session_id !== sessionId) ||
         tornDownTargetsRef.current.has(matchedSessionId.toLowerCase()) ||
         tornDownTargetsRef.current.has(agentKey)) return;
@@ -1259,7 +1272,7 @@ export const App: React.FC<AppProps> = ({
       setSessionContextUsage(transcript.context_usage ?? null);
       setSessionQuotaUsage(transcript.quota_usage ?? null);
     } finally {
-      if (ownsLoad()) setLoading(false);
+      if (canApply()) setLoading(false);
     }
   }, [
     apiClient,
@@ -1270,6 +1283,7 @@ export const App: React.FC<AppProps> = ({
     recordTranscript,
     recordAgentBusy,
     recordAgentContextUsage,
+    isCurrentAuthOperation,
     ownsWorkflowSnapshot,
     applyWorkflowSnapshot,
   ]);
@@ -1279,6 +1293,10 @@ export const App: React.FC<AppProps> = ({
     let cancelled = false;
 
     const bootstrap = async () => {
+      let generation = authGenerationRef.current;
+      const isCurrent = () => !cancelled && isCurrentAuthOperation(generation) &&
+        !loggedOutRef.current && explicitAuthClientRef.current !== apiClient;
+      if (!isCurrent()) return;
       if (typeof window !== "undefined" && window.location) {
         const params = new URLSearchParams(window.location.search);
         const pairCode = params.get("pair") || params.get("code");
@@ -1297,18 +1315,23 @@ export const App: React.FC<AppProps> = ({
               window.location.hash || ""
             }`,
           );
-          pairInFlightRef.current = apiClient.pair({ code: pairCode.trim() });
+          generation = ++authGenerationRef.current;
+          urlPairRef.current = {
+            client: apiClient,
+            generation,
+            request: apiClient.pair({ code: pairCode.trim() }),
+          };
         }
       }
 
       // The in-flight pairing lives in a ref so a remounted bootstrap run
       // (which no longer sees the code in the URL) still waits for it rather
       // than racing getAuthSession ahead of the session cookie.
-      const pendingPair = pairInFlightRef.current;
-      if (pendingPair) {
+      const pendingPair = urlPairRef.current;
+      if (pendingPair?.client === apiClient && pendingPair.generation === generation) {
         try {
-          const pairRes = await pendingPair;
-          if (!cancelled && !loggedOutRef.current) {
+          const pairRes = await pendingPair.request;
+          if (isCurrent()) {
             if (pairRes.authority) {
               setAuthority(pairRes.authority);
             }
@@ -1316,20 +1339,21 @@ export const App: React.FC<AppProps> = ({
             wsClient.connect();
           }
         } catch (err) {
-          if (!cancelled) {
+          if (isCurrent()) {
             setPairingError(err instanceof Error ? err.message : "Pairing code rejected");
             setPairingOpen(true);
           }
         } finally {
-          if (pairInFlightRef.current === pendingPair) {
-            pairInFlightRef.current = null;
+          if (urlPairRef.current === pendingPair) {
+            urlPairRef.current = null;
           }
         }
       }
 
+      if (!isCurrent()) return;
       try {
         const authRes = await apiClient.getAuthSession();
-        if (!cancelled && !loggedOutRef.current) {
+        if (isCurrent()) {
           if (authRes.authenticated && authRes.authority) {
             setAuthority(authRes.authority);
           } else {
@@ -1338,16 +1362,14 @@ export const App: React.FC<AppProps> = ({
           }
         }
       } catch (err) {
-        if (!cancelled && !loggedOutRef.current) {
-          if (err instanceof HubApiError && err.status === 401) {
-            setAuthority(null);
-            setPairingOpen(true);
-          }
+        if (isCurrent() && err instanceof HubApiError && err.status === 401) {
+          setAuthority(null);
+          setPairingOpen(true);
         }
       }
 
-      if (!cancelled && !loggedOutRef.current) {
-        await loadAllInitialState();
+      if (isCurrent()) {
+        await loadAllInitialState(isCurrent);
       }
     };
 
@@ -1356,7 +1378,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, wsClient, loadAllInitialState, setAuthority]);
+  }, [apiClient, wsClient, isCurrentAuthOperation, loadAllInitialState, setAuthority]);
 
   // Connect WebSocket and subscribe to wire, session, and workflow channels
   useEffect(() => {
@@ -1705,27 +1727,51 @@ export const App: React.FC<AppProps> = ({
     [transcriptsByAgent, lastSeenAssistantTurnIndex, wireMessages],
   );
 
-  const handlePair = async (credential: { code?: string; token?: string }) => {
+  const beginExplicitAuth = () => {
+    const generation = ++authGenerationRef.current;
+    explicitAuthClientRef.current = apiClient;
+    urlPairRef.current = null;
     setPairingError(null);
-    const pendingPair = apiClient.pair(credential);
-    pairInFlightRef.current = pendingPair;
-    const res = await pendingPair.finally(() => {
-      if (pairInFlightRef.current === pendingPair) pairInFlightRef.current = null;
-    }).catch((error) => {
-      void refreshWorkflows();
-      throw error;
-    });
-    setAuthority(res.authority ?? null);
-    wsClient.setToken(apiClient.getToken());
-    wsClient.connect();
-    setPairingOpen(false);
-    await loadAllInitialState();
+    setLoading(false);
+    return {
+      complete: (next?: HubAuthority) => {
+        if (!isCurrentAuthOperation(generation)) return null;
+        explicitAuthClientRef.current = null;
+        loggedOutRef.current = false;
+        setAuthority(next ?? null);
+        wsClient.setToken(apiClient.getToken());
+        wsClient.connect();
+        setPairingOpen(false);
+        return loadAllInitialState();
+      },
+      finish: () => {
+        if (isCurrentAuthOperation(generation) && explicitAuthClientRef.current === apiClient) {
+          explicitAuthClientRef.current = null;
+          void refreshWorkflows();
+        }
+      },
+    };
+  };
+
+  const handlePair = async (credential: { code?: string; token?: string }) => {
+    const operation = beginExplicitAuth();
+    try {
+      const res = await apiClient.pair(credential);
+      await operation.complete(res.authority);
+    } finally {
+      operation.finish();
+    }
   };
 
   const handleLogout = async () => {
+    const generation = ++authGenerationRef.current;
+    explicitAuthClientRef.current = null;
+    urlPairRef.current = null;
     loggedOutRef.current = true;
+    setLoading(false);
     setAuthority(null);
     await apiClient.logout().catch(() => {});
+    if (!isCurrentAuthOperation(generation)) return;
     wsClient.setToken(null);
     wsClient.disconnect();
     // Drop everything fetched under the old identity so the next principal
@@ -2637,13 +2683,7 @@ export const App: React.FC<AppProps> = ({
         onClose={() => setPairingOpen(false)}
         onPairWithCode={(code) => handlePair({ code })}
         onPairWithToken={(token) => handlePair({ token })}
-        onAuthenticated={(auth) => {
-          setAuthority(auth ?? null);
-          wsClient.setToken(apiClient.getToken());
-          wsClient.connect();
-          setPairingOpen(false);
-          void loadAllInitialState();
-        }}
+        onBeginLogin={beginExplicitAuth}
         apiClient={apiClient}
         error={pairingError}
       />

@@ -1,9 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { App } from "../App";
-import { HubApiClient } from "../api/client";
+import { HubApiClient, HubApiError } from "../api/client";
 import type { HubWsClient } from "../api/ws";
-import type { HubWsFrame, WorkflowRun } from "../types/api";
+import type { AuthSessionResponse, HubWsFrame, WorkflowRun } from "../types/api";
 
 function makeFixture(login = "operator") {
   const run: WorkflowRun = {
@@ -127,6 +127,110 @@ it("clears the previous workflow snapshot during another owner's failed initial 
 
   second.frame("system", "resync_required");
   expect(await screen.findByTestId("workflow-run-replacement-run")).toBeInTheDocument();
+});
+
+it.each(["unauthenticated response", "HTTP 401"])(
+  "ignores a startup %s that arrives after a newer cookie-only pairing",
+  async (startupResult) => {
+    const hub = makeFixture();
+    let finishStartup = () => {};
+    const auth = vi.spyOn(hub.api, "getAuthSession").mockImplementationOnce(
+      () => new Promise((resolve, reject) => {
+        finishStartup = startupResult === "HTTP 401"
+          ? () => reject(new HubApiError(401, "Authentication required"))
+          : () => resolve({ authenticated: false });
+      }),
+    );
+    const owner: AuthSessionResponse = {
+      authenticated: true,
+      authority: { tier: "owner", login: "paired-operator" },
+    };
+    const pair = vi.spyOn(hub.api, "pair").mockResolvedValue(owner);
+    const token = hub.api.getToken();
+    render(<App apiClient={hub.api} wsClient={hub.ws} />);
+    await waitFor(() => expect(auth).toHaveBeenCalledTimes(1));
+
+    const authority = screen.getByTestId("authority-status-btn");
+    fireEvent.click(authority);
+    fireEvent.change(screen.getByRole("textbox", { name: "1-Hour Pairing Code" }), {
+      target: { value: "FL-123456" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Pair with Code" }));
+    expect(pair).toHaveBeenCalledWith({ code: "FL-123456" });
+    expect((await openWorkflowList()).getByText("running")).toBeInTheDocument();
+    expect(hub.api.getToken()).toBe(token);
+    fireEvent.click(screen.getByTestId("left-panel-tab-terminal"));
+    fireEvent.change(screen.getByRole("textbox", { name: "Shell Command" }), {
+      target: { value: "printf current" },
+    });
+
+    await act(async () => finishStartup());
+
+    expect(screen.queryByRole("dialog", { name: "Pair with FerroLoop Hub" })).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Shell Command" })).toHaveValue("printf current");
+    expect((await openWorkflowList()).getByText("running")).toBeInTheDocument();
+    expect(hub.runs).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("skips the startup load when its auth check finishes while pairing is pending", async () => {
+  const hub = makeFixture();
+  let finishStartup: (result: AuthSessionResponse) => void = () => {};
+  let finishPair: (result: AuthSessionResponse) => void = () => {};
+  const auth = vi.spyOn(hub.api, "getAuthSession").mockImplementationOnce(
+    () => new Promise((resolve) => { finishStartup = resolve; }),
+  );
+  const pair = vi.spyOn(hub.api, "pair").mockImplementationOnce(
+    () => new Promise((resolve) => { finishPair = resolve; }),
+  );
+  render(<App apiClient={hub.api} wsClient={hub.ws} />);
+  await waitFor(() => expect(auth).toHaveBeenCalledTimes(1));
+
+  fireEvent.click(screen.getByTestId("authority-status-btn"));
+  fireEvent.change(screen.getByRole("textbox", { name: "1-Hour Pairing Code" }), {
+    target: { value: "FL-123456" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Pair with Code" }));
+  expect(pair).toHaveBeenCalledTimes(1);
+  await act(async () => finishStartup({
+    authenticated: true,
+    authority: { tier: "owner", login: "startup-operator" },
+  }));
+  expect(hub.runs).not.toHaveBeenCalled();
+
+  await act(async () => finishPair({
+    authenticated: true,
+    authority: { tier: "owner", login: "paired-operator" },
+  }));
+  expect((await openWorkflowList()).getByText("running")).toBeInTheDocument();
+  expect(hub.runs).toHaveBeenCalledTimes(1);
+});
+
+it("discards a startup load already in flight when a newer owner pairs", async () => {
+  const hub = makeFixture();
+  let finishStartup: (result: { runs: WorkflowRun[] }) => void = () => {};
+  hub.runs.mockImplementationOnce(() => new Promise((resolve) => { finishStartup = resolve; }));
+  vi.spyOn(hub.api, "pair").mockResolvedValue({
+    authenticated: true,
+    authority: { tier: "owner", login: "paired-operator" },
+  });
+  const transcript = vi.spyOn(hub.api, "getSessionTranscript");
+  render(<App apiClient={hub.api} wsClient={hub.ws} />);
+  await waitFor(() => expect(hub.runs).toHaveBeenCalledTimes(1));
+
+  fireEvent.click(screen.getByTestId("authority-status-btn"));
+  fireEvent.change(screen.getByRole("textbox", { name: "1-Hour Pairing Code" }), {
+    target: { value: "FL-123456" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Pair with Code" }));
+  const list = await openWorkflowList();
+  expect(list.getByText("running")).toBeInTheDocument();
+  const transcriptCalls = transcript.mock.calls.length;
+
+  await act(async () => finishStartup({ runs: [{ ...hub.run, status: "stale" }] }));
+
+  expect(list.getByText("running")).toBeInTheDocument();
+  expect(transcript).toHaveBeenCalledTimes(transcriptCalls);
 });
 
 it("retains an unconfirmed Quick Command through pane remounts for one owner", async () => {

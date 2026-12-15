@@ -17,6 +17,10 @@ export interface PairingModalProps {
     requires_totp?: boolean;
     authority?: HubAuthority;
   } | void>;
+  onBeginLogin?: () => {
+    complete: (authority?: HubAuthority) => Promise<void> | null;
+    finish: () => void;
+  };
   onAuthenticated?: (authority?: HubAuthority) => void;
   apiClient?: HubApiClient;
   error?: string | null;
@@ -28,6 +32,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
   onPairWithCode,
   onPairWithToken,
   onLoginWithPasskey,
+  onBeginLogin,
   onAuthenticated,
   apiClient,
   error,
@@ -98,6 +103,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
     }
     setLocalError(null);
     setSubmitting(true);
+    const login = onBeginLogin?.();
     try {
       const client = apiClient ?? new HubApiClient();
       const trimmedTotp = totpCode.trim();
@@ -115,6 +121,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
       setUsername("");
       setPassword("");
       setTotpCode("");
+      if (login?.complete(res?.authority) === null) return;
       onAuthenticated?.(res?.authority);
       onClose();
     } catch (err) {
@@ -122,6 +129,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
         err instanceof Error ? err.message : "Password authentication failed",
       );
     } finally {
+      login?.finish();
       setSubmitting(false);
     }
   };
@@ -131,6 +139,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
     setLocalError(null);
     setSubmitting(true);
     const trimmedTotp = passkeyTotpCode.trim() || undefined;
+    const login = onBeginLogin?.();
     try {
       const credentialId = passkeyId.trim() || getLastRegisteredPasskeyId();
       const res = onLoginWithPasskey
@@ -147,6 +156,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
       }
       setPasskeyId("");
       setPasskeyTotpCode("");
+      if (login?.complete(res ? res.authority : undefined) === null) return;
       onAuthenticated?.(res ? res.authority : undefined);
       onClose();
     } catch (err) {
@@ -171,6 +181,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
         );
       }
     } finally {
+      login?.finish();
       setSubmitting(false);
     }
   };
