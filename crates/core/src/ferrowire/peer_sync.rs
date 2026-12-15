@@ -1,0 +1,278 @@
+//! Shared catch-up framing and sender journal position checks for both Wire builds.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{DeliveryReceipt, WireMessage};
+use crate::agent::RegistryEvent;
+use crate::store::{AgentRegistry, MessageStore, StoreError, WireReceiptSnapshot};
+
+pub const MAX_SYNC_BATCH_ITEMS: usize = 256;
+const MAX_SYNC_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const BATCH_OVERHEAD: usize = 512;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerJournalPositions {
+    pub messages: u64,
+    pub receipts: u64,
+    pub registrations: u64,
+}
+
+impl PeerJournalPositions {
+    pub fn merge_confirmed(&mut self, confirmed: Self) {
+        self.messages = self.messages.max(confirmed.messages);
+        self.receipts = self.receipts.max(confirmed.receipts);
+        self.registrations = self.registrations.max(confirmed.registrations);
+    }
+
+    pub fn into_cursors(self) -> (u64, u64, u64) {
+        (self.messages, self.receipts, self.registrations)
+    }
+}
+
+impl From<(u64, u64, u64)> for PeerJournalPositions {
+    fn from((messages, receipts, registrations): (u64, u64, u64)) -> Self {
+        Self {
+            messages,
+            receipts,
+            registrations,
+        }
+    }
+}
+
+pub struct PeerSyncProgress {
+    pub node_id: String,
+    pub confirmed: PeerJournalPositions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSyncPosition {
+    /// Prefix already selected for this link, including successful earlier batches.
+    pub after: PeerJournalPositions,
+    /// Absolute position of the last retained row carried in each stream.
+    pub through: PeerJournalPositions,
+    /// Required message prefix before the receiver can give a missing envelope
+    /// for one of these receipt rows a terminal disposition.
+    pub receipt_message_through: u64,
+}
+
+impl PeerSyncPosition {
+    pub fn verify(
+        &self,
+        confirmed: PeerJournalPositions,
+        batch: &PeerSyncBatch,
+    ) -> Result<(), StoreError> {
+        if self.after != confirmed {
+            return Err(StoreError::InvalidState(
+                "peer catch-up does not continue this link's confirmed position".into(),
+            ));
+        }
+        let streams = [
+            (
+                self.after.messages,
+                self.through.messages,
+                batch.messages.len(),
+            ),
+            (
+                self.after.receipts,
+                self.through.receipts,
+                batch.receipts.len(),
+            ),
+            (
+                self.after.registrations,
+                self.through.registrations,
+                batch.registry_events.len(),
+            ),
+        ];
+        for (after, through, rows) in streams {
+            let valid = if rows == 0 {
+                through == after
+            } else {
+                through
+                    .checked_sub(after)
+                    .is_some_and(|width| width >= rows as u64)
+            };
+            if !valid {
+                return Err(StoreError::InvalidState(
+                    "peer catch-up positions disagree with the rows present".into(),
+                ));
+            }
+        }
+        if !batch.receipts.is_empty() && self.receipt_message_through != self.through.messages {
+            return Err(StoreError::InvalidState(
+                "peer receipt catch-up is missing its confirmed message prefix".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSyncBatch {
+    pub registry_events: Vec<RegistryEvent>,
+    pub messages: Vec<WireMessage>,
+    pub receipts: Vec<DeliveryReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_delivery_proofs: Option<Vec<DeliveryReceipt>>,
+}
+
+pub struct PeerSyncJournal {
+    registry_events: Vec<(u64, RegistryEvent)>,
+    messages: Vec<(u64, WireMessage)>,
+    receipts: WireReceiptSnapshot,
+    proofs: Vec<DeliveryReceipt>,
+}
+
+impl PeerSyncJournal {
+    pub fn capture(
+        store: &(impl AgentRegistry + MessageStore),
+        after: PeerJournalPositions,
+    ) -> Result<Self, StoreError> {
+        let registry_events = store.registry_events_after(after.registrations)?;
+        // Every receipt in this view either has its envelope in the subsequent
+        // message prefix, or its envelope has already aged out of that view.
+        let receipts = store.wire_receipt_snapshot_after(after.receipts)?;
+        let messages = store.wire_messages_after(after.messages)?;
+        let direct_ids: Vec<_> = messages
+            .iter()
+            .filter(|(_, message)| message.to.is_direct())
+            .map(|(_, message)| &message.id)
+            .collect();
+        let proofs = if direct_ids.is_empty() {
+            Vec::new()
+        } else {
+            store.wire_unattempted_delivery_proofs(&direct_ids)?
+        };
+        Ok(Self::from_rows(registry_events, messages, receipts, proofs))
+    }
+
+    pub fn from_rows(
+        registry_events: Vec<(u64, RegistryEvent)>,
+        messages: Vec<(u64, WireMessage)>,
+        receipts: WireReceiptSnapshot,
+        proofs: Vec<DeliveryReceipt>,
+    ) -> Self {
+        Self {
+            registry_events,
+            messages,
+            receipts,
+            proofs,
+        }
+    }
+
+    pub fn into_batches(
+        self,
+        after: PeerJournalPositions,
+    ) -> Vec<(PeerSyncPosition, PeerSyncBatch)> {
+        let Self {
+            registry_events,
+            messages,
+            mut receipts,
+            proofs,
+        } = self;
+        project_tree_receipts(&mut receipts);
+        let receipt_message_through = messages.last().map_or(after.messages, |(seq, _)| *seq);
+        let mut batches = Vec::new();
+        let mut current = PendingBatch::new(after, receipt_message_through);
+        let mut proofs: BTreeMap<_, _> = proofs
+            .into_iter()
+            .map(|proof| (proof.message_id.clone(), proof))
+            .collect();
+
+        for (seq, event) in registry_events {
+            current.reserve(encoded_row_len(&event), &mut batches);
+            current.position.through.registrations = seq;
+            current.payload.registry_events.push(event);
+        }
+        for (seq, message) in messages {
+            let proof = proofs
+                .remove(&message.id)
+                .filter(|_| message.to.is_direct());
+            let bytes = encoded_row_len(&message) + proof.as_ref().map_or(0, encoded_row_len);
+            current.reserve(bytes, &mut batches);
+            current.position.through.messages = seq;
+            current.payload.messages.push(message);
+            current
+                .payload
+                .direct_delivery_proofs
+                .get_or_insert_with(Vec::new)
+                .extend(proof);
+        }
+        for (seq, receipt) in receipts.rows {
+            current.reserve(encoded_row_len(&receipt), &mut batches);
+            current.position.through.receipts = seq;
+            current.payload.receipts.push(receipt);
+        }
+        batches.push(current.into_frame());
+        batches
+    }
+}
+
+fn encoded_row_len(row: &impl Serialize) -> usize {
+    serde_json::to_vec(row).map_or(MAX_SYNC_BATCH_BYTES, |bytes| bytes.len() + 2)
+}
+
+struct PendingBatch {
+    payload: PeerSyncBatch,
+    position: PeerSyncPosition,
+    bytes: usize,
+    items: usize,
+}
+
+impl PendingBatch {
+    fn new(after: PeerJournalPositions, receipt_message_through: u64) -> Self {
+        Self {
+            payload: PeerSyncBatch::default(),
+            position: PeerSyncPosition {
+                after,
+                through: after,
+                receipt_message_through,
+            },
+            bytes: BATCH_OVERHEAD,
+            items: 0,
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize, batches: &mut Vec<(PeerSyncPosition, PeerSyncBatch)>) {
+        if self.items > 0
+            && (self.items >= MAX_SYNC_BATCH_ITEMS || self.bytes + bytes > MAX_SYNC_BATCH_BYTES)
+        {
+            let next = Self::new(self.position.through, self.position.receipt_message_through);
+            batches.push(std::mem::replace(self, next).into_frame());
+        }
+        self.bytes += bytes;
+        self.items += 1;
+    }
+
+    fn into_frame(mut self) -> (PeerSyncPosition, PeerSyncBatch) {
+        self.payload
+            .direct_delivery_proofs
+            .get_or_insert_with(Vec::new);
+        (self.position, self.payload)
+    }
+}
+
+fn project_tree_receipts(snapshot: &mut WireReceiptSnapshot) {
+    // Retain the sender's original journal positions while using the last
+    // value for each tree receipt across the entire snapshot.
+    let replacements = {
+        let mut last_by_key = BTreeMap::new();
+        let mut replacements = Vec::new();
+        for (index, (_, receipt)) in snapshot.rows.iter().enumerate().rev() {
+            if !snapshot.tree_messages.contains(&receipt.message_id) {
+                continue;
+            }
+            let last = *last_by_key
+                .entry((&receipt.message_id, &receipt.recipient_id))
+                .or_insert(index);
+            if last != index && receipt != &snapshot.rows[last].1 {
+                replacements.push((index, last));
+            }
+        }
+        replacements
+    };
+    for (index, last) in replacements {
+        snapshot.rows[index].1 = snapshot.rows[last].1.clone();
+    }
+}

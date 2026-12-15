@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::str::FromStr;
 
+pub mod peer_sync;
+
 pub const MAX_SUBJECT_BYTES: usize = 512;
 pub const MAX_WIRE_BODY_BYTES: usize = 262_144;
 /// Maximum number of exact Inbox keys or scheduler heads in a queue guard read.

@@ -25,8 +25,11 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
+use fl_core::agent::{AgentRecord, AgentRole, AgentStatus};
 use fl_core::at::At;
+use fl_core::ferrowire::peer_sync::{
+    PeerJournalPositions, PeerSyncBatch, PeerSyncJournal, PeerSyncPosition, PeerSyncProgress,
+};
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryClaim,
     WireDeliveryClaimGuard, WireDeliveryRuntime, WireFilter, WireImportRejectReason,
@@ -35,7 +38,7 @@ use fl_core::ferrowire::{
 use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
-use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError, WireReceiptSnapshot};
+use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError};
 use fl_store::AnyStore;
 use fl_store::registry_authority::{RegistryAuthorityGuard, RegistryAuthorityIdentity};
 use serde::{Deserialize, Serialize};
@@ -61,8 +64,8 @@ use crate::identity::{
     HostedCodexAssistantBinding, LockedRouteSnapshot, RouteEntry, RouteTable, VendorRoute,
     hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
 };
-use crate::peer::{DirectDeliveryProof, PeerFrame, handshake_peer_with_cursors};
-use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsOpcode, WsStream};
+use crate::peer::{DirectDeliveryProof, PeerFrame, negotiate_peer_sync};
+use crate::ws::{WsError, WsOpcode, WsStream};
 
 #[cfg(test)]
 mod dependent_delivery;
@@ -1095,128 +1098,8 @@ enum MessageAudience {
 }
 
 const MAX_SUBSCRIBER_BUFFER: usize = 256;
-const MAX_SYNC_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SYNC_BATCH_ITEMS: usize = 256;
 const MAX_REGISTER_ROUTE_ATTEMPTS: usize = 8;
 const REGISTER_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
-
-fn build_sync_batches(
-    registry_events: Vec<RegistryEvent>,
-    messages: Vec<WireMessage>,
-    receipts: Vec<DeliveryReceipt>,
-    direct_delivery_proofs: Vec<DeliveryReceipt>,
-) -> Vec<PeerFrame> {
-    if registry_events.is_empty() && messages.is_empty() && receipts.is_empty() {
-        return vec![PeerFrame::SyncBatch {
-            registry_events: Vec::new(),
-            messages: Vec::new(),
-            receipts: Vec::new(),
-            direct_delivery_proofs: Some(Vec::new()),
-        }];
-    }
-    let byte_limit = MAX_SYNC_BATCH_BYTES.min(MAX_FRAME_PAYLOAD.saturating_sub(64 * 1024));
-    let mut batches = Vec::new();
-    let mut cur_events = Vec::new();
-    let mut cur_msgs = Vec::new();
-    let mut cur_rcpts = Vec::new();
-    let mut cur_proofs = Vec::new();
-    let mut proofs: BTreeMap<_, _> = direct_delivery_proofs
-        .into_iter()
-        .map(|proof| (proof.message_id.clone(), proof))
-        .collect();
-    let mut cur_bytes = 64usize;
-    let mut cur_items = 0usize;
-
-    let flush = |batches: &mut Vec<PeerFrame>,
-                 cur_events: &mut Vec<RegistryEvent>,
-                 cur_msgs: &mut Vec<WireMessage>,
-                 cur_rcpts: &mut Vec<DeliveryReceipt>,
-                 cur_proofs: &mut Vec<DeliveryReceipt>,
-                 cur_bytes: &mut usize,
-                 cur_items: &mut usize| {
-        if !cur_events.is_empty() || !cur_msgs.is_empty() || !cur_rcpts.is_empty() {
-            batches.push(PeerFrame::SyncBatch {
-                registry_events: std::mem::take(cur_events),
-                messages: std::mem::take(cur_msgs),
-                receipts: std::mem::take(cur_rcpts),
-                direct_delivery_proofs: Some(std::mem::take(cur_proofs)),
-            });
-            *cur_bytes = 64;
-            *cur_items = 0;
-        }
-    };
-
-    for ev in registry_events {
-        let sz = serde_json::to_vec(&ev).map(|v| v.len() + 2).unwrap_or(256);
-        if cur_items > 0 && (cur_items >= MAX_SYNC_BATCH_ITEMS || cur_bytes + sz > byte_limit) {
-            flush(
-                &mut batches,
-                &mut cur_events,
-                &mut cur_msgs,
-                &mut cur_rcpts,
-                &mut cur_proofs,
-                &mut cur_bytes,
-                &mut cur_items,
-            );
-        }
-        cur_bytes += sz;
-        cur_items += 1;
-        cur_events.push(ev);
-    }
-    for msg in messages {
-        let proof = proofs.remove(&msg.id).filter(|_| msg.to.is_direct());
-        let proof_bytes = proof.as_ref().map_or(0, |receipt| {
-            serde_json::to_vec(receipt)
-                .map(|v| v.len() + 2)
-                .unwrap_or(256)
-        });
-        let sz = serde_json::to_vec(&msg).map(|v| v.len() + 2).unwrap_or(512) + proof_bytes;
-        if cur_items > 0 && (cur_items >= MAX_SYNC_BATCH_ITEMS || cur_bytes + sz > byte_limit) {
-            flush(
-                &mut batches,
-                &mut cur_events,
-                &mut cur_msgs,
-                &mut cur_rcpts,
-                &mut cur_proofs,
-                &mut cur_bytes,
-                &mut cur_items,
-            );
-        }
-        cur_bytes += sz;
-        cur_items += 1;
-        cur_msgs.push(msg);
-        cur_proofs.extend(proof);
-    }
-    for rcpt in receipts {
-        let sz = serde_json::to_vec(&rcpt)
-            .map(|v| v.len() + 2)
-            .unwrap_or(256);
-        if cur_items > 0 && (cur_items >= MAX_SYNC_BATCH_ITEMS || cur_bytes + sz > byte_limit) {
-            flush(
-                &mut batches,
-                &mut cur_events,
-                &mut cur_msgs,
-                &mut cur_rcpts,
-                &mut cur_proofs,
-                &mut cur_bytes,
-                &mut cur_items,
-            );
-        }
-        cur_bytes += sz;
-        cur_items += 1;
-        cur_rcpts.push(rcpt);
-    }
-    flush(
-        &mut batches,
-        &mut cur_events,
-        &mut cur_msgs,
-        &mut cur_rcpts,
-        &mut cur_proofs,
-        &mut cur_bytes,
-        &mut cur_items,
-    );
-    batches
-}
 
 /// Limits keep a stuck vendor from causing unbounded threads or queued metadata. Messages beyond
 /// a recipient's metadata bound remain persisted in the inbox for manual recovery.
@@ -1737,8 +1620,7 @@ struct AwaitingDaemonEntry {
 struct ConnectedPeer {
     label: String,
     tx: Sender<PeerFrame>,
-    /// The advertised starting cursor plus receipt rows committed on this link.
-    receipt_sync_position: u64,
+    sync: Option<PeerSyncProgress>,
 }
 
 struct StartupGuardSnapshot {
@@ -1819,7 +1701,7 @@ struct DaemonInner<S> {
     #[cfg(test)]
     registration_probe_hook: Mutex<Option<RegistrationProbeHook>>,
     peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
-    peer_sync_cursors: Mutex<BTreeMap<String, (u64, u64, u64)>>,
+    peer_sync_cursors: Mutex<BTreeMap<String, PeerJournalPositions>>,
     subscribers: Mutex<Vec<Subscriber>>,
     next_peer_id: Mutex<u64>,
     inbound_peers: AtomicUsize,
@@ -1842,19 +1724,12 @@ where
         &self,
         label: String,
         tx: Sender<PeerFrame>,
-        receipt_sync_position: u64,
+        sync: Option<PeerSyncProgress>,
     ) -> u64 {
         let mut id_guard = lock(&self.next_peer_id);
         *id_guard = id_guard.wrapping_add(1);
         let id = *id_guard;
-        lock(&self.peers).insert(
-            id,
-            ConnectedPeer {
-                label,
-                tx,
-                receipt_sync_position,
-            },
-        );
+        lock(&self.peers).insert(id, ConnectedPeer { label, tx, sync });
         id
     }
 
@@ -6299,105 +6174,66 @@ where
         }
     }
 
-    fn project_historical_tree_receipts(snapshot: &mut WireReceiptSnapshot) {
-        // The sender's receipt cursor counts slots, even when several slots
-        // describe the same key. Use only the final receipt in this snapshot
-        // so a chunk boundary cannot expose an already resolved delivery.
-        let replacements = {
-            let mut last_by_key = BTreeMap::new();
-            let mut replacements = Vec::new();
-            for (index, (_, receipt)) in snapshot.rows.iter().enumerate().rev() {
-                if !snapshot.tree_messages.contains(&receipt.message_id) {
-                    continue;
-                }
-                let last = *last_by_key
-                    .entry((&receipt.message_id, &receipt.recipient_id))
-                    .or_insert(index);
-                if last != index && receipt != &snapshot.rows[last].1 {
-                    replacements.push((index, last));
-                }
-            }
-            replacements
-        };
-        for (index, last) in replacements {
-            snapshot.rows[index].1 = snapshot.rows[last].1.clone();
-        }
-    }
-
     fn register_peer_with_catchup(
         &self,
         hs: crate::peer::PeerHandshakeOutcome,
-        advertised_receipt_cursor: u64,
+        local_prefix: Option<PeerJournalPositions>,
     ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
-        let registry_events: Vec<RegistryEvent> = self
-            .store
-            .registry_events_after(hs.remote_last_agent_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, e)| e)
-            .collect();
+        let positioned = local_prefix.is_some();
+        let after = if positioned {
+            (
+                hs.remote_last_msg_seq,
+                hs.remote_last_rcpt_seq,
+                hs.remote_last_agent_seq,
+            )
+                .into()
+        } else {
+            // Legacy receivers can advertise offsets from their own journals.
+            PeerJournalPositions::default()
+        };
         // A delivery must fall before both wire snapshots or after live registration.
         let order = lock(&self.enqueue_gate);
-        let messages: Vec<WireMessage> = self
-            .store
-            .wire_messages_after(hs.remote_last_msg_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, m)| m)
-            .collect();
-        let mut receipt_snapshot = self
-            .store
-            .wire_receipt_snapshot_after(hs.remote_last_rcpt_seq)?;
-        let direct_ids: Vec<_> = messages
-            .iter()
-            .filter(|message| message.to.is_direct())
-            .map(|message| &message.id)
-            .collect();
-        let direct_delivery_proofs = if direct_ids.is_empty() {
-            Vec::new()
-        } else {
-            self.store.wire_unattempted_delivery_proofs(&direct_ids)?
-        };
-
+        let journal = PeerSyncJournal::capture(self.store.as_ref(), after)?;
         let (tx, rx) = mpsc::channel::<PeerFrame>();
         let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
-        let peer_id = self.register_peer(peer_label, tx, advertised_receipt_cursor);
+        let sync = local_prefix.map(|confirmed| PeerSyncProgress {
+            node_id: hs.remote_node_id,
+            confirmed,
+        });
+        let peer_id = self.register_peer(peer_label, tx, sync);
         drop(order);
-        Self::project_historical_tree_receipts(&mut receipt_snapshot);
-        let receipts = receipt_snapshot
-            .rows
+        let catchup = journal
+            .into_batches(after)
             .into_iter()
-            .map(|(_, receipt)| receipt)
+            .map(|(position, batch)| PeerFrame::catch_up(batch, positioned.then_some(position)))
             .collect();
-        Ok((
-            peer_id,
-            build_sync_batches(registry_events, messages, receipts, direct_delivery_proofs),
-            rx,
-        ))
+        Ok((peer_id, catchup, rx))
     }
 
     fn handle_peer_connection(self: &Arc<Self>, mut ws: WsStream) -> Result<(), WsError> {
-        let mut advertised_receipt_cursor = 0;
-        let hs = handshake_peer_with_cursors(
+        let (hs, local_prefix) = negotiate_peer_sync(
             &mut ws,
             &self.config.node_id,
             &self.config.host,
             &self.config.psk,
             |remote_node_id| {
-                let cursors = lock(&self.peer_sync_cursors)
+                lock(&self.peer_sync_cursors)
                     .get(remote_node_id)
                     .copied()
-                    .unwrap_or((0, 0, 0));
-                advertised_receipt_cursor = cursors.1;
-                cursors
+                    .unwrap_or_default()
+                    .into_cursors()
             },
         )?;
         ws.enter_peer_mode()?;
-        let (peer_id, catchup, rx) = self
-            .register_peer_with_catchup(hs, advertised_receipt_cursor)
-            .map_err(|_| {
-                WsError::Io(io::Error::other("could not read the peer receipt snapshot"))
-            })?;
+        let (peer_id, catchup, rx) =
+            self.register_peer_with_catchup(hs, local_prefix)
+                .map_err(|error| {
+                    warn(&format!(
+                        "peer catch-up snapshot failed: {}",
+                        sanitize_for_warning(&error.to_string())
+                    ));
+                    WsError::Io(io::Error::other(error))
+                })?;
         let mut catchup = catchup.into_iter();
         let mut last_ping = Instant::now();
         let mut pending = None;
@@ -6505,31 +6341,32 @@ where
             .unwrap_or_else(|| format!("peer #{id}"))
     }
 
-    fn advance_peer_sync_cursors(
+    fn verify_peer_sync_position(
         &self,
-        from_peer_id: u64,
-        msg_delta: u64,
-        rcpt_delta: u64,
-        agent_delta: u64,
-    ) {
-        let (node_id, receipt_sync_position) = {
-            let mut peers = lock(&self.peers);
-            let Some(peer) = peers.get_mut(&from_peer_id) else {
-                return;
-            };
-            let node_id = peer.label.split('@').next().unwrap_or(&peer.label);
-            peer.receipt_sync_position = peer.receipt_sync_position.saturating_add(rcpt_delta);
-            (node_id.to_string(), peer.receipt_sync_position)
-        };
-        if node_id.is_empty() {
+        peer_id: u64,
+        position: PeerSyncPosition,
+        batch: &PeerSyncBatch,
+    ) -> Result<(), StoreError> {
+        let peers = lock(&self.peers);
+        let sync = peers
+            .get(&peer_id)
+            .and_then(|peer| peer.sync.as_ref())
+            .ok_or_else(|| {
+                StoreError::InvalidState("peer did not negotiate positioned catch-up".into())
+            })?;
+        position.verify(sync.confirmed, batch)
+    }
+
+    fn confirm_peer_sync_position(&self, peer_id: u64, confirmed: PeerJournalPositions) {
+        let mut peers = lock(&self.peers);
+        let Some(sync) = peers.get_mut(&peer_id).and_then(|peer| peer.sync.as_mut()) else {
             return;
-        }
-        let mut cursors = lock(&self.peer_sync_cursors);
-        let entry = cursors.entry(node_id).or_insert((0, 0, 0));
-        entry.0 = entry.0.saturating_add(msg_delta);
-        // Concurrent links may receive the same catch-up suffix.
-        entry.1 = entry.1.max(receipt_sync_position);
-        entry.2 = entry.2.saturating_add(agent_delta);
+        };
+        sync.confirmed = confirmed;
+        lock(&self.peer_sync_cursors)
+            .entry(sync.node_id.clone())
+            .or_default()
+            .merge_confirmed(confirmed);
     }
 
     /// Warn about a peer import that skipped an item or failed.
@@ -6724,6 +6561,126 @@ where
         }
     }
 
+    fn import_peer_sync_batch(
+        self: &Arc<Self>,
+        from_peer_id: u64,
+        batch: PeerSyncBatch,
+        position: Option<PeerSyncPosition>,
+        now: At,
+    ) -> Result<(), StoreError> {
+        if let Some(position) = position
+            && let Err(error) = self.verify_peer_sync_position(from_peer_id, position, &batch)
+        {
+            let peer = sanitize_for_warning(&self.peer_label(from_peer_id));
+            warn(&format!("PositionedSyncBatch from {peer}: {error}"));
+            return Err(error);
+        }
+        let PeerSyncBatch {
+            registry_events,
+            messages,
+            receipts,
+            direct_delivery_proofs,
+        } = batch;
+        let mut first_holds = Vec::new();
+        let _order = lock(&self.enqueue_gate);
+        if !registry_events.is_empty() {
+            if let Err(error) = self.store.import_registry_events(&registry_events) {
+                let peer = sanitize_for_warning(&self.peer_label(from_peer_id));
+                warn(&format!(
+                    "SyncBatch from {peer}: registry import failed: {}",
+                    sanitize_for_warning(&error.to_string())
+                ));
+                return Err(error);
+            }
+            if let Some(position) = position {
+                self.confirm_peer_sync_position(
+                    from_peer_id,
+                    PeerJournalPositions {
+                        registrations: position.through.registrations,
+                        ..position.after
+                    },
+                );
+            }
+        }
+        let imported = self.import_peer_deliveries(
+            &messages,
+            &receipts,
+            direct_delivery_proofs.as_deref().unwrap_or_default(),
+            &now,
+        );
+        // The report records terminal row rejections. Missing receipt envelopes
+        // have a proved message prefix on positioned batches and are terminal.
+        let frame = match (position.is_some(), imported.is_ok()) {
+            (true, true) => "PositionedSyncBatch terminal dispositions",
+            (true, false) => "PositionedSyncBatch",
+            (false, _) => "SyncBatch",
+        };
+        self.warn_on_import(from_peer_id, frame, &imported);
+        let report = imported?;
+        if let Some(position) = position {
+            self.confirm_peer_sync_position(from_peer_id, position.through);
+        }
+        #[cfg(test)]
+        self.run_after_wire_accept_hook();
+        let mut announced = BTreeSet::new();
+        let mut deferred_legacy = Vec::new();
+        for message in &messages {
+            if let Some(tree) = report.tree.get(&message.id) {
+                if announced.insert(&message.id) {
+                    self.announce_imported_tree_message(from_peer_id, tree);
+                }
+            } else if report.new_legacy.contains(&message.id)
+                && !report.rejects_message(&message.id)
+                && announced.insert(&message.id)
+            {
+                let committed = self
+                    .store
+                    .list_wire_receipts(&message.id)
+                    .unwrap_or_default();
+                self.announce_imported_legacy_message(from_peer_id, message, &committed);
+                if report.tree_receipt_appends.is_empty() {
+                    self.schedule_imported_delivery(
+                        message,
+                        &committed,
+                        &now,
+                        &mut first_holds,
+                        report.hosted_delivery.contains(&message.id),
+                    );
+                } else {
+                    deferred_legacy.push((message, committed));
+                }
+            }
+        }
+        // Workers can append new receipts. Enqueue every tree relay first.
+        let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
+        for (message, committed) in deferred_legacy {
+            self.schedule_imported_delivery(
+                message,
+                &committed,
+                &now,
+                &mut first_holds,
+                report.hosted_delivery.contains(&message.id),
+            );
+        }
+        self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
+        for receipt in &receipts {
+            if !report.tree.contains_key(&receipt.message_id)
+                && !report.rejects(&receipt.message_id)
+            {
+                if matches!(
+                    receipt.status,
+                    DeliveryStatus::Acked | DeliveryStatus::Expired
+                ) {
+                    self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
+                }
+                self.notify_subscribers_receipt(receipt);
+            }
+        }
+        drop(_order);
+        log_first_holds(first_holds);
+        Ok(())
+    }
+
     fn process_incoming_peer_frame(
         self: &Arc<Self>,
         from_peer_id: u64,
@@ -6736,102 +6693,25 @@ where
                 messages,
                 receipts,
                 direct_delivery_proofs,
-            } => {
-                self.advance_peer_sync_cursors(from_peer_id, 0, 0, registry_events.len() as u64);
-                let mut first_holds = Vec::new();
-                let _order = lock(&self.enqueue_gate);
-                if !registry_events.is_empty()
-                    && let Err(e) = self.store.import_registry_events(&registry_events)
-                {
-                    let peer = self.peer_label(from_peer_id);
-                    warn(&format!(
-                        "SyncBatch from {peer}: registry import failed: {e}"
-                    ));
-                }
-                let imported = self.import_peer_deliveries(
-                    &messages,
-                    &receipts,
-                    direct_delivery_proofs.as_deref().unwrap_or_default(),
-                    &now,
-                );
-                self.warn_on_import(from_peer_id, "SyncBatch", &imported);
-                let report = imported?;
-                #[cfg(test)]
-                self.run_after_wire_accept_hook();
-                // Only catch-up carries an ordered journal suffix. Live frames can
-                // combine, reorder, or omit rows, so reconnect replays their suffix.
-                self.advance_peer_sync_cursors(
-                    from_peer_id,
-                    messages.len() as u64,
-                    receipts.len() as u64,
-                    0,
-                );
-                let mut announced = BTreeSet::new();
-                let mut deferred_legacy = Vec::new();
-                for message in &messages {
-                    if let Some(tree) = report.tree.get(&message.id) {
-                        if announced.insert(&message.id) {
-                            self.announce_imported_tree_message(from_peer_id, tree);
-                        }
-                    } else if report.new_legacy.contains(&message.id)
-                        && !report.rejects_message(&message.id)
-                        && announced.insert(&message.id)
-                    {
-                        let committed = self
-                            .store
-                            .list_wire_receipts(&message.id)
-                            .unwrap_or_default();
-                        self.announce_imported_legacy_message(from_peer_id, message, &committed);
-                        if report.tree_receipt_appends.is_empty() {
-                            self.schedule_imported_delivery(
-                                message,
-                                &committed,
-                                &now,
-                                &mut first_holds,
-                                report.hosted_delivery.contains(&message.id),
-                            );
-                        } else {
-                            deferred_legacy.push((message, committed));
-                        }
-                    }
-                }
-                // Workers can append new receipts. Enqueue every tree relay first.
-                let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
-                for (message, committed) in deferred_legacy {
-                    self.schedule_imported_delivery(
-                        message,
-                        &committed,
-                        &now,
-                        &mut first_holds,
-                        report.hosted_delivery.contains(&message.id),
-                    );
-                }
-                self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
-                for receipt in &receipts {
-                    if !report.tree.contains_key(&receipt.message_id)
-                        && !report.rejects(&receipt.message_id)
-                    {
-                        if matches!(
-                            receipt.status,
-                            DeliveryStatus::Acked | DeliveryStatus::Expired
-                        ) {
-                            self.clear_pending_receipt(
-                                &receipt.recipient_name,
-                                &receipt.message_id,
-                            );
-                        }
-                        self.notify_subscribers_receipt(receipt);
-                    }
-                }
-                drop(_order);
-                log_first_holds(first_holds);
+            } => self.import_peer_sync_batch(
+                from_peer_id,
+                PeerSyncBatch {
+                    registry_events,
+                    messages,
+                    receipts,
+                    direct_delivery_proofs,
+                },
+                None,
+                now,
+            )?,
+            PeerFrame::PositionedSyncBatch { position, batch } => {
+                self.import_peer_sync_batch(from_peer_id, batch, Some(position), now)?;
             }
             PeerFrame::Publish {
                 message,
                 mut receipts,
                 direct_delivery_proof,
             } => {
-                self.advance_peer_sync_cursors(from_peer_id, 1, 0, 0);
                 let mut first_holds = Vec::new();
                 let _order = lock(&self.enqueue_gate);
                 let existing = if message.to.is_tree() {
@@ -6988,7 +6868,7 @@ where
                 log_first_holds(first_holds);
             }
             PeerFrame::RegistryUpdate { event } => {
-                self.advance_peer_sync_cursors(from_peer_id, 0, 0, 1);
+                let _order = lock(&self.enqueue_gate);
                 if self
                     .store
                     .import_registry_events(std::slice::from_ref(&event))
@@ -7689,8 +7569,12 @@ mod tests {
     use fl_store::registry_authority::RegistryAuthorityError;
 
     use super::*;
-    use crate::peer::handshake_peer;
+    use crate::peer::{handshake_peer, handshake_peer_with_cursors};
+    use crate::ws::MAX_FRAME_PAYLOAD;
+    use fl_core::agent::RegistryEvent;
+    use fl_core::ferrowire::peer_sync::MAX_SYNC_BATCH_ITEMS;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, WireAddress};
+    use fl_core::store::WireReceiptSnapshot;
     use fl_store::RedbStore;
     use tempfile::TempDir;
 
@@ -8033,9 +7917,9 @@ mod tests {
         test.hosted_codex_lookup = hosted_codex_assistant_binding;
         test.hosted_codex_delivery_lookup = hosted_codex_delivery_binding;
         let (tx, _unused) = mpsc::channel();
-        let sender = inner.register_peer("peer-a".into(), tx, 0);
+        let sender = inner.register_peer("peer-a".into(), tx, None);
         let (tx, observed) = mpsc::channel();
-        inner.register_peer("observer".into(), tx, 0);
+        inner.register_peer("observer".into(), tx, None);
         take_warnings();
         Rig {
             _tmp: tmp,
@@ -8090,6 +7974,7 @@ mod tests {
         fail_runtime_reads: AtomicBool,
         fail_receipt_snapshot: AtomicBool,
         fail_next_wire_import: AtomicBool,
+        fail_next_registry_import: AtomicBool,
         fail_queue_guard_reads: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
     }
@@ -8385,6 +8270,9 @@ mod tests {
             self.inner.registry_events_after(seq)
         }
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
+            if self.fail_next_registry_import.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Backend(SECRET_FAULT.into()));
+            }
             self.inner.import_registry_events(events)
         }
     }
@@ -8416,6 +8304,7 @@ mod tests {
             fail_runtime_reads: AtomicBool::new(false),
             fail_receipt_snapshot: AtomicBool::new(false),
             fail_next_wire_import: AtomicBool::new(false),
+            fail_next_registry_import: AtomicBool::new(false),
             fail_queue_guard_reads: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
         });
@@ -13195,7 +13084,7 @@ mod tests {
                     remote_last_rcpt_seq: 0,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                None,
             )
             .unwrap();
         let incoming = |json: serde_json::Value| {
@@ -17681,17 +17570,20 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 2,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                Some(PeerJournalPositions::default()),
             )
             .unwrap();
+        let [PeerFrame::PositionedSyncBatch { batch, .. }] = catchup.as_slice() else {
+            panic!("expected one positioned catch-up batch");
+        };
         assert_eq!(
-            catchup,
-            [PeerFrame::SyncBatch {
+            batch,
+            &PeerSyncBatch {
                 registry_events: vec![],
                 messages: vec![],
                 receipts: vec![advanced.clone()],
                 direct_delivery_proofs: Some(Vec::new()),
-            }]
+            }
         );
         rig.inner.unregister_peer(peer);
         assert_eq!(live, PeerFrame::ReceiptUpdate { receipt: first });
@@ -17746,10 +17638,7 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(downstream.sender, frame)
                 .unwrap();
         }
-        assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
-            (1, 0, 0)
-        );
+        assert!(!lock(&downstream.inner.peer_sync_cursors).contains_key("peer-a"));
         let rows = downstream.inner.store.wire_receipts_after(0).unwrap();
         assert_eq!(rows, [(1, acked.clone())]);
         assert_eq!(lock(&downstream.inner.pending_by_recipient).len(), 0);
@@ -17765,7 +17654,7 @@ printf '%s\n' "$3" >> '{}'
         );
         catch_up_relay_peer(&upstream, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
             (1, 2, 0)
         );
         assert_eq!(downstream.inner.store.wire_receipts_after(0).unwrap(), rows);
@@ -17851,8 +17740,50 @@ printf '%s\n' "$3" >> '{}'
         );
     }
 
+    fn build_sync_batches(
+        registry_events: Vec<RegistryEvent>,
+        messages: Vec<WireMessage>,
+        receipts: Vec<DeliveryReceipt>,
+        proofs: Vec<DeliveryReceipt>,
+    ) -> Vec<PeerFrame> {
+        let journal = PeerSyncJournal::from_rows(
+            (1..).zip(registry_events).collect(),
+            (1..).zip(messages).collect(),
+            WireReceiptSnapshot {
+                rows: (1..).zip(receipts).collect(),
+                ..Default::default()
+            },
+            proofs,
+        );
+        journal
+            .into_batches(PeerJournalPositions::default())
+            .into_iter()
+            .map(|(_, batch)| PeerFrame::catch_up(batch, None))
+            .collect()
+    }
+
+    fn register_incoming_sync<S: AgentRegistry + MessageStore + Send + Sync + 'static>(
+        inner: &DaemonInner<S>,
+        confirmed: PeerJournalPositions,
+    ) -> (u64, Receiver<PeerFrame>) {
+        let (tx, incoming) = mpsc::channel();
+        let id = inner.register_peer(
+            "peer-a@host".into(),
+            tx,
+            Some(PeerSyncProgress {
+                node_id: "peer-a".into(),
+                confirmed,
+            }),
+        );
+        (id, incoming)
+    }
+
     fn catch_up_relay_peer(relay: &Rig, downstream: &Rig) {
-        let (messages, receipts, registry) = lock(&downstream.inner.peer_sync_cursors)["peer-a"];
+        let confirmed = lock(&downstream.inner.peer_sync_cursors)
+            .get("peer-a")
+            .copied()
+            .unwrap_or_default();
+        let (messages, receipts, registry) = confirmed.into_cursors();
         let (peer, frames, _live) = relay
             .inner
             .register_peer_with_catchup(
@@ -17863,13 +17794,10 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: receipts,
                     remote_last_agent_seq: registry,
                 },
-                0,
+                Some(PeerJournalPositions::default()),
             )
             .unwrap();
-        let (tx, _incoming) = mpsc::channel();
-        let sender = downstream
-            .inner
-            .register_peer("peer-a".into(), tx, receipts);
+        let (sender, _sender_incoming) = register_incoming_sync(&downstream.inner, confirmed);
         for frame in frames {
             downstream
                 .inner
@@ -17975,10 +17903,10 @@ printf '%s\n' "$3" >> '{}'
                 std::slice::from_ref(&legacy_receipt),
             )
             .unwrap();
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (0, 0, 0));
+        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (0, 0, 0).into());
         catch_up_relay_peer(&relay, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
             (1, 1, 0)
         );
 
@@ -18028,33 +17956,69 @@ printf '%s\n' "$3" >> '{}'
         );
     }
 
+    fn catchup_registry_event(index: u64) -> RegistryEvent {
+        use fl_core::agent::RegistryEventKind;
+
+        let name = format!("area-{index}");
+        let at = At::from_unix_millis(index);
+        RegistryEvent {
+            event_id: fl_core::ids::seq_iri(index),
+            at: at.clone(),
+            by: "owner".into(),
+            kind: RegistryEventKind::AreaUpsert(AreaRecord {
+                area_key: name.clone(),
+                name,
+                path: None,
+                parent: None,
+                purpose: "Test catch-up registry history".into(),
+                updated_at: at,
+                by: "owner".into(),
+            }),
+        }
+    }
+
     #[test]
-    fn peer_catchup_overlapping_links_count_the_same_receipt_suffix_once() {
+    fn peer_catchup_overlapping_links_confirm_the_same_three_suffixes_once() {
         let relay = rig();
         let downstream = rig();
+        let store = &relay.inner.store;
         let (original, first) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 10);
-        relay
-            .inner
-            .store
-            .import_wire_batch(&[original], &[first])
+        store.import_wire_batch(&[original], &[first]).unwrap();
+        store
+            .import_registry_events(&[catchup_registry_event(1)])
             .unwrap();
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (0, 0, 0));
         catch_up_relay_peer(&relay, &downstream);
-        assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
-            (1, 1, 0)
-        );
+        let confirmed = lock(&downstream.inner.peer_sync_cursors)["peer-a"];
+        assert_eq!(confirmed.into_cursors(), (1, 1, 1));
 
         let (message, receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 20);
-        let (tx, _first_incoming) = mpsc::channel();
-        let first_link = downstream.inner.register_peer("peer-a@host".into(), tx, 1);
-        let (tx, _second_incoming) = mpsc::channel();
-        let second_link = downstream.inner.register_peer("peer-a@host".into(), tx, 1);
-        let repeated = PeerFrame::SyncBatch {
-            registry_events: vec![],
-            messages: vec![message.clone()],
-            receipts: vec![receipt.clone()],
-            direct_delivery_proofs: Some(Vec::new()),
+        let event = catchup_registry_event(2);
+        store
+            .import_registry_events(std::slice::from_ref(&event))
+            .unwrap();
+        store
+            .import_wire_batch(
+                std::slice::from_ref(&message),
+                std::slice::from_ref(&receipt),
+            )
+            .unwrap();
+        let (first_link, _first_link_incoming) =
+            register_incoming_sync(&downstream.inner, confirmed);
+        let (second_link, _second_link_incoming) =
+            register_incoming_sync(&downstream.inner, confirmed);
+        let through = (2, 2, 2).into();
+        let repeated = PeerFrame::PositionedSyncBatch {
+            position: PeerSyncPosition {
+                after: confirmed,
+                through,
+                receipt_message_through: 2,
+            },
+            batch: PeerSyncBatch {
+                registry_events: vec![event],
+                messages: vec![message.clone()],
+                receipts: vec![receipt.clone()],
+                direct_delivery_proofs: Some(Vec::new()),
+            },
         };
         for link in [first_link, second_link] {
             downstream
@@ -18062,7 +18026,7 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(link, repeated.clone())
                 .unwrap();
         }
-        assert_eq!(lock(&downstream.inner.peer_sync_cursors)["peer-a"].1, 2);
+        assert_eq!(lock(&downstream.inner.peer_sync_cursors)["peer-a"], through);
         assert_eq!(
             downstream
                 .inner
@@ -18071,6 +18035,127 @@ printf '%s\n' "$3" >> '{}'
                 .unwrap(),
             [receipt]
         );
+
+        let (following, receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 30);
+        store
+            .import_registry_events(&[catchup_registry_event(3)])
+            .unwrap();
+        store
+            .import_wire_batch(
+                std::slice::from_ref(&following),
+                std::slice::from_ref(&receipt),
+            )
+            .unwrap();
+        catch_up_relay_peer(&relay, &downstream);
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            (3, 3, 3)
+        );
+        assert_eq!(
+            downstream
+                .inner
+                .store
+                .get_wire_message(&following.id)
+                .unwrap(),
+            Some(following)
+        );
+        assert!(downstream.inner.store.get_area("area-3").unwrap().is_some());
+    }
+
+    #[test]
+    fn peer_catchup_uses_absolute_positions_across_pruned_message_and_receipt_rows() {
+        let relay = rig();
+        let downstream = rig();
+        let (mut old, old_receipt) = tree_delivery(&relay.source, DeliveryStatus::Acked, 10);
+        old.durable = false;
+        let (kept, kept_receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 20);
+        let store = &relay.inner.store;
+        store
+            .import_wire_batch(&[old, kept.clone()], &[old_receipt, kept_receipt.clone()])
+            .unwrap();
+        assert_eq!(store.prune_wire(At::from_unix_millis(15)).unwrap(), 1);
+        assert_eq!(store.wire_messages_after(0).unwrap(), [(2, kept.clone())]);
+        assert_eq!(
+            store.wire_receipts_after(0).unwrap(),
+            [(2, kept_receipt.clone())]
+        );
+
+        catch_up_relay_peer(&relay, &downstream);
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            (2, 2, 0)
+        );
+        assert_eq!(
+            downstream.inner.store.get_wire_message(&kept.id).unwrap(),
+            Some(kept.clone())
+        );
+        assert_eq!(
+            downstream.inner.store.list_wire_receipts(&kept.id).unwrap(),
+            [kept_receipt]
+        );
+    }
+
+    #[test]
+    fn peer_catchup_logs_terminal_missing_receipts_after_the_dependency_prefix() {
+        let downstream = rig();
+        let (mut message, receipt) = tree_delivery(&downstream.source, DeliveryStatus::Acked, 10);
+        message.durable = false;
+        let prefix = (1, 0, 0).into();
+        let (link, _link_incoming) =
+            register_incoming_sync(&downstream.inner, PeerJournalPositions::default());
+        downstream
+            .inner
+            .process_incoming_peer_frame(
+                link,
+                PeerFrame::PositionedSyncBatch {
+                    position: PeerSyncPosition {
+                        after: PeerJournalPositions::default(),
+                        through: prefix,
+                        receipt_message_through: 0,
+                    },
+                    batch: PeerSyncBatch {
+                        messages: vec![message.clone()],
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let store = &downstream.inner.store;
+        assert_eq!(store.prune_wire(At::from_unix_millis(15)).unwrap(), 1);
+        assert!(store.get_wire_message(&message.id).unwrap().is_none());
+
+        let receipt_only = |receipt_message_through| PeerFrame::PositionedSyncBatch {
+            position: PeerSyncPosition {
+                after: prefix,
+                through: (1, 1, 0).into(),
+                receipt_message_through,
+            },
+            batch: PeerSyncBatch {
+                receipts: vec![receipt.clone()],
+                ..Default::default()
+            },
+        };
+        assert!(
+            downstream
+                .inner
+                .process_incoming_peer_frame(link, receipt_only(2))
+                .is_err()
+        );
+        assert_eq!(lock(&downstream.inner.peer_sync_cursors)["peer-a"], prefix);
+        assert!(take_warnings()[0].contains("missing its confirmed message prefix"));
+
+        downstream
+            .inner
+            .process_incoming_peer_frame(link, receipt_only(1))
+            .unwrap();
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
+            (1, 1, 0)
+        );
+        let warning = take_warnings().pop().unwrap();
+        assert!(warning.contains("terminal dispositions"));
+        assert!(warning.contains("receipt for an unknown message"));
+        assert!(warning.contains(message.id.as_str()));
     }
 
     #[test]
@@ -18106,7 +18191,7 @@ printf '%s\n' "$3" >> '{}'
                 .import_wire_batch(std::slice::from_ref(&message), &receipts)
                 .unwrap();
             // Only receipts need to replay. Both peers already know the message envelope.
-            lock(&peer.peer_sync_cursors).insert(other.into(), (1, 0, 0));
+            lock(&peer.peer_sync_cursors).insert(other.into(), (1, 0, 0).into());
             frame_bytes
         };
         let left_bytes = prepare(&left, "right");
@@ -18158,7 +18243,7 @@ printf '%s\n' "$3" >> '{}'
                     delivered.push(receipt);
                 }
                 if delivered.last() == Some(&live)
-                    && lock(&left.peer_sync_cursors)["right"].1 == ROWS as u64
+                    && lock(&left.peer_sync_cursors)["right"].receipts == ROWS as u64
                 {
                     break;
                 }
@@ -18173,11 +18258,11 @@ printf '%s\n' "$3" >> '{}'
         });
 
         assert_eq!(
-            lock(&left.peer_sync_cursors)["right"].1,
+            lock(&left.peer_sync_cursors)["right"].receipts,
             ROWS as u64,
             "left={left_result:?}, right={right_result:?}"
         );
-        assert_eq!(lock(&right.peer_sync_cursors)["left"].1, ROWS as u64);
+        assert_eq!(lock(&right.peer_sync_cursors)["left"].receipts, ROWS as u64);
         assert_eq!(
             delivered,
             (0..=ROWS)
@@ -18187,26 +18272,71 @@ printf '%s\n' "$3" >> '{}'
     }
 
     #[test]
-    fn peer_catchup_disconnects_on_failed_import_and_reuses_the_prior_cursor() {
+    fn peer_catchup_disconnects_on_failed_import_and_reuses_the_prior_positions() {
         let (_tmp, inner) = fault_rig();
         let relay = rig();
         let (message, receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 10);
+        let event = catchup_registry_event(1);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
         let address = listener.local_addr().unwrap();
-        let frame = PeerFrame::SyncBatch {
-            registry_events: vec![],
-            messages: vec![message.clone()],
-            receipts: vec![receipt.clone()],
-            direct_delivery_proofs: Some(Vec::new()),
-        };
-        inner
-            .store
-            .fail_next_wire_import
-            .store(true, Ordering::SeqCst);
-
-        let config = &inner.config;
-        for expect_error in [true, false] {
+        let sync =
+            |after: (u64, u64, u64), through: (u64, u64, u64)| PeerFrame::PositionedSyncBatch {
+                position: PeerSyncPosition {
+                    after: after.into(),
+                    through: through.into(),
+                    receipt_message_through: through.0,
+                },
+                batch: PeerSyncBatch {
+                    registry_events: (through.2 != after.2)
+                        .then(|| event.clone())
+                        .into_iter()
+                        .collect(),
+                    messages: (through.0 != after.0)
+                        .then(|| message.clone())
+                        .into_iter()
+                        .collect(),
+                    receipts: (through.1 != after.1)
+                        .then(|| receipt.clone())
+                        .into_iter()
+                        .collect(),
+                    direct_delivery_proofs: Some(Vec::new()),
+                },
+            };
+        let empty = (0, 0, 0);
+        let registry = (0, 0, 1);
+        let message_prefix = (1, 0, 1);
+        let full = (1, 1, 1);
+        for (after, frame, expected, fault) in [
+            (
+                empty,
+                sync(empty, message_prefix),
+                empty,
+                Some(&inner.store.fail_next_registry_import),
+            ),
+            (
+                empty,
+                sync(empty, message_prefix),
+                registry,
+                Some(&inner.store.fail_next_wire_import),
+            ),
+            (
+                registry,
+                sync(registry, message_prefix),
+                message_prefix,
+                None,
+            ),
+            (
+                message_prefix,
+                sync(message_prefix, full),
+                message_prefix,
+                Some(&inner.store.fail_next_wire_import),
+            ),
+            (message_prefix, sync(message_prefix, full), full, None),
+        ] {
+            if let Some(fault) = fault {
+                fault.store(true, Ordering::SeqCst);
+            }
             std::thread::scope(|scope| {
                 let receiver = scope.spawn(|| {
                     let (stream, _) = listener.accept().unwrap();
@@ -18217,40 +18347,57 @@ printf '%s\n' "$3" >> '{}'
                 let mut ws =
                     WsStream::connect(&format!("ws://{address}/wire"), Duration::from_secs(5))
                         .unwrap();
-                let remote =
-                    handshake_peer_with_cursors(&mut ws, "peer-a", "host", &config.psk, |_| {
-                        (0, 0, 0)
-                    })
-                    .unwrap();
+                let remote = handshake_peer_with_cursors(
+                    &mut ws,
+                    "peer-a",
+                    "host",
+                    &inner.config.psk,
+                    |_| (0, 0, 0),
+                )
+                .unwrap();
                 assert_eq!(
-                    (remote.remote_last_msg_seq, remote.remote_last_rcpt_seq),
-                    (0, 0)
+                    (
+                        remote.remote_last_msg_seq,
+                        remote.remote_last_rcpt_seq,
+                        remote.remote_last_agent_seq
+                    ),
+                    after,
                 );
-                ws.send_json(&frame).unwrap();
                 ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 assert!(matches!(
                     ws.recv_json::<PeerFrame>().unwrap(),
-                    PeerFrame::SyncBatch { .. }
+                    PeerFrame::PositionedSyncBatch { .. }
                 ));
-                if expect_error {
+                ws.send_json(&frame).unwrap();
+                if fault.is_some() {
                     assert!(matches!(ws.recv_json::<PeerFrame>(), Err(WsError::Closed)));
                 } else {
-                    // Confirm the second link committed before dropping the connection.
                     let deadline = Instant::now() + Duration::from_secs(5);
-                    while lock(&inner.peer_sync_cursors)["peer-a"].1 != 1 {
-                        assert!(
-                            Instant::now() < deadline,
-                            "receipt catch-up did not complete"
-                        );
+                    while lock(&inner.peer_sync_cursors)
+                        .get("peer-a")
+                        .copied()
+                        .unwrap_or_default()
+                        .into_cursors()
+                        != expected
+                    {
+                        assert!(Instant::now() < deadline, "catch-up did not complete");
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     ws.close().unwrap();
                 }
-                assert_eq!(receiver.join().unwrap().is_err(), expect_error);
+                assert_eq!(receiver.join().unwrap().is_err(), fault.is_some());
             });
             assert!(lock(&inner.peers).is_empty());
+            assert_eq!(
+                lock(&inner.peer_sync_cursors)
+                    .get("peer-a")
+                    .copied()
+                    .unwrap_or_default()
+                    .into_cursors(),
+                expected
+            );
         }
-        assert_eq!(lock(&inner.peer_sync_cursors)["peer-a"], (1, 1, 0));
+        assert!(inner.store.get_area("area-1").unwrap().is_some());
         assert_eq!(
             inner.store.list_wire_receipts(&message.id).unwrap(),
             [receipt]
@@ -18389,9 +18536,9 @@ printf '%s\n' "$3" >> '{}'
                 )
                 .unwrap();
         }
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (2, 1, 0));
-        let (tx, _incoming) = mpsc::channel();
-        let sender = downstream.inner.register_peer("peer-a".into(), tx, 1);
+        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (2, 1, 0).into());
+        let (sender, _sender_incoming) =
+            register_incoming_sync(&downstream.inner, (2, 1, 0).into());
 
         let (response, _) = downstream
             .inner
@@ -18451,7 +18598,7 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 1,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                Some(PeerJournalPositions::default()),
             )
             .unwrap();
         let [first, second]: [PeerFrame; 2] = catchup.try_into().unwrap();
@@ -18474,13 +18621,13 @@ printf '%s\n' "$3" >> '{}'
                 LocalEvent::Receipt { receipt },
             ] if received == &message && receipt == &acked));
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
             (2, 1 + MAX_SYNC_BATCH_ITEMS as u64, 0)
         );
         consume(second.clone());
         assert!(events.try_recv().is_err());
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
             (2, 1 + journal.len() as u64, 0)
         );
         assert_eq!(raw_receipts(), journal);
@@ -18489,9 +18636,12 @@ printf '%s\n' "$3" >> '{}'
             .into_iter()
             .zip(journal.chunks(MAX_SYNC_BATCH_ITEMS))
         {
+            let PeerFrame::PositionedSyncBatch { batch, .. } = frame else {
+                panic!("expected positioned catch-up");
+            };
             assert_eq!(
-                frame,
-                PeerFrame::SyncBatch {
+                batch,
+                PeerSyncBatch {
                     registry_events: vec![],
                     messages: vec![],
                     receipts: expected.to_vec(),
@@ -18515,7 +18665,7 @@ printf '%s\n' "$3" >> '{}'
             matches!(events.try_recv().unwrap(), LocalEvent::Receipt { receipt } if receipt == acked)
         );
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"].into_cursors(),
             (2, 1 + journal.len() as u64, 0)
         );
         assert_eq!(
@@ -18613,18 +18763,21 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 0,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                Some(PeerJournalPositions::default()),
             )
             .unwrap();
         inner.unregister_peer(peer);
+        let [PeerFrame::PositionedSyncBatch { batch, .. }] = catchup.as_slice() else {
+            panic!("expected one positioned catch-up batch");
+        };
         assert_eq!(
-            catchup,
-            [PeerFrame::SyncBatch {
+            batch,
+            &PeerSyncBatch {
                 registry_events: vec![],
                 messages: vec![],
                 receipts: vec![acked.clone(), acked],
                 direct_delivery_proofs: Some(Vec::new()),
-            }]
+            }
         );
         assert!(!lock(&inner.store.calls).contains(&"get"));
     }
@@ -18644,7 +18797,7 @@ printf '%s\n' "$3" >> '{}'
                 remote_last_rcpt_seq: 0,
                 remote_last_agent_seq: 0,
             },
-            0,
+            None,
         );
         assert!(matches!(result, Err(StoreError::Backend(_))));
         assert!(lock(&inner.peers).is_empty());
@@ -18661,7 +18814,7 @@ printf '%s\n' "$3" >> '{}'
             direct_delivery_proof: None,
         };
         let (origin_tx, _origin_rx) = mpsc::channel();
-        let origin = inner.register_peer("origin@host".into(), origin_tx, 0);
+        let origin = inner.register_peer("origin@host".into(), origin_tx, None);
         let timeout = Duration::from_secs(5);
 
         let (snapshot_tx, snapshot_rx) = mpsc::channel();
@@ -18681,7 +18834,7 @@ printf '%s\n' "$3" >> '{}'
                         remote_last_rcpt_seq: 0,
                         remote_last_agent_seq: 0,
                     },
-                    0,
+                    None,
                 )
             })
         };
@@ -18743,7 +18896,7 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 0,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                None,
             )
         };
         let registration = if inner.enqueue_gate.try_lock().is_ok() {

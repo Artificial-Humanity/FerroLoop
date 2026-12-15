@@ -11,20 +11,22 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fl_core::agent::RegistryEvent;
 use fl_core::at::At;
+use fl_core::ferrowire::peer_sync::{
+    PeerJournalPositions, PeerSyncBatch, PeerSyncJournal, PeerSyncPosition, PeerSyncProgress,
+};
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, WireFilter, WireImportReport, WireInboxItem,
     WireMessage,
 };
 use fl_core::ids::MessageId;
-use fl_core::store::{AgentRegistry, MessageStore};
+use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use serde::{Deserialize, Serialize};
 
 use crate::dispatcher::dispatch_message_for_store;
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
-use crate::peer::{DirectDeliveryProof, PeerFrame, handshake_peer};
-use crate::ws::{WsError, WsStream};
+use crate::peer::{DirectDeliveryProof, PeerFrame, negotiate_peer_sync};
+use crate::ws::{WsError, WsOpcode, WsStream};
 
 pub const DEFAULT_LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -346,12 +348,19 @@ struct Subscriber {
     tx: Sender<LocalEvent>,
 }
 
+struct ConnectedPeer {
+    label: String,
+    tx: Sender<PeerFrame>,
+    sync: Option<PeerSyncProgress>,
+}
+
 struct DaemonInner<S> {
     store: Arc<S>,
     config: DaemonConfig,
     routes: Mutex<RouteTable>,
     dispatch_gate: Mutex<()>,
-    peers: Mutex<BTreeMap<u64, (String, Sender<PeerFrame>)>>,
+    peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
+    peer_sync_cursors: Mutex<BTreeMap<String, PeerJournalPositions>>,
     subscribers: Mutex<Vec<Subscriber>>,
     next_peer_id: Mutex<u64>,
     inbound_peers: AtomicUsize,
@@ -362,11 +371,16 @@ impl<S> DaemonInner<S>
 where
     S: MessageStore + AgentRegistry + Send + Sync + 'static,
 {
-    fn register_peer(&self, label: String, tx: Sender<PeerFrame>) -> u64 {
+    fn register_peer(
+        &self,
+        label: String,
+        tx: Sender<PeerFrame>,
+        sync: Option<PeerSyncProgress>,
+    ) -> u64 {
         let mut id_guard = lock(&self.next_peer_id);
         *id_guard = id_guard.wrapping_add(1);
         let id = *id_guard;
-        lock(&self.peers).insert(id, (label, tx));
+        lock(&self.peers).insert(id, ConnectedPeer { label, tx, sync });
         id
     }
 
@@ -376,11 +390,11 @@ where
 
     fn broadcast_to_peers(&self, exclude_peer: Option<u64>, frame: &PeerFrame) {
         let mut peers = lock(&self.peers);
-        peers.retain(|&id, (_, tx)| {
+        peers.retain(|&id, peer| {
             if Some(id) == exclude_peer {
                 return true;
             }
-            tx.send(frame.clone()).is_ok()
+            peer.tx.send(frame.clone()).is_ok()
         });
     }
 
@@ -613,7 +627,7 @@ where
             LocalRequest::Status => {
                 let connected_peers = lock(&self.peers)
                     .values()
-                    .map(|(label, _)| label.clone())
+                    .map(|peer| peer.label.clone())
                     .collect();
                 let routes = lock(&self.routes).entries.values().cloned().collect();
                 (
@@ -635,124 +649,164 @@ where
         }
     }
 
-    fn handle_peer_connection(&self, mut ws: WsStream) -> Result<(), WsError> {
-        let last_msg_seq = self
-            .store
-            .wire_messages_after(0)
-            .ok()
-            .and_then(|v| v.last().map(|(s, _)| *s))
-            .unwrap_or(0);
-        let last_rcpt_seq = self
-            .store
-            .wire_receipts_after(0)
-            .ok()
-            .and_then(|v| v.last().map(|(s, _)| *s))
-            .unwrap_or(0);
-        let last_agent_seq = self
-            .store
-            .registry_events_after(0)
-            .ok()
-            .and_then(|v| v.last().map(|(s, _)| *s))
-            .unwrap_or(0);
+    fn register_peer_with_catchup(
+        &self,
+        hs: crate::peer::PeerHandshakeOutcome,
+        local_prefix: Option<PeerJournalPositions>,
+    ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
+        let positioned = local_prefix.is_some();
+        let after = if positioned {
+            (
+                hs.remote_last_msg_seq,
+                hs.remote_last_rcpt_seq,
+                hs.remote_last_agent_seq,
+            )
+                .into()
+        } else {
+            // Legacy receivers can advertise offsets from their own journals.
+            PeerJournalPositions::default()
+        };
+        let (tx, rx) = mpsc::channel::<PeerFrame>();
+        let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
+        let sync = local_prefix.map(|confirmed| PeerSyncProgress {
+            node_id: hs.remote_node_id,
+            confirmed,
+        });
+        // Subscribe the live queue before snapshotting. Rows committed during
+        // capture can appear twice, so catch-up drains first and imports deduplicate.
+        let peer_id = self.register_peer(peer_label, tx, sync);
+        let journal = match PeerSyncJournal::capture(self.store.as_ref(), after) {
+            Ok(journal) => journal,
+            Err(error) => {
+                self.unregister_peer(peer_id);
+                return Err(error);
+            }
+        };
+        let catchup = journal
+            .into_batches(after)
+            .into_iter()
+            .map(|(position, batch)| PeerFrame::catch_up(batch, positioned.then_some(position)))
+            .collect();
+        Ok((peer_id, catchup, rx))
+    }
 
-        let hs = handshake_peer(
+    fn handle_peer_connection(&self, mut ws: WsStream) -> Result<(), WsError> {
+        let (hs, local_prefix) = negotiate_peer_sync(
             &mut ws,
             &self.config.node_id,
             &self.config.host,
             &self.config.psk,
-            last_msg_seq,
-            last_rcpt_seq,
-            last_agent_seq,
+            |remote_node_id| {
+                lock(&self.peer_sync_cursors)
+                    .get(remote_node_id)
+                    .copied()
+                    .unwrap_or_default()
+                    .into_cursors()
+            },
         )?;
-
-        // Send initial catch-up SyncBatch for everything after remote's cursors
-        let registry_events: Vec<RegistryEvent> = self
-            .store
-            .registry_events_after(hs.remote_last_agent_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, e)| e)
-            .collect();
-        let messages: Vec<WireMessage> = self
-            .store
-            .wire_messages_after(hs.remote_last_msg_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, m)| m)
-            .collect();
-        let receipts: Vec<DeliveryReceipt> = self
-            .store
-            .wire_receipts_after(hs.remote_last_rcpt_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, r)| r)
-            .collect();
-
-        let direct_ids: Vec<_> = messages
-            .iter()
-            .filter(|message| message.to.is_direct())
-            .map(|message| &message.id)
-            .collect();
-        let direct_delivery_proofs = if direct_ids.is_empty() {
-            Vec::new()
-        } else {
-            self.store
-                .wire_unattempted_delivery_proofs(&direct_ids)
-                .unwrap_or_default()
-        };
-
-        ws.send_json(&PeerFrame::SyncBatch {
-            registry_events,
-            messages,
-            receipts,
-            direct_delivery_proofs: Some(direct_delivery_proofs),
-        })?;
-
-        let (tx, rx) = mpsc::channel::<PeerFrame>();
-        let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
-        let peer_id = self.register_peer(peer_label, tx);
-
-        ws.set_read_timeout(Some(Duration::from_millis(50)))?;
+        ws.enter_peer_mode()?;
+        let (peer_id, catchup, rx) =
+            self.register_peer_with_catchup(hs, local_prefix)
+                .map_err(|error| {
+                    warn(&format!(
+                        "peer catch-up snapshot failed: {}",
+                        sanitize_for_warning(&error.to_string())
+                    ));
+                    WsError::Io(io::Error::other(error))
+                })?;
+        let mut catchup = catchup.into_iter();
         let mut last_ping = Instant::now();
+        let mut pending = None;
+        let mut pending_pong: Option<Vec<u8>> = None;
+        let mut closing = None;
+        let mut close_queued = false;
 
-        let res = 'peer_loop: loop {
-            if self.shutdown.load(Ordering::SeqCst) {
-                let _ = ws.close();
-                break Ok(());
-            }
+        let res = loop {
             // We ping every PEER_PING_INTERVAL; a live peer answers with a pong. Silence for
             // PEER_READ_TIMEOUT means the connection is dead (or the peer is hung).
-            if ws.idle_for() >= crate::peer::PEER_READ_TIMEOUT {
-                let _ = ws.close();
-                break Err(WsError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "peer sent nothing for the read timeout",
-                )));
-            }
-
-            while let Ok(out_frame) = rx.try_recv() {
-                if let Err(e) = ws.send_json(&out_frame) {
-                    break 'peer_loop Err(e);
+            if closing.is_none() {
+                if self.shutdown.load(Ordering::SeqCst) {
+                    closing = Some(Ok(()));
+                } else if ws.idle_for() >= crate::peer::PEER_READ_TIMEOUT {
+                    closing = Some(Err(WsError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "peer sent nothing for the read timeout",
+                    ))));
                 }
             }
 
-            if last_ping.elapsed() >= crate::peer::PEER_PING_INTERVAL {
-                let _ = ws.send_ping(b"ka");
-                last_ping = Instant::now();
+            // Never interrupt an encoded frame with another frame, even for Pong or Close.
+            if pending.is_none() {
+                if close_queued && let Some(result) = closing.take() {
+                    break result;
+                }
+                let next = if closing.is_some() {
+                    close_queued = true;
+                    ws.prepare_peer_write(WsOpcode::Close, &[]).map(Some)
+                } else if let Some(payload) = pending_pong.take() {
+                    ws.prepare_peer_write(WsOpcode::Pong, &payload).map(Some)
+                } else if last_ping.elapsed() >= crate::peer::PEER_PING_INTERVAL {
+                    last_ping = Instant::now();
+                    ws.prepare_peer_write(WsOpcode::Ping, b"ka").map(Some)
+                } else {
+                    // Catch-up frames always go first, even when live updates are queued.
+                    catchup
+                        .next()
+                        .or_else(|| rx.try_recv().ok())
+                        .map(|frame| ws.prepare_peer_json(&frame))
+                        .transpose()
+                };
+                pending = match next {
+                    Ok(next) => next,
+                    Err(error) => break closing.unwrap_or(Err(error)),
+                };
             }
 
-            match ws.recv_json::<PeerFrame>() {
+            let wrote = match ws.advance_peer_write(&mut pending, crate::peer::HANDSHAKE_TIMEOUT) {
+                Ok(wrote) => wrote,
+                Err(error) => break closing.unwrap_or(Err(error)),
+            };
+            let read = match ws.read_peer_frame() {
                 Ok(frame) => {
-                    self.process_incoming_peer_frame(peer_id, frame);
+                    if closing.is_none() {
+                        match frame.opcode {
+                            WsOpcode::Text | WsOpcode::Binary => {
+                                let incoming = match serde_json::from_slice(&frame.payload) {
+                                    Ok(incoming) => incoming,
+                                    Err(error) => break Err(error.into()),
+                                };
+                                if self.process_incoming_peer_frame(peer_id, incoming).is_err() {
+                                    // Later batches cannot advance the cursor past a failed import.
+                                    break Err(WsError::Io(io::Error::other(
+                                        "could not import the peer catch-up batch",
+                                    )));
+                                }
+                            }
+                            WsOpcode::Ping => pending_pong = Some(frame.payload),
+                            WsOpcode::Pong => {}
+                            WsOpcode::Close => closing = Some(Ok(())),
+                            WsOpcode::Continuation => {
+                                break Err(WsError::Protocol(
+                                    "unexpected fragmented continuation frame".into(),
+                                ));
+                            }
+                        }
+                    }
+                    true
                 }
-                Err(WsError::Io(ref e))
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
+                Err(WsError::Io(ref error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
                 {
-                    continue;
+                    false
                 }
-                Err(WsError::Closed) => break Ok(()),
-                Err(e) => break Err(e),
+                Err(WsError::Closed) => break closing.unwrap_or(Ok(())),
+                Err(error) => break closing.unwrap_or(Err(error)),
+            };
+            if !wrote && !read {
+                std::thread::sleep(Duration::from_millis(10));
             }
         };
 
@@ -763,8 +817,36 @@ where
     fn peer_label(&self, id: u64) -> String {
         lock(&self.peers)
             .get(&id)
-            .map(|(label, _)| label.clone())
+            .map(|peer| peer.label.clone())
             .unwrap_or_else(|| format!("peer #{id}"))
+    }
+
+    fn verify_peer_sync_position(
+        &self,
+        peer_id: u64,
+        position: PeerSyncPosition,
+        batch: &PeerSyncBatch,
+    ) -> Result<(), StoreError> {
+        let peers = lock(&self.peers);
+        let sync = peers
+            .get(&peer_id)
+            .and_then(|peer| peer.sync.as_ref())
+            .ok_or_else(|| {
+                StoreError::InvalidState("peer did not negotiate positioned catch-up".into())
+            })?;
+        position.verify(sync.confirmed, batch)
+    }
+
+    fn confirm_peer_sync_position(&self, peer_id: u64, confirmed: PeerJournalPositions) {
+        let mut peers = lock(&self.peers);
+        let Some(sync) = peers.get_mut(&peer_id).and_then(|peer| peer.sync.as_mut()) else {
+            return;
+        };
+        sync.confirmed = confirmed;
+        lock(&self.peer_sync_cursors)
+            .entry(sync.node_id.clone())
+            .or_default()
+            .merge_confirmed(confirmed);
     }
 
     /// Warn about a peer import that skipped an item or failed.
@@ -810,7 +892,76 @@ where
         }
     }
 
-    fn process_incoming_peer_frame(&self, from_peer_id: u64, frame: PeerFrame) {
+    fn import_peer_sync_batch(
+        &self,
+        from_peer_id: u64,
+        batch: PeerSyncBatch,
+        position: Option<PeerSyncPosition>,
+        now: At,
+    ) -> Result<(), StoreError> {
+        if let Some(position) = position
+            && let Err(error) = self.verify_peer_sync_position(from_peer_id, position, &batch)
+        {
+            let peer = sanitize_for_warning(&self.peer_label(from_peer_id));
+            warn(&format!("PositionedSyncBatch from {peer}: {error}"));
+            return Err(error);
+        }
+        let PeerSyncBatch {
+            registry_events,
+            messages,
+            receipts,
+            direct_delivery_proofs,
+        } = batch;
+        if !registry_events.is_empty() {
+            if let Err(error) = self.store.import_registry_events(&registry_events) {
+                let peer = sanitize_for_warning(&self.peer_label(from_peer_id));
+                warn(&format!(
+                    "SyncBatch from {peer}: registry import failed: {}",
+                    sanitize_for_warning(&error.to_string())
+                ));
+                return Err(error);
+            }
+            if let Some(position) = position {
+                self.confirm_peer_sync_position(
+                    from_peer_id,
+                    PeerJournalPositions {
+                        registrations: position.through.registrations,
+                        ..position.after
+                    },
+                );
+            }
+        }
+        let imported = self.store.import_peer_wire_batch(
+            &messages,
+            &receipts,
+            direct_delivery_proofs.as_deref().unwrap_or_default(),
+            now.clone(),
+        );
+        // A confirmed message prefix makes missing receipt envelopes terminal.
+        let frame = match (position.is_some(), imported.is_ok()) {
+            (true, true) => "PositionedSyncBatch terminal dispositions",
+            (true, false) => "PositionedSyncBatch",
+            (false, _) => "SyncBatch",
+        };
+        self.warn_on_import(from_peer_id, frame, &imported);
+        let report = imported?;
+        if let Some(position) = position {
+            self.confirm_peer_sync_position(from_peer_id, position.through);
+        }
+        self.announce_imported_messages(from_peer_id, &messages, &report, &now);
+        for receipt in receipts {
+            if !report.rejects(&receipt.message_id) {
+                self.notify_subscribers_receipt(&receipt);
+            }
+        }
+        Ok(())
+    }
+
+    fn process_incoming_peer_frame(
+        &self,
+        from_peer_id: u64,
+        frame: PeerFrame,
+    ) -> Result<(), fl_core::store::StoreError> {
         let now = now_at();
         match frame {
             PeerFrame::SyncBatch {
@@ -818,30 +969,19 @@ where
                 messages,
                 receipts,
                 direct_delivery_proofs,
-            } => {
-                if !registry_events.is_empty()
-                    && let Err(e) = self.store.import_registry_events(&registry_events)
-                {
-                    let peer = self.peer_label(from_peer_id);
-                    warn(&format!(
-                        "SyncBatch from {peer}: registry import failed: {e}"
-                    ));
-                }
-                let imported = self.store.import_peer_wire_batch(
-                    &messages,
-                    &receipts,
-                    direct_delivery_proofs.as_deref().unwrap_or_default(),
-                    now.clone(),
-                );
-                self.warn_on_import(from_peer_id, "SyncBatch", &imported);
-                if let Ok(report) = imported {
-                    self.announce_imported_messages(from_peer_id, &messages, &report, &now);
-                    for r in receipts {
-                        if !report.rejects(&r.message_id) {
-                            self.notify_subscribers_receipt(&r);
-                        }
-                    }
-                }
+            } => self.import_peer_sync_batch(
+                from_peer_id,
+                PeerSyncBatch {
+                    registry_events,
+                    messages,
+                    receipts,
+                    direct_delivery_proofs,
+                },
+                None,
+                now,
+            )?,
+            PeerFrame::PositionedSyncBatch { position, batch } => {
+                self.import_peer_sync_batch(from_peer_id, batch, Some(position), now)?;
             }
             PeerFrame::Publish {
                 message,
@@ -905,6 +1045,7 @@ where
             }
             PeerFrame::Challenge { .. } | PeerFrame::Auth { .. } => {}
         }
+        Ok(())
     }
 }
 
@@ -1006,6 +1147,7 @@ where
         routes: Mutex::new(initial_routes),
         dispatch_gate: Mutex::new(()),
         peers: Mutex::new(BTreeMap::new()),
+        peer_sync_cursors: Mutex::new(BTreeMap::new()),
         subscribers: Mutex::new(Vec::new()),
         next_peer_id: Mutex::new(0),
         inbound_peers: AtomicUsize::new(0),
@@ -1139,6 +1281,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer::handshake_peer;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, WireAddress};
     use fl_store::RedbStore;
     use tempfile::TempDir;
@@ -1201,15 +1344,16 @@ mod tests {
             routes: Mutex::new(RouteTable::load(Some(&tmp.path().join("routes-b.json")))),
             dispatch_gate: Mutex::new(()),
             peers: Mutex::new(BTreeMap::new()),
+            peer_sync_cursors: Mutex::new(BTreeMap::new()),
             subscribers: Mutex::new(Vec::new()),
             next_peer_id: Mutex::new(0),
             inbound_peers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         };
         let (tx, _unused) = mpsc::channel();
-        let sender = inner.register_peer("peer-a".into(), tx);
+        let sender = inner.register_peer("peer-a".into(), tx, None);
         let (tx, observed) = mpsc::channel();
-        inner.register_peer("observer".into(), tx);
+        inner.register_peer("observer".into(), tx, None);
         take_warnings();
         Rig {
             _tmp: tmp,
@@ -1227,6 +1371,183 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn reconnects_exchange_three_sender_journals_with_asymmetric_histories() {
+        use fl_core::agent::AreaRecord;
+
+        let mut left = rig();
+        let mut right = rig();
+        left.inner.config.node_id = "left@site".into();
+        right.inner.config.node_id = "right".into();
+        let source = &left.source;
+        let left = &left.inner;
+        let right = &right.inner;
+        let seed_area = |peer: &DaemonInner<RedbStore>, index, side: &str| {
+            let area_key = format!("{side}-{index}");
+            peer.store
+                .upsert_area(AreaRecord {
+                    area_key: area_key.clone(),
+                    name: area_key.clone(),
+                    path: None,
+                    parent: None,
+                    purpose: "Test catch-up registry history".into(),
+                    updated_at: At::from_unix_millis(index),
+                    by: "owner".into(),
+                })
+                .unwrap();
+            area_key
+        };
+        let seed = |peer: &DaemonInner<RedbStore>, index, side: &str| {
+            let (message, _) = peer
+                .store
+                .send_wire(send_args(&format!("{side}-{index}"), "history", index))
+                .unwrap();
+            (message.id, seed_area(peer, index, side))
+        };
+        let first_left = seed(left, 10, "left");
+        let first_right = [seed(right, 11, "right"), seed(right, 12, "right")];
+
+        let reconnect = |left_position: (u64, u64, u64), right_position: (u64, u64, u64)| {
+            let timeout = Duration::from_secs(5);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::scope(|scope| {
+                let accept = scope.spawn(|| {
+                    let (tcp, _) = listener.accept().unwrap();
+                    right.handle_peer_connection(WsStream::accept(tcp, timeout).unwrap())
+                });
+                let dial = scope.spawn(|| {
+                    left.handle_peer_connection(
+                        WsStream::connect(&format!("ws://{address}/wire"), timeout).unwrap(),
+                    )
+                });
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let left_seen = lock(&left.peer_sync_cursors).get("right").copied();
+                    let right_seen = lock(&right.peer_sync_cursors).get("left@site").copied();
+                    if left_seen == Some(left_position.into())
+                        && right_seen == Some(right_position.into())
+                    {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        left.shutdown.store(true, Ordering::SeqCst);
+                        right.shutdown.store(true, Ordering::SeqCst);
+                        panic!(
+                            "catch-up did not reach the expected prefixes: {left_seen:?}, {right_seen:?}"
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                left.shutdown.store(true, Ordering::SeqCst);
+                right.shutdown.store(true, Ordering::SeqCst);
+                accept.join().unwrap().unwrap();
+                dial.join().unwrap().unwrap();
+            });
+            left.shutdown.store(false, Ordering::SeqCst);
+            right.shutdown.store(false, Ordering::SeqCst);
+        };
+        let verify = |peer: &DaemonInner<RedbStore>, (id, area): &(MessageId, String)| {
+            assert!(peer.store.get_wire_message(id).unwrap().is_some());
+            assert_eq!(peer.store.list_wire_receipts(id).unwrap().len(), 1);
+            assert!(peer.store.get_area(area).unwrap().is_some());
+        };
+        reconnect((2, 2, 2), (1, 1, 1));
+        verify(right, &first_left);
+        for row in &first_right {
+            verify(left, row);
+        }
+
+        let (mut message, receipts) = source
+            .send_wire(send_args("left-13", "history", 13))
+            .unwrap();
+        message.to = WireAddress::parse("@tree:ops/helper").unwrap();
+        let receipt = receipts.into_iter().next().unwrap();
+        left.store
+            .import_wire_batch(
+                std::slice::from_ref(&message),
+                std::slice::from_ref(&receipt),
+            )
+            .unwrap();
+        let next = (message.id.clone(), seed_area(left, 13, "left"));
+        let (msg_id, area_key) = &next;
+        let (_, event) = left.store.registry_events_after(3).unwrap().pop().unwrap();
+        let from_left = {
+            let (tx, _rx) = mpsc::channel();
+            right.register_peer(
+                "left@site@host".into(),
+                tx,
+                Some(PeerSyncProgress {
+                    node_id: "left@site".into(),
+                    confirmed: (1, 1, 1).into(),
+                }),
+            )
+        };
+        for frame in [
+            PeerFrame::Publish {
+                message,
+                receipts: vec![],
+                direct_delivery_proof: None,
+            },
+            PeerFrame::RegistryUpdate { event },
+        ] {
+            right.process_incoming_peer_frame(from_left, frame).unwrap();
+        }
+        assert!(right.store.get_area(area_key).unwrap().is_some());
+        assert!(right.store.list_wire_receipts(msg_id).unwrap().is_empty());
+        assert_eq!(
+            lock(&right.peer_sync_cursors)["left@site"].into_cursors(),
+            (1, 1, 1)
+        );
+        right.unregister_peer(from_left);
+
+        reconnect((4, 3, 4), (4, 4, 4));
+        assert_eq!(right.store.list_wire_receipts(msg_id).unwrap(), [receipt]);
+        verify(right, &next);
+    }
+
+    #[test]
+    fn legacy_receivers_get_bounded_replay_even_if_they_advertise_unrelated_offsets() {
+        use fl_core::ferrowire::peer_sync::MAX_SYNC_BATCH_ITEMS;
+
+        let rig = rig();
+        let (message, _) = rig
+            .source
+            .send_wire(send_args("history", "body", 10))
+            .unwrap();
+        let messages: Vec<_> = (1..=MAX_SYNC_BATCH_ITEMS + 1)
+            .map(|index| {
+                let mut message = message.clone();
+                message.id = MessageId(fl_core::ids::seq_iri(index as u64));
+                message.thread_id = message.id.clone();
+                message.to = WireAddress::parse("@tree:ops/helper").unwrap();
+                message
+            })
+            .collect();
+        rig.inner.store.import_wire_batch(&messages, &[]).unwrap();
+        let (peer, frames, _) = rig
+            .inner
+            .register_peer_with_catchup(
+                crate::peer::PeerHandshakeOutcome {
+                    remote_node_id: "legacy".into(),
+                    remote_host: "legacy-host".into(),
+                    remote_last_msg_seq: u64::MAX,
+                    remote_last_rcpt_seq: u64::MAX,
+                    remote_last_agent_seq: u64::MAX,
+                },
+                None,
+            )
+            .unwrap();
+        let [first, second] = frames.as_slice() else {
+            panic!("expected two bounded legacy batches")
+        };
+        assert!(
+            matches!(first, PeerFrame::SyncBatch { messages, .. } if messages.len() == MAX_SYNC_BATCH_ITEMS)
+        );
+        assert!(matches!(second, PeerFrame::SyncBatch { messages, .. } if messages.len() == 1));
+        rig.inner.unregister_peer(peer);
     }
 
     #[test]
@@ -1254,7 +1575,8 @@ mod tests {
             }),
         ] {
             rig.inner
-                .process_incoming_peer_frame(rig.sender, serde_json::from_value(frame).unwrap());
+                .process_incoming_peer_frame(rig.sender, serde_json::from_value(frame).unwrap())
+                .unwrap();
         }
 
         let store = &rig.inner.store;
@@ -1317,7 +1639,9 @@ mod tests {
             receipts: vec![attempted.clone()],
             direct_delivery_proofs: Some(vec![proof]),
         };
-        rig.inner.process_incoming_peer_frame(rig.sender, frame);
+        rig.inner
+            .process_incoming_peer_frame(rig.sender, frame)
+            .unwrap();
 
         let store = &rig.inner.store;
         assert_eq!(store.list_wire_receipts(&message.id).unwrap(), [attempted]);
@@ -1360,10 +1684,12 @@ mod tests {
                 })
             };
             let receive = || {
-                rig.inner.process_incoming_peer_frame(
-                    rig.sender,
-                    serde_json::from_value(frame.clone()).unwrap(),
-                );
+                rig.inner
+                    .process_incoming_peer_frame(
+                        rig.sender,
+                        serde_json::from_value(frame.clone()).unwrap(),
+                    )
+                    .unwrap();
             };
             receive();
             let store = &rig.inner.store;
@@ -1425,15 +1751,17 @@ mod tests {
         let mut invalid = bad_new.clone();
         invalid.body = "   ".into();
 
-        rig.inner.process_incoming_peer_frame(
-            rig.sender,
-            PeerFrame::SyncBatch {
-                registry_events: vec![],
-                messages: vec![good_a.clone(), tampered, invalid.clone(), good_b.clone()],
-                receipts: vec![],
-                direct_delivery_proofs: None,
-            },
-        );
+        rig.inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::SyncBatch {
+                    registry_events: vec![],
+                    messages: vec![good_a.clone(), tampered, invalid.clone(), good_b.clone()],
+                    receipts: vec![],
+                    direct_delivery_proofs: None,
+                },
+            )
+            .unwrap();
 
         // Both good messages were imported around the two bad ones.
         assert_eq!(store.get_wire_message(&good_a.id).unwrap().unwrap(), good_a);
@@ -1469,15 +1797,17 @@ mod tests {
         let rig = rig();
         let (a, _) = rig.source.send_wire(send_args("a", "body a", 10)).unwrap();
         let (b, _) = rig.source.send_wire(send_args("b", "body b", 11)).unwrap();
-        rig.inner.process_incoming_peer_frame(
-            rig.sender,
-            PeerFrame::SyncBatch {
-                registry_events: vec![],
-                messages: vec![a.clone(), b.clone()],
-                receipts: vec![],
-                direct_delivery_proofs: None,
-            },
-        );
+        rig.inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::SyncBatch {
+                    registry_events: vec![],
+                    messages: vec![a.clone(), b.clone()],
+                    receipts: vec![],
+                    direct_delivery_proofs: None,
+                },
+            )
+            .unwrap();
         assert!(rig.inner.store.get_wire_message(&a.id).unwrap().is_some());
         assert!(rig.inner.store.get_wire_message(&b.id).unwrap().is_some());
         assert_eq!(published_ids(&rig.observed).len(), 2);
@@ -1490,14 +1820,16 @@ mod tests {
         let (m, _) = rig.source.send_wire(send_args("x", "body x", 10)).unwrap();
         let mut invalid = m.clone();
         invalid.body = "  ".into();
-        rig.inner.process_incoming_peer_frame(
-            rig.sender,
-            PeerFrame::Publish {
-                message: invalid.clone(),
-                receipts: vec![],
-                direct_delivery_proof: None,
-            },
-        );
+        rig.inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::Publish {
+                    message: invalid.clone(),
+                    receipts: vec![],
+                    direct_delivery_proof: None,
+                },
+            )
+            .unwrap();
         assert!(
             rig.inner
                 .store
@@ -1548,7 +1880,8 @@ mod tests {
         };
 
         rig.inner
-            .process_incoming_peer_frame(rig.sender, publish.clone());
+            .process_incoming_peer_frame(rig.sender, publish.clone())
+            .unwrap();
 
         assert_eq!(rig.inner.store.get_wire_message(&m.id).unwrap().unwrap(), m);
         assert_eq!(published_ids(&rig.observed), vec![m.id.clone()]);
@@ -1561,7 +1894,9 @@ mod tests {
         );
 
         // The same publish arriving again is known: it is not announced or forwarded twice.
-        rig.inner.process_incoming_peer_frame(rig.sender, publish);
+        rig.inner
+            .process_incoming_peer_frame(rig.sender, publish)
+            .unwrap();
         assert!(published_ids(&rig.observed).is_empty());
         assert_eq!(message_events(&events), 0);
     }

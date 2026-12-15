@@ -49,8 +49,16 @@ A coding agent that is busy, restarted or on another machine still has to receiv
 
 - Daemons on different machines relay to each other over RFC 6455 WebSocket, on `ws://` or `wss://` (rustls with the `ring` provider).
 - A peer connection starts with a mutual challenge/response handshake. Each side proves it holds the shared token with an HMAC-SHA256 over both nonces and its own host name, with the role bound into the MAC so a reflected proof is useless.
-- After the handshake the peers exchange `SyncBatch` catch-up frames keyed by per-stream sequence numbers (messages, receipts, registry events), then live `Publish`, `ReceiptUpdate` and `RegistryUpdate` frames. Pings run every 15 seconds and an idle peer is dropped after 45.
+- After the handshake, peers exchange catch-up batches followed by live `Publish`, `ReceiptUpdate` and `RegistryUpdate` frames. Pings run every 15 seconds and an idle peer is dropped after 45.
 - Inbound peer connections are capped at 64. A daemon that listens for or dials peers refuses to start without a non-empty pre-shared key.
+
+**Catch-up across builds.** Integrated and standalone peers that both advertise positioned
+catch-up in the v2 handshake exchange `PositionedSyncBatch` frames. Receivers track the sender's
+journal positions for messages, receipts, and registry events across reconnects during the daemon's
+lifetime. They confirm only imported rows or rows with a logged terminal disposition. Live frames carry
+no positions. With an older v2 peer, the upgraded side requests the retained history from position
+zero and sends its own retained history as bounded legacy `SyncBatch` frames. Imports are idempotent
+on replay.
 
 **Direct mail across builds.** Proof-aware integrated and standalone receivers accept v2
 catch-up and live envelopes as mailbox data. Automatic direct delivery requires current
