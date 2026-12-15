@@ -410,7 +410,15 @@ export const App: React.FC<AppProps> = ({
   const wsClient = propWsClient ?? wsClientRef.current;
 
   // Auth & Pairing State
-  const [authority, setAuthority] = useState<HubAuthority | null>(null);
+  const [authority, setAuthorityState] = useState<HubAuthority | null>(null);
+  const workflowClientRef = useRef(apiClient);
+  workflowClientRef.current = apiClient;
+  const workflowAuthRef = useRef<{ client: HubApiClient; token: string | null } | null>(null);
+  const setAuthority = useCallback((next: HubAuthority | null) => {
+    if (workflowClientRef.current !== apiClient) return;
+    workflowAuthRef.current = next ? { client: apiClient, token: apiClient.getToken() } : null;
+    setAuthorityState(next);
+  }, [apiClient]);
   const [pairingOpen, setPairingOpen] = useState<boolean>(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [nodesModalOpen, setNodesModalOpen] = useState<boolean>(false);
@@ -1065,26 +1073,46 @@ export const App: React.FC<AppProps> = ({
   );
   refreshSessionsAndTranscriptRef.current = refreshSessionsAndTranscript;
 
-  const refreshWorkflows = useCallback(async () => {
-    try {
-      const [wfRes, runsRes, statsRes] = await Promise.all([
-        apiClient.getWorkflows().catch(() => null),
-        apiClient.getWorkflowRuns().catch(() => null),
-        apiClient.getStats().catch(() => null),
-      ]);
-      if (wfRes?.workflows) {
-        setWorkflows(wfRes.workflows);
-      }
-      if (runsRes?.runs) {
-        setWorkflowRuns(runsRes.runs);
-      }
-      if (statsRes) {
-        setStats(statsRes);
-      }
-    } catch {
-      // Ignore
+  const workflowSnapshotRef = useRef({ requested: 0, definitions: 0, runs: 0, stats: 0 });
+  const applyWorkflowSnapshot = useCallback((
+    sequence: number,
+    definitions: WorkflowDef[] | undefined,
+    runs: WorkflowRun[] | undefined,
+    stats: HubStatsResponse | null,
+  ) => {
+    const snapshot = workflowSnapshotRef.current;
+    if (definitions && sequence > snapshot.definitions) {
+      snapshot.definitions = sequence;
+      setWorkflows(definitions);
     }
-  }, [apiClient]);
+    if (runs && sequence > snapshot.runs) {
+      snapshot.runs = sequence;
+      setWorkflowRuns(runs);
+    }
+    if (stats && sequence > snapshot.stats) {
+      snapshot.stats = sequence;
+      setStats(stats);
+    }
+  }, []);
+
+  const ownsWorkflowSnapshot = useCallback((owner: typeof workflowAuthRef.current) =>
+    owner !== null && owner === workflowAuthRef.current && owner.client === apiClient &&
+    apiClient === workflowClientRef.current && owner.token === apiClient.getToken() &&
+    !pairInFlightRef.current && !loggedOutRef.current, [apiClient]);
+
+  const refreshWorkflows = useCallback(async () => {
+    const owner = workflowAuthRef.current;
+    if (!ownsWorkflowSnapshot(owner)) return;
+    const sequence = ++workflowSnapshotRef.current.requested;
+    const [wfRes, runsRes, statsRes] = await Promise.all([
+      apiClient.getWorkflows().catch(() => null),
+      apiClient.getWorkflowRuns().catch(() => null),
+      apiClient.getStats().catch(() => null),
+    ]);
+    if (ownsWorkflowSnapshot(owner)) {
+      applyWorkflowSnapshot(sequence, wfRes?.workflows, runsRes?.runs, statsRes);
+    }
+  }, [apiClient, ownsWorkflowSnapshot, applyWorkflowSnapshot]);
 
   const refreshNodes = useCallback(async () => {
     try {
@@ -1097,6 +1125,8 @@ export const App: React.FC<AppProps> = ({
 
   const loadAllInitialState = useCallback(async () => {
     loggedOutRef.current = false;
+    const workflowOwner = workflowAuthRef.current;
+    const workflowSequence = ++workflowSnapshotRef.current.requested;
     setLoading(true);
     const clientToken = apiClient.getToken();
     const ownsLoad = () => mountedRef.current && !loggedOutRef.current && apiClient.getToken() === clientToken &&
@@ -1166,17 +1196,11 @@ export const App: React.FC<AppProps> = ({
       if (wireRes?.messages) {
         setWireMessages(wireRes.messages);
       }
-      if (workflowsRes?.workflows) {
-        setWorkflows(workflowsRes.workflows);
-      }
-      if (runsRes?.runs) {
-        setWorkflowRuns(runsRes.runs);
+      if (ownsWorkflowSnapshot(workflowOwner)) {
+        applyWorkflowSnapshot(workflowSequence, workflowsRes?.workflows, runsRes?.runs, statsRes);
       }
       if (archRes) {
         setArchitecture(archRes);
-      }
-      if (statsRes) {
-        setStats(statsRes);
       }
 
       const selection = selectionRef.current;
@@ -1218,6 +1242,8 @@ export const App: React.FC<AppProps> = ({
     recordTranscript,
     recordAgentBusy,
     recordAgentContextUsage,
+    ownsWorkflowSnapshot,
+    applyWorkflowSnapshot,
   ]);
 
   // Startup URL pairing check + Auth session check + initial load
@@ -1300,7 +1326,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, wsClient, loadAllInitialState]);
+  }, [apiClient, wsClient, loadAllInitialState, setAuthority]);
 
   // Connect WebSocket and subscribe to wire, session, and workflow channels
   useEffect(() => {
@@ -1341,6 +1367,10 @@ export const App: React.FC<AppProps> = ({
     const unsubWorkflow = wsClient.subscribe("workflow", () => {
       void refreshWorkflows();
     });
+    const unsubSystem = wsClient.subscribe("system", (frame) => {
+      // The Hub's connected frame arrives after its broadcast subscription starts.
+      if (frame.event === "connected" || frame.event === "resync_required") void refreshWorkflows();
+    });
 
     try {
       wsClient.connect();
@@ -1353,6 +1383,7 @@ export const App: React.FC<AppProps> = ({
       unsubWire();
       unsubSession();
       unsubWorkflow();
+      unsubSystem();
       wsClient.disconnect();
     };
   }, [wsClient, apiClient, refreshWireAndRoster, refreshSessionsAndTranscript, refreshWorkflows, ownsSelection, recordOptimisticPrompt, updateQueue]);
@@ -1644,21 +1675,16 @@ export const App: React.FC<AppProps> = ({
     [transcriptsByAgent, lastSeenAssistantTurnIndex, wireMessages],
   );
 
-  const handlePairWithCode = async (code: string) => {
+  const handlePair = async (credential: { code?: string; token?: string }) => {
     setPairingError(null);
-    const res = await apiClient.pair({ code });
-    if (res.authority) {
-      setAuthority(res.authority);
-    }
-    wsClient.setToken(apiClient.getToken());
-    wsClient.connect();
-    setPairingOpen(false);
-    await loadAllInitialState();
-  };
-
-  const handlePairWithToken = async (token: string) => {
-    setPairingError(null);
-    const res = await apiClient.pair({ token });
+    const pendingPair = apiClient.pair(credential);
+    pairInFlightRef.current = pendingPair;
+    const res = await pendingPair.finally(() => {
+      if (pairInFlightRef.current === pendingPair) pairInFlightRef.current = null;
+    }).catch((error) => {
+      void refreshWorkflows();
+      throw error;
+    });
     if (res.authority) {
       setAuthority(res.authority);
     }
@@ -1670,6 +1696,7 @@ export const App: React.FC<AppProps> = ({
 
   const handleLogout = async () => {
     loggedOutRef.current = true;
+    workflowAuthRef.current = null;
     await apiClient.logout().catch(() => {});
     setAuthority(null);
     wsClient.setToken(null);
@@ -2581,8 +2608,8 @@ export const App: React.FC<AppProps> = ({
       <PairingModal
         isOpen={pairingOpen}
         onClose={() => setPairingOpen(false)}
-        onPairWithCode={handlePairWithCode}
-        onPairWithToken={handlePairWithToken}
+        onPairWithCode={(code) => handlePair({ code })}
+        onPairWithToken={(token) => handlePair({ token })}
         onAuthenticated={(auth) => {
           if (auth) {
             setAuthority(auth);

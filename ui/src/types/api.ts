@@ -2097,7 +2097,20 @@ export interface TerminalOutputPayload {
 
 export interface TerminalInputPayload {
   session_id?: string;
+  request_id?: string;
   data: string;
+}
+
+export interface TerminalInputReceiptPayload {
+  session_id: string;
+  request_id: string;
+}
+
+export interface TerminalInputErrorPayload {
+  session_id?: string;
+  request_id?: string;
+  code: number;
+  message: string;
 }
 
 export interface TerminalResizePayload {

@@ -260,3 +260,135 @@ describe("TerminalPane", () => {
     unmount();
   });
 });
+
+function renderQuickCommand() {
+  let receive: ((frame: HubWsFrame) => void) | undefined;
+  let reportStatus: ((connected: boolean) => void) | undefined;
+  const wsClient = {
+    subscribe: vi.fn((_: string, handler: (frame: HubWsFrame) => void) => {
+      receive = handler;
+      return () => { receive = undefined; };
+    }),
+    onStatusChange: vi.fn((handler: (connected: boolean) => void) => {
+      reportStatus = handler;
+      return () => { reportStatus = undefined; };
+    }),
+    sendFrame: vi.fn((_channel: string, _event: string, _payload: unknown, _options?: unknown) => true),
+  };
+  const authority = { tier: "owner" as const, login: "operator" };
+  const pane = render(<TerminalPane authority={authority} sessionId="shell-a" wsClient={wsClient as never} />);
+  const input = screen.getByRole("textbox", { name: "Shell Command" });
+  const button = screen.getByRole("button", { name: "Send Command" });
+  const submit = (text: string) => {
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.click(button);
+    const request = [...wsClient.sendFrame.mock.calls].reverse().find(([, event]) => event === "input")?.[2];
+    return request as { session_id: string; request_id: string };
+  };
+  return {
+    wsClient,
+    pane,
+    authority,
+    input,
+    button,
+    submit,
+    frame: (event: string, data: unknown) => act(() => receive?.({ channel: "terminal", event, data })),
+    status: (connected: boolean) => act(() => reportStatus?.(connected)),
+  };
+}
+
+describe("Quick Command receipts", () => {
+  it("keeps the draft when the browser refuses input and never queues it for reconnect", () => {
+    const { wsClient, input, submit } = renderQuickCommand();
+    wsClient.sendFrame.mockReturnValue(false);
+    submit("fl status");
+    expect(input).toHaveValue("fl status");
+    expect(screen.getByRole("status")).toHaveTextContent(/not sent/i);
+    expect(wsClient.sendFrame).toHaveBeenLastCalledWith("terminal", "input", {
+      session_id: "shell-a", request_id: expect.any(String), data: "fl status\n",
+    }, { queueWhenDisconnected: false });
+  });
+
+  it("keeps a draft on a matching Hub backlog refusal and ignores other receipts", () => {
+    const { frame, input, button, submit } = renderQuickCommand();
+    const request = submit("fl status");
+    expect(input).toHaveValue("fl status");
+    expect(button).toBeDisabled();
+    frame("input_accepted", { ...request, session_id: "shell-other" });
+    frame("input_accepted", { ...request, request_id: "request-other" });
+    expect(input).toHaveValue("fl status");
+    expect(button).toBeDisabled();
+
+    frame("error", { ...request, code: 503, message: "Terminal input backlog is full" });
+    expect(input).toHaveValue("fl status");
+    expect(button).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Terminal input backlog is full");
+
+    const retry = submit("fl status");
+    expect(retry.request_id).not.toBe(request.request_id);
+    frame("input_accepted", retry);
+    expect(input).toHaveValue("");
+    expect(screen.getByRole("status")).toHaveTextContent(/queued for terminal input/i);
+  });
+
+  it("keeps a draft that the operator edited while waiting for an acceptance", () => {
+    const { frame, input, submit } = renderQuickCommand();
+    const request = submit("fl status");
+    fireEvent.change(input, { target: { value: "git status" } });
+    fireEvent.change(input, { target: { value: "fl status" } });
+    frame("input_accepted", request);
+    expect(input).toHaveValue("fl status");
+    expect(screen.getByRole("status")).toHaveTextContent(/queued for terminal input/i);
+  });
+
+  it("marks an outstanding request uncertain on disconnect without retrying it", () => {
+    const { frame, input, status, submit, wsClient } = renderQuickCommand();
+    const request = submit("fl status");
+    status(false);
+    status(true);
+    frame("input_accepted", request);
+    expect(input).toHaveValue("fl status");
+    expect(screen.getByRole("status")).toHaveTextContent(/unknown/i);
+    expect(wsClient.sendFrame.mock.calls.filter(([, event]) => event === "input")).toHaveLength(1);
+  });
+
+  it("preserves a draft when a receipt is missing for the wait interval", () => {
+    vi.useFakeTimers();
+    try {
+      const { frame, input, button, submit } = renderQuickCommand();
+      const request = submit("fl status");
+      expect(button).toBeDisabled();
+      act(() => vi.advanceTimersByTime(15_000));
+      frame("input_accepted", request);
+      expect(button).toBeEnabled();
+      expect(input).toHaveValue("fl status");
+      expect(screen.getByRole("status")).toHaveTextContent(/unknown/i);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores an old acceptance after switching away and back to a shell", () => {
+    const { authority, frame, input, pane, submit, wsClient } = renderQuickCommand();
+    const oldRequest = submit("fl status");
+    pane.rerender(<TerminalPane authority={authority} sessionId="shell-b" wsClient={wsClient as never} />);
+    pane.rerender(<TerminalPane authority={authority} sessionId="shell-a" wsClient={wsClient as never} />);
+    frame("input_accepted", oldRequest);
+    expect(input).toHaveValue("fl status");
+    expect(screen.getByRole("status")).toHaveTextContent(/unknown/i);
+  });
+
+  it("ignores a late acceptance after replacing a shell with the same ID", () => {
+    const { frame, input, submit } = renderQuickCommand();
+    const oldRequest = submit("fl status");
+    fireEvent.click(screen.getByRole("button", { name: /Reconnect \/ New Shell/i }));
+    frame("input_accepted", oldRequest);
+    expect(input).toHaveValue("fl status");
+    expect(screen.getByRole("status")).toHaveTextContent(/unknown/i);
+    const newRequest = submit("git status");
+    frame("input_accepted", oldRequest);
+    expect(input).toHaveValue("git status");
+    frame("input_accepted", newRequest);
+    expect(input).toHaveValue("");
+  });
+});

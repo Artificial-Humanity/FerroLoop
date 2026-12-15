@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -9,6 +9,8 @@ import type {
   TerminalClosePayload,
   TerminalExitedPayload,
   TerminalInputPayload,
+  TerminalInputReceiptPayload,
+  TerminalInputErrorPayload,
   TerminalOpenedPayload,
   TerminalOpenPayload,
   TerminalOutputPayload,
@@ -40,12 +42,23 @@ export interface TerminalPaneProps {
   cwd?: string | null;
   wsClient?: HubWsClient | null;
   terminalFrames?: HubWsFrame[];
-  onSendTerminalFrame?: (event: string, data: unknown) => void;
+  onSendTerminalFrame?: (event: string, data: unknown) => boolean | void;
   onOpenPairing?: () => void;
   /** Optional factory overrides for testing xterm resize/reflow behavior in headless environments. */
   createTerminal?: () => TerminalLike;
   createFitAddon?: () => FitAddonLike;
 }
+
+interface PendingQuickCommand {
+  requestId: string;
+  sessionId: string;
+  draftRevision: number;
+  timeout: ReturnType<typeof setTimeout>;
+}
+
+const QUICK_COMMAND_RECEIPT_TIMEOUT_MS = 15_000;
+const UNKNOWN_QUICK_COMMAND_OUTCOME = "Command outcome unknown. Check terminal output before retrying.";
+let nextQuickCommandId = 0;
 
 const ANSI_ESCAPE_REGEX =
   // eslint-disable-next-line no-control-regex
@@ -115,6 +128,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const [outputLog, setOutputLog] = useState<string>("");
   const [commandInput, setCommandInput] = useState<string>("");
+  const [commandFeedback, setCommandFeedback] = useState({ pending: false, message: "" });
+  const commandStatusId = useId();
+  const commandDraftRevisionRef = useRef(0);
+  const pendingQuickCommandRef = useRef<PendingQuickCommand | null>(null);
   const [shellStatus, setShellStatus] = useState<string>("idle");
   const [colsRows, setColsRows] = useState<{ cols: number; rows: number }>({
     cols: 100,
@@ -128,21 +145,34 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const emitTerminalEvent = useCallback((event: string, data: unknown) => {
     if (onSendTerminalFrameRef.current) {
-      onSendTerminalFrameRef.current(event, data);
-      return;
+      return onSendTerminalFrameRef.current(event, data) !== false;
     }
+    // Only `open` may wait for a connection. Input, resize and close are
+    // meaningful on the live shell alone.
     const client = wsClientRef.current;
-    if (client) {
-      // Only `open` may wait for a connection. Input, resize and close are
-      // meaningful on the live shell alone; replaying buffered keystrokes
-      // into a later shell would execute stale commands.
-      if (event === "open") {
-        client.sendFrame("terminal", event, data);
-      } else {
-        client.sendFrame("terminal", event, data, { queueWhenDisconnected: false });
-      }
-    }
+    if (!client) return false;
+    return event === "open"
+      ? client.sendFrame("terminal", event, data)
+      : client.sendFrame("terminal", event, data, { queueWhenDisconnected: false });
   }, []);
+
+  const finishQuickCommand = useCallback((message: string) => {
+    const pending = pendingQuickCommandRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    pendingQuickCommandRef.current = null;
+    setCommandFeedback({ pending: false, message });
+  }, []);
+
+  useLayoutEffect(() => {
+    // Even when a replacement reuses the session ID, an old receipt
+    // must never consume the draft in the new shell.
+    finishQuickCommand(UNKNOWN_QUICK_COMMAND_OUTCOME);
+    return () => {
+      const pending = pendingQuickCommandRef.current;
+      if (pending) clearTimeout(pending.timeout);
+    };
+  }, [isOwner, effectiveSessionId, effectiveCwd, wsClient, finishQuickCommand]);
 
   const handleIncomingFrame = useCallback(
     (frame: HubWsFrame) => {
@@ -152,6 +182,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (!frame.data || typeof frame.data !== "object") {
         return;
       }
+      if (frame.event === "input_accepted" || frame.event === "error") {
+        const pending = pendingQuickCommandRef.current;
+        const receipt = frame.data as TerminalInputReceiptPayload | TerminalInputErrorPayload;
+        if (!pending || receipt.request_id !== pending.requestId ||
+          receipt.session_id !== pending.sessionId || receipt.session_id !== effectiveSessionId) return;
+        if (frame.event === "input_accepted") {
+          if (commandDraftRevisionRef.current === pending.draftRevision) setCommandInput("");
+          finishQuickCommand("Command queued for terminal input.");
+        } else {
+          const error = receipt as TerminalInputErrorPayload;
+          const message = typeof error.message === "string" ? error.message.trim() : "";
+          finishQuickCommand(message ? `Command refused. ${message}` : "Command refused by the terminal.");
+        }
+        return;
+      }
+
       if (frame.event === "opened") {
         const payload = frame.data as TerminalOpenedPayload;
         if (!payload.session_id || payload.session_id === effectiveSessionId) {
@@ -185,10 +231,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         const payload = frame.data as TerminalExitedPayload;
         if (!payload.session_id || payload.session_id === effectiveSessionId) {
           setShellStatus(`exited (${payload.exit_code})`);
+          finishQuickCommand(UNKNOWN_QUICK_COMMAND_OUTCOME);
         }
       }
     },
-    [effectiveSessionId],
+    [effectiveSessionId, finishQuickCommand],
   );
 
   // Subscribe to wsClient terminal channel
@@ -208,6 +255,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return wsClient.onStatusChange((connected) => {
       if (!connected) {
         setShellStatus("disconnected — reconnecting");
+        finishQuickCommand(UNKNOWN_QUICK_COMMAND_OUTCOME);
       } else {
         // The old PTY's fate is unknown after a drop; ask the operator
         // rather than silently spawning or assuming a shell.
@@ -218,7 +266,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         );
       }
     });
-  }, [isOwner, wsClient]);
+  }, [isOwner, wsClient, finishQuickCommand]);
 
   // Mount xterm.js and open shell session when Owner
   useEffect(() => {
@@ -414,6 +462,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     if (!isOwner) {
       return;
     }
+    finishQuickCommand(UNKNOWN_QUICK_COMMAND_OUTCOME);
     const closePayload: TerminalClosePayload = {
       session_id: effectiveSessionId,
     };
@@ -445,15 +494,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const handleQuickCommandSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isOwner || !commandInput.trim()) {
+    if (!isOwner || !commandInput.trim() || pendingQuickCommandRef.current) {
       return;
     }
+    const requestId = `quick-command-${++nextQuickCommandId}`;
     const payload: TerminalInputPayload = {
       session_id: effectiveSessionId,
+      request_id: requestId,
       data: `${commandInput}\n`,
     };
-    emitTerminalEvent("input", payload);
-    setCommandInput("");
+    pendingQuickCommandRef.current = {
+      requestId,
+      sessionId: effectiveSessionId,
+      draftRevision: commandDraftRevisionRef.current,
+      timeout: setTimeout(
+        () => finishQuickCommand(UNKNOWN_QUICK_COMMAND_OUTCOME),
+        QUICK_COMMAND_RECEIPT_TIMEOUT_MS,
+      ),
+    };
+    setCommandFeedback({ pending: true, message: "Waiting for terminal input receipt." });
+    try {
+      if (!emitTerminalEvent("input", payload)) {
+        finishQuickCommand("Command not sent. The terminal socket is disconnected.");
+      }
+    } catch {
+      finishQuickCommand(UNKNOWN_QUICK_COMMAND_OUTCOME);
+    }
   };
 
   if (!isOwner) {
@@ -701,21 +767,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <input
           type="text"
           aria-label="Shell Command"
+          aria-describedby={commandStatusId}
           placeholder="Enter shell command (e.g. fl status)..."
           className="fd-input fd-mono"
           value={commandInput}
-          onChange={(e) => setCommandInput(e.target.value)}
+          onChange={(e) => {
+            commandDraftRevisionRef.current += 1;
+            setCommandInput(e.target.value);
+          }}
           style={{ flex: 1, width: "100%", minWidth: 0, boxSizing: "border-box" }}
         />
         <button
           type="submit"
           className="fd-btn fd-btn-primary"
-          disabled={!commandInput.trim()}
+          disabled={commandFeedback.pending || !commandInput.trim()}
           style={{ flexShrink: 0, whiteSpace: "nowrap" }}
         >
           Send Command
         </button>
       </form>
+      <div
+        id={commandStatusId}
+        role="status"
+        style={{ fontSize: "12px", padding: commandFeedback.message ? "0 8px 8px" : 0, flexShrink: 0 }}
+      >
+        {commandFeedback.message}
+      </div>
     </section>
   );
 };
