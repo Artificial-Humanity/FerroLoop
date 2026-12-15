@@ -2625,6 +2625,13 @@ export const App: React.FC<AppProps> = ({
   const activeAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
   const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
   const selectedLaunch = selectedSessionId && selectedSessionId === activeSpunUp?.sessionId ? activeSpunUp : null;
+  const [promotedLaunch, setPromotedLaunch] = useState<{
+    session: DiscoveredSessionSummary;
+    authEpoch: number;
+  } | null>(null);
+  const selectedPromotedLaunch = promotedLaunch && promotedLaunch.session.id === selectedSessionId &&
+    promotedLaunch.session.persona?.toLowerCase() === activeAgentKey &&
+    promotedLaunch.authEpoch === ownerRef.current.authEpoch ? promotedLaunch.session : null;
   const activeSession = useMemo(() => {
     if (selectedSessionId) {
       if (selectedLaunch?.hydrationGeneration) {
@@ -2642,8 +2649,8 @@ export const App: React.FC<AppProps> = ({
       ) {
         return explicit;
       }
-      // Discovery can keep listing a sibling after the launch reports its exact ID.
-      if (selectedLaunch) return null;
+      // A discovery gap does not replace the verified native session with a sibling.
+      if (selectedLaunch || selectedPromotedLaunch) return selectedPromotedLaunch;
     }
     if (!activeAgentKey) {
       return null;
@@ -2653,20 +2660,21 @@ export const App: React.FC<AppProps> = ({
       routes.find((r) => (r.persona ?? "").toLowerCase() === activeAgentKey) ??
       null
     );
-  }, [sessions, routes, selectedSessionId, activeAgentKey, selectedLaunch]);
+  }, [sessions, routes, selectedSessionId, activeAgentKey, selectedLaunch, selectedPromotedLaunch]);
 
   const activePromptSessionId = activeSession?.id ?? activeSpunUp?.sessionId ?? null;
   if (ownerRef.current.agentKey !== activeAgentKey || ownerRef.current.sessionId !== activePromptSessionId) {
     advanceTranscriptSelection(activeAgentKey, activePromptSessionId);
   }
   activeSessionIdRef.current = activePromptSessionId;
-  const discoveredLaunchId = selectedLaunch && activeSession?.id !== selectedSessionId ? activeSession?.id : null;
+  const discoveredLaunch = selectedLaunch && activeSession?.id !== selectedSessionId ? activeSession : null;
   useEffect(() => {
-    if (!discoveredLaunchId || selectedSessionIdRef.current !== selectedSessionId) return;
-    selectedSessionIdRef.current = discoveredLaunchId;
-    setSelectedSessionId(discoveredLaunchId);
-    void refreshSessionsAndTranscript(discoveredLaunchId);
-  }, [discoveredLaunchId, refreshSessionsAndTranscript, selectedSessionId]);
+    if (!discoveredLaunch || selectedSessionIdRef.current !== selectedSessionId) return;
+    setPromotedLaunch({ session: discoveredLaunch, authEpoch: ownerRef.current.authEpoch });
+    selectedSessionIdRef.current = discoveredLaunch.id;
+    setSelectedSessionId(discoveredLaunch.id);
+    void refreshSessionsAndTranscript(discoveredLaunch.id);
+  }, [discoveredLaunch, refreshSessionsAndTranscript, selectedSessionId]);
   const snapshotMatches = transcriptSnapshot && sameTranscriptOwner(transcriptSnapshot.owner, ownerRef.current);
   const transcriptRefreshState: TranscriptRefreshState = snapshotMatches ? transcriptSnapshot.status : "loading";
   const metadataMatches = sessionMetadataOwner && sameTranscriptOwner(sessionMetadataOwner, ownerRef.current) &&
@@ -4305,6 +4313,11 @@ export const App: React.FC<AppProps> = ({
     />
   );
 
+  const sessionPickerRoutes = selectedPromotedLaunch &&
+    !mergedRoutes.some((route) => route.id === selectedPromotedLaunch.id)
+    ? [...mergedRoutes, selectedPromotedLaunch]
+    : mergedRoutes;
+
   const renderPhoneView = (): React.ReactNode => {
     switch (effectivePhoneView) {
       case "chat":
@@ -4334,7 +4347,7 @@ export const App: React.FC<AppProps> = ({
           onNavigate={setPhoneView}
           onBack={() => navigatePhone("chat")}
           selectedAgent={selectedAgent}
-          sessions={mergedRoutes}
+          sessions={sessionPickerRoutes}
           selectedSessionId={activeSession?.id ?? null}
           onSelectSession={handleSelectSessionFromHeader}
           wsConnected={wsConnected}
@@ -4360,7 +4373,7 @@ export const App: React.FC<AppProps> = ({
           <ContextHeader
           roles={rosterRoles}
             selectedAgent={selectedAgent}
-            sessions={mergedRoutes}
+            sessions={sessionPickerRoutes}
             selectedSessionId={activeSession?.id ?? null}
             onSelectSession={handleSelectSessionFromHeader}
             activeTab={activeTab}

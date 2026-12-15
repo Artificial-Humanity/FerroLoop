@@ -2348,9 +2348,15 @@ describe("App transcript observation ownership", () => {
     const native = "new-native-thread";
     const sibling = "older-same-persona-session";
     const item = { id: "launched-queue", session_id: launched, prompt: "Prompt held in new launch", by: "owner", created_at: "now" };
+    const nativeItem = { ...item, id: "native-queue", session_id: native, prompt: "Native queue after discovery gap" };
+    let nativeOmitted = false;
     const h = harness(async (url) => {
       const session = url.includes(encodeURIComponent(launched)) ? launched : url.includes(native) ? native : sibling;
-      return response({ session_id: session, turns: [], queue: session === launched ? [item] : [], is_busy: false });
+      return response({
+        session_id: session, turns: [], is_busy: false,
+        queue: session === launched ? [item] : session === native && nativeOmitted ? [nativeItem] : [],
+        context_usage: { used_tokens: 150_000, max_tokens: 200_000 },
+      });
     }, { sessionDiscovered: false, projects: TEST_PROJECTS });
     const older = { id: sibling, source: "route", adapter: "codex", persona: "ferris", status: "active", updated_at: "t1",
       hosted_launch: { session_id: launched, hydration_generation: "old-launch-generation" } };
@@ -2415,6 +2421,43 @@ describe("App transcript observation ownership", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
     await waitFor(() => expect(post).toHaveBeenLastCalledWith(native, expect.objectContaining({ prompt: "Send to the confirmed native session" })));
     expect(await screen.findByText(/Codex app server accepted the submission/)).toBeVisible();
+
+    nativeOmitted = true;
+    h.setSessions([older]);
+    h.refresh();
+    await screen.findByText(nativeItem.prompt);
+    expect(screen.getByTestId("session-selector")).toHaveValue(native);
+
+    post.mockResolvedValueOnce({ session_id: native, delivery_stage: "app_server_accepted", delivered: true });
+    fireEvent.change(screen.getByLabelText("Message", { exact: true }), { target: { value: "Send after discovery gap" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith(native, expect.objectContaining({ prompt: "Send after discovery gap" })));
+
+    const editedNativeItem = { ...nativeItem, prompt: "Edit native queue" };
+    patchQueued.mockResolvedValueOnce({
+      session_id: native, prompt_id: nativeItem.id, status: "updated", queued_prompt: editedNativeItem, queue: [editedNativeItem],
+    });
+    fireEvent.click(screen.getByTestId(`queued-edit-${nativeItem.id}`));
+    fireEvent.change(screen.getByTestId(`queued-edit-input-${nativeItem.id}`), { target: { value: "Edit native queue" } });
+    fireEvent.click(screen.getByTestId(`queued-save-${nativeItem.id}`));
+    await waitFor(() => expect(patchQueued).toHaveBeenLastCalledWith(native, nativeItem.id, "Edit native queue"));
+
+    sendQueued.mockResolvedValueOnce({ session_id: native, delivery_stage: "app_server_accepted", delivered: true });
+    fireEvent.click(screen.getByTestId(`queued-send-now-${nativeItem.id}`));
+    await waitFor(() => expect(sendQueued).toHaveBeenLastCalledWith(native, nativeItem.id));
+
+    const cancelQueued = vi.spyOn(h.api, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: native, prompt_id: nativeItem.id, status: "cancelled", queue: [],
+    });
+    fireEvent.click(screen.getByTestId(`queued-cancel-${nativeItem.id}`));
+    await waitFor(() => expect(cancelQueued).toHaveBeenCalledExactlyOnceWith(native, nativeItem.id));
+
+    post.mockResolvedValueOnce({ session_id: native, delivery_stage: "app_server_accepted", delivered: true });
+    fireEvent.click(screen.getByTestId("agent-settings-btn-ferris"));
+    const compact = await screen.findByTestId("compact-context-btn");
+    await waitFor(() => expect(compact).toBeEnabled());
+    fireEvent.click(compact);
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith(native, expect.objectContaining({ prompt: "/compact" })));
   });
 
   it("keeps ordinary Send visible through uncertain completion and a Hub-observed queue drain", async () => {

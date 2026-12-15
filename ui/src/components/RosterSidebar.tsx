@@ -1657,7 +1657,7 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
                                   e.stopPropagation();
                                   if (onOpenAgentSettings) {
                                     onOpenAgentSettings(record.name_key);
-                                  } else {
+                                  } else if (!isSelected) {
                                     onSelectAgent(record.name_key);
                                   }
                                 }}

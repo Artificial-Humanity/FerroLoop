@@ -45,8 +45,11 @@ import {
 } from "../lib/transcriptReadGuard";
 import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
 import {
+  findRestoredParkedPrompt,
   parkedPromptDraftScope,
   readParkedPromptDrafts,
+  readRestoredParkedPrompt,
+  saveRestoredParkedPrompt,
   stageParkedPromptRestore,
   writeParkedPromptDraft,
   type ParkedPromptDraft,
@@ -1026,11 +1029,28 @@ function notifyDraft(target: string, draft: SessionDraft | null, error?: string)
   for (const listener of draftListeners) listener(target, draft, error);
 }
 const RESTORED_DRAFT_PREFIX = "\0restored.";
+const RESTORED_QUEUE_DRAFT_PREFIX = "\0queue-restore.";
+
+function restoredQueueDraftKey(storageKey: string, target: string): string {
+  return RESTORED_QUEUE_DRAFT_PREFIX + JSON.stringify([storageKey, target]);
+}
+
+function restoredQueueDraftAddress(key: string): [storageKey: string, target: string] | null {
+  return key.startsWith(RESTORED_QUEUE_DRAFT_PREFIX)
+    ? JSON.parse(key.slice(RESTORED_QUEUE_DRAFT_PREFIX.length)) as [string, string]
+    : null;
+}
 
 function saveSessionDraft(target: string, draft: SessionDraft, requireStorage = false): boolean {
   try {
-    const stored = target.startsWith(RESTORED_DRAFT_PREFIX) ? JSON.stringify(draft) : draft.promptText;
-    window.localStorage.setItem(DRAFT_STORAGE_PREFIX + target, stored);
+    const queueRestore = restoredQueueDraftAddress(target);
+    if (queueRestore) {
+      const [key, restoredTo] = queueRestore;
+      saveRestoredParkedPrompt(key, { ...draft, restoredTo });
+    } else {
+      const stored = target.startsWith(RESTORED_DRAFT_PREFIX) ? JSON.stringify(draft) : draft.promptText;
+      window.localStorage.setItem(DRAFT_STORAGE_PREFIX + target, stored);
+    }
   } catch {
     if (requireStorage) return false;
   }
@@ -1044,6 +1064,11 @@ function loadSessionDraft(targetKey: string): SessionDraft {
   const cached = targetKey ? sessionDraftMemory.get(targetKey) : undefined;
   if (cached) {
     return cached;
+  }
+  const queueRestore = restoredQueueDraftAddress(targetKey);
+  if (queueRestore) {
+    const draft = readRestoredParkedPrompt(queueRestore[0]);
+    return { promptText: draft?.promptText ?? "", attachments: draft?.attachments ?? [] };
   }
   let storedText = "";
   try {
@@ -1069,14 +1094,25 @@ function clearSessionDraft(targetKey: string): void {
   sessionDraftMemory.delete(targetKey);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.removeItem(DRAFT_STORAGE_PREFIX + targetKey);
+      const queueRestore = restoredQueueDraftAddress(targetKey);
+      window.localStorage.removeItem(queueRestore?.[0] ?? DRAFT_STORAGE_PREFIX + targetKey);
     }
   } catch {
     // Ignore storage errors.
   }
 }
 
-function selectSessionDraft(target: string, restoredKey: string | null): { key: string; draft: SessionDraft } {
+function selectSessionDraft(
+  target: string,
+  restoredKey: string | null,
+  recoveryScope: string | null,
+  session: string,
+): { key: string; draft: SessionDraft } {
+  const queueRestore = recoveryScope ? findRestoredParkedPrompt(recoveryScope, session) : null;
+  if (queueRestore) {
+    const key = restoredQueueDraftKey(queueRestore, session);
+    return { key, draft: loadSessionDraft(key) };
+  }
   if (restoredKey) {
     const draft = loadSessionDraft(restoredKey);
     if (draft.promptText || draft.attachments.length) return { key: restoredKey, draft };
@@ -1400,7 +1436,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     ? parkedPromptDraftScope(apiClient.getBaseUrl(), authority.login, agentName?.trim().toLowerCase() || targetSessionOrAgent)
     : null;
   const restoredDraftKey = recoveryScope ? `${RESTORED_DRAFT_PREFIX}${recoveryScope}${encodeURIComponent(targetSessionOrAgent)}` : null;
-  const [draftKey, setDraftKey] = React.useState(() => selectSessionDraft(defaultDraftKey, restoredDraftKey).key);
+  const selectDraft = () => selectSessionDraft(defaultDraftKey, restoredDraftKey, recoveryScope, targetSessionOrAgent);
+  const [draftKey, setDraftKey] = React.useState(() => selectDraft().key);
   const [promptText, setPromptText] = React.useState(() => loadSessionDraft(draftKey).promptText);
   const [alwaysSendNow, setAlwaysSendNow] = React.useState<boolean>(() =>
     readInitialAlwaysSendNow(),
@@ -1411,7 +1448,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const draftIdentity = restoredDraftKey ?? defaultDraftKey;
   const [previousDraftIdentity, setPreviousDraftIdentity] = React.useState(draftIdentity);
   if (previousDraftIdentity !== draftIdentity) {
-    const { key, draft } = selectSessionDraft(defaultDraftKey, restoredDraftKey);
+    const { key, draft } = selectDraft();
     setPreviousDraftIdentity(draftIdentity);
     setDraftKey(key);
     setPromptText(draft.promptText);
@@ -2628,13 +2665,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         files = restored.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
       }
       if (!accepts() || (restore && !composerAvailable())) return;
+      let restoredComposerKey = restoredDraftKey;
       if (restore && deletesHubRow) {
         if (files.length !== (draft.attachmentCount ?? draft.files.length)) {
           throw new Error("Could not recover every attachment. The draft was kept. Try again.");
         }
-        if (!stageParkedPromptRestore(recoveryScope, { ...draft, attachments: files })) {
+        const storageKey = stageParkedPromptRestore(recoveryScope, { ...draft, attachments: files });
+        if (!storageKey) {
           throw new Error("Could not save the complete draft in this browser. The queued draft was kept.");
         }
+        restoredComposerKey = restoredQueueDraftKey(storageKey, targetSessionOrAgent);
         refreshPendingPrompts();
       }
       if (deletesHubRow) {
@@ -2659,20 +2699,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (!accepts() || (restore && !composerAvailable())) return;
       if (restore) {
         const restored = { promptText: draft.text, attachments: files };
-        const saved = saveSessionDraft(restoredDraftKey, restored, deletesHubRow);
+        const saved = saveSessionDraft(restoredComposerKey, restored, deletesHubRow);
         if (deletesHubRow && !saved) {
           setSubmitError("Could not save the restored composer. A complete recovery copy is available below.");
           return;
         }
         draftRef.current = restored;
-        currentDraftKeyRef.current = restoredDraftKey;
-        setDraftKey(restoredDraftKey);
-        notifyDraft(restoredDraftKey, restored);
+        currentDraftKeyRef.current = restoredComposerKey;
+        setDraftKey(restoredComposerKey);
+        notifyDraft(restoredComposerKey, restored);
         if (files.length !== (draft.attachmentCount ?? draft.files.length)) {
           setSubmitError("Reattach any unavailable files before sending this draft.");
         }
       }
-      writeParkedPromptDraft(recoveryScope, draft, true);
+      if (!restore || !deletesHubRow) writeParkedPromptDraft(recoveryScope, draft, true);
       refreshPendingPrompts();
       onRefresh?.();
     } catch (error) {

@@ -290,6 +290,7 @@ describe("held operator prompts (#496 defect 1)", () => {
       if (replyLost) {
         await act(async () => loseReply(new TypeError("Lost DELETE reply")));
         unmount();
+        clearParkedPromptDrafts();
         sessionDraftMemory.clear();
         render(<ChatPane {...props} queue={[]} />);
         composer = screen.getByLabelText("Message");
@@ -312,6 +313,51 @@ describe("held operator prompts (#496 defect 1)", () => {
       expect(readParkedPromptDrafts(scope)).toHaveLength(0);
     },
   );
+
+  it("restores and reopens a draft when storage has room for only one copy of the attachment", async () => {
+    const target = "retained-draft-single-copy";
+    const file = { name: "large.txt", media_type: "text/plain", url: "/api/v1/attachments/large.txt", path: "large.txt" };
+    const item = heldItem({ session_id: target, delivery_state: "refused", retained_as_draft: true, attachments: [file] });
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const readFile = vi.spyOn(client, "getQueuedPromptAttachment").mockResolvedValue(new Blob(["a".repeat(2048)]));
+    const cancel = vi.spyOn(client, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: target, prompt_id: item.id, status: "cancelled", queue: [],
+    });
+    const originalSetItem = Storage.prototype.setItem;
+    const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      let total = key.length + value.length;
+      for (let index = 0; index < this.length; index++) {
+        const storedKey = this.key(index);
+        if (storedKey !== null && storedKey !== key) total += storedKey.length + (this.getItem(storedKey)?.length ?? 0);
+      }
+      if (total > 4_500) throw new DOMException("Storage is full", "QuotaExceededError");
+      originalSetItem.call(this, key, value);
+    });
+    const props = { agentName: target, sessionId: target, apiClient: client, queueEpoch: "hub-1", turns: [] };
+    const owner = { tier: "owner", login: "owner" } as const;
+    try {
+      const firstView = render(<ChatPane {...props} authority={owner} queue={[item]} />);
+      fireEvent.click(screen.getByRole("button", { name: "Restore draft" }));
+      const composer = screen.getByLabelText("Message");
+      await waitFor(() => expect(composer).toHaveValue(item.prompt));
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(target, item.id);
+      expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent(file.name);
+      fireEvent.change(composer, { target: { value: "An edited restored draft" } });
+      firstView.unmount();
+      sessionDraftMemory.clear();
+      clearParkedPromptDrafts();
+
+      const laterView = render(<ChatPane {...props} authority={{ tier: "owner", login: "other" }} queue={[]} />);
+      expect(screen.getByLabelText("Message")).toHaveValue("");
+      expect(screen.queryByTestId("attachment-chip-list")).not.toBeInTheDocument();
+      laterView.rerender(<ChatPane {...props} authority={owner} queue={[]} />);
+      expect(screen.getByLabelText("Message")).toHaveValue("An edited restored draft");
+      expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent(file.name);
+      expect(readFile).toHaveBeenCalledExactlyOnceWith(file.url);
+    } finally {
+      storage.mockRestore();
+    }
+  });
 
   it("bounds recovery records across seats and clears only parked drafts on sign-out", () => {
     clearParkedPromptDrafts();
