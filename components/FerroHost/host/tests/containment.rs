@@ -1663,25 +1663,7 @@ fn delayed_supervisor_status(relay: StatusRelay) {
         if reaper_unavailable {
             // Keep the supervisor from consuming a stray Go. The exported
             // control reader will observe any bytes Host writes after Spawn.
-            supervisor.signal(libc::SIGSTOP);
-            let supervisor_pid = i32::try_from(supervisor_pid).unwrap();
-            let mut stopped = 0;
-            loop {
-                let result = unsafe {
-                    libc::waitpid(
-                        supervisor_pid,
-                        &mut stopped,
-                        libc::WUNTRACED | libc::WNOHANG,
-                    )
-                };
-                if result == supervisor_pid {
-                    assert!(libc::WIFSTOPPED(stopped));
-                    break;
-                }
-                assert_eq!(result, 0, "waiting for supervisor stop");
-                assert!(Instant::now() < deadline, "supervisor did not stop");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            supervisor.stop_and_wait(supervisor_pid, deadline);
         }
         status
             .write_all(identity_line.as_bytes())
@@ -2561,6 +2543,86 @@ fn dead_supervisor_with_live_pipe_survivor_does_not_block_shutdown() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn stopped_supervisor_does_not_block_shutdown_and_is_reaped_after_resume() {
+    let (_dir, endpoint) = harness();
+    let host = open_host(&endpoint);
+    let session = host
+        .spawn(&spec("stopped-supervisor", &["stall"]))
+        .expect("spawn standby fixture");
+    session
+        .read_stdout_until(b"READY", Duration::from_secs(3))
+        .expect("standby readiness");
+    let record = read_registry(&endpoint)
+        .expect("registry")
+        .sessions
+        .into_iter()
+        .next()
+        .expect("survivor record");
+    let _vendor = PinFixture::new(record.vendor_pid);
+    let supervisor = PinFixture::new(record.supervisor_pid);
+    supervisor.stop_and_wait(
+        record.supervisor_pid,
+        Instant::now() + Duration::from_secs(3),
+    );
+
+    let (done, result) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let _ = done.send(host.shutdown());
+    });
+    result
+        .recv_timeout(CLEANUP_DEADLINE + Duration::from_secs(3))
+        .expect("shutdown waited on a live supervisor")
+        .expect("shutdown");
+    assert!(started.elapsed() >= CLEANUP_DEADLINE);
+    assert_eq!(
+        session
+            .wait_cleanup(Duration::ZERO)
+            .expect("cleanup status"),
+        CleanupReport { complete: false }
+    );
+    let retained = read_registry(&endpoint).expect("retained registry");
+    assert_eq!(retained.sessions.as_slice(), std::slice::from_ref(&record));
+    assert!(
+        retained
+            .alerts
+            .iter()
+            .any(|alert| alert == "cleanup unresolved")
+    );
+    assert!(executing(record.vendor_pid, record.vendor_start));
+    assert!(executing(record.supervisor_pid, record.supervisor_start));
+
+    // The embedded Host is gone. Its exact child still has a reaper, and
+    // supervision can complete through the control EOF after it resumes.
+    supervisor.signal(libc::SIGCONT);
+    assert!(wait_gone(
+        record.vendor_pid,
+        record.vendor_start,
+        CLEANUP_DEADLINE
+    ));
+    assert!(wait_gone(
+        record.supervisor_pid,
+        record.supervisor_start,
+        CLEANUP_DEADLINE
+    ));
+    assert_eq!(
+        read_registry(&endpoint)
+            .expect("registry before reopen")
+            .sessions,
+        [record]
+    );
+    let reopened = open_host(&endpoint);
+    assert!(
+        read_registry(&endpoint)
+            .expect("recovered registry")
+            .sessions
+            .is_empty()
+    );
+    reopened.shutdown().expect("shutdown reopened host");
+}
+
+#[cfg(target_os = "linux")]
 struct PinFixture(std::os::fd::OwnedFd);
 #[cfg(target_os = "linux")]
 impl PinFixture {
@@ -2584,6 +2646,24 @@ impl PinFixture {
     }
     fn kill(&self) {
         self.signal(libc::SIGKILL);
+    }
+
+    fn stop_and_wait(&self, pid: u32, deadline: Instant) {
+        self.signal(libc::SIGSTOP);
+        let pid = i32::try_from(pid).expect("fixture pid");
+        let mut status = 0;
+        loop {
+            // SAFETY: the caller owns the supervisor; WUNTRACED observes its stop.
+            let result =
+                unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+            if result == pid {
+                assert!(libc::WIFSTOPPED(status));
+                break;
+            }
+            assert_eq!(result, 0, "waiting for supervisor stop");
+            assert!(Instant::now() < deadline, "supervisor did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 #[cfg(target_os = "linux")]

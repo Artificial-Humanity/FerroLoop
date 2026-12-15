@@ -144,6 +144,13 @@ fn main() {
             ready();
             park();
         }
+        #[cfg(unix)]
+        "close-stdin-and-stall" => {
+            // SAFETY: this fixture owns its stdin and never reads from it.
+            assert_eq!(unsafe { libc::close(libc::STDIN_FILENO) }, 0);
+            ready();
+            park();
+        }
         "stderr-flood" => {
             ready();
             let mut err = io::stderr();

@@ -2,10 +2,11 @@
 //! Vendor execution stays blocked until `publish` returns.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -483,21 +484,53 @@ fn read_supervisor(file: &mut File, timeout: Duration) -> Result<Option<Supervis
     from_line(&line).map(Some).map_err(HostError::Protocol)
 }
 
-pub fn read_line_blocking(file: &mut File) -> Result<Option<Vec<u8>>, HostError> {
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        let n = file.read(&mut byte)?;
-        if n == 0 {
-            return Ok(None);
+pub fn status_reader(file: File, wake: &UnixStream) -> impl BufRead + '_ {
+    struct StatusPipe<'a> {
+        file: File,
+        wake: &'a UnixStream,
+    }
+
+    impl Read for StatusPipe<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: both descriptors are borrowed and stay open for the poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if fds[1].revents != 0 {
+                // Leave the notification readable for every status reader.
+                return Ok(0);
+            }
+            // One reader owns the status pipe. Ready bytes or EOF cannot be
+            // consumed between polling and reading it.
+            self.file.read(buf)
         }
-        if byte[0] == b'\n' {
-            return Ok(Some(buf));
-        }
-        if buf.len() >= 1024 * 1024 {
-            return Err(HostError::Protocol("supervisor line".into()));
-        }
-        buf.push(byte[0]);
+    }
+
+    io::BufReader::new(StatusPipe { file, wake })
+}
+
+pub fn read_status_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, HostError> {
+    const MAX_WIRE_LINE: u64 = 1024 * 1024 + 1;
+    let mut line = Vec::new();
+    let n = reader.take(MAX_WIRE_LINE).read_until(b'\n', &mut line)?;
+    if line.pop() == Some(b'\n') {
+        Ok(Some(line))
+    } else if n as u64 == MAX_WIRE_LINE {
+        Err(HostError::Protocol("supervisor line".into()))
+    } else {
+        Ok(None)
     }
 }
 

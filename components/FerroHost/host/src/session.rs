@@ -64,8 +64,6 @@ pub struct Session {
     cursor_reply_writer: OnceLock<Weak<WriterHandle>>,
     #[cfg(unix)]
     resize_master: Option<File>,
-    #[cfg(unix)]
-    supervisor: Mutex<Option<std::process::Child>>,
     #[cfg(windows)]
     pub job: Mutex<Option<std::os::windows::io::OwnedHandle>>,
     #[cfg(windows)]
@@ -342,21 +340,11 @@ impl Session {
             cursor_reply_writer: OnceLock::new(),
             #[cfg(unix)]
             resize_master: None,
-            #[cfg(unix)]
-            supervisor: Mutex::new(None),
             #[cfg(windows)]
             job: Mutex::new(None),
             #[cfg(windows)]
             process: Mutex::new(None),
         }
-    }
-
-    #[cfg(unix)]
-    pub fn set_supervisor(&self, child: std::process::Child) {
-        *self
-            .supervisor
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(child);
     }
 
     #[cfg(any(windows, test))]
@@ -807,14 +795,6 @@ impl Session {
         } else {
             ChildState::Running(record)
         }
-    }
-
-    #[cfg(unix)]
-    pub fn take_supervisor(&self) -> Option<std::process::Child> {
-        self.supervisor
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
     }
 }
 

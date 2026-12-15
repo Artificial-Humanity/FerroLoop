@@ -3931,6 +3931,71 @@ fn legacy_lookup_replacement_cannot_select_reliable_writer() {
 
 #[cfg(unix)]
 #[test]
+fn closed_pipe_fences_input_without_revoking_process_cleanup() {
+    let daemon = Daemon::start(DaemonOpts { chunk: None });
+    let mut client = daemon.rpc().inner;
+    let owner = "closed-pipe-owner";
+    let name = "closed-pipe";
+    let mut child = spec(name, &["close-stdin-and-stall"]);
+    child.env.insert("FL_HOSTED_ID".into(), owner.into());
+    child.env_allow.insert("FL_HOSTED_ID".into());
+    let (stream, _) = client.spawn_reliable_session(child).expect("spawn");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let output = client.capture_output(sid(name), 64).expect("capture");
+        if output.contains("READY") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "child did not close stdin");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let grant = client.claim_controller(stream.clone()).expect("claim");
+    assert_eq!(
+        client
+            .write_raw(stream.clone(), grant.lease, b"input".to_vec())
+            .expect("write response"),
+        SendOutcome::NotWritten {
+            reason: SendBlock::Io
+        }
+    );
+    assert!(
+        !client
+            .check_writable_session_owner(stream.clone(), owner)
+            .expect("writable owner")
+    );
+    assert!(
+        client
+            .check_session_owner(stream.clone(), owner)
+            .expect("process owner")
+    );
+    assert!(
+        client.list_sessions().expect("list").iter().any(|record| {
+            record.stream == stream
+                && record.input == InputState::Fenced
+                && matches!(record.state, ChildState::Running(_))
+        }),
+        "the live session must report fenced input"
+    );
+    assert_eq!(
+        client
+            .write_raw(stream.clone(), grant.lease, b"again".to_vec())
+            .expect("second write response"),
+        SendOutcome::NotWritten {
+            reason: SendBlock::SessionFenced
+        }
+    );
+    drop(client);
+    let mut cleanup = daemon.rpc().inner;
+    let cleanup_grant = cleanup
+        .claim_controller(stream.clone())
+        .expect("cleanup claim");
+    cleanup
+        .kill_session(stream, cleanup_grant.lease)
+        .expect("process cleanup");
+}
+
+#[cfg(unix)]
+#[test]
 fn pty_reliable_session_supports_capture_output_and_write_raw() {
     let daemon = Daemon::start(DaemonOpts { chunk: None });
     let mut client = daemon.rpc().inner;
