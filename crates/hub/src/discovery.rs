@@ -1123,15 +1123,25 @@ pub(crate) fn lookup_one_route_session_in(
     });
     let mut seen = BTreeSet::new();
     let requested = requested.trim();
-    let persona = ordered.into_iter().find_map(|(persona, entry)| {
-        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
-            return None;
-        }
-        let id = route_session_id(persona, &entry.route);
-        (seen.insert(id.clone()) && (id == requested || persona == requested))
-            .then(|| persona.clone())
-    })?;
-    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(&persona))
+    let mut named = None;
+    let persona = ordered
+        .into_iter()
+        .find_map(|(persona, entry)| {
+            if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+                return None;
+            }
+            let id = route_session_id(persona, &entry.route);
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            // A later native ID outranks a persona with the same spelling.
+            if persona == requested {
+                named = Some(persona);
+            }
+            (id == requested).then_some(persona)
+        })
+        .or(named)?;
+    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(persona))
         .into_iter()
         .next()
 }
@@ -2881,7 +2891,12 @@ pub(crate) fn context_usage_from_sessions(
     }
     let mut tpath_opt = sessions
         .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+        .find(|s| s.id == trimmed)
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|s| s.persona.as_deref() == Some(trimmed))
+        })
         .and_then(|s| s.transcript_path.clone());
 
     if tpath_opt.is_none() {
@@ -3135,8 +3150,9 @@ pub(crate) fn observe_transcript_from_sessions(
         return TranscriptObservation::NoSource;
     }
     let mut observed_source = false;
+    let exact = sessions.iter().any(|s| s.id == trimmed);
     for s in sessions {
-        if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+        if (s.id == trimmed || (!exact && s.persona.as_deref() == Some(trimmed)))
             && let Some(ref tpath) = s.transcript_path
         {
             // Discovery supplies a path only after finding a file. If it disappears,

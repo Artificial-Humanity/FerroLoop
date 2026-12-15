@@ -281,6 +281,50 @@ pub(crate) fn route_session_id(persona: &str, route: &VendorRoute) -> String {
     }
 }
 
+/// An empty native ID is never an alias, even with a vendor prefix.
+pub(crate) fn matches_native_id(route: &VendorRoute, requested: &str) -> bool {
+    let native = match route {
+        VendorRoute::Claude { session_id, .. }
+        | VendorRoute::Grok { session_id, .. }
+        | VendorRoute::Muse { session_id, .. } => session_id,
+        VendorRoute::Agy {
+            conversation_id, ..
+        } => conversation_id,
+        VendorRoute::Codex { thread_id, .. } => thread_id,
+        VendorRoute::Webhook { .. } => return false,
+    };
+    !native.trim().is_empty() && crate::api::route_matches_session_id(route, requested)
+}
+
+/// Resolve Stop against one discovery view, before revalidating the selected
+/// registration. A native ID wins outright. Ambiguous aliases must fail closed.
+pub(crate) fn interrupt_target<'a>(
+    sessions: &'a [DiscoveredSessionSummary],
+    routes: &'a RouteTable,
+    requested: &str,
+) -> Option<(&'a DiscoveredSessionSummary, &'a VendorRoute)> {
+    let requested = requested.trim();
+    let session = if let Some(exact) = sessions.iter().find(|s| s.id == requested) {
+        exact
+    } else {
+        let persona = fl_wire::identity::normalize_persona(requested);
+        let mut candidates = sessions.iter().filter(|session| {
+            session.persona.as_deref().is_some_and(|name| {
+                persona.as_deref() == Some(name)
+                    || routes
+                        .get(name)
+                        .is_some_and(|entry| matches_native_id(&entry.route, requested))
+            })
+        });
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)?
+    };
+    let name = session.persona.as_deref()?;
+    let entry = routes.get(name)?;
+    (entry.persona == name && route_session_id(name, &entry.route) == session.id)
+        .then_some((session, &entry.route))
+}
+
 /// Shared body of [`discover_sessions_from_snapshot`]. `with_model_info` is false for
 /// callers that only look a session up by id, so they never read model files or wait on
 /// a language server.

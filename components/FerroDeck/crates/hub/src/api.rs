@@ -5076,14 +5076,38 @@ fn handle_post_session_interrupt(
         Ok(reason) => reason,
         Err(resp) => return resp,
     };
-    let (canonical_id, persona) = resolve_session_target(state, session_id);
-    let route = match vendor_route_for_session(state, persona.as_deref(), &canonical_id) {
-        Ok(route) => route,
+    let (sessions, routes) = crate::discovery::discover_sessions_with_routes(
+        &load_discovery_snapshot(state),
+        state.config.home_override.as_deref(),
+        false,
+    );
+    let Some((target, registration)) =
+        crate::discovery::interrupt_target(&sessions, &routes, session_id)
+    else {
+        return HttpResponse::json(
+            404,
+            json!({"error": format!("no active vendor route for `{session_id}`")}),
+        );
+    };
+    let canonical_id = target.id.clone();
+    let persona = target.persona.as_deref();
+    let hosted = hosted_record_for(state, &[&canonical_id], persona);
+    let route = match vendor_route_for_session(state, persona, &canonical_id) {
+        Ok(route) if lifecycle::same_registration(registration, &route) => route,
+        Ok(_) => {
+            return HttpResponse::json(
+                404,
+                json!({"error":"session registration changed before interrupt"}),
+            );
+        }
         Err(e) => return HttpResponse::json(404, json!({ "error": e })),
     };
     // Claude and Codex routes carry no tmux target; a hosted session's record names its pane.
     // A Claude session the hub does not host falls back to the live pane its key file names.
-    let hosted_tmux = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref())
+    let hosted_tmux = hosted
+        .filter(|record| {
+            Some(record.persona.as_str()) == persona && record.vendor == route_vendor(&route)
+        })
         .and_then(|record| record.tmux_target)
         .or_else(|| fl_wire::dispatcher::claude_route_live_pane(&route));
     let method = match session_actions::interrupt_route(

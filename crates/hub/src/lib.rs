@@ -332,6 +332,13 @@ impl PromptQueueTarget {
         })
     }
 
+    fn matches_registration(&self, registration: Option<&lifecycle::RouteRegistration>) -> bool {
+        self.registration
+            .as_ref()
+            .zip(registration)
+            .is_some_and(|(old, new)| old.same_registration(new))
+    }
+
     pub(crate) fn accepts(&self, route: &fl_wire::identity::VendorRoute) -> bool {
         use fl_wire::identity::VendorRoute;
         let adapter = match route {
@@ -760,13 +767,29 @@ impl PromptQueueState {
         });
     }
 
+    // A reused conversation ID does not transfer any aliases to its old queue.
+    // Check while holding the admission lock, including for a forced dispatch or
+    // an offline submission that read the retained registration before locking.
+    fn conflicts_with_target(
+        &mut self,
+        native: &str,
+        registration: Option<&lifecycle::RouteRegistration>,
+    ) -> bool {
+        self.prune_inactive_targets();
+        self.targets
+            .get(native)
+            .is_some_and(|saved| !saved.matches_registration(registration))
+    }
+
     fn remember_target(&mut self, target: Option<PromptQueueTarget>) {
         if let Some(target) = target {
-            // An idle native ID can be reused before the next queue lookup.
-            self.prune_inactive_targets();
             self.targets
                 .entry(target.session_id.clone())
-                .and_modify(|saved| saved.aliases.extend(target.aliases.iter().cloned()))
+                .and_modify(|saved| {
+                    if saved.matches_registration(target.registration.as_ref()) {
+                        saved.aliases.extend(target.aliases.iter().cloned());
+                    }
+                })
                 .or_insert(target);
         }
     }
@@ -1489,7 +1512,11 @@ impl HubState {
         )
         .registration(&routes);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
+        let native = observed.as_ref().map_or(session_key, |s| s.id.as_str());
+        if guard.conflicts_with_target(native, registration.as_ref())
+            || !guard.has_room(session_key)
+            || effective_body.len() > MAX_QUEUED_PROMPT_BYTES
+        {
             return None;
         }
         Some(guard.enqueue(
@@ -1720,6 +1747,9 @@ impl HubState {
         // Discovery can change while a prompt is being admitted. Check retained ownership
         // under the same lock as enqueue/claim so a persona cannot overtake its old queue.
         // An exact native session ID is an intentional, independent destination.
+        if guard.conflicts_with_target(canonical, input.registration.as_ref()) {
+            return DirectPromptDecision::FencedAlias(canonical.to_owned());
+        }
         if raw.trim() != canonical
             && let Some(target) = guard.targets.values().find(|target| {
                 target.session_id != canonical
@@ -11951,6 +11981,7 @@ mod tests {
         reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
         let _delivery = crate::api::stub_queued_delivery_success();
         crate::api::reset_queued_delivery_calls();
+        let mut events = state.subscribe();
 
         drain_ready_session_queues(&state);
         assert_eq!(crate::api::queued_delivery_calls(), 0);
@@ -11959,10 +11990,56 @@ mod tests {
         assert_eq!(retained[0].id, queued.id);
         assert_eq!(retained[0].delivery_state, QueuedDeliveryState::Pending);
         assert_eq!(retained[0].registration.as_ref().unwrap().persona(), "seat");
+        let update = events.try_recv().unwrap();
+        assert_eq!(update.event, "queue_updated");
+        assert_eq!(update.data["persona"], "seat", "{}", update.data);
         let queues = state.prompt_queues.lock().unwrap();
         assert_eq!(queues.in_flight.len(), 1);
         assert!(queues.in_flight.contains_key(thread));
         assert!(queues.active_queue_sends.is_empty());
+    }
+
+    #[test]
+    fn codex_send_now_late_deferral_reports_the_queued_registration_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000009";
+        let legacy = format!("codex-{thread}");
+        let enqueue = |key| {
+            state
+                .enqueue_session_prompt(
+                    key,
+                    None,
+                    "pending".into(),
+                    "pending".into(),
+                    "ferris".into(),
+                    vec![],
+                )
+                .0
+        };
+        let older = enqueue(&legacy);
+        let (_, active) = state
+            .claim_queued_for_dispatch(&legacy, &legacy, &older.id, false)
+            .unwrap();
+        let item = enqueue(thread);
+        reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+        let mut events = state.subscribe();
+        let _stub = crate::api::stub_queued_delivery_success();
+        let result = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/queue/{}/send-now", item.id),
+            OWNER,
+            &Value::Null,
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(result["delivery_stage"], "held", "{result}");
+        assert_eq!(result["persona"], "seat", "{result}");
+        let update = events.try_recv().unwrap();
+        assert_eq!(update.event, "queue_updated");
+        assert_eq!(update.data["persona"], "seat", "{}", update.data);
+        active.finish();
     }
 
     #[test]

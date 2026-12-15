@@ -21,10 +21,8 @@ use fl_wire::dispatcher::dispatch_operator_prompt_to_route;
 use fl_wire::identity::{RouteTable, VendorRoute, default_routes_path, legacy_routes_path};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{
-    canonical_reforge_prompt, reforge_role_label, route_matches_session_id,
-    synthesize_decommission_prompt,
-};
+use crate::api::{canonical_reforge_prompt, reforge_role_label, synthesize_decommission_prompt};
+use crate::discovery::matches_native_id;
 
 /// Roles `spin-up` accepts (the FerroDeck role list).
 pub const SPIN_UP_ROLES: [&str; 5] = [
@@ -633,24 +631,9 @@ pub(crate) fn same_registration(saved: &VendorRoute, found: &VendorRoute) -> boo
 
 fn serves_session(route: &VendorRoute, persona: &str, requested: &str) -> bool {
     let id = requested.trim();
-    if id.is_empty() {
-        return false;
-    }
-    let native = match route {
-        VendorRoute::Claude { session_id, .. }
-        | VendorRoute::Grok { session_id, .. }
-        | VendorRoute::Muse { session_id, .. } => session_id,
-        VendorRoute::Agy {
-            conversation_id, ..
-        } => conversation_id,
-        VendorRoute::Codex { thread_id, .. } => thread_id,
-        VendorRoute::Webhook { .. } => "",
-    };
-    if native.trim().is_empty() {
-        crate::discovery::route_session_id(persona, route) == id
-    } else {
-        route_matches_session_id(route, id)
-    }
+    !id.is_empty()
+        && (matches_native_id(route, id)
+            || crate::discovery::route_session_id(persona, route) == id)
 }
 
 /// An operator action addresses the resolved session, even when a persona was supplied.
@@ -699,7 +682,7 @@ fn remove_routes(home_override: Option<&Path>, personas: &[&str], session_ids: &
             let by_key = personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()));
             let by_id = session_ids
                 .iter()
-                .any(|id| route_matches_session_id(&entry.route, id));
+                .any(|id| matches_native_id(&entry.route, id));
             !(by_key || by_id)
         });
         let dropped = before - table.entries.len();
@@ -1339,6 +1322,76 @@ mod tests {
         routes.entries.get_mut("ada").unwrap().persona = "bob".into();
         routes.save(Some(&path)).unwrap();
         assert_eq!(find(Some("ada")), None, "inconsistent registration name");
+    }
+
+    #[test]
+    fn exact_route_http_stop_resolves_prefixed_native_id_and_rejects_empty_aliases() {
+        let home = TempDir::new().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.redb"),
+            repo_root: home.path().to_owned(),
+            home_override: Some(home.path().to_owned()),
+            owner_token: Some("owner-test".into()),
+            ..Default::default()
+        });
+        let mut routes = RouteTable::default();
+        for (persona, route) in [
+            (
+                "ada",
+                VendorRoute::Grok {
+                    session_id: "original".into(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some("%1".into()),
+                },
+            ),
+            (
+                "bob",
+                VendorRoute::Grok {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some("%2".into()),
+                },
+            ),
+            (
+                "eve",
+                VendorRoute::Muse {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some("%3".into()),
+                },
+            ),
+        ] {
+            routes.upsert(persona, route, At::from_unix_millis(1));
+        }
+        routes
+            .save(Some(&home.path().join(".cache/agent-bus/routes.json")))
+            .unwrap();
+        let request = |target: &str, action: &str| {
+            crate::handle_http_request(
+                &state,
+                &crate::HttpRequest::new("POST", format!("/api/v1/sessions/{target}/{action}"))
+                    .with_header("Authorization", "Bearer owner-test")
+                    .with_json_body(&serde_json::json!({"prompt":"hello"})),
+            )
+        };
+        for (alias, window) in [("grok-", "grok-bob"), ("muse-", "muse-eve")] {
+            state.mark_session_in_flight_from_turns(window, &[]);
+            assert_eq!(request(alias, "interrupt").status, 404);
+            let prompt = request(alias, "prompt").json_value().unwrap();
+            assert_ne!(prompt["session_id"], window, "{prompt}");
+            assert_ne!(prompt["delivered"], true, "{prompt}");
+            assert!(state.session_queue(window).is_empty());
+            assert!(state.is_session_busy_from_turns(window, &[]));
+        }
+        state.mark_session_in_flight_from_turns("original", &[]);
+        let response = request("grok-original", "interrupt");
+        let result = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{result}");
+        assert_eq!(result["session_id"], "original");
+        assert!(!state.is_session_busy_from_turns("original", &[]));
     }
 
     #[test]

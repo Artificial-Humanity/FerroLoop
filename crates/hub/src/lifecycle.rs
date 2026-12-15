@@ -7097,6 +7097,10 @@ impl RouteRegistration {
         self.persona() == entry.persona && self.0.same_registration_identity(entry)
     }
 
+    pub(crate) fn same_registration(&self, other: &Self) -> bool {
+        self.matches(&other.0)
+    }
+
     pub(crate) fn replaced(&self, files: RouteFiles<'_>) -> bool {
         files
             .load()

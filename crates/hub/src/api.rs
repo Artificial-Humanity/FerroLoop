@@ -6097,6 +6097,14 @@ fn handle_dynamic_api_routes(
         }
         let session_id = percent_decode(segments[3]);
         let prompt_id = percent_decode(segments[5]);
+        // Resolving a peer's qualified read URL must never turn its display
+        // name into proof of queue ownership.
+        if !authority.is_owner() && fl_wire::identity::parse_hosted_identity(&session_id).is_ok() {
+            return HttpResponse::json(
+                403,
+                json!({"error": "only the owner may change this queued prompt"}),
+            );
+        }
         if segments.len() == 7 && segments[6] == "send-now" && method == "POST" {
             return handle_post_queued_prompt_send_now(state, authority, &session_id, &prompt_id);
         }
@@ -6364,10 +6372,11 @@ fn discovered_session_target<'a>(
     sessions: &'a [DiscoveredSessionSummary],
     trimmed: &str,
 ) -> Option<&'a DiscoveredSessionSummary> {
-    if let Some(matched) = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-    {
+    if let Some(matched) = sessions.iter().find(|s| s.id == trimmed).or_else(|| {
+        sessions
+            .iter()
+            .find(|s| s.persona.as_deref() == Some(trimmed))
+    }) {
         return Some(matched);
     }
     let native = trimmed.strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)?;
@@ -6396,10 +6405,33 @@ fn operator_session_target<'a>(
                     .persona
                     .as_deref()
                     .and_then(|name| routes.get(name))
-                    .is_some_and(|entry| entry.route.matches_session_id(requested))
+                    .is_some_and(|entry| {
+                        entry.route.session_identity().is_some()
+                            && entry.route.matches_session_id(requested)
+                    })
         });
         let first = aliases.next()?;
         aliases.next().is_none().then_some(first)
+    })
+}
+
+/// A qualified alias names a registered persona of one vendor. In particular,
+/// a native ID that happens to equal the persona is not evidence for the alias.
+fn qualified_operator_session<'a>(
+    sessions: &'a [DiscoveredSessionSummary],
+    routes: &RouteTable,
+    vendor: &str,
+    persona: &str,
+) -> Option<&'a DiscoveredSessionSummary> {
+    let entry = routes.get(persona)?;
+    if entry.persona != persona || entry.route.canonical_vendor() != vendor {
+        return None;
+    }
+    let native = crate::discovery::route_session_id(persona, &entry.route);
+    sessions.iter().find(|session| {
+        session.source == "route"
+            && session.persona.as_deref() == Some(persona)
+            && session.id == native
     })
 }
 
@@ -6451,7 +6483,12 @@ fn lookup_queue_sessions(
         &routes,
         None,
     );
-    let (canonical, persona) = operator_session_target(&sessions, &routes, requested)
+    let qualified = fl_wire::identity::parse_hosted_identity(requested).ok();
+    let observed = match &qualified {
+        Some((vendor, name)) => qualified_operator_session(&sessions, &routes, vendor, name),
+        None => operator_session_target(&sessions, &routes, requested),
+    };
+    let (canonical, persona) = observed
         .map(|session| (session.id.clone(), session.persona.clone()))
         .or_else(|| {
             state
@@ -6460,7 +6497,13 @@ fn lookup_queue_sessions(
                 .flatten()
                 .map(|target| (target.session_id, target.persona))
         })
-        .unwrap_or_else(|| resolve_session_target_in(&sessions, requested));
+        .unwrap_or_else(|| {
+            if qualified.is_some() {
+                (requested.trim().to_owned(), None)
+            } else {
+                resolve_session_target_in(&sessions, requested)
+            }
+        });
     (sessions, canonical, persona)
 }
 
@@ -6475,14 +6518,12 @@ fn resolve_queued_prompt_target(
 }
 
 fn queue_view_persona(raw: &str, resolved: Option<&str>) -> Option<String> {
-    fl_wire::identity::parse_hosted_identity(raw)
-        .ok()
-        .map(|(_, persona)| persona)
-        .or_else(|| {
-            resolved
-                .filter(|name| !name.eq_ignore_ascii_case(raw))
-                .map(str::to_owned)
-        })
+    if let Ok((_, persona)) = fl_wire::identity::parse_hosted_identity(raw) {
+        return (resolved == Some(persona.as_str())).then_some(persona);
+    }
+    resolved
+        .filter(|name| !name.eq_ignore_ascii_case(raw))
+        .map(str::to_owned)
         // An unresolved bare request can still name a persona (e.g. after teardown).
         // Recognize native ids separately so old-native reads can recover their own draft.
         .or_else(|| {
@@ -7220,7 +7261,7 @@ fn dispatch_queued_operator_prompt_with_intent_for_session(
         });
         return Ok(OperatorPromptOutcome::TransportAccepted);
     }
-    dispatch_operator_prompt_with_intent_for_session(
+    let result = dispatch_operator_prompt_with_intent_for_session(
         state,
         persona,
         session_id,
@@ -7236,7 +7277,19 @@ fn dispatch_queued_operator_prompt_with_intent_for_session(
         claim,
         #[cfg(test)]
         true,
-    )
+    );
+    // A contended lifecycle fence prevented any transport attempt. Let the
+    // next ordinary drain retry this same registration in its original place.
+    if intent == OperatorPromptIntent::Ordinary
+        && let Err(OperatorPromptError::AdmissionRefused(
+            error @ lifecycle::LifecycleError::Conflict(_),
+        )) = &result
+    {
+        return Err(OperatorPromptError::Push(PushError::NotConnected(
+            error.to_string(),
+        )));
+    }
+    result
 }
 
 /// `delivered` remains transport compatibility only. The explicit stage identifies what
@@ -7360,6 +7413,20 @@ fn apply_queued_refusal(data: &mut Value, queue: &[crate::QueuedOperatorPrompt],
             fields.remove("hold_reason");
         }
     }
+}
+
+/// Deferral can pin a newly discovered registration after the claim was made.
+/// Use the completion snapshot even if another request has since removed the row.
+fn completed_queue_persona<'a>(
+    item: &'a crate::QueuedOperatorPrompt,
+    queue: &'a [crate::QueuedOperatorPrompt],
+) -> Option<&'a str> {
+    queue
+        .iter()
+        .find(|row| row.id == item.id)
+        .unwrap_or(item)
+        .persona
+        .as_deref()
 }
 
 fn admission_refusal_reason(error: &lifecycle::LifecycleError) -> &'static str {
@@ -7806,10 +7873,11 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             let event_session = pair
                 .as_ref()
                 .map_or(item.session_id.as_str(), |(native, _)| native);
+            let event_persona = completed_queue_persona(&item, &completed_queue);
             let mut sent_data = with_operator_delivery(
                 json!({
                     "session_id": event_session,
-                    "persona": item.persona,
+                    "persona": event_persona,
                     "status": if delivery_res.is_ok() { "sent" } else { "delivery_failed" },
                     "queued": delivery_res.is_err(),
                     "is_busy": true,
@@ -7832,7 +7900,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             }
             let mut event = json!({
                 "session_id": event_session,
-                "persona": item.persona,
+                "persona": event_persona,
                 "is_busy": true,
                 "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
             });
@@ -8041,10 +8109,12 @@ fn handle_post_queued_prompt_send_now(
         .as_ref()
         .map_or(canonical_id.as_str(), |(native, _)| native);
 
+    let event_persona =
+        completed_queue_persona(&item, &completed_queue).or(target_persona.as_deref());
     let mut data = with_operator_delivery(
         json!({
             "session_id": event_session,
-            "persona": item.persona.clone().or(target_persona.clone()),
+            "persona": event_persona,
             "status": if delivery_res.is_ok() { "sent" } else { "delivery_failed" },
             "queued": delivery_res.is_err(),
             "is_busy": true,
@@ -8067,7 +8137,7 @@ fn handle_post_queued_prompt_send_now(
     }
     let mut event = json!({
         "session_id": event_session,
-        "persona": item.persona.or(target_persona),
+        "persona": event_persona,
         "is_busy": true,
         "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
     });
@@ -8560,11 +8630,12 @@ fn handle_post_session_prompt(
     // A vendor-qualified peer target is classified by the adapter registry, but
     // existing discovery indexes it by persona. Keep the vendor constraint through
     // dispatch so this lookup cannot retarget another adapter.
-    let peer_persona = (!authority.is_owner())
+    let peer_identity = (!authority.is_owner())
         .then(|| fl_wire::identity::parse_hosted_identity(session_id).ok())
-        .flatten()
-        .map(|(_, persona)| persona);
-    let lookup_target = peer_persona.as_deref().unwrap_or(session_id);
+        .flatten();
+    let lookup_target = peer_identity
+        .as_ref()
+        .map_or(session_id, |(_, name)| name.as_str());
     let routes = if claude_binding.is_none() {
         crate::discovery::discovered_route_table(state.route_files())
     } else {
@@ -8579,7 +8650,9 @@ fn handle_post_session_prompt(
         state.route_files(),
         lookup_target,
         &routes,
-    ) {
+    )
+    .filter(|session| peer_identity.is_none() || session.persona.as_deref() == Some(lookup_target))
+    {
         (names, vec![session], true)
     } else {
         let snap = load_discovery_snapshot(state);
@@ -8587,7 +8660,10 @@ fn handle_post_session_prompt(
             crate::discovery::discover_sessions_from_routes(&snap, home, false, &routes, None);
         (snap, sessions, false)
     };
-    let observed_target = operator_session_target(&sessions, &routes, lookup_target);
+    let observed_target = match &peer_identity {
+        Some((vendor, name)) => qualified_operator_session(&sessions, &routes, vendor, name),
+        None => operator_session_target(&sessions, &routes, lookup_target),
+    };
     if let Some(persona) = legacy_codex_persona.as_deref()
         && !observed_target.is_some_and(|session| {
             session.id == request_target
@@ -8626,6 +8702,10 @@ fn handle_post_session_prompt(
     } else {
         None
     };
+    if peer_identity.is_some() && observed_target.is_none() && retained_target.is_none() {
+        cleanup_undelivered_attachments();
+        return refuse(&"No matching registration for the requested vendor and persona");
+    }
     if retained_target
         .as_ref()
         .is_some_and(|target| payload.send_now || target.registration.is_none())
