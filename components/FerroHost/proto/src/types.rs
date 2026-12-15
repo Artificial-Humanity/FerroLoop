@@ -92,6 +92,10 @@ pub enum HostError {
     EndpointStateCollision,
     #[error("frame deadline exceeded")]
     FrameTimeout,
+    #[error(
+        "response for {request_id:?} is pending and the request may have been applied. Read the pending response before sending another request"
+    )]
+    ResponsePending { request_id: RequestId },
     #[error("PTY epoch evicted: {stream}")]
     PtyEpochEvicted { stream: crate::StreamId },
     #[error("stale epoch (possibly evicted; no recent eviction proof): {stream}")]

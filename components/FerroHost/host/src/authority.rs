@@ -811,7 +811,7 @@ pub(crate) async fn claim(
     {
         return Err(Refusal::StaleEpoch);
     }
-    let (acked, latest) = epoch.journal.position();
+    let (acked, latest) = epoch.journal.publish_position();
     epoch.owner = Some(Owner {
         conn,
         lease,
@@ -860,7 +860,7 @@ pub(crate) fn issue_ticket(
     let (watermark, replay) = reliable::begin_replay(&journal, cursor.seq)?;
     let random = AuthToken::generate().map_err(|_| Refusal::Io)?;
     let token = Ticket::new(*random.as_bytes());
-    let (acked, latest) = journal.position();
+    let (acked, latest) = journal.publish_position();
     let epoch = reg.epoch(&mut state, &cursor.stream)?;
     if !observer {
         epoch.owner.as_mut().expect("validated owner").ceiling =

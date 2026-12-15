@@ -79,6 +79,15 @@ impl Rpc {
             other => panic!("list {other:?}"),
         }
     }
+    fn tail(&mut self, stream: &StreamId, max_bytes: u32) -> String {
+        match self.call(Req::CaptureOutput {
+            session: stream.session.clone(),
+            max_bytes,
+        }) {
+            Resp::CapturedOutput { text } => text,
+            other => panic!("capture {other:?}"),
+        }
+    }
     fn ticket(
         &mut self,
         stream: &StreamId,
@@ -344,6 +353,54 @@ fn controller_crash_after_host_ack_before_reply_retries_without_duplicate_applic
 }
 
 #[test]
+fn inventory_watermark_keeps_output_appended_before_observer_attaches() {
+    let fixture = Fixture::new();
+    let mut rpc = fixture.rpc();
+    let gate = fixture.root.path().join("publish-suffix");
+    let (stream, _) = rpc.spawn("inventory", &["gated-partial-line", gate.to_str().unwrap()]);
+    let wait_for_new_position = |rpc: &mut Rpc, after| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let latest = rpc.summary(&stream).latest;
+            if latest > after {
+                break latest;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "journal did not advance after {after}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Spawned, READY, then the unterminated prefix. Its continuation cannot
+    // reach the daemon until the client has seen this inventory watermark.
+    let watermark = wait_for_new_position(&mut rpc, 2);
+    assert_eq!(watermark, 3);
+    std::fs::write(&gate, b"go").unwrap();
+    wait_for_new_position(&mut rpc, watermark);
+    let Resp::Subscription { ticket, .. } = rpc.call(Req::Observe {
+        stream: stream.clone(),
+        after_seq: Some(watermark),
+    }) else {
+        panic!("observer ticket refused");
+    };
+    runtime().block_on(async {
+        let client = AsyncHostClient::connect(&fixture.endpoint).await.unwrap();
+        let mut events = client.open_extension_stream(ticket).await.unwrap();
+        let mut reassembly = fl_host_proto::ReliableReassembler::for_stream(stream, watermark);
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_complete_event(&mut events, &mut reassembly),
+        )
+        .await
+        .expect("replay deadline");
+        assert_eq!(first.seq, watermark + 1);
+        assert_eq!(first.bytes, b"suffix");
+        assert!(first.terminated);
+    });
+}
+
+#[test]
 fn fragmented_disconnect_and_watermark_recovery_apply_complete_events_once() {
     let f = Fixture::new();
     let mut rpc = f.rpc();
@@ -367,7 +424,8 @@ fn fragmented_disconnect_and_watermark_recovery_apply_complete_events_once() {
     assert_eq!(watermark, 2, "capture before gated publication");
     std::fs::write(&first, b"go").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while rpc.summary(&stream).latest < 4 {
+    // Waiting by inventory would seal the large line's still-coalescing tail.
+    while !rpc.tail(&stream, 4).ends_with("rrr\n") {
         assert!(
             Instant::now() < deadline,
             "full cap record and separate LF retained"
@@ -453,11 +511,10 @@ fn fragmented_disconnect_and_watermark_recovery_apply_complete_events_once() {
         })
         .unwrap();
     let mut reassembly = fl_host_proto::ReliableReassembler::for_stream(stream.clone(), 0);
-    let mut seen = Vec::new();
-    for expected in 1..=5 {
-        if expected == 5 {
-            std::fs::write(&second, b"go").unwrap();
-        }
+    let mut marker_bytes = 0;
+    let mut marker_received = false;
+    let mut expected = 1;
+    let last = loop {
         let event = rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -467,18 +524,34 @@ fn fragmented_disconnect_and_watermark_recovery_apply_complete_events_once() {
             .unwrap()
         });
         assert_eq!(event.seq, expected);
-        seen.push(event.seq);
-        if expected == 3 {
-            assert_eq!(event.bytes.len(), 1 << 20);
-            assert!(event.bytes.iter().all(|b| *b == b'y'));
-        }
-        if expected == 4 {
-            assert!(event.bytes.is_empty());
-            assert!(event.terminated);
-        }
-        if expected == 5 {
-            assert_eq!(event.bytes, b"TAIL");
-        }
+        let done = match expected {
+            1 | 2 => false,
+            3 => {
+                assert_eq!(event.bytes.len(), 1 << 20);
+                assert!(event.bytes.iter().all(|b| *b == b'y'));
+                false
+            }
+            4 => {
+                assert!(event.bytes.is_empty());
+                assert!(event.terminated);
+                false
+            }
+            _ if marker_received => {
+                assert_eq!(event.bytes, b"TAIL");
+                true
+            }
+            _ => {
+                assert!(event.bytes.iter().all(|b| *b == b'r'));
+                marker_bytes += event.bytes.len();
+                assert!(marker_bytes <= 8192);
+                if event.terminated {
+                    assert_eq!(marker_bytes, 8192);
+                    marker_received = true;
+                    std::fs::write(&second, b"go").unwrap();
+                }
+                false
+            }
+        };
         rt.block_on(recovered.ack(
             Cursor {
                 stream: stream.clone(),
@@ -487,13 +560,16 @@ fn fragmented_disconnect_and_watermark_recovery_apply_complete_events_once() {
             grant.lease,
         ))
         .unwrap();
-    }
-    assert_eq!(seen, [1, 2, 3, 4, 5]);
+        if done {
+            break expected;
+        }
+        expected += 1;
+    };
     let mut inspector = f.rpc();
     let current = inspector.summary(&stream);
     assert_eq!(record(&current.state).pid, original.pid);
     assert_eq!(current.stream, stream);
-    assert_eq!(current.acked, 5);
+    assert_eq!(current.acked, last);
 }
 
 #[test]
@@ -1009,11 +1085,19 @@ fn unattended_daemon_sends_gap_then_retained_data_without_ack_credit() {
     let done = f.root.path().join("output-done");
     let (stream, _) = rpc.spawn(
         "pressure",
-        &["stdout-fragments", "lines", done.to_str().unwrap()],
+        &[
+            "stdout-fragments",
+            "lines",
+            done.to_str().unwrap(),
+            "replay-marker",
+        ],
     );
     wait_file(&done);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while rpc.summary(&stream).latest < 100_001 {
+    // The marker spans more than one journal read. The numeric lines have all
+    // been admitted when the raw tail reaches its end, without publishing
+    // cursors during the numbered output.
+    while !rpc.tail(&stream, 4).ends_with("rrr\n") {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }

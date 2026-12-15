@@ -48,6 +48,7 @@ impl Default for ConnectOptions {
 }
 
 enum ClientIo {
+    Closed,
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
     #[cfg(windows)]
@@ -90,10 +91,12 @@ impl ClientCorrelator {
 
 pub struct AsyncHostClient {
     io: ClientIo,
+    frame_reader: auth::IdleFrameReader,
     major: u16,
     minor: u16,
     extension_features: Option<u64>,
     correlator: ClientCorrelator,
+    pending_response: Option<crate::RequestId>,
     frame_timeout: Duration,
     write_timeout: Duration,
     mode: SessionMode,
@@ -200,14 +203,12 @@ impl AsyncHostClient {
         Ok(client)
     }
 
+    /// A cancelled response wait leaves the request outstanding. Recover it
+    /// with `read_response` before sending another request on this connection.
     pub async fn request(&mut self, request: HostRequest) -> Result<HostResponse, HostError> {
-        if !self.correlator.outstanding.is_empty() {
-            return Err(HostError::Protocol(
-                "split responses are still outstanding".into(),
-            ));
-        }
         let id = request.request_id();
-        self.write_request(&request).await?;
+        self.send_request(&request, false).await?;
+        self.pending_response = Some(id);
         let response = self.read_response().await?;
         if response.request_id() != id {
             return Err(HostError::Protocol("response id does not match".into()));
@@ -217,9 +218,28 @@ impl AsyncHostClient {
 
     /// Writes one request and tracks its ID until `read_response` completes it.
     pub async fn write_request(&mut self, request: &HostRequest) -> Result<(), HostError> {
+        self.send_request(request, true).await
+    }
+
+    async fn send_request(
+        &mut self,
+        request: &HostRequest,
+        allow_pipeline: bool,
+    ) -> Result<(), HostError> {
         if !matches!(self.mode, SessionMode::Rpc) {
             return Err(HostError::Protocol(
                 "stream connection accepts no RPC".into(),
+            ));
+        }
+        if matches!(self.io, ClientIo::Closed) {
+            return Err(self.closed_error());
+        }
+        if let Some(request_id) = self.pending_response {
+            return Err(HostError::ResponsePending { request_id });
+        }
+        if !allow_pipeline && !self.correlator.outstanding.is_empty() {
+            return Err(HostError::Protocol(
+                "split responses are still outstanding".into(),
             ));
         }
         if !crate::supports_message(self.minor, request.op_name()) {
@@ -230,7 +250,12 @@ impl AsyncHostClient {
         let frame = encode_request_for_minor(self.minor, request)?;
         self.correlator.submit(request.request_id().0)?;
         let deadline = Instant::now() + self.write_timeout;
-        write_client(&mut self.io, &frame, deadline).await
+        // A dropped write can have transmitted only a frame prefix. Own the
+        // transport in this future until the complete frame is written.
+        let mut io = std::mem::replace(&mut self.io, ClientIo::Closed);
+        write_client(&mut io, &frame, deadline).await?;
+        self.io = io;
+        Ok(())
     }
 
     /// Next response frame. Pair with `write_request` when more than one request is in flight.
@@ -240,9 +265,41 @@ impl AsyncHostClient {
                 "stream connection accepts no RPC".into(),
             ));
         }
-        let response = read_response_io(&mut self.io, self.frame_timeout, self.minor).await?;
+        let frame = self.read_frame().await?;
+        let response = decode_response_for_minor(self.minor, &frame)?;
         self.correlator.complete(response.request_id().0)?;
+        if self.pending_response == Some(response.request_id()) {
+            self.pending_response = None;
+        }
         Ok(response)
+    }
+
+    async fn read_frame(&mut self) -> Result<crate::Frame, HostError> {
+        let reader = &mut self.frame_reader;
+        let timeout = self.frame_timeout;
+        let result = match &mut self.io {
+            ClientIo::Closed => return Err(self.closed_error()),
+            #[cfg(unix)]
+            ClientIo::Unix(stream) => reader.read(stream, timeout).await,
+            #[cfg(windows)]
+            ClientIo::Pipe(stream) => reader.read(stream, timeout).await,
+            #[cfg(test)]
+            ClientIo::Mem(stream) => reader.read(stream, timeout).await,
+        };
+        if result.is_err() {
+            self.io = ClientIo::Closed;
+            self.frame_reader = auth::IdleFrameReader::default();
+        }
+        result
+    }
+
+    fn closed_error(&self) -> HostError {
+        let message = if self.correlator.outstanding.is_empty() {
+            "host connection is closed"
+        } else {
+            "host connection is closed with outstanding requests whose outcomes are unknown"
+        };
+        HostError::Protocol(message.into())
     }
 
     pub fn negotiated(&self) -> (u16, u16) {
@@ -914,6 +971,7 @@ impl AsyncHostClient {
     #[cfg(unix)]
     pub fn into_stream(self) -> tokio::net::UnixStream {
         match self.io {
+            ClientIo::Closed => panic!("host connection is closed"),
             ClientIo::Unix(stream) => stream,
             #[cfg(test)]
             ClientIo::Mem(_) => panic!("memory client has no unix stream"),
@@ -954,6 +1012,7 @@ impl AsyncHostClient {
     #[cfg(windows)]
     pub fn into_pipe(self) -> tokio::net::windows::named_pipe::NamedPipeClient {
         match self.io {
+            ClientIo::Closed => panic!("host connection is closed"),
             ClientIo::Pipe(pipe) => pipe,
             #[cfg(test)]
             ClientIo::Mem(_) => panic!("memory client has no pipe"),
@@ -968,10 +1027,12 @@ impl AsyncHostClient {
     ) -> Self {
         Self {
             io: ClientIo::Pipe(pipe),
+            frame_reader: auth::IdleFrameReader::default(),
             major,
             minor,
             extension_features: None,
             correlator: ClientCorrelator::new(),
+            pending_response: None,
             frame_timeout: FRAME_READ_TIMEOUT,
             write_timeout: WRITE_TIMEOUT,
             mode: SessionMode::Rpc,
@@ -1253,7 +1314,7 @@ pub struct ExtensionEventStream {
 }
 impl ExtensionEventStream {
     pub async fn next_frame(&mut self) -> Result<crate::ExtensionFrame, HostError> {
-        let frame = read_idle_client(&mut self.client.io, self.client.frame_timeout).await?;
+        let frame = self.client.read_frame().await?;
         crate::decode_extension_frame(self.client.minor, &frame)
     }
 }
@@ -1266,8 +1327,7 @@ pub struct HostEventStream {
 impl HostEventStream {
     pub async fn next(&mut self) -> Result<HostEvent, HostError> {
         loop {
-            let frame = match read_idle_client(&mut self.client.io, self.client.frame_timeout).await
-            {
+            let frame = match self.client.read_frame().await {
                 Ok(frame) => frame,
                 Err(err) => {
                     self.lines.discard_chain();
@@ -1384,10 +1444,12 @@ async fn drive_unix(
     .await?;
     Ok(AsyncHostClient {
         io: ClientIo::Unix(stream),
+        frame_reader: auth::IdleFrameReader::default(),
         major,
         minor,
         extension_features: None,
         correlator: ClientCorrelator::new(),
+        pending_response: None,
         frame_timeout: FRAME_READ_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
         mode: SessionMode::Rpc,
@@ -1416,32 +1478,13 @@ async fn write_client(
     deadline: Instant,
 ) -> Result<(), HostError> {
     match io {
+        ClientIo::Closed => Err(HostError::Protocol("host connection is closed".into())),
         #[cfg(unix)]
         ClientIo::Unix(stream) => auth::write_frame_async(stream, frame, deadline).await,
         #[cfg(windows)]
         ClientIo::Pipe(stream) => auth::write_frame_async(stream, frame, deadline).await,
         #[cfg(test)]
         ClientIo::Mem(stream) => auth::write_frame_async(stream, frame, deadline).await,
-    }
-}
-
-async fn read_response_io(
-    io: &mut ClientIo,
-    timeout: Duration,
-    minor: u16,
-) -> Result<HostResponse, HostError> {
-    let frame = read_idle_client(io, timeout).await?;
-    decode_response_for_minor(minor, &frame)
-}
-
-async fn read_idle_client(io: &mut ClientIo, timeout: Duration) -> Result<crate::Frame, HostError> {
-    match io {
-        #[cfg(unix)]
-        ClientIo::Unix(stream) => auth::read_frame_idle(stream, timeout).await,
-        #[cfg(windows)]
-        ClientIo::Pipe(stream) => auth::read_frame_idle(stream, timeout).await,
-        #[cfg(test)]
-        ClientIo::Mem(stream) => auth::read_frame_idle(stream, timeout).await,
     }
 }
 
@@ -1467,10 +1510,12 @@ mod tests {
         let events = HostEventStream {
             client: AsyncHostClient {
                 io: ClientIo::Mem(client),
+                frame_reader: auth::IdleFrameReader::default(),
                 major: 1,
                 minor: 0,
                 extension_features: None,
                 correlator: ClientCorrelator::new(),
+                pending_response: None,
                 frame_timeout: Duration::from_secs(2),
                 write_timeout: Duration::from_secs(2),
                 mode: SessionMode::Stream,
@@ -2268,6 +2313,181 @@ mod tests {
         .unwrap()
     }
 
+    async fn cancel_pending<T>(future: impl std::future::Future<Output = T>) {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(_) => panic!("operation finished before cancellation"),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_split_reads_keep_fragmented_header_and_body() {
+        let (mut client, mut server) = memory_rpc();
+        client.write_request(&list(1)).await.unwrap();
+        client.write_request(&list(2)).await.unwrap();
+        let mut response = Vec::new();
+        write_one(&mut response, &listed(2));
+        server.write_all(&response[..2]).await.unwrap();
+        cancel_pending(client.read_response()).await;
+        server.write_all(&response[2..7]).await.unwrap();
+        cancel_pending(client.read_response()).await;
+        server.write_all(&response[7..]).await.unwrap();
+        send(&mut server, &listed(1)).await;
+        for id in [2, 1] {
+            assert_eq!(
+                client.read_response().await.unwrap().request_id(),
+                crate::RequestId(id)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_combined_rpc_requires_recovering_the_original_response() {
+        let (mut client, mut server) = memory_rpc();
+        let mutation = HostRequest::Send {
+            id: crate::RequestId(1),
+            session: SessionId::new("s").unwrap(),
+            expected_epoch: SessionEpoch(1),
+            lease: crate::ControllerLease(1),
+            line: "one submission".into(),
+        };
+        let reply = HostResponse::Sent {
+            id: crate::RequestId(1),
+            outcome: crate::SendOutcome::Written,
+        };
+        let mut response = Vec::new();
+        write_one(
+            &mut response,
+            &crate::frame::encode_response(&reply).unwrap(),
+        );
+        server.write_all(&response[..7]).await.unwrap();
+        cancel_pending(client.request(mutation.clone())).await;
+        let pending = HostError::ResponsePending {
+            request_id: crate::RequestId(1),
+        };
+        assert_eq!(client.request(list(2)).await.unwrap_err(), pending);
+        assert_eq!(client.write_request(&list(2)).await.unwrap_err(), pending);
+
+        server.write_all(&response[7..]).await.unwrap();
+        assert_eq!(client.read_response().await.unwrap(), reply);
+        send(&mut server, &listed(2)).await;
+        assert_eq!(
+            client.request(list(2)).await.unwrap().request_id(),
+            crate::RequestId(2)
+        );
+
+        drop(client);
+        let mut submitted = Vec::new();
+        server.read_to_end(&mut submitted).await.unwrap();
+        let mut submitted = submitted.as_slice();
+        for expected in [mutation, list(2)] {
+            let frame = crate::read_frame(&mut submitted).unwrap();
+            assert_eq!(crate::decode_request(&frame).unwrap(), expected);
+        }
+        assert!(submitted.is_empty(), "a request was sent twice");
+    }
+
+    #[tokio::test]
+    async fn cancelling_partial_request_write_closes_the_transport() {
+        let (mut client, _) = memory_rpc();
+        let (left, mut server) = tokio::io::duplex(8);
+        client.io = ClientIo::Mem(left);
+        cancel_pending(client.write_request(&list(1))).await;
+        let mut submitted = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), server.read_to_end(&mut submitted))
+            .await
+            .expect("client did not close the interrupted transport")
+            .unwrap();
+        assert_eq!(submitted.len(), 8, "fixture must interrupt a partial write");
+        assert!(
+            client
+                .request(list(2))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unknown")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_event_reads_keep_frames_and_line_reassembly() {
+        let (mut events, mut server) = memory_stream();
+        let sid = SessionId::new("s").unwrap();
+        send(
+            &mut server,
+            &line_fragment(&sid, SessionEpoch(1), 1, true, b"first").unwrap(),
+        )
+        .await;
+        let mut bytes = Vec::new();
+        write_one(
+            &mut bytes,
+            &line_fragment(&sid, SessionEpoch(1), 1, false, b"second").unwrap(),
+        );
+        server.write_all(&bytes[..2]).await.unwrap();
+        cancel_pending(events.next()).await;
+        server.write_all(&bytes[2..8]).await.unwrap();
+        cancel_pending(events.next()).await;
+        server.write_all(&bytes[8..]).await.unwrap();
+        assert!(matches!(
+            events.next().await.unwrap(),
+            HostEvent::Line { seq: 1, bytes, .. } if bytes == b"firstsecond"
+        ));
+
+        let (events, mut server) = memory_stream();
+        let mut stream = ExtensionEventStream {
+            client: events.client,
+        };
+        stream.client.minor = 1;
+        let notice = crate::ExtensionFrame::Notice {
+            code: crate::ExtensionRefusal::Busy,
+        };
+        let mut bytes = Vec::new();
+        write_one(
+            &mut bytes,
+            &crate::encode_extension_frame(1, &notice).unwrap(),
+        );
+        server.write_all(&bytes[..8]).await.unwrap();
+        cancel_pending(stream.next_frame()).await;
+        server.write_all(&bytes[8..]).await.unwrap();
+        assert_eq!(stream.next_frame().await.unwrap(), notice);
+    }
+
+    #[tokio::test]
+    async fn frame_timeout_starts_with_first_byte_and_survives_cancellation() {
+        let (mut events, mut server) = memory_stream();
+        events.client.frame_timeout = Duration::from_millis(20);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), events.next())
+                .await
+                .is_err()
+        );
+        send(&mut server, &control_frame()).await;
+        assert!(matches!(
+            events.next().await.unwrap(),
+            HostEvent::Control(_)
+        ));
+
+        let (mut client, mut server) = memory_rpc();
+        client.frame_timeout = Duration::from_millis(20);
+        let mut bytes = Vec::new();
+        write_one(&mut bytes, &listed(1));
+        server.write_all(&bytes[..5]).await.unwrap();
+        cancel_pending(client.request(list(1))).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        server.write_all(&bytes[5..]).await.unwrap();
+        assert_eq!(
+            client.read_response().await.unwrap_err(),
+            HostError::FrameTimeout
+        );
+        let error = client.request(list(2)).await.unwrap_err().to_string();
+        assert!(
+            error.contains("closed") && error.contains("unknown"),
+            "{error}"
+        );
+    }
+
     async fn split_regression(client: &mut AsyncHostClient, server: &mut tokio::io::DuplexStream) {
         assert!(
             client.write_request(&list(0)).await.is_err(),
@@ -2468,10 +2688,12 @@ mod extension_client_tests {
         let (left, mut right) = tokio::io::duplex(64 * 1024);
         let mut client = AsyncHostClient {
             io: ClientIo::Mem(left),
+            frame_reader: auth::IdleFrameReader::default(),
             major: 1,
             minor: 0,
             extension_features: None,
             correlator: ClientCorrelator::new(),
+            pending_response: None,
             frame_timeout: Duration::from_secs(1),
             write_timeout: Duration::from_secs(1),
             mode: SessionMode::Rpc,
@@ -2510,10 +2732,12 @@ mod extension_client_tests {
             let (left, mut right) = tokio::io::duplex(64 * 1024);
             let mut client = AsyncHostClient {
                 io: ClientIo::Mem(left),
+                frame_reader: auth::IdleFrameReader::default(),
                 major: 1,
                 minor: 1,
                 extension_features: None,
                 correlator: ClientCorrelator::new(),
+                pending_response: None,
                 frame_timeout: Duration::from_secs(1),
                 write_timeout: Duration::from_secs(1),
                 mode: SessionMode::Rpc,

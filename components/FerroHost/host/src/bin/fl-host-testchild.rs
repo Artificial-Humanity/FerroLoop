@@ -82,6 +82,9 @@ fn main() {
                 out.write_all(&chunk).expect("max line");
             }
             out.write_all(b"\n").expect("newline");
+            // This marker spans more than one journal read. Capturing its end
+            // proves the host already admitted the preceding line and LF.
+            replay_marker(&mut out);
             out.flush().expect("flush");
             wait(rest.get(1).expect("second gate"));
             out.write_all(b"TAIL\n").expect("tail");
@@ -113,6 +116,9 @@ fn main() {
                     out.write_all(&[b'z'; 4096]).unwrap();
                 }
                 out.write_all(b"\n\r\x1b[0m\0\xfftail").unwrap();
+            }
+            if rest.iter().any(|s| s == "replay-marker") {
+                replay_marker(&mut out);
             }
             out.flush().unwrap();
             std::fs::write(rest.get(1).expect("done marker"), b"done").unwrap();
@@ -197,6 +203,21 @@ fn main() {
             io::stdout().write_all(burst.as_bytes()).expect("burst");
             io::stdout().flush().expect("burst flush");
             echo();
+        }
+        "gated-partial-line" => {
+            ready();
+            let mut out = io::stdout().lock();
+            out.write_all(b"prefix").unwrap();
+            out.flush().unwrap();
+            let gate = std::path::Path::new(rest.first().expect("suffix gate"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !gate.exists() {
+                assert!(std::time::Instant::now() < deadline, "suffix gate");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            out.write_all(b"suffix\nafter-suffix\n").unwrap();
+            out.flush().unwrap();
+            park();
         }
         "gated-lines" => {
             ready();
@@ -424,6 +445,12 @@ fn durable_snapshot(path: &std::path::Path, bytes: &[u8]) {
             std::io::Error::last_os_error()
         );
     }
+}
+
+fn replay_marker(out: &mut impl Write) {
+    out.write_all(&[b'r'; 8192])
+        .expect("replay readiness marker");
+    out.write_all(b"\n").expect("marker newline");
 }
 
 fn ready() {

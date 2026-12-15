@@ -207,6 +207,13 @@ impl ReliableJournal {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.acked, state.next - 1)
     }
+    /// Publish a resumable position while preventing later appends at that position.
+    pub(crate) fn publish_position(&self) -> (u64, u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = state.next - 1;
+        self.seal_tail_through(&mut state, latest);
+        (state.acked, latest)
+    }
     pub(crate) fn budget(&self) -> &Arc<SliceBudget> {
         &self.budget
     }
@@ -417,6 +424,16 @@ impl ReliableJournal {
         !tail.exposed
             && Arc::strong_count(tail) == 1
             && matches!(&tail.body, ReliableBody::Line(b) if !b.terminated && b.len < MAX_STDOUT_LINE)
+    }
+    fn seal_tail_through(&self, state: &mut State, through: u64) {
+        if self.coalescible(state) {
+            let index = (state.head + state.len - 1) % SLOTS;
+            let tail =
+                Arc::get_mut(state.records[index].as_mut().expect("tail")).expect("unexposed tail");
+            if tail.seq <= through {
+                tail.exposed = true;
+            }
+        }
     }
     fn line_envelope(&self, bytes: &ChargedBytes) -> Result<Reservation, ExtensionRefusal> {
         let fragments = bytes.len.max(1).div_ceil(fl_host_proto::MAX_EXTENSION_PART);
@@ -650,14 +667,7 @@ pub(crate) fn begin_replay(
         .ok_or(ExtensionRefusal::ResourceLimit)?;
     // An admitted cursor must never miss future bytes coalesced behind `next`.
     // Cursors that still include the tail can retain the usual coalescing benefit.
-    if j.coalescible(&state) {
-        let index = (state.head + state.len - 1) % SLOTS;
-        let tail =
-            Arc::get_mut(state.records[index].as_mut().expect("tail")).expect("unexposed tail");
-        if tail.seq <= after {
-            tail.exposed = true;
-        }
-    }
+    j.seal_tail_through(&mut state, after);
     j.counts.cursors.fetch_add(1, Ordering::SeqCst);
     Ok((
         watermark,

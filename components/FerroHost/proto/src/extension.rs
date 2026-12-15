@@ -635,6 +635,7 @@ pub struct SessionSummary {
     pub mode: SessionMode,
     pub state: ChildState,
     pub acked: u64,
+    /// Resumable journal position on hosts that seal the published output tail.
     pub latest: u64,
     pub input: InputState,
 }

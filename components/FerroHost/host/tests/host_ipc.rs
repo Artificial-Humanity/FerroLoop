@@ -3190,17 +3190,23 @@ fn partial_event_cannot_advance_emitted_ceiling() {
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let XResp::Sessions { records } = extended(&mut rpc, XReq::ListSessions) else {
-            panic!("list")
+        let XResp::CapturedOutput { text } = extended(
+            &mut rpc,
+            XReq::CaptureOutput {
+                session: stream.session.clone(),
+                max_bytes: 9,
+            },
+        ) else {
+            panic!("capture");
         };
-        // Seq 1 is Spawned, seq 2 is READY. The sentinel at seq 4 proves
-        // the newline ending the 60 KiB record at seq 3 has been consumed.
-        if records.iter().any(|r| r.stream == stream && r.latest >= 4) {
+        // Inventory publishes a replay position and would seal a short read.
+        // Once the raw tail contains the sentinel, seq 3 is large enough to fragment.
+        if text.ends_with("sentinel\n") {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "large record and sentinel not retained for {stream:?}: {records:?}"
+            "large record and sentinel not retained for {stream:?}: {text:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -3218,13 +3224,12 @@ fn partial_event_cannot_advance_emitted_ceiling() {
         matches!(
             &frame,
             fl_host_proto::ExtensionFrame::ReliablePart {
-                terminated: true,
                 seq: 3,
                 more: true,
                 ..
             }
         ),
-        "expected first nonfinal part of terminated seq 3; actual frame: {frame:?}"
+        "expected first nonfinal part of seq 3; actual frame: {frame:?}"
     );
     wait_at(&daemon.paths.subscriber, "reliable-after-part");
     assert_eq!(

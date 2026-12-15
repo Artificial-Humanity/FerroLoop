@@ -605,7 +605,10 @@ pub(super) async fn extended(
             let mut records = Vec::with_capacity(fl_host_proto::DEFAULT_MAX_SESSIONS);
             for output in outputs.values() {
                 let session = output.session();
-                let (acked, latest) = session.reliable().map(|j| j.position()).unwrap_or((0, 0));
+                let (acked, latest) = session
+                    .reliable()
+                    .map(|journal| journal.publish_position())
+                    .unwrap_or((0, 0));
                 let state = session.state();
                 let input = match &state {
                     fl_host_proto::ChildState::Running(r)
