@@ -8023,17 +8023,21 @@ mod tests {
             404
         );
 
+        let mut frames = state.subscribe();
         let first = restart(Some("owner-tok-secret"), "claude%3Abob");
         assert_eq!(
             first.status,
-            200,
+            502,
             "{}",
             String::from_utf8_lossy(&first.body)
         );
         let out = first.json_value().unwrap();
         assert_eq!(out["session_id"], "claude:bob");
         assert_eq!(out["restart_count"], 1);
-        assert_eq!(out["status"], "running");
+        assert_eq!(out["runtime_live"], false);
+        assert_eq!(out["status"], "stopped");
+        assert!(out["error"].is_string());
+        assert!(frames.try_recv().is_err());
         assert!(
             out["prompt"]
                 .as_str()
@@ -8047,6 +8051,7 @@ mod tests {
 
         let listed = get(Some("owner-tok-secret")).json_value().unwrap();
         assert_eq!(listed["sessions"][0]["restart_count"], 2);
+        assert_eq!(listed["sessions"][0]["status"], "stopped");
         assert_eq!(listed["sessions"][1]["restart_count"], 0);
     }
 

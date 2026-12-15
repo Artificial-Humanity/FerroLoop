@@ -6074,7 +6074,12 @@ fn handle_dynamic_api_routes(
     if let ["api", "v1", "hosted-sessions", id, action] = segments.as_slice() {
         match (method, *action) {
             ("POST", "restart") => {
-                return handle_post_hosted_session_restart(state, authority, &percent_decode(id));
+                return handle_post_hosted_session_restart(
+                    state,
+                    authority,
+                    &percent_decode(id),
+                    &lifecycle_env(state),
+                );
             }
             ("GET", "recovery-evidence") => {
                 return handle_get_hosted_recovery_evidence(state, authority, &percent_decode(id))
@@ -11004,6 +11009,7 @@ fn handle_post_hosted_session_restart(
     state: &HubState,
     authority: &HubAuthority,
     id: &str,
+    env: &LifecycleEnv<'_>,
 ) -> HttpResponse {
     if !authority.is_owner() {
         return HttpResponse::json(
@@ -11020,8 +11026,7 @@ fn handle_post_hosted_session_restart(
         Ok(record) => record,
         Err(e) => return lifecycle_error_response(&e),
     };
-    let env = lifecycle_env(state);
-    let result = lifecycle::with_lifecycle_fence(&env, &selected.persona, "restart", |env| {
+    let result = lifecycle::with_lifecycle_fence(env, &selected.persona, "restart", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;
         let assignments = lifecycle::protect_hosted_launch(&store)?;
         let current = lifecycle::find_hosted_session(&*store, &[id])?
@@ -11049,7 +11054,13 @@ fn handle_post_hosted_session_restart(
     });
     match result {
         Ok(out) => {
-            let data = serde_json::to_value(&out).unwrap_or_default();
+            let mut data = serde_json::to_value(&out).unwrap_or_default();
+            if !out.runtime_live {
+                data["error"] = json!(
+                    "restart resulted in no live runtime; inspect the saved session and vendor prerequisites"
+                );
+                return HttpResponse::json(502, data);
+            }
             state.broadcast("sessions", "session.restarted", data.clone());
             HttpResponse::json(200, data)
         }
@@ -14546,13 +14557,13 @@ mod council_guidance_tests {
             child.parent = Some("portfolio".into());
             store.upsert_area(child).unwrap();
         }
-        let post = |target, body: &Value| {
+        let post = |target, body: &Value, expected_status| {
             let request = HttpRequest::new("POST", target)
                 .with_header("Authorization", "Bearer owner-test-tok")
                 .with_json_body(body);
             let response = handle_http_request(&state, &request);
             let body = response.json_value().unwrap();
-            assert_eq!(response.status, 200, "{body}");
+            assert_eq!(response.status, expected_status, "{body}");
             body
         };
         let started = post(
@@ -14560,8 +14571,14 @@ mod council_guidance_tests {
             &json!({
                 "persona": "ada", "project": "child-project", "role": "assistant", "vendor": "claude"
             }),
+            200,
         );
-        let restarted = post("/api/v1/hosted-sessions/claude%3Aada/restart", &json!({}));
+        // No runtime is launched in this fixture, but the restart still renders its guidance.
+        let restarted = post(
+            "/api/v1/hosted-sessions/claude%3Aada/restart",
+            &json!({}),
+            502,
+        );
         assert_eq!(restarted["cwd"].as_str(), root.to_str());
         assert_eq!(lifecycle_env(&state).workspace_root, root.parent());
         let reforged =
@@ -14575,6 +14592,56 @@ mod council_guidance_tests {
         ] {
             assert!(prompt.contains(&read), "{operation}: {prompt}");
             assert!(!prompt.contains("private parent contents"));
+        }
+    }
+
+    #[test]
+    fn http_restart_reports_only_surviving_launches() {
+        for outcome in ["refused", "died", "live"] {
+            let tmp = TempDir::new().unwrap();
+            let state = HubState::new(HubServerConfig {
+                store_path: tmp.path().join("store.redb"),
+                repo_root: tmp.path().into(),
+                home_override: Some(tmp.path().into()),
+                owner_token: Some("owner-test-tok".into()),
+                ..HubServerConfig::default()
+            });
+            let owner = HubAuthority::Owner {
+                login: "owner".into(),
+            };
+            let req = HttpRequest::new("POST", "/api/v1/sessions/spin-up")
+                .with_header("Authorization", "Bearer owner-test-tok")
+                .with_json_body(&json!({"persona":"ada", "vendor":"claude", "project":"ferroloop", "role":"assistant"}));
+            assert_eq!(handle_http_request(&state, &req).status, 200);
+            let runtime = lifecycle::FakeRuntime::default();
+            if outcome == "refused" {
+                runtime.fail_windows.borrow_mut().push("claude".into());
+            } else if outcome == "died" {
+                runtime.vanish_windows.borrow_mut().push("claude".into());
+            }
+            let mut env = lifecycle_env(&state);
+            env.runtime = &runtime;
+            env.spawn_runtime = true;
+            let mut events = state.subscribe();
+            let response = handle_post_hosted_session_restart(&state, &owner, "claude:ada", &env);
+            let live = outcome == "live";
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, if live { 200 } else { 502 }, "{body}");
+            assert_eq!(body["runtime_live"], live);
+            let saved =
+                lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["claude:ada"])
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(saved.status, if live { "running" } else { "stopped" });
+            assert_eq!(body["status"], saved.status);
+            if live {
+                let event = events.try_recv().unwrap();
+                assert_eq!(event.event, "session.restarted");
+                assert_eq!(event.data, body);
+            } else {
+                assert!(events.try_recv().is_err());
+                assert!(body["error"].is_string());
+            }
         }
     }
 
@@ -14621,7 +14688,12 @@ mod council_guidance_tests {
         assert_eq!(after.hydration_generation, before.hydration_generation);
         assert_eq!(after.restart_count, before.restart_count);
         drop(guard);
-        assert_eq!(post(restart, &json!({})).status, 200);
+        let response = post(restart, &json!({}));
+        assert_eq!(response.status, 502);
+        assert_eq!(
+            response.json_value().unwrap()["restart_count"],
+            before.restart_count + 1
+        );
     }
 
     #[test]
@@ -17361,7 +17433,13 @@ mod claude_registration_binding_tests {
             let id = park_exhausted_hosted_claude_prompt(&state, &owner, &native, stream);
             let mut events = state.subscribe();
             let response = match action {
-                "restart" => handle_post_hosted_session_restart(&state, &owner, "claude:ada"),
+                "restart" => {
+                    let runtime = lifecycle::FakeRuntime::default();
+                    let mut env = lifecycle_env(&state);
+                    env.runtime = &runtime;
+                    env.spawn_runtime = true;
+                    handle_post_hosted_session_restart(&state, &owner, "claude:ada", &env)
+                }
                 _ => {
                     let req = HttpRequest::new("POST", "/unused")
                         .with_json_body(&json!({"mode": "teardown"}));

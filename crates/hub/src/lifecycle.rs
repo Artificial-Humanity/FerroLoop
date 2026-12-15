@@ -10950,7 +10950,7 @@ pub fn restart_agent_session<S: StateStore + AgentRegistry + Catalog + MessageSt
     restart_hosted_session_with_options(store, || Ok(store), env, &id, by, Some(target))
 }
 
-/// Count a restart: reopen a missing tmux session, redeliver the reforge prompt, mark running.
+/// Count a restart and mark the session running only with current runtime evidence.
 /// A `decommissioned` session is refused (409); spin it up again instead.
 pub fn restart_hosted_session<S: StateStore + AgentRegistry + Catalog + MessageStore>(
     store: &S,
@@ -11907,7 +11907,10 @@ where
         persist_hosted_session(store, &record, by)?;
         return Err(err);
     }
-    let hydration = if resumed_existing {
+    let runtime_live = env.spawn_runtime && restart_runtime_live && !launch_died;
+    let hydration = if will_spawn && !runtime_live {
+        HydrationOutcome::from_launch(false)
+    } else if resumed_existing {
         HydrationOutcome {
             dispatched: true,
             status: HydrationStatus::Confirmed,
@@ -11933,12 +11936,11 @@ where
     // A runtime may have reopened: the next discovery must scan the host again.
     crate::discovery::invalidate_route_discovery_cache();
     record.restart_count += 1;
-    record.launch_prerequisite_detail = None;
 
-    let runtime_live = env.spawn_runtime && restart_runtime_live && !launch_died;
-    record.status = STATUS_RUNNING.to_string();
-    record.stop_reason = None;
-    if strict_target.is_some() && !runtime_live {
+    if runtime_live {
+        record.status = STATUS_RUNNING.to_string();
+        record.stop_reason = None;
+    } else {
         if launch_died {
             let observed_at_ms = current_respawn_clock_ms();
             let evidence = respawn_state.exit_evidence.capture(env.runtime, &record);
@@ -11954,6 +11956,9 @@ where
         record.status = STATUS_STOPPED.into();
         record.stop_reason = prior_stop_reason.or_else(|| Some(STOP_REASON_RUNTIME_GONE.into()));
         record.runtime_spawned = false;
+        record.pid = None;
+        record.runtime_leader_pid = None;
+        record.pid_start_time = None;
     }
     record.launch_prerequisite_detail = None;
     record.decommission_prepared_at_ms = None;
@@ -11961,7 +11966,7 @@ where
     persist_hosted_session(store, &record, by)?;
     // A returned Ok alone is insufficient: a launch can have died during survival checks.
     // Reset only after a live manual result and its record have both been persisted.
-    if !automatic && !launch_died && env.spawn_runtime && restart_runtime_live {
+    if !automatic && runtime_live {
         if !will_spawn && !raw_spawned {
             respawn_state
                 .exit_evidence
@@ -12529,15 +12534,13 @@ where
                 AUTO_RESPAWN_ACTOR,
             ) {
                 Ok(out) => {
-                    // `restart_hosted_session_with_store` returns `Ok` even when `runtime.spawn()`
-                    // returns `false` (or the newly spawned process fails `launch_survived`). Counting
-                    // that attempt in the current fast/slow budget and emitting `session.restarted`
-                    // is intentional. An immediate Codex prerequisite loss instead returns the typed
-                    // refusal above after refunding this operation's reservation.
-                    on_event(
-                        "session.restarted",
-                        serde_json::to_value(&out).unwrap_or_default(),
-                    );
+                    // Failed launches still consume a recovery attempt.
+                    if out.runtime_live {
+                        on_event(
+                            "session.restarted",
+                            serde_json::to_value(&out).unwrap_or_default(),
+                        );
+                    }
                     respawned.push(out);
                 }
                 Err(LifecycleError::Conflict(msg)) => {
@@ -18497,7 +18500,8 @@ mod tests {
     fn restart_counts_and_revives_a_prepared_record() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
-        let env = env(&home);
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
         spin_up(
             &store,
             &env,
@@ -18510,6 +18514,7 @@ mod tests {
         prepare_decommission(&store, &env, &target, "owner", Caller::Owner).unwrap();
 
         let out = restart_hosted_session(&store, &env, "claude:felicity", "owner").unwrap();
+        assert!(out.runtime_live);
         assert_eq!(out.record.restart_count, 1);
         assert_eq!(out.record.status, "running");
         assert_eq!(out.record.decommission_prepared_at_ms, None);
@@ -18542,7 +18547,8 @@ mod tests {
     fn restart_and_prepare_of_a_decommissioned_session_conflict_and_change_nothing() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
-        let env = env(&home);
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
         let target = decommissioned_felicity(&store, &env);
         let before = find_hosted_session(&store, &["claude:felicity"]).unwrap();
 
@@ -28848,29 +28854,22 @@ mod tests {
             .borrow_mut()
             .insert("Early:codex".into(), RuntimePresence::Gone);
         fake.hosted_exit_pending_epoch.set(Some(SessionEpoch(4)));
-        for launch in 1..=10 {
-            let due = load_hosted_respawn_state(&*store, id)
-                .unwrap()
-                .next_allowed_at_ms;
-            let now = match launch {
-                1 => 1_000,
-                2 => 1_001 + DEAD_STREAK_MIN_SPACING_MS,
-                _ => {
-                    let due = due.unwrap();
-                    assert_eq!(sweep(due), 1);
-                    due
-                }
-            };
-            let observed_at = if launch == 4 {
-                let first_fast = load_hosted_respawn_state(&*store, id)
+        // The initial spin-up needs two observations. Each subsequent restart already
+        // saw its own early exit, including the first recovery launch in that second sweep.
+        let first_fast = 1_001 + DEAD_STREAK_MIN_SPACING_MS;
+        assert_eq!(sweep(1_001), 0);
+        for launch in 2..=10 {
+            let observed_at = match launch {
+                2 => first_fast,
+                4 => first_fast + AUTO_RESPAWN_WINDOW_MS - 1,
+                _ => load_hosted_respawn_state(&*store, id)
                     .unwrap()
-                    .respawn_timestamps_ms[0];
-                first_fast + AUTO_RESPAWN_WINDOW_MS - 1
-            } else {
-                now + DEAD_STREAK_MIN_SPACING_MS + 1
+                    .next_allowed_at_ms
+                    .unwrap(),
             };
-            assert_eq!(sweep(observed_at - DEAD_STREAK_MIN_SPACING_MS), 0);
-            assert_eq!(sweep(observed_at), usize::from(launch == 1));
+            assert_eq!(sweep(observed_at), 1);
+            let saved = get_hosted_session_by_id(&*store, id).unwrap().unwrap();
+            assert_eq!(saved.status, STATUS_STOPPED);
             if launch == 4 {
                 let state = load_hosted_respawn_state(&*store, id).unwrap();
                 assert_eq!(state.recovery_started_at_ms, None);
@@ -28903,6 +28902,8 @@ mod tests {
                     state.next_allowed_at_ms,
                     Some(observed_at + recovery::RECOVERY_INTERVAL_MS)
                 );
+            } else {
+                assert_eq!(sweep(observed_at + 1), 0);
             }
             let state = load_hosted_respawn_state(&*store, id).unwrap();
             let evidence = state.exit_evidence.latest_evidence().unwrap();
@@ -30976,6 +30977,17 @@ mod tests {
             persist_hosted_session(&store, &record, "test").unwrap();
             let out = restart_hosted_session(&store, &env, &record.session_id, "owner").unwrap();
             assert_eq!(out.runtime_live, outcome == "live");
+            let saved = get_hosted_session_by_id(&store, &record.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved, out.record);
+            if out.runtime_live {
+                assert_eq!(saved.status, STATUS_RUNNING);
+            } else {
+                assert_eq!(saved.status, STATUS_STOPPED, "{outcome}");
+                assert!(!saved.runtime_spawned);
+                assert_eq!(saved.stop_reason.as_deref(), Some(STOP_REASON_RUNTIME_GONE));
+            }
             let mut old = serde_json::to_value(&out).unwrap();
             old.as_object_mut().unwrap().remove("runtime_live");
             assert!(
@@ -30984,5 +30996,31 @@ mod tests {
                     .runtime_live
             );
         }
+    }
+
+    #[test]
+    fn failed_auto_restart_counts_the_attempt_without_broadcasting_success() {
+        let _reset = RecoveryFixtureReset;
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        fake.fail_windows.borrow_mut().push("codex".into());
+        let mut record = hosted_record("codex", "refused", STATUS_STOPPED, false);
+        record.cwd = Some(home.path().display().to_string());
+        record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+        persist_hosted_session(&store, &record, "test").unwrap();
+        let mut events = Vec::new();
+        let attempts = reconcile_and_respawn_hosted_sessions_with_store(
+            &store,
+            || Ok(&store),
+            &fake.env(home.path()),
+            |name, _| events.push(name.to_string()),
+        )
+        .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(!attempts[0].runtime_live);
+        assert!(!events.iter().any(|name| name == "session.restarted"));
+        assert_eq!(attempts[0].record.status, STATUS_STOPPED);
     }
 }
