@@ -2090,9 +2090,12 @@ mod tests {
             let remote = group_webhook(&downstream, "remote");
             let mut args = send_args("overlapping group routes", "peer delivery fixture", 10);
             args.to = WireAddress::All;
+            args.id = Some(MessageId(
+                Iri::parse("urn:fl:message:group-overlap").unwrap(),
+            ));
             let LocalResponse::Sent { message, .. } = origin
                 .inner
-                .handle_local_request(LocalRequest::Send { args })
+                .handle_local_request(LocalRequest::Send { args: args.clone() })
                 .0
             else {
                 panic!("group send failed");
@@ -2162,7 +2165,51 @@ mod tests {
                 .unwrap();
             assert_eq!(delivered.attempts, 1);
             assert_eq!(delivered.status, DeliveryStatus::Acked);
+
+            let (retry, _) = origin
+                .inner
+                .handle_local_request(LocalRequest::Send { args });
+            assert!(matches!(retry, LocalResponse::Error { .. }));
+            assert!(origin.observed.try_recv().is_err());
+            assert_eq!(
+                local.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
         }
+    }
+
+    #[test]
+    fn retrying_an_explicit_group_id_preserves_history_in_each_backend() {
+        fn check(store: &(impl MessageStore + AgentRegistry)) {
+            group_agent(store, "recipient");
+            let mut args = send_args("group identity", "preserve previous attempts", 10);
+            args.to = WireAddress::All;
+            let id = MessageId(Iri::parse("urn:fl:message:explicit-group").unwrap());
+            args.id = Some(id.clone());
+            let (_, rows) = store.send_wire(args.clone()).unwrap();
+            let prior = store
+                .update_wire_receipt_for_recipient_id(
+                    &id,
+                    &rows[0].recipient_id,
+                    DeliveryStatus::Pending,
+                    true,
+                    At::from_unix_millis(11),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(prior.attempts, 1);
+
+            assert!(matches!(
+                store.send_wire(args),
+                Err(StoreError::AlreadyExists(reused)) if &reused == id.iri()
+            ));
+            assert_eq!(store.list_wire_receipts(&id).unwrap(), [prior]);
+        }
+
+        let rig = rig();
+        check(rig.inner.store.as_ref());
+        check(&fl_core::mem::MemStore::default());
+        check(&fl_store::AnyStore::from(fl_store::FerroStore::in_memory()));
     }
 
     #[test]

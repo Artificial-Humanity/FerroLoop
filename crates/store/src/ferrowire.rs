@@ -1040,14 +1040,16 @@ impl RedbStore {
             Self::check_wire_journal_floor(&tx, WIRE_MSG_LOG, NEXT_WIRE_MSG_SEQ)?;
             Self::check_wire_journal_floor(&tx, WIRE_RCPT_LOG, NEXT_WIRE_RCPT_SEQ)?;
         }
-        if once {
+        if let Some(id) = &args.id
+            && (once || (enrollment.is_none() && args.to.is_group()))
+        {
             let table = tx.open_table(WIRE_MESSAGES).map_err(backend)?;
-            if table
-                .get(args.id.as_ref().unwrap().as_str())
-                .map_err(backend)?
-                .is_some()
-            {
-                return Ok(None);
+            if table.get(id.as_str()).map_err(backend)?.is_some() {
+                return if once {
+                    Ok(None)
+                } else {
+                    Err(StoreError::AlreadyExists(id.iri().clone()))
+                };
             }
         }
         raise_format(&tx, FORMAT_WITH_WIRE)?;

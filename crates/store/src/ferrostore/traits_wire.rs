@@ -314,11 +314,15 @@ impl<'a> PreparedWireSend<'a> {
                 }
             }
         }
-        if once
-            && doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, args.id.as_ref().unwrap().as_str())?
-                .is_some()
+        if let Some(id) = &args.id
+            && (once || (enrollment.is_none() && args.to.is_group()))
+            && doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, id.as_str())?.is_some()
         {
-            return Ok(None);
+            return if once {
+                Ok(None)
+            } else {
+                Err(StoreError::AlreadyExists(id.iri().clone()))
+            };
         }
         doc::raise_format(txn, FORMAT_WITH_WIRE)?;
         let (parent_thread, correlation_id) = match &args.reply_to {
