@@ -263,12 +263,14 @@ it("discards a startup load already in flight when a newer owner pairs", async (
   fireEvent.change(screen.getByRole("textbox", { name: "1-Hour Pairing Code" }), {
     target: { value: "FL-123456" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Pair with Code" }));
+  // Settle the new owner's load and its transcript effects before counting
+  // requests triggered by resolving the superseded startup load.
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pair with Code" })));
   const list = await openWorkflowList();
   expect(list.getByText("running")).toBeInTheDocument();
   const transcriptCalls = transcript.mock.calls.length;
 
-  await act(async () => finishStartup({ runs: [{ ...hub.run, status: "stale" }] }));
+  await act(async () => finishStartup({ runs: [{ ...hub.run, status: "failed" }] }));
 
   expect(list.getByText("running")).toBeInTheDocument();
   expect(transcript).toHaveBeenCalledTimes(transcriptCalls);

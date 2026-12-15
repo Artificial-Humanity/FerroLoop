@@ -1030,36 +1030,43 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   currentTargetRef.current = targetSessionOrAgent;
   const token = apiClient?.getToken();
   const principal = authority?.tier === "owner" ? authority.login : authority?.agent;
-  const operationRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, agentName, sessionId });
+  const readAuthEpochRef = React.useRef(getSessionSettingsAuthEpoch);
+  readAuthEpochRef.current = getSessionSettingsAuthEpoch;
+  const authEpoch = getSessionSettingsAuthEpoch?.();
+  const operationRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, authEpoch, agentName, sessionId });
   const authGeneration = React.useRef(0);
   const pendingQueueDispatches = React.useRef(new Set<string>());
   const unconfirmedQueueDispatches = React.useRef(new Set<string>());
   const previousOperation = operationRef.current;
   const authenticationChanged = previousOperation.apiClient !== apiClient ||
     previousOperation.token !== token || previousOperation.tier !== authority?.tier ||
-    previousOperation.principal !== principal;
+    previousOperation.principal !== principal || previousOperation.authEpoch !== authEpoch;
   if (authenticationChanged) {
     authGeneration.current += 1;
     pendingQueueDispatches.current = new Set();
     unconfirmedQueueDispatches.current = new Set();
   }
   if (authenticationChanged || previousOperation.agentName !== agentName || previousOperation.sessionId !== sessionId) {
-    operationRef.current = { apiClient, token, tier: authority?.tier, principal, agentName, sessionId };
+    operationRef.current = { apiClient, token, tier: authority?.tier, principal, authEpoch, agentName, sessionId };
   }
   const operation = operationRef.current;
+  const operationAuthGeneration = authGeneration.current;
   const mountedRef = React.useRef(false);
   React.useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+  const isCurrentAuthentication = React.useCallback(() =>
+    mountedRef.current && operationAuthGeneration === authGeneration.current &&
+    authEpoch !== null && readAuthEpochRef.current?.() === authEpoch && apiClient?.getToken() === token,
+  [operationAuthGeneration, authEpoch, apiClient, token]);
   const isCurrentOperation = React.useCallback(() =>
-    mountedRef.current && operationRef.current === operation && apiClient?.getToken() === token,
-  [operation, apiClient, token]);
+    operationRef.current === operation && isCurrentAuthentication(), [operation, isCurrentAuthentication]);
   const receiptForSession = (receipt?: PromptResponse) =>
     sessionId && receipt?.session_id && receipt.session_id !== sessionId ? undefined : receipt;
   const [, refreshQueueDispatches] = React.useReducer((revision: number) => revision + 1, 0);
   const [restoringQueuedDraft, setRestoringQueuedDraft] = React.useState(false);
-  const canManageQueue = authority?.tier === "owner";
+  const canManageQueue = authority?.tier === "owner" && authEpoch !== null;
   const queueDispatchKey = (id: string) => JSON.stringify([targetSessionOrAgent, id]);
   const draftRef = React.useRef({ promptText, attachments });
   draftRef.current = { promptText, attachments };
@@ -1067,9 +1074,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [submittingByTarget, setSubmittingByTarget] = React.useState<
     Record<string, number>
   >({});
-  const submitting = Boolean(
-    targetSessionOrAgent && (submittingByTarget[targetSessionOrAgent] ?? 0) > 0,
-  );
+  const submittingKey = JSON.stringify([operationAuthGeneration, targetSessionOrAgent]);
+  const submitting = Boolean(targetSessionOrAgent && submittingByTarget[submittingKey]);
   const beginTargetSubmitting = React.useCallback((targetKey: string) => {
     if (!targetKey) return;
     setSubmittingByTarget((prev) => ({
@@ -1583,7 +1589,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleCompactContext = async () => {
-    if (!canCompact) return;
+    if (!canCompact || !isCurrentOperation()) return;
     const submittedTarget = targetSessionOrAgent;
     setCompacting(true);
     setCompactFeedback(null);
@@ -1680,7 +1686,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const fetchTranscript = React.useCallback(async () => {
-    if (!apiClient || turns !== undefined) {
+    if (!apiClient || turns !== undefined || !isCurrentOperation()) {
       return;
     }
     const targetId = sessionId || agentName;
@@ -1901,7 +1907,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
-    if (!canManageQueue || !targetSessionOrAgent) return;
+    if (!canManageQueue || !targetSessionOrAgent || !isCurrentOperation()) return;
     const item = effectiveQueue.find((row) => row.id === promptId);
     const key = queueDispatchKey(promptId);
     const pending = pendingQueueDispatches.current;
@@ -1916,7 +1922,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         ? (await onSendQueuedNow(promptId)) as PromptResponse | undefined
         : await apiClient?.sendQueuedPromptNow(targetSessionOrAgent, promptId));
       if (!isCurrentOperation()) {
-        if (!hasPromptDeliveryAcceptance(receipt) && !isPromptDeliveryFailure(receipt)) unconfirmed.add(key);
+        if (isCurrentAuthentication() && !hasPromptDeliveryAcceptance(receipt) &&
+          !isPromptDeliveryFailure(receipt) && !isPromptQueued(receipt)) unconfirmed.add(key);
         return;
       }
       if (receipt && !onSendQueuedNow) applyQueueMetadata(receipt);
@@ -1934,16 +1941,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (!onSendQueuedNow && content && hasPromptDeliveryAcceptance(receipt)) appendConfirmedPrompt(content);
       scrollToBottom("smooth");
     } catch (err) {
-      if (!isKnownPromptRefusal(err)) unconfirmed.add(key);
+      if (isCurrentAuthentication() && !isKnownPromptRefusal(err)) unconfirmed.add(key);
       if (isCurrentOperation()) setSubmitError(isKnownPromptRefusal(err) ? err.message : UNCONFIRMED_PROMPT_DELIVERY);
     } finally {
       pending.delete(key);
-      if (mountedRef.current && pendingQueueDispatches.current === pending) refreshQueueDispatches();
+      if (isCurrentAuthentication()) refreshQueueDispatches();
     }
   };
 
   const handleCancelQueued = async (promptId: string) => {
-    if (!canManageQueue || !targetSessionOrAgent) return;
+    if (!canManageQueue || !targetSessionOrAgent || !isCurrentOperation()) return;
     const item = effectiveQueue.find((row) => row.id === promptId);
     const key = queueDispatchKey(promptId);
     if (pendingQueueDispatches.current.has(key) || item?.delivery_state === "sending") return;
@@ -1967,7 +1974,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const handleSaveEditedQueued = async (promptId: string) => {
     const trimmed = editingQueueText.trim();
-    if (!canManageQueue || !targetSessionOrAgent || !trimmed) return;
+    if (!canManageQueue || !targetSessionOrAgent || !trimmed || !isCurrentOperation()) return;
     try {
       if (onUpdateQueued) {
         await onUpdateQueued(promptId, trimmed);
@@ -1987,7 +1994,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const handleRestoreQueuedDraft = async (item: QueuedOperatorPrompt) => {
     const composerAvailable = () => !draftRef.current.promptText && !draftRef.current.attachments.length;
     if (!canManageQueue || !item.retained_as_draft || !targetSessionOrAgent || !restoredDraftKey ||
-      !apiClient || !composerAvailable() || submitting || restoringQueuedDraft) return;
+      !apiClient || !composerAvailable() || submitting || restoringQueuedDraft || !isCurrentOperation()) return;
     setRestoringQueuedDraft(true);
     setSubmitError(null);
     try {
@@ -2018,12 +2025,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const canSend =
     (promptText.trim().length > 0 || attachments.length > 0) &&
-    !submitting &&
+    !submitting && authEpoch !== null &&
     Boolean(targetSessionOrAgent);
 
   const submitPrompt = async () => {
     const trimmedPrompt = promptText.trim();
-    if ((!trimmedPrompt && attachments.length === 0) || submitting || !targetSessionOrAgent) return;
+    if (!canSend || !isCurrentOperation()) return;
     const payload: PromptRequest = {
       prompt: trimmedPrompt || "Attached file(s).",
       urgency: "normal",
@@ -2034,8 +2041,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const submittedTarget = targetSessionOrAgent;
     const submittedDraftKey = draftKey;
     const submittedDraft = sessionDraftMemory.get(submittedDraftKey);
-    const submittedAuthGeneration = authGeneration.current;
-    beginTargetSubmitting(submittedTarget);
+    beginTargetSubmitting(submittingKey);
     setSubmitError(null);
     try {
       const receipt = receiptForSession(onSendPrompt
@@ -2044,8 +2050,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (!isCurrentOperation()) {
         // A confirmed receipt can retire its own unchanged inactive draft.
         // Returning to that target creates a new active selection.
-        if (mountedRef.current && currentTargetRef.current !== submittedTarget &&
-          authGeneration.current === submittedAuthGeneration && apiClient?.getToken() === token &&
+        if (isCurrentAuthentication() && currentTargetRef.current !== submittedTarget &&
           sessionDraftMemory.get(submittedDraftKey) === submittedDraft &&
           (hasPromptDeliveryAcceptance(receipt) || isPromptQueued(receipt))) {
           clearSessionDraft(submittedDraftKey);
@@ -2070,7 +2075,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     } catch (err) {
       if (isCurrentOperation()) setSubmitError(isKnownPromptRefusal(err) ? err.message : UNCONFIRMED_PROMPT_DELIVERY);
     } finally {
-      if (mountedRef.current) endTargetSubmitting(submittedTarget);
+      if (mountedRef.current) endTargetSubmitting(submittingKey);
     }
   };
 

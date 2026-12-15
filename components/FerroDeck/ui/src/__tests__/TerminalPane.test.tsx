@@ -315,7 +315,10 @@ describe("Quick Command receipts", () => {
     expect(input).toHaveValue("fl status");
     expect(button).toBeDisabled();
 
-    frame("error", { ...request, code: 503, message: "Terminal input backlog is full" });
+    frame("error", {
+      session_id: request.session_id, request_id: request.request_id,
+      status: 503, code: "input_backlog_full", message: "Terminal input backlog is full",
+    });
     expect(input).toHaveValue("fl status");
     expect(button).toBeEnabled();
     expect(screen.getByRole("status")).toHaveTextContent("Terminal input backlog is full");

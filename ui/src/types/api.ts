@@ -2110,7 +2110,8 @@ export interface TerminalInputReceiptPayload {
 export interface TerminalInputErrorPayload {
   session_id?: string;
   request_id?: string;
-  code: number;
+  status: number;
+  code?: string;
   message: string;
 }
 
