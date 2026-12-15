@@ -15,7 +15,8 @@
 //!   no free slot is refused.
 //! * Client input goes through a per-session stdin writer task fed by a bounded channel
 //!   ([`STDIN_QUEUE_FRAMES`] frames and [`STDIN_QUEUE_BYTES`] bytes). `input` only enqueues and
-//!   never waits on the child. A frame that does not fit is refused whole with a 503 `error`
+//!   never waits on the child. An optional `request_id` requests an `input_accepted` receipt
+//!   for enqueue only, or a correlated refusal. A frame that does not fit is refused whole with a 503 `error`
 //!   frame (the input is dropped, the session stays alive and the client may retry). A write
 //!   that makes no progress for [`STDIN_WRITE_TIMEOUT`] closes the session from the writer task:
 //!   a 504 `error` frame, then `exited`.
@@ -372,7 +373,11 @@ impl TerminalManager {
         event: &str,
         data: &Value,
     ) -> Vec<HubWsFrame> {
-        if !authority.is_owner() || !enable_terminal {
+        let allowed = authority.is_owner() && enable_terminal;
+        if event == "input" {
+            return self.handle_input(data, allowed);
+        }
+        if !allowed {
             return vec![error_frame(
                 403,
                 None,
@@ -382,7 +387,6 @@ impl TerminalManager {
 
         match event {
             "open" => self.handle_open(default_cwd, data).await,
-            "input" => self.handle_input(data),
             "resize" => vec![self.handle_resize(data)],
             "close" => self.handle_close(data).await,
             other => vec![error_frame(
@@ -690,7 +694,7 @@ impl TerminalManager {
     /// not fit its bounded queue is dropped whole with a 503 `error` frame; the session stays
     /// alive and the client may retry. A child that stops reading is detected by the writer
     /// task, which closes the session with a 504 `error` frame followed by `exited`.
-    fn handle_input(&mut self, data: &Value) -> Vec<HubWsFrame> {
+    fn handle_input(&mut self, data: &Value, allowed: bool) -> Vec<HubWsFrame> {
         #[derive(Debug, Deserialize, Default)]
         struct InputPayload {
             #[serde(default)]
@@ -699,39 +703,83 @@ impl TerminalManager {
             data: String,
         }
 
+        // Read the correlation fields separately so a malformed command or a closed shell
+        // can still be matched to its draft. Never redirect a command to the only other shell.
+        let requested = data["session_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let request_id = data["request_id"].as_str();
+        let refuse = |status, code: &str, key: Option<&str>, message: &str| {
+            let mut frame = error_frame(status, key, message);
+            if let Some(id) = request_id {
+                frame.data["request_id"] = json!(id);
+                frame.data["session_id"] = json!(requested);
+                frame.data["code"] = json!(code);
+            }
+            vec![frame]
+        };
+        if !allowed {
+            return refuse(
+                403,
+                "forbidden",
+                None,
+                "owner authority required for terminal sessions",
+            );
+        }
+        if !data["request_id"].is_null()
+            && (request_id.is_none_or(|id| id.trim().is_empty()) || requested.is_none())
+        {
+            return refuse(
+                400,
+                "invalid_input",
+                None,
+                "a command requires a session_id and a nonempty string request_id",
+            );
+        }
         let payload: InputPayload = match serde_json::from_value(data.clone()) {
             Ok(p) => p,
             Err(e) => {
-                return vec![error_frame(
+                return refuse(
                     400,
+                    "invalid_input",
                     None,
-                    format!("invalid terminal input payload: {e}"),
-                )];
+                    &format!("invalid terminal input payload: {e}"),
+                );
             }
         };
 
         let Some(key) = self.resolve_session_key(payload.session_id.as_deref()) else {
-            return vec![error_frame(404, None, "terminal session not found")];
+            return refuse(404, "session_not_found", None, "terminal session not found");
         };
         if payload.data.is_empty() {
+            if request_id.is_some() {
+                return refuse(400, "invalid_input", Some(&key), "terminal input is empty");
+            }
             return Vec::new();
         }
 
-        let Some(session) = self.sessions.get(&key) else {
-            return Vec::new();
-        };
+        let session = &self.sessions[&key];
         match session.input.try_enqueue(payload.data.into_bytes()) {
-            Ok(()) => Vec::new(),
-            Err(InputRefused::Full) => vec![error_frame(
+            Ok(()) => match request_id {
+                Some(id) => vec![terminal_frame(
+                    "input_accepted",
+                    json!({ "session_id": key, "request_id": id }),
+                )],
+                None => Vec::new(),
+            },
+            Err(InputRefused::Full) => refuse(
                 503,
+                "input_backlog_full",
                 Some(&key),
                 "terminal input backlog is full; the input was dropped, retry once the process has read its input",
-            )],
-            Err(InputRefused::Closed) => vec![error_frame(
+            ),
+            Err(InputRefused::Closed) => refuse(
                 500,
+                "stdin_closed",
                 Some(&key),
                 "terminal stdin is closed (the process exited or the session is closing)",
-            )],
+            ),
         }
     }
 
@@ -1624,6 +1672,51 @@ mod tests {
                 "a dead writer must answer closed for {len} bytes"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn quick_command_receipts_follow_the_requested_shell_and_enqueue_result() {
+        let mut w = Wire::new();
+        let input = json!({"session_id": "shell", "request_id": "cmd-1", "data": "hello\n"});
+        let disabled = w
+            .mgr
+            .handle_frame(&owner(), false, Path::new("."), "input", &input)
+            .await;
+        assert_eq!(disabled[0].data["request_id"], "cmd-1");
+        assert_eq!(disabled[0].data["session_id"], "shell");
+        assert_eq!(disabled[0].data["status"], 403);
+
+        assert_eq!(w.open_shell("shell", "exec cat").await.event, "opened");
+        let reply = w.call("input", input.clone()).await;
+        assert_eq!(reply.len(), 1);
+        assert_eq!(reply[0].channel, "terminal");
+        assert_eq!(reply[0].event, "input_accepted");
+        assert_eq!(
+            reply[0].data,
+            json!({"session_id":"shell", "request_id":"cmd-1"})
+        );
+        assert!(w.call("input", json!({"data":"legacy\n"})).await.is_empty());
+        for (id, data, status) in [
+            ("old-shell", json!("late"), 404),
+            ("shell", json!(true), 400),
+            ("shell", json!(""), 400),
+            ("shell", json!("x".repeat(STDIN_QUEUE_BYTES + 1)), 503),
+        ] {
+            let reply = w
+                .call(
+                    "input",
+                    json!({"session_id": id, "request_id":"cmd-2", "data": data}),
+                )
+                .await;
+            assert_eq!(reply.len(), 1);
+            assert_eq!(reply[0].event, "error");
+            assert_eq!(reply[0].data["session_id"], id);
+            assert_eq!(reply[0].data["request_id"], "cmd-2");
+            assert_eq!(reply[0].data["status"], status);
+            assert!(reply[0].data["code"].is_string());
+            assert!(reply[0].data["message"].is_string());
+        }
+        w.mgr.shutdown_all().await;
     }
 
     #[tokio::test]
