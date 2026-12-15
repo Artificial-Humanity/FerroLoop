@@ -1892,21 +1892,33 @@ pub fn read_session_context_usage_from_snapshot(
     }
 
     let sessions = discover_sessions_impl(snap, home_override, false);
-    let mut tpath_opt = sessions
+    let path = sessions
         .iter()
         .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
         .and_then(|s| s.transcript_path.clone());
-
-    if tpath_opt.is_none() {
-        let home = home_override
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        if let Some(ref h) = home {
-            tpath_opt = find_transcript_file_in_home(h, trimmed);
-        }
+    match path {
+        Some(path) => context_usage_from_path(path.into()),
+        None => read_native_context_usage(trimmed, home_override),
     }
+}
 
-    let tpath = PathBuf::from(tpath_opt?);
+// Prompt targets already resolved the caller's alias. Never reinterpret the
+// native ID as a persona, even if its own transcript is absent or unreadable.
+fn native_transcript_path(id: &str, home_override: Option<&Path>) -> Option<PathBuf> {
+    let home = home_override
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    find_transcript_file_in_home(&home, id).map(PathBuf::from)
+}
+
+pub(crate) fn read_native_context_usage(
+    id: &str,
+    home_override: Option<&Path>,
+) -> Option<SessionContextUsage> {
+    context_usage_from_path(native_transcript_path(id, home_override)?)
+}
+
+fn context_usage_from_path(tpath: PathBuf) -> Option<SessionContextUsage> {
     if tpath.file_name().and_then(|s| s.to_str()) == Some("chat_history.jsonl")
         && let Some(dir) = tpath.parent()
     {
@@ -2134,11 +2146,15 @@ pub fn read_session_transcript_from_snapshot(
         }
     }
 
-    let home = home_override
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    if let Some(ref h) = home
-        && let Some(tpath) = find_transcript_file_in_home(h, trimmed)
+    read_native_transcript(trimmed, snap, home_override)
+}
+
+pub(crate) fn read_native_transcript(
+    id: &str,
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+) -> Vec<TranscriptTurn> {
+    if let Some(tpath) = native_transcript_path(id, home_override)
         && let Ok(raw) = read_transcript(tpath)
     {
         let turns = parse_jsonl_transcript(&raw);
@@ -2148,7 +2164,7 @@ pub fn read_session_transcript_from_snapshot(
     }
 
     for attempt in &snap.attempts {
-        if attempt.id == trimmed || attempt.record_str == trimmed {
+        if attempt.id == id || attempt.record_str == id {
             return vec![TranscriptTurn {
                 index: 0,
                 role: "assistant".to_string(),

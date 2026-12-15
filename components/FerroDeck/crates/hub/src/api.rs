@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,7 @@ use crate::cloud_adapters;
 use crate::discovery::{
     DiscoveryStoreSnapshot, discover_route_sessions_without_model_info,
     discover_sessions_from_snapshot, discover_sessions_with_routes, list_git_worktrees,
-    read_session_context_usage_from_snapshot, read_session_quota_usage_with_home,
+    read_native_context_usage, read_native_transcript, read_session_quota_usage_with_home,
     read_session_transcript_from_snapshot, read_worktree_diff, scan_cargo_architecture_conformance,
     snapshot_discovery_store,
 };
@@ -98,7 +98,7 @@ use crate::session_actions::{
 };
 use crate::settings;
 pub use crate::{HubState, QueuedOperatorPrompt, SavedPromptAttachment};
-use crate::{HubStoreGuard, PromptRoute, PromptTarget, PromptTranscript, QueueSnapshot};
+use crate::{HubStoreGuard, PromptRoute, PromptTarget, QueueSnapshot};
 use crate::{
     PromptAcceptance, PromptDelivery, PromptDeliveryError, QueueChange, QueueMutationError,
 };
@@ -3901,9 +3901,7 @@ fn handle_dynamic_api_routes(
                     _ => all_turns,
                 };
                 let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
-                let context_usage = target
-                    .transcript_id()
-                    .and_then(|id| read_session_context_usage_from_snapshot(id, &snap, home));
+                let context_usage = read_native_context_usage(canonical_id, home);
                 let quota_usage =
                     read_session_quota_usage_with_home(canonical_id, home).or_else(|| {
                         if canonical_id == &session_id {
@@ -4163,9 +4161,42 @@ pub(crate) fn resolve_prompt_target(
     snap: &DiscoveryStoreSnapshot,
     raw: &str,
 ) -> PromptTarget {
-    let (sessions, routes) =
-        discover_sessions_with_routes(snap, state.config.home_override.as_deref(), false);
-    prompt_target(&sessions, &routes, &state.physical_prompt_keys(), raw)
+    PromptDiscovery::load(state, snap).target(raw)
+}
+
+// Share the discovery view across a drain or bulk reset. Queue membership is
+// evaluated against this view under the queue lock, with no discovery I/O.
+pub(crate) struct PromptDiscovery {
+    sessions: Vec<crate::DiscoveredSessionSummary>,
+    routes: RouteTable,
+}
+
+impl PromptDiscovery {
+    fn load(state: &HubState, snap: &DiscoveryStoreSnapshot) -> Arc<Self> {
+        let (sessions, routes) =
+            discover_sessions_with_routes(snap, state.config.home_override.as_deref(), false);
+        Arc::new(Self { sessions, routes })
+    }
+
+    fn target(self: &Arc<Self>, raw: &str) -> PromptTarget {
+        let id = raw.trim();
+        let Some(session) = prompt_session(&self.sessions, &self.routes, id) else {
+            // Offline or ambiguous keys remain individually recoverable by the owner.
+            return PromptTarget::unresolved(id);
+        };
+        let route = session
+            .persona
+            .as_deref()
+            .and_then(|name| self.routes.get(name))
+            .map(|entry| PromptRoute(Arc::new(entry.route.clone())));
+        PromptTarget {
+            canonical: session.id.clone(),
+            persona: session.persona.clone(),
+            route,
+            requested: id.to_owned(),
+            discovery: Some(Arc::clone(self)),
+        }
+    }
 }
 
 // A native ID owns its exact spelling, including when another session uses it
@@ -4197,66 +4228,13 @@ fn prompt_session<'a>(
     matches.next().is_none().then_some(session)
 }
 
-fn prompt_target(
-    sessions: &[crate::DiscoveredSessionSummary],
-    routes: &RouteTable,
-    physical_keys: &BTreeSet<String>,
-    raw: &str,
-) -> PromptTarget {
-    let id = raw.trim();
-    let session = prompt_session(sessions, routes, id);
-    let canonical = session.map_or(id, |s| s.id.as_str());
-    // The readers also accept personas. Never use a different session's file.
-    // Only hold auto-drain if we cannot distinguish two actual transcripts.
-    let transcript = if sessions.iter().any(|s| {
-        s.id != canonical && s.persona.as_deref() == Some(canonical) && s.transcript_path.is_some()
-    }) {
-        if session.is_some_and(|s| s.transcript_path.is_some()) {
-            PromptTranscript::Ambiguous
-        } else {
-            PromptTranscript::Absent
-        }
-    } else {
-        PromptTranscript::Canonical
-    };
-    let Some(session) = session else {
-        // Offline or ambiguous keys remain individually recoverable by the owner.
-        return PromptTarget {
-            transcript,
-            ..PromptTarget::unresolved(id)
-        };
-    };
-    let persona = session.persona.clone();
-    let route = persona
-        .as_deref()
-        .and_then(|name| routes.get(name))
-        .map(|entry| PromptRoute(std::sync::Arc::new(entry.route.clone())));
-    let mut keys = BTreeSet::from([session.id.clone(), id.to_owned()]);
-    for key in physical_keys.iter().chain(&persona) {
-        // Include legacy spellings only when they resolve back to this target.
-        if (persona
-            .as_ref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(key))
-            || route
-                .as_ref()
-                .is_some_and(|r| route_matches_session_id(r, key)))
-            && prompt_session(sessions, routes, key).is_some_and(|s| s.id == session.id)
-        {
-            keys.insert(key.clone());
-        }
-    }
-    PromptTarget {
-        canonical: session.id.clone(),
-        persona,
-        route,
-        keys,
-        transcript,
-    }
-}
-
 impl PromptTarget {
-    fn transcript_id(&self) -> Option<&str> {
-        matches!(self.transcript, PromptTranscript::Canonical).then_some(&self.canonical)
+    pub(crate) fn matches_key(&self, key: &str) -> bool {
+        key == self.canonical
+            || self.discovery.as_ref().is_some_and(|view| {
+                prompt_session(&view.sessions, &view.routes, key)
+                    .is_some_and(|s| s.id == self.canonical)
+            })
     }
 
     fn turns(
@@ -4264,9 +4242,7 @@ impl PromptTarget {
         snap: &DiscoveryStoreSnapshot,
         home: Option<&Path>,
     ) -> Vec<crate::TranscriptTurn> {
-        self.transcript_id()
-            .map(|id| read_session_transcript_from_snapshot(id, snap, home))
-            .unwrap_or_default()
+        read_native_transcript(&self.canonical, snap, home)
     }
 }
 
@@ -4572,11 +4548,10 @@ pub fn drain_ready_session_queues(state: &HubState) {
         snapshot_discovery_store(&store)
     };
     let home = state.config.home_override.as_deref();
-    let (sessions, routes) = discover_sessions_with_routes(&snap, home, false);
-    let physical_keys = state.physical_prompt_keys();
+    let discovery = PromptDiscovery::load(state, &snap);
     let mut seen = BTreeSet::new();
     for session_id in keys {
-        let target = prompt_target(&sessions, &routes, &physical_keys, &session_id);
+        let target = discovery.target(&session_id);
         if !seen.insert(target.canonical.clone()) {
             continue;
         }
@@ -4850,7 +4825,6 @@ fn handle_post_session_prompt(
 
     let Some(mut claim) = claim else {
         let (item, QueueSnapshot { queue, unconfirmed }) = state.enqueue_prompt(
-            canonical_session_id,
             &target,
             prompt_text,
             effective_body,
@@ -5007,44 +4981,28 @@ fn handle_post_session_clear(
         }
     };
 
-    let (canonical_id, persona) = resolve_session_target(state, session_id);
-    match reset_session(
-        state,
-        authority.actor_name(),
-        session_id,
-        &canonical_id,
-        persona.as_deref(),
-        mode,
-    ) {
+    let target = resolve_prompt_target(state, &load_discovery_snapshot(state), session_id);
+    match reset_session(state, authority.actor_name(), &target, mode) {
         Ok(data) => HttpResponse::json(200, data),
         Err((status, error)) => HttpResponse::json(status, json!({ "error": error })),
     }
 }
 
 /// Clear or reforge one session: drop its queued prompts, build the reforge prompt, and reset
-/// the live vendor route. `mode` is `"clear"` or `"reforge"`. `raw_session_id` is the id the
-/// caller used (its queue is dropped too); `canonical_id` and `persona` come from
-/// [`resolve_session_target`]. Returns the response body, or `(status, error)`: 404 when there
+/// the live vendor route. `mode` is `"clear"` or `"reforge"`.
+/// Returns the response body, or `(status, error)`: 404 when there
 /// is no agent record (reforge) or no live route, 502 when the dispatch itself fails.
 /// Shared by the single-session clear handler and the bulk action.
 fn reset_session(
     state: &HubState,
     actor: &str,
-    raw_session_id: &str,
-    canonical_id: &str,
-    persona: Option<&str>,
+    target: &PromptTarget,
     mode: &str,
 ) -> Result<Value, (u16, String)> {
-    state.clear_session_prompt_queue(canonical_id);
-    if raw_session_id != canonical_id {
-        state.clear_session_prompt_queue(raw_session_id);
-    }
-    if let Some(name) = persona
-        && name != canonical_id
-        && name != raw_session_id
-    {
-        state.clear_session_prompt_queue(name);
-    }
+    let canonical_id = target.canonical.as_str();
+    let raw_session_id = target.requested.as_str();
+    let persona = target.persona.as_deref();
+    state.clear_prompt_queue(target);
     // The session starts over, so a model the operator chose for the old run no longer applies.
     for key in [Some(canonical_id), Some(raw_session_id), persona]
         .into_iter()
@@ -5332,21 +5290,20 @@ fn handle_post_session_bulk_action(
     }
 
     let snap = load_discovery_snapshot(state);
-    let (sessions, routes) =
-        discover_sessions_with_routes(&snap, state.config.home_override.as_deref(), false);
+    let discovery = PromptDiscovery::load(state, &snap);
     let actor = authority.actor_name();
     let mut results = Vec::new();
-    for session in sessions.iter().filter(|s| s.source == "route") {
+    for session in discovery.sessions.iter().filter(|s| s.source == "route") {
         let id = &session.id;
         let persona = session.persona.as_deref();
         let outcome: Result<(), String> = match action.as_str() {
             "compact" => {
                 let admitted = persona
-                    .and_then(|name| routes.get(name))
+                    .and_then(|name| discovery.routes.get(name))
                     .map(|entry| &entry.route);
                 compact_session(state, actor, id, persona, admitted)
             }
-            mode => reset_session(state, actor, id, id, persona, mode)
+            mode => reset_session(state, actor, &discovery.target(id), mode)
                 .map(|_| ())
                 .map_err(|(_, error)| error),
         };
