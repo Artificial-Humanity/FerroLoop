@@ -554,9 +554,17 @@ where
             let Some(route) = local_routes.get(&receipt.recipient_id) else {
                 continue;
             };
-            let status = match dispatch_to_route(route, message) {
-                Ok(()) => DeliveryStatus::Acked,
-                Err(_) => DeliveryStatus::Pending,
+            let status = if message
+                .deadline_at
+                .as_ref()
+                .is_some_and(|deadline| deadline <= &now_at())
+            {
+                DeliveryStatus::Expired
+            } else {
+                match dispatch_to_route(route, message) {
+                    Ok(()) => DeliveryStatus::Acked,
+                    Err(_) => DeliveryStatus::Pending,
+                }
             };
             let observed = self.store.update_wire_receipt_for_recipient_id(
                 &message.id,
@@ -2176,6 +2184,65 @@ mod tests {
                 io::ErrorKind::WouldBlock
             );
         }
+    }
+
+    #[test]
+    fn reserved_group_offer_expires_while_waiting_for_dispatch() {
+        let rig = rig();
+        let inner = &rig.inner;
+        group_agent(inner.store.as_ref(), "recipient");
+        let listener = group_webhook(&rig, "recipient");
+        let id = MessageId(Iri::parse("urn:fl:message:group-expired-at-dispatch").unwrap());
+
+        std::thread::scope(|scope| {
+            let dispatch = lock(&inner.dispatch_gate);
+            let deadline = At::from_unix_millis(now_at().unix_millis() + 1_000);
+            let mut args = send_args("expiring group offer", "private fixture", 10);
+            args.to = WireAddress::All;
+            args.id = Some(id.clone());
+            args.deadline_at = Some(deadline.clone());
+            let send = scope.spawn(move || inner.handle_local_request(LocalRequest::Send { args }));
+
+            let PeerFrame::Publish { receipts, .. } =
+                rig.observed.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected the publication to carry the group reservation");
+            };
+            let [reservation]: [DeliveryReceipt; 1] = receipts.try_into().unwrap();
+            assert_eq!(reservation.status, DeliveryStatus::Pending);
+            assert_eq!(reservation.attempts, 1);
+            assert!(reservation.updated_at < deadline);
+            assert_eq!(
+                inner.store.list_wire_receipts(&id).unwrap(),
+                [reservation.clone()]
+            );
+
+            let timeout = Instant::now() + Duration::from_secs(2);
+            while now_at() < deadline {
+                assert!(
+                    Instant::now() < timeout,
+                    "group fixture deadline did not elapse"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(dispatch);
+            let (response, _) = send.join().unwrap();
+            assert!(matches!(response, LocalResponse::Sent { .. }));
+
+            let PeerFrame::ReceiptUpdate { receipt: expired } =
+                rig.observed.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected the group expiration receipt update");
+            };
+            assert_eq!(expired.recipient_id, reservation.recipient_id);
+            assert_eq!(expired.status, DeliveryStatus::Expired);
+            assert_eq!(expired.attempts, 1);
+            assert_eq!(inner.store.list_wire_receipts(&id).unwrap(), [expired]);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        });
     }
 
     #[test]
