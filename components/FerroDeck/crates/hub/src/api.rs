@@ -4231,25 +4231,32 @@ impl PromptDiscovery {
     fn teardown_target<'a>(
         self: &Arc<Self>,
         target: &'a SessionTarget,
+        registration: Option<&PromptRoute>,
     ) -> Option<(&'a str, PromptTarget)> {
         let persona = target.persona.as_str();
-        let Some(entry) = self.routes.get(persona) else {
+        let Some(route) = registration else {
             return prompt_session(&self.sessions, &self.routes, persona)
                 .is_none()
                 .then(|| (persona, PromptTarget::unresolved(persona)));
         };
-        if !target.matches_route(&entry.route) {
+        if !target.matches_route(route) {
             return None;
         }
-        let session = self
-            .sessions
-            .iter()
-            .find(|s| s.persona.as_deref() == Some(persona))?;
-        let key = match entry.route {
+        let key = match **route {
             VendorRoute::Webhook { .. } => persona,
             _ => &target.session_id,
         };
-        Some((key, self.target(&session.id)))
+        let canonical = crate::discovery::route_session_id(persona, route);
+        Some((
+            key,
+            PromptTarget {
+                requested: canonical.clone(),
+                canonical,
+                persona: Some(persona.to_owned()),
+                route: Some(route.clone()),
+                discovery: Some(Arc::clone(self)),
+            },
+        ))
     }
 
     fn target(self: &Arc<Self>, raw: &str) -> PromptTarget {
@@ -4262,7 +4269,7 @@ impl PromptDiscovery {
             .persona
             .as_deref()
             .and_then(|name| self.routes.get(name))
-            .map(|entry| PromptRoute(Arc::new(entry.route.clone())));
+            .map(|entry| PromptRoute::capture(&entry.route));
         PromptTarget {
             canonical: session.id.clone(),
             persona: session.persona.clone(),
@@ -4405,47 +4412,58 @@ pub(crate) fn stub_prompt_transport(result: Result<(), String>) {
 
 fn dispatch_operator_prompt_for_session(
     state: &HubState,
-    admitted: Option<&VendorRoute>,
-    persona: Option<&str>,
-    fallback_session_id: &str,
+    target: &PromptTarget,
     sender_name: &str,
     effective_body: &str,
-    decommission: Option<&lifecycle::DecommissionPin>,
+    queued: Option<&crate::QueuedOperatorPrompt>,
 ) -> PromptDelivery {
     #[cfg(test)]
     if let Some(f) = BEFORE_PROMPT_LOOKUP.with(|next| next.borrow_mut().take()) {
         f();
     }
-    let Some(saved) = admitted else {
+    let Some(saved) = &target.route else {
         return Err(PromptDeliveryError::Refused(format!(
-            "no verified route at admission for `{fallback_session_id}`"
+            "no verified route at admission for `{}`",
+            target.canonical
         )));
     };
-    let route = vendor_route_for_session(state, persona, fallback_session_id)
-        .map_err(PromptDeliveryError::Refused)?;
-    // Both routes already include discovery's Antigravity CLI path, if available.
-    if saved != &route {
+    if queued.is_some_and(|item| {
+        item.route.as_ref() != Some(saved)
+            || item.persona != target.persona
+            || item.session_id != target.canonical
+    }) {
         return Err(PromptDeliveryError::Refused(
             "Session registration changed since admission.".into(),
         ));
     }
-    // A reprepare or re-spin can keep the same route. Check the generation
-    // at dispatch, after the lookup, and release the store before transport.
-    if let Some(pin) = decommission
-        && !state
-            .open_store()
-            .is_ok_and(|store| pin.current(&*store).unwrap_or(false))
-    {
-        return Err(PromptDeliveryError::Refused(
-            "Decommission preparation is no longer current.".into(),
-        ));
-    }
-    let dispatch = || match &route {
+    // A fresh lookup can only veto the admitted registration. Release the
+    // store before probing the pane and before entering the transport.
+    let validate = || {
+        let current =
+            vendor_route_for_session(state, target.persona.as_deref(), &target.canonical)?;
+        if current != **saved {
+            return Err("Session registration changed since admission.".to_owned());
+        }
+        if let Some(pin) = queued.and_then(|item| item.decommission.as_ref())
+            && (!pin.matches(saved)
+                || !state
+                    .open_store()
+                    .is_ok_and(|store| pin.current(&*store).unwrap_or(false)))
+        {
+            return Err("Decommission preparation is no longer current.".to_owned());
+        }
+        if !saved.pane_unchanged() {
+            return Err("Session pane changed since admission.".to_owned());
+        }
+        Ok(())
+    };
+    let route = &**saved;
+    let dispatch = || match route {
         VendorRoute::Codex { thread_id, cwd } => {
             dispatch_codex_queue(thread_id, cwd.as_deref(), effective_body)
         }
         // Other pinned Wire transports expose no proof of zero submission.
-        _ => dispatch_operator_prompt_to_route(&route, sender_name, effective_body)
+        _ => dispatch_operator_prompt_to_route(route, sender_name, effective_body)
             .map_err(PromptDeliveryError::Unconfirmed),
     };
     #[cfg(test)]
@@ -4456,7 +4474,9 @@ fn dispatch_operator_prompt_for_session(
                 send().map_err(PromptDeliveryError::Unconfirmed)
             })
     };
+    validate().map_err(PromptDeliveryError::Refused)?;
     dispatch()?;
+    validate().map_err(PromptDeliveryError::Unconfirmed)?;
     Ok(match route {
         fl_wire::identity::VendorRoute::Codex { .. } => PromptAcceptance::VendorQueued,
         _ => PromptAcceptance::TransportAccepted,
@@ -4636,21 +4656,15 @@ fn dispatch_claimed_prompt(
     let item = claim.item.as_ref().expect("queued dispatch");
     let persona = target.persona.as_deref().or(item.persona.as_deref());
     let accepted_at = stamp::now().to_string();
-    let pane = target.live_pane();
     let result = dispatch_operator_prompt_for_session(
         state,
-        item.route
-            .as_deref()
-            .filter(|_| item.decommission.is_none() || item.persona == target.persona)
-            .filter(|saved| target.route.as_deref() == Some(*saved)),
-        persona,
-        &target.canonical,
+        target,
         &item.by,
         &item.effective_body,
-        item.decommission.as_ref(),
+        Some(item),
     );
     let busy = if result.is_ok() {
-        state.record_dispatch_with_pane(target, turns, false, pane);
+        state.record_prompt_dispatch(target, turns, false);
         true
     } else {
         state.prompt_busy(target, turns)
@@ -5020,15 +5034,7 @@ fn handle_post_session_prompt(
 
     let accepted_at = stamp::now().to_string();
     let result = claim.dispatch_direct(&turns, || {
-        dispatch_operator_prompt_for_session(
-            state,
-            target.route.as_deref(),
-            target_persona.as_deref(),
-            canonical_session_id,
-            &sender_name,
-            &effective_body,
-            None,
-        )
+        dispatch_operator_prompt_for_session(state, &target, &sender_name, &effective_body, None)
     });
     let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
     let data = with_operator_delivery(
@@ -5246,10 +5252,11 @@ fn handle_post_session_interrupt(
     let persona = entry.persona.as_str();
     let canonical_id = crate::discovery::route_session_id(persona, &entry.route);
     let unique = view.unique_native_id(persona, &canonical_id);
+    let saved = PromptRoute::capture(&entry.route);
     let target = PromptTarget {
         canonical: canonical_id.clone(),
         persona: Some(persona.to_owned()),
-        route: Some(PromptRoute(Arc::new(entry.route.clone()))),
+        route: Some(saved.clone()),
         requested: session_id.to_owned(),
         discovery: Some(Arc::clone(&view)),
     };
@@ -5271,22 +5278,29 @@ fn handle_post_session_interrupt(
     // A running record names a reusable window, not the registration occupying it.
     // Only the selected route (including Claude's live key-file pane) can supply a target.
     let vendor = route_vendor(&route);
-    let live_pane = fl_wire::dispatcher::claude_route_live_pane(&route);
-    if let Some(pane) = &live_pane
-        && !state.interrupt_pane_matches(&target, pane)
-    {
+    if !saved.pane_unchanged() || (saved.pane.is_some() && !state.interrupt_pane_matches(&target)) {
         return HttpResponse::json(
             409,
             json!({"error":"Claude pane changed since prompt delivery"}),
         );
     }
-    let method =
-        match session_actions::interrupt_route(&lifecycle_env(state), &route, live_pane.as_deref())
-        {
-            Ok(method) => method,
-            Err(e) => return HttpResponse::json(502, json!({ "error": e })),
-        };
-    state.clear_interrupted(&target, unique, live_pane.as_deref());
+    let method = match session_actions::interrupt_route(
+        &lifecycle_env(state),
+        &route,
+        saved.pane.as_deref(),
+    ) {
+        Ok(method) => method,
+        Err(e) => return HttpResponse::json(502, json!({ "error": e })),
+    };
+    if !vendor_route_for_session(state, Some(persona), &canonical_id)
+        .is_ok_and(|current| current == route && saved.pane_unchanged())
+    {
+        return HttpResponse::json(
+            409,
+            json!({"error":"Session changed during interrupt. Check the session before retrying."}),
+        );
+    }
+    state.clear_interrupted(&target, unique);
     let data = json!({
         "session_id": canonical_id,
         "interrupted": true,
@@ -5619,15 +5633,7 @@ fn dispatch_immediate_prompt(
     };
     let turns = target.turns(snap, state.config.home_override.as_deref());
     claim.dispatch_direct(&turns, || {
-        dispatch_operator_prompt_for_session(
-            state,
-            target.route.as_deref(),
-            target.persona.as_deref(),
-            &target.canonical,
-            actor,
-            body,
-            None,
-        )
+        dispatch_operator_prompt_for_session(state, target, actor, body, None)
     })
 }
 
@@ -5755,6 +5761,7 @@ fn handle_post_session_decommission(
                 &*store,
                 &target,
                 &discovery.routes,
+                selected.route.as_ref(),
                 by,
                 caller,
             ) {
@@ -5773,8 +5780,17 @@ fn handle_post_session_decommission(
             prepared.finish(&*store, &env, dispatched)
         }
         DecommissionMode::Teardown => {
-            let native = discovery.teardown_target(&target);
             let pinned = files.pin(&target, &discovery.routes);
+            if selected.route.is_some() && selected.route != pinned.selected {
+                return lifecycle_error_response(&LifecycleError::Conflict(
+                    "Session registration changed before teardown.".into(),
+                ));
+            }
+            let native = discovery.teardown_target(&target, pinned.selected.as_ref());
+            let removed_from_wire = pinned
+                .selected
+                .as_deref()
+                .is_none_or(|route| !target.matches_route(route));
             #[cfg(test)]
             if let Some(replace) = BEFORE_TEARDOWN.with(|next| next.take()) {
                 replace();
@@ -5787,25 +5803,33 @@ fn handle_post_session_decommission(
                 caller,
                 || archive_session_artifacts(state, &target, &discovered_id, artifact_candidates),
                 |key| {
-                    if key == target.session_id {
-                        state.clear_legacy_prompt_queue(key);
-                    }
-                    if discovery.routes.get(&target.persona).is_none() {
+                    if removed_from_wire {
                         state.clear_unregistered_prompts(&target, key);
                     }
-                    if let Some((owner_key, prompt_target)) = &native
-                        && key == *owner_key
+                    let owner = native.as_ref().filter(|(owner, _)| key == *owner);
+                    if let Some((_, prompt_target)) = owner
+                        && prompt_target.route.is_some()
                     {
-                        if prompt_target.discovery.is_some() {
-                            state.clear_teardown_prompt_queue(prompt_target);
-                            if key == target.persona {
-                                state.clear_legacy_prompt_queue(key);
-                            }
-                        } else {
+                        state.clear_teardown_prompt_queue(prompt_target);
+                    }
+                    // The callback can include a historical native ID. Only a
+                    // current owner can clear evidence stored by spelling alone.
+                    let persona = key == target.persona && native.is_some();
+                    let hosted =
+                        key == target.session_id && lifecycle::split_vendor_id(key).is_some();
+                    let live = native
+                        .as_ref()
+                        .is_some_and(|(_, t)| t.route.is_some() && t.canonical == key);
+                    if (persona || hosted || live)
+                        && discovery.unique_native_id(&target.persona, key)
+                    {
+                        if hosted || (persona && owner.is_some()) {
                             state.clear_legacy_prompt_queue(key);
                         }
+                        if discovery.unique_native_id(&target.persona, &key.to_ascii_lowercase()) {
+                            state.clear_session_model_override(key);
+                        }
                     }
-                    state.clear_session_model_override(key);
                 },
             )
         }
