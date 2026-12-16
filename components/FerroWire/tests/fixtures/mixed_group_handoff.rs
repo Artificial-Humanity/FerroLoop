@@ -74,14 +74,13 @@ fn start_daemon(
     node: &str,
     listen: bool,
     peers: Vec<String>,
-) -> (DaemonHandle, LocalClient) {
-    let socket_path = work.join("wire.sock");
-    let daemon = spawn_daemon(
+) -> DaemonHandle {
+    spawn_daemon(
         Arc::clone(store),
         DaemonConfig {
             node_id: node.into(),
             host: node.into(),
-            socket_path: socket_path.clone(),
+            socket_path: work.join("wire.sock"),
             routes_path: Some(work.join("routes.json")),
             home_override: Some(work.into()),
             listen_addr: listen.then(|| "127.0.0.1:0".into()),
@@ -89,12 +88,18 @@ fn start_daemon(
             psk: PSK.to_vec(),
         },
     )
-    .unwrap();
-    let client = LocalClient::connect(&socket_path, timeout()).unwrap();
-    (daemon, client)
+    .unwrap()
 }
 
-fn connected(client: &mut LocalClient, expected: &[String]) -> bool {
+fn local_request(daemon: &DaemonHandle, request: &LocalRequest) -> LocalResponse {
+    // The local daemon handles one request per connection.
+    LocalClient::connect(daemon.socket_path(), timeout())
+        .unwrap()
+        .request(request)
+        .unwrap()
+}
+
+fn connected(daemon: &DaemonHandle, expected: &[String]) -> bool {
     #[cfg(integrated)]
     let request = LocalRequest::Status {
         include_codex_queues: false,
@@ -102,7 +107,7 @@ fn connected(client: &mut LocalClient, expected: &[String]) -> bool {
     #[cfg(not(integrated))]
     let request = LocalRequest::Status;
 
-    let LocalResponse::Status(status) = client.request(&request).unwrap() else {
+    let LocalResponse::Status(status) = local_request(daemon, &request) else {
         panic!("unexpected response to status");
     };
     let mut connected = status.connected_peers;
@@ -213,7 +218,7 @@ fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
     let webhook = UnixListener::bind(&socket_path).unwrap();
     webhook.set_nonblocking(true).unwrap();
 
-    let (daemon, mut client) = start_daemon(&store, &work, node, true, vec![]);
+    let daemon = start_daemon(&store, &work, node, true, vec![]);
     let route = VendorRoute::Webhook { socket_path };
     #[cfg(integrated)]
     let register = LocalRequest::register(RECIPIENT, route, true);
@@ -223,7 +228,7 @@ fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
         route,
     };
     assert!(matches!(
-        client.request(&register).unwrap(),
+        local_request(&daemon, &register),
         LocalResponse::RouteRegistered
     ));
 
@@ -231,7 +236,7 @@ fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
     // mutual authentication and the initial route exchange on a negotiated link.
     write_atomic(&work.join("address"), daemon.listen_addr().unwrap());
     wait("authenticated origin links", || {
-        connected(&mut client, &vec!["origin@origin".into(); links])
+        connected(&daemon, &vec!["origin@origin".into(); links])
     });
     write_atomic(&work.join("connected"), []);
 
@@ -355,9 +360,9 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
         .collect();
 
     let downgrade = case == "downgrade";
-    let (_daemon, mut client) = start_daemon(&store, &work, "origin", downgrade, peers);
+    let daemon = start_daemon(&store, &work, "origin", downgrade, peers);
     #[cfg(not(integrated))]
-    let mut legacy = downgrade.then(|| legacy_connect(&_daemon));
+    let mut legacy = downgrade.then(|| legacy_connect(&daemon));
     if downgrade {
         expected_peers.push("legacy@legacy".into());
     }
@@ -365,7 +370,7 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
 
     wait("authenticated peers, routes and registry catch-up", || {
         owners.iter().all(|owner| owner.join("connected").is_file())
-            && connected(&mut client, &expected_peers)
+            && connected(&daemon, &expected_peers)
             && [RECIPIENT, MAILBOX_ONLY]
                 .iter()
                 .all(|name| store.agent_by_name(name).unwrap().is_some())
@@ -374,9 +379,7 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
     let LocalResponse::Sent {
         message,
         receipts: response_receipts,
-    } = client
-        .request(&LocalRequest::Send { args: group() })
-        .unwrap()
+    } = local_request(&daemon, &LocalRequest::Send { args: group() })
     else {
         panic!("unexpected response to group send");
     };
