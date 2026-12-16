@@ -14366,6 +14366,66 @@ mod tests {
     }
 
     #[test]
+    fn group_claude_rediscovery_times_out_on_held_decommission_lock() {
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path().to_path_buf();
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        crate::identity::save_decommissioned_session_ids(Some(&home), &BTreeSet::new()).unwrap();
+        let path = crate::identity::decommissioned_sessions_path(Some(&home));
+        let writer =
+            fl_store::private::open_private_lock(&path.with_added_extension("lock")).unwrap();
+        let stale = stale_group_claude_route(&home);
+        lock(&inner.routes).upsert("held", stale.clone(), At::from_unix_millis(1));
+        let message = queue_group_composer(inner);
+
+        // Contend only after discovery has selected the replacement for retry.
+        let (at_retry, retry) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let daemon = Arc::clone(inner);
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&home, &socket);
+            *lock(&daemon.before_direct_route_admission) = Some(Box::new(move || {
+                at_retry.send(()).unwrap();
+                resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+        }));
+        let (done, finished) = mpsc::channel();
+        let worker = Arc::clone(inner);
+        let worker = std::thread::spawn(move || {
+            worker.run_recipient_queue("held".into());
+            done.send(Instant::now()).unwrap();
+        });
+        retry.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.try_lock().unwrap();
+        let start = Instant::now();
+        resume.send(()).unwrap();
+        let end = finished
+            .recv_timeout(REGISTER_ROUTE_DEADLINE + Duration::from_secs(1))
+            .expect("rediscovery must return while the sidecar is still locked");
+        worker.join().unwrap();
+        drop(writer);
+        let elapsed = end.duration_since(start);
+        assert!(
+            elapsed >= REGISTER_ROUTE_DEADLINE,
+            "sidecar contention returned early after {elapsed:?}"
+        );
+
+        assert!(
+            RouteTable::load(inner.config.routes_path.as_deref())
+                .get("held")
+                .is_none()
+        );
+        assert_eq!(lock(&inner.routes).get("held").unwrap().route, stale);
+        assert!(matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 1);
+    }
+
+    #[test]
     fn group_claude_rediscovery_fences_decommission_through_recheck() {
         let node = group_rig();
         let inner = &node.inner;
