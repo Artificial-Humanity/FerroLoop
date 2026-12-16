@@ -1,0 +1,299 @@
+//! Standalone Wire behavior at the persistence and migration boundaries.
+
+use fl_core::agent::{AgentRole, AreaRecord, RegisterAgentArgs};
+use fl_core::at::At;
+use fl_core::ferrowire::{
+    DURABLE_WIRE_RETENTION_MS, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs,
+    WireAddress,
+};
+use fl_core::ids::{MessageId, seq_iri};
+use fl_core::store::{AgentRegistry, MessageStore, StoreError};
+use fl_store::ferrostore::verify_redb_vs_ferrostore;
+use fl_store::{FerroStore, RedbStore, migrate_redb_to_ferrostore};
+use std::path::Path;
+
+fn args(n: u64, to: &str) -> SendWireArgs {
+    SendWireArgs {
+        id: Some(MessageId(seq_iri(n))),
+        sender_id: None,
+        sender_name: "ada".into(),
+        sender_host: None,
+        to: WireAddress::parse(to).unwrap(),
+        kind: MessageKind::Mail,
+        urgency: MessageUrgency::Normal,
+        durable: false,
+        subject: "Dispatch".into(),
+        body: "Ready".into(),
+        reply_to: None,
+        thread_id: None,
+        deadline_at: None,
+        at: At::from_unix_millis(10),
+    }
+}
+
+fn marker_lifecycle<S: MessageStore>(open: impl Fn(&Path) -> S) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wire");
+    let store = open(&path);
+    assert!(matches!(
+        store.mark_wire_awaiting_daemon(&MessageId(seq_iri(2)), At::from_unix_millis(1)),
+        Err(StoreError::MessageNotFound(_))
+    ));
+    assert!(store.list_wire_awaiting_daemon().unwrap().is_empty());
+    let (manual, _) = store.send_wire(args(2, "bea")).unwrap();
+    let queued = At::from_unix_millis(11);
+    store
+        .mark_wire_awaiting_daemon(&manual.id, queued.clone())
+        .unwrap();
+    store
+        .mark_wire_awaiting_daemon(&manual.id, At::from_unix_millis(12))
+        .unwrap();
+    let mut direct = args(3, "bea");
+    direct.durable = true;
+    let (message, receipts) = store.send_wire_awaiting_daemon(direct.clone()).unwrap();
+    let (broadcast, _) = store.send_wire_awaiting_daemon(args(1, "@all")).unwrap();
+    let expected = vec![
+        (broadcast.id.clone(), broadcast.created_at.clone()),
+        (manual.id.clone(), queued),
+        (message.id.clone(), message.created_at.clone()),
+    ];
+    drop(store);
+
+    let store = open(&path);
+    assert_eq!(store.list_wire_awaiting_daemon().unwrap(), expected);
+    assert_eq!(
+        store
+            .wire_unattempted_delivery_proofs(&[&message.id])
+            .unwrap(),
+        receipts
+    );
+    assert!(
+        store
+            .send_wire_once_awaiting_daemon(direct.clone())
+            .unwrap()
+            .is_none()
+    );
+    for _ in 0..2 {
+        store.clear_wire_awaiting_daemon(&manual.id).unwrap();
+    }
+    store
+        .update_wire_receipt(
+            &message.id,
+            "bea",
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(12),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.prune_wire(At::from_unix_millis(13)).unwrap(), 1);
+    drop(store);
+
+    let store = open(&path);
+    assert_eq!(store.list_wire_awaiting_daemon().unwrap(), expected[2..]);
+    assert_eq!(
+        store
+            .prune_wire(At::from_unix_millis(10 + DURABLE_WIRE_RETENTION_MS))
+            .unwrap(),
+        1
+    );
+    assert!(store.list_wire_awaiting_daemon().unwrap().is_empty());
+    assert!(
+        store
+            .send_wire_once_awaiting_daemon(direct)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn redb_reopens_and_prunes_markers() {
+    marker_lifecycle(|path| RedbStore::open(path).unwrap());
+}
+
+#[test]
+fn ferro_reopens_and_prunes_markers() {
+    marker_lifecycle(|path| FerroStore::open(path).unwrap());
+}
+
+#[test]
+fn on_disk_ferro_meets_the_message_store_contract() {
+    fl_core::conformance::message_store(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FerroStore::open(dir.path().join("wire.fls")).unwrap();
+        (store, dir)
+    });
+}
+
+// Exhaust the receipt journal so the failure occurs after staging the
+// envelope, its indexes, and the pending inbox row.
+fn assert_receipt_failure_rolls_back(store: &impl MessageStore) {
+    let id = MessageId(seq_iri(9));
+    assert!(store.send_wire_awaiting_daemon(args(9, "bea")).is_err());
+    assert!(store.get_wire_message(&id).unwrap().is_none());
+    assert!(store.list_wire_thread(&id).unwrap().is_empty());
+    assert!(store.wire_messages_after(0).unwrap().is_empty());
+    assert!(store.wire_receipts_after(0).unwrap().is_empty());
+    assert!(store.list_wire_awaiting_daemon().unwrap().is_empty());
+    let (retry, _) = store.send_wire_awaiting_daemon(args(9, "@all")).unwrap();
+    assert_eq!(store.wire_messages_after(0).unwrap(), [(1, retry)]);
+    assert!(store.list_wire_receipts(&id).unwrap().is_empty());
+}
+
+#[test]
+fn receipt_journal_failure_rolls_back_both_engines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wire.redb");
+    drop(RedbStore::open(&path).unwrap());
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(redb::TableDefinition::<&str, u64>::new("meta"))
+            .unwrap()
+            .insert("next_wire_rcpt_seq", u64::MAX)
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let redb = RedbStore::open(&path).unwrap();
+    let ferro = FerroStore::open(dir.path().join("wire.fls")).unwrap();
+    migrate_redb_to_ferrostore(&redb, &ferro).unwrap();
+    assert_receipt_failure_rolls_back(&redb);
+    assert_receipt_failure_rolls_back(&ferro);
+}
+
+fn groups<S: MessageStore + AgentRegistry>(store: S) {
+    for (key, path) in [("ops", None), ("project", Some("/work"))] {
+        store
+            .upsert_area(AreaRecord {
+                area_key: key.into(),
+                name: key.into(),
+                path: path.map(String::from),
+                parent: None,
+                purpose: "Test".into(),
+                updated_at: At::from_unix_millis(1),
+                by: "owner".into(),
+            })
+            .unwrap();
+    }
+    for name in ["Ada", "Bea"] {
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: name.into(),
+                email: None,
+                project: "project".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec!["ops".into()],
+                create_area: false,
+                replace: false,
+                at: At::from_unix_millis(2),
+                by: "owner".into(),
+            })
+            .unwrap();
+    }
+    for address in ["@missing", "@project", "@tree:ops/tester"] {
+        let refused = args(1, address);
+        assert!(matches!(
+            store.send_wire_awaiting_daemon(refused.clone()),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(
+            store
+                .get_wire_message(refused.id.as_ref().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(store.wire_messages_after(0).unwrap().is_empty());
+    assert!(store.wire_receipts_after(0).unwrap().is_empty());
+    assert!(store.list_wire_awaiting_daemon().unwrap().is_empty());
+    let (mut message, receipts) = store
+        .send_wire_once_awaiting_daemon(args(1, "@ops"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.wire_messages_after(0).unwrap()[0].0, 1);
+    assert_eq!(store.wire_receipts_after(0).unwrap()[0].0, 1);
+    assert!(message.sender_id.is_some());
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].recipient_name, "bea");
+    for (n, key, count) in [(2, "ops", 1), (3, "project", 0), (4, "missing", 0)] {
+        message.id = MessageId(seq_iri(n));
+        message.to = WireAddress::Group(key.into());
+        let report = store
+            .import_wire_batch(std::slice::from_ref(&message), &[])
+            .unwrap();
+        assert!(report.new_legacy.contains(&message.id));
+        let imported = store.list_wire_receipts(&message.id).unwrap();
+        assert_eq!(imported.len(), count);
+        if count > 0 {
+            assert_eq!(imported[0].recipient_name, "bea");
+        }
+    }
+    assert_eq!(store.list_wire_awaiting_daemon().unwrap().len(), 1);
+}
+
+#[test]
+fn redb_checks_groups_before_commit_and_expands_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    groups(RedbStore::open(&dir.path().join("wire.redb")).unwrap());
+}
+
+#[test]
+fn ferro_checks_groups_before_commit_and_expands_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    groups(FerroStore::open(dir.path().join("wire.fls")).unwrap());
+}
+
+#[test]
+fn migration_keeps_queue_times_claims_and_inbox_only_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let redb = RedbStore::open(&dir.path().join("src.redb")).unwrap();
+    let source = FerroStore::in_memory();
+    redb.send_wire_awaiting_daemon(args(5, "@all")).unwrap();
+    let (direct, receipts) = redb.send_wire_awaiting_daemon(args(6, "bea")).unwrap();
+    let (claimed, taken) = redb.send_wire_awaiting_daemon(args(7, "bea")).unwrap();
+    assert!(redb.claim_wire_delivery(&taken[0]).unwrap());
+    let (history, incoming) = source.send_wire(args(8, "bea")).unwrap();
+    redb.import_wire_batch_with_delivery(
+        std::slice::from_ref(&history),
+        &incoming,
+        Some(history.created_at.clone()),
+        &Default::default(),
+    )
+    .unwrap();
+    let target = dir.path().join("migrated.fls");
+    let dest = FerroStore::open(&target).unwrap();
+    migrate_redb_to_ferrostore(&redb, &dest).unwrap();
+    drop(dest);
+    let dest = FerroStore::open(&target).unwrap();
+    let report = verify_redb_vs_ferrostore(&redb, &dest).unwrap();
+    assert!(report.is_clean(), "{:?}", report.mismatches());
+    for name in [
+        "wire_awaiting_daemon",
+        "wire_awaiting_hosted",
+        "wire_claimed_hosted",
+        "wire_peer_inbox_only",
+    ] {
+        let table = report.tables.iter().find(|t| t.table == name).unwrap();
+        assert_eq!((table.redb_rows, table.ferro_rows), (1, 1), "{name}");
+    }
+    assert_eq!(
+        dest.list_wire_delivery_admissions().unwrap(),
+        redb.list_wire_delivery_admissions().unwrap()
+    );
+    assert_eq!(
+        dest.wire_unattempted_delivery_proofs(&[&direct.id])
+            .unwrap(),
+        receipts
+    );
+    assert!(dest.claim_wire_delivery(&receipts[0]).unwrap());
+    for id in [&claimed.id, &history.id] {
+        dest.mark_wire_awaiting_daemon(id, At::from_unix_millis(20))
+            .unwrap();
+    }
+    assert_eq!(
+        dest.list_wire_awaiting_daemon().unwrap(),
+        vec![(MessageId(seq_iri(5)), At::from_unix_millis(10))]
+    );
+    assert!(!dest.claim_wire_delivery(&taken[0]).unwrap());
+    assert!(!dest.claim_wire_delivery(&incoming[0]).unwrap());
+}
