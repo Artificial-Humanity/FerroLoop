@@ -491,22 +491,42 @@ where
         }
     }
 
-    fn discover_group_routes(&self) -> RouteTable {
+    fn discover_group_routes(&self) {
         let base = lock(&self.routes).clone();
         let mut working = base.clone();
         working.discover_routes(self.config.home_override.as_deref(), now_at());
-        let mut routes = lock(&self.routes);
-        routes.merge_dispatch_result(&base, working);
-        routes.clone()
+        lock(&self.routes).merge_dispatch_result(&base, working);
     }
 
     fn advertised_group_routes(&self) -> BTreeSet<String> {
-        self.discover_group_routes()
+        lock(&self.routes)
             .entries
-            .into_keys()
+            .keys()
             .filter(|name| normalize_persona(name).as_ref() == Some(name))
             .take(MAX_GROUP_ROUTES)
+            .cloned()
             .collect()
+    }
+
+    fn run_group_route_discovery(&self) {
+        // Discover once at startup, then maintain the shared view while negotiated peers use it.
+        // Route discovery can scan vendor histories. Keep those scans off the peer I/O workers.
+        self.discover_group_routes();
+        let mut next_refresh = Instant::now() + GROUP_ROUTE_REFRESH;
+        while !self.shutdown.load(Ordering::SeqCst) {
+            let until_refresh = next_refresh.saturating_duration_since(Instant::now());
+            if !until_refresh.is_zero() {
+                std::thread::park_timeout(until_refresh);
+                continue;
+            }
+            let has_group_peers = lock(&self.peers)
+                .values()
+                .any(|peer| peer.group_routes.is_some());
+            if has_group_peers {
+                self.discover_group_routes();
+            }
+            next_refresh = Instant::now() + GROUP_ROUTE_REFRESH;
+        }
     }
 
     // A saturated snapshot or a peer that cannot advertise makes ownership
@@ -551,7 +571,8 @@ where
         receipts: &[DeliveryReceipt],
         group_mail: MutexGuard<'_, ()>,
     ) {
-        let routes = self.discover_group_routes();
+        self.discover_group_routes();
+        let routes = lock(&self.routes).clone();
         let mut local_routes = BTreeMap::new();
         let mut local_offers = Vec::new();
         let mut remote_offers = BTreeMap::<u64, BTreeSet<Iri>>::new();
@@ -1422,7 +1443,8 @@ where
         let mut local_routes = BTreeMap::new();
         let mut local_offers = Vec::new();
         if report.is_clean() && advertised.len() < MAX_GROUP_ROUTES {
-            let routes = self.discover_group_routes();
+            self.discover_group_routes();
+            let routes = lock(&self.routes);
             for row in group_offer_receipts(&message, &current, &receipts, &now_at()) {
                 if recipients.contains(&row.recipient_id)
                     && !conflicts_with_history(row)
@@ -1628,6 +1650,7 @@ pub struct DaemonHandle {
     listen_addr: Option<String>,
     shutdown: Arc<AtomicBool>,
     join_handle: Option<std::thread::JoinHandle<()>>,
+    group_route_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DaemonHandle {
@@ -1647,6 +1670,10 @@ impl DaemonHandle {
         }
         if let Some(h) = self.join_handle.take() {
             let _ = h.join();
+        }
+        if let Some(worker) = self.group_route_worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
         }
         let _ = fs::remove_file(&self.socket_path);
     }
@@ -1730,6 +1757,12 @@ where
         inbound_peers: AtomicUsize::new(0),
         shutdown: AtomicBool::new(false),
     });
+
+    let group_route_worker =
+        (config.listen_addr.is_some() || !config.peers.is_empty()).then(|| {
+            let inner = Arc::clone(&inner);
+            std::thread::spawn(move || inner.run_group_route_discovery())
+        });
 
     // Spawn outbound peer loops
     for peer_url in config.peers.clone() {
@@ -1852,6 +1885,7 @@ where
         listen_addr: config.listen_addr,
         shutdown: shutdown_flag,
         join_handle: Some(join_handle),
+        group_route_worker,
     })
 }
 
@@ -2351,6 +2385,25 @@ mod tests {
                 3
             );
         }
+    }
+
+    #[test]
+    fn group_advertisement_reads_the_shared_route_view() {
+        let rig = rig();
+        let codex = rig._tmp.path().join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(
+            codex.join("session_index.jsonl"),
+            r#"{"id":"group-fixture-thread","agentName":"Group-Fixture"}"#,
+        )
+        .unwrap();
+
+        assert!(rig.inner.advertised_group_routes().is_empty());
+        rig.inner.discover_group_routes();
+        assert_eq!(
+            rig.inner.advertised_group_routes(),
+            BTreeSet::from(["group-fixture".to_owned()])
+        );
     }
 
     fn group_peer(
