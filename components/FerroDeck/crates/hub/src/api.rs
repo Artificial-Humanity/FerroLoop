@@ -4331,7 +4331,7 @@ type PromptTransport = Box<dyn FnOnce() -> Result<(), String>>;
 
 #[cfg(test)]
 thread_local! {
-    static NEXT_PROMPT_TRANSPORT: std::cell::RefCell<Option<PromptTransport>> =
+    pub(crate) static NEXT_PROMPT_TRANSPORT: std::cell::RefCell<Option<PromptTransport>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_PROMPT_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -5534,7 +5534,15 @@ fn handle_post_session_decommission(
 
     // Pin one view before teardown can remove the route. A callback key
     // such as a shared persona is not a second session selection.
-    let discovery = PromptDiscovery::load(state, &load_discovery_snapshot(state));
+    let env = lifecycle_env(state);
+    let files = lifecycle::RouteFiles::load(env.home_override);
+    let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
+        &load_discovery_snapshot(state),
+        env.home_override,
+        false,
+        files.merged(),
+    );
+    let discovery = Arc::new(PromptDiscovery { sessions, routes });
     let selected = discovery.target(session_id);
     let discovered = (selected.canonical.clone(), selected.persona.clone());
     let discovered_id = discovered.0.clone();
@@ -5547,16 +5555,14 @@ fn handle_post_session_decommission(
         Vec::new()
     };
     let by = authority.actor_name();
-    let env = lifecycle_env(state);
     let Ok(store) = open_store_response(state) else {
         return store_open_failure();
     };
-    let vendor = match (mode, selected.route.as_deref()) {
-        (DecommissionMode::Teardown, Some(route)) if route_identity(route).is_some() => {
-            Some(crate::session_actions::route_vendor(route))
-        }
-        _ => None,
-    };
+    let vendor = selected
+        .route
+        .as_deref()
+        .filter(|route| route_identity(route).is_some())
+        .map(crate::session_actions::route_vendor);
     let target =
         match SessionTarget::resolve_with_vendor(&*store, session_id, Some(discovered), vendor) {
             Ok(target) => target,
@@ -5568,34 +5574,35 @@ fn handle_post_session_decommission(
             lifecycle::prepare_decommission(&*store, &env, &target, by, caller)
         }
         DecommissionMode::Teardown => {
-            // Keep the session's artifacts before the teardown lets its worktree go. Asking the
-            // teardown's own gate first means a refused caller archives nothing. Best effort:
-            // archive_session_artifacts logs and swallows its failures, so the teardown and its
-            // status never depend on it.
-            if lifecycle::authorize_teardown(&*store, &target, caller).is_ok() {
-                archive_session_artifacts(state, &target, &discovered_id, artifact_candidates);
-            }
             let native = discovery.teardown_target(&target);
-            let pinned = discovery.routes.get(&target.persona);
+            let pinned = files.pin(&target, &discovery.routes);
             #[cfg(test)]
             if let Some(replace) = BEFORE_TEARDOWN.with(|next| next.take()) {
                 replace();
             }
-            lifecycle::teardown_session_pinned(&*store, &env, &target, by, caller, pinned, |key| {
-                if key == target.session_id {
-                    state.clear_prompt_queue(&PromptTarget::unresolved(key));
-                }
-                if let Some((owner_key, prompt_target)) = &native
-                    && key == *owner_key
-                {
-                    if prompt_target.discovery.is_some() {
-                        state.clear_prompt_queue(prompt_target);
-                    } else {
-                        state.clear_legacy_prompt_queue(key);
+            lifecycle::teardown_session_pinned(
+                &*store,
+                &env,
+                pinned,
+                by,
+                caller,
+                || archive_session_artifacts(state, &target, &discovered_id, artifact_candidates),
+                |key| {
+                    if key == target.session_id {
+                        state.clear_prompt_queue(&PromptTarget::unresolved(key));
                     }
-                }
-                state.clear_session_model_override(key);
-            })
+                    if let Some((owner_key, prompt_target)) = &native
+                        && key == *owner_key
+                    {
+                        if prompt_target.discovery.is_some() {
+                            state.clear_prompt_queue(prompt_target);
+                        } else {
+                            state.clear_legacy_prompt_queue(key);
+                        }
+                    }
+                    state.clear_session_model_override(key);
+                },
+            )
         }
     };
     let out = match result {

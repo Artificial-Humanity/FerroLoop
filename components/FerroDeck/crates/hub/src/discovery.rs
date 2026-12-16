@@ -324,13 +324,6 @@ pub(crate) fn interrupt_target<'a>(
         .then_some(entry)
 }
 
-pub(crate) fn discovered_route_table(home_override: Option<&Path>) -> RouteTable {
-    let path = home_override.map(|home| home.join(".cache/agent-bus/routes.json"));
-    let mut routes = RouteTable::load(path.as_deref());
-    routes.discover_routes(home_override, stamp::now());
-    routes
-}
-
 /// Shared body of [`discover_sessions_from_snapshot`]. `with_model_info` is false for
 /// callers that only look a session up by id, so they never read model files or wait on
 /// a language server.
@@ -348,11 +341,27 @@ pub(crate) fn discover_sessions_with_routes(
     home_override: Option<&Path>,
     with_model_info: bool,
 ) -> (Vec<DiscoveredSessionSummary>, RouteTable) {
+    let route_override =
+        home_override.map(|h| h.join(".cache").join("agent-bus").join("routes.json"));
+    discover_sessions_from_routes(
+        snap,
+        home_override,
+        with_model_info,
+        RouteTable::load(route_override.as_deref()),
+    )
+}
+
+pub(crate) fn discover_sessions_from_routes(
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+    with_model_info: bool,
+    mut routes: RouteTable,
+) -> (Vec<DiscoveredSessionSummary>, RouteTable) {
     let mut out = Vec::new();
     let mut agy_endpoints: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
 
-    let routes = discovered_route_table(home_override);
+    routes.discover_routes(home_override, stamp::now());
 
     let home = home_override
         .map(Path::to_path_buf)
@@ -1384,6 +1393,7 @@ fn find_adapter_transcript(home: &Path, session_id: &str, adapter: Option<&str>)
         if !allow(vendor) || !sub.is_dir() {
             continue;
         }
+        let mut legacy_codex = None;
         for entry in WalkDir::new(&sub)
             .max_depth(8)
             .into_iter()
@@ -1415,8 +1425,12 @@ fn find_adapter_transcript(home: &Path, session_id: &str, adapter: Option<&str>)
                 continue;
             };
             let native = match (vendor, stem) {
-                // Legacy Codex transcripts use the exact thread ID as the stem.
-                ("codex", _) if stem != session_id => rollout_thread(stem),
+                // A legacy transcript is a fallback even if the walk visits it first.
+                ("codex", _) if stem == session_id => {
+                    legacy_codex = Some(p.display().to_string());
+                    continue;
+                }
+                ("codex", _) => rollout_thread(stem),
                 ("muse", "session") | ("grok", "chat_history") => p
                     .parent()
                     .and_then(Path::file_name)
@@ -1426,6 +1440,9 @@ fn find_adapter_transcript(home: &Path, session_id: &str, adapter: Option<&str>)
             if native == Some(session_id) {
                 return Some(p.display().to_string());
             }
+        }
+        if legacy_codex.is_some() {
+            return legacy_codex;
         }
     }
     None

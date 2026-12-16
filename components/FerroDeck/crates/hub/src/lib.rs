@@ -3311,6 +3311,52 @@ mod tests {
     }
 
     #[test]
+    fn queue_busy_codex_rollout_takes_priority_over_an_idle_legacy_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "one".into(),
+                cwd: None,
+            },
+        );
+        let root = tmp.path().join(".codex/sessions");
+        fs::create_dir_all(root.join("old")).unwrap();
+        fs::create_dir_all(root.join("new")).unwrap();
+        // Put the legacy file in the first subtree visited, regardless of filesystem order.
+        let mut dirs = fs::read_dir(&root).unwrap().map(|d| d.unwrap().path());
+        fs::write(
+            dirs.next().unwrap().join("one.jsonl"),
+            r#"{"role":"assistant","content":"idle"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dirs.next()
+                .unwrap()
+                .join("rollout-2026-10-29T01-39-41-one.jsonl"),
+            r#"{"role":"user","content":"busy"}"#,
+        )
+        .unwrap();
+        let pending = queue_fixture(&state, "ada");
+        api::stub_prompt_transport_with(|| panic!("drained a busy rollout"));
+        drain_ready_session_queues(&state);
+        assert_eq!(state.session_queue("one"), [pending]);
+        let read = call(
+            &state,
+            "GET",
+            "/api/v1/sessions/one/transcript",
+            OWNER,
+            &json!({}),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(read["turns"][0]["content"], "busy");
+        assert_eq!(read["is_busy"], true);
+    }
+
+    #[test]
     fn queue_teardown_native_id_selects_the_discovered_hosted_vendor() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -3321,11 +3367,10 @@ mod tests {
         let other = queue_fixture(&state, "claude:ada");
         queue_fixture(&state, "codex:ada");
         // Neither hosted vendor owns a bare persona without a registration.
-        assert_eq!(
-            decommission_as(&state, OWNER, "ada", "teardown").status,
-            409
-        );
-        install_route(
+        for mode in ["prepare", "teardown"] {
+            assert_eq!(decommission_as(&state, OWNER, "ada", mode).status, 409);
+        }
+        install_standalone_route(
             tmp.path(),
             "ada",
             VendorRoute::Codex {
@@ -3341,6 +3386,10 @@ mod tests {
         )
         .unwrap();
         queue_fixture(&state, "one");
+        api::stub_prompt_transport(Ok(()));
+        let prepared = decommission_as(&state, OWNER, "one", "prepare");
+        assert_eq!(prepared.status, 200);
+        assert_eq!(prepared.json_value().unwrap()["session_id"], "codex:ada");
         let torn = decommission_as(&state, OWNER, "one", "teardown");
         assert_eq!(torn.status, 200);
         let out = torn.json_value().unwrap();
@@ -3349,12 +3398,94 @@ mod tests {
         assert_eq!(state.session_queue("claude:ada"), [other]);
         assert!(state.session_queue("codex:ada").is_empty());
         assert!(state.session_queue("one").is_empty());
+        let store = state.open_store().unwrap();
+        let sibling = lifecycle::find_hosted_session(&*store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(sibling.status, "running");
+        let selected = lifecycle::find_hosted_session(&*store, &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert!(selected.decommission_prepared_at_ms.is_some());
+        assert_eq!(selected.status, "decommissioned");
         let path = tmp.path().join(".cache/agent-bus/routes.json");
         assert!(
             fl_wire::identity::RouteTable::load(Some(&path))
                 .get("ada")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn queue_prepare_does_not_deliver_a_handshake_to_the_other_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        install_route(tmp.path(), "ada", muse_route("one", None));
+        api::stub_prompt_transport_with(|| panic!("sent Claude's handshake to Muse"));
+        let prepared = decommission_as(&state, OWNER, "claude:ada", "prepare");
+        assert_eq!(prepared.status, 200);
+        assert_eq!(
+            prepared.json_value().unwrap()["handshake_dispatched"],
+            false
+        );
+        assert_eq!(state.session_queue("claude:ada").len(), 1);
+    }
+
+    #[test]
+    fn queue_teardown_keeps_the_prepared_native_record_with_unknown_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        register_resident(
+            &state,
+            "ada",
+            fl_core::agent::AgentRole::Assistant,
+            "FerroLoop",
+        );
+        install_route(tmp.path(), "ada", muse_route("one", None));
+        api::stub_prompt_transport(Ok(()));
+        assert_eq!(decommission_as(&state, OWNER, "one", "prepare").status, 200);
+        let record = || {
+            lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["one"])
+                .unwrap()
+                .unwrap()
+        };
+        let prepared = record();
+        assert_eq!(prepared.vendor, "unknown");
+        assert!(prepared.decommission_prepared_at_ms.is_some());
+        let torn = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(torn.status, 200);
+        let after = record();
+        assert_eq!(after.status, "decommissioned");
+        assert_eq!(
+            after.decommission_prepared_at_ms,
+            prepared.decommission_prepared_at_ms
+        );
+        assert_eq!(after.created_at_ms, prepared.created_at_ms);
+    }
+
+    #[test]
+    fn queue_teardown_never_adopts_an_exact_native_record_of_a_different_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        register_resident(
+            &state,
+            "ada",
+            fl_core::agent::AgentRole::Assistant,
+            "FerroLoop",
+        );
+        install_route(tmp.path(), "ada", muse_route("one", None));
+        api::stub_prompt_transport(Ok(()));
+        assert_eq!(decommission_as(&state, OWNER, "one", "prepare").status, 200);
+        install_route(tmp.path(), "ada", muse_route("two", None));
+        install_route(tmp.path(), "bob", muse_route("one", None));
+        let torn = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(torn.status, 409);
+        let rec = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["one"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.persona, "ada");
+        assert_eq!(rec.status, "decommissioning");
     }
 
     #[test]
@@ -3406,6 +3537,91 @@ mod tests {
             assert_eq!(state.session_queue(replacement).len(), 1);
             assert_eq!(torn.status, 409);
         }
+    }
+
+    #[test]
+    fn queue_teardown_preserves_standalone_publication_after_validation() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!("muse");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        install_standalone_route(tmp.path(), "ada", muse_route("one", None));
+        let pending = queue_fixture(&state, "one");
+        let home = tmp.path().to_owned();
+        lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                install_standalone_route(&home, "ada", muse_route("two", None));
+                install_standalone_route(&home, "bob", muse_route("three", None));
+            })));
+        });
+        let torn = decommission_as(&state, OWNER, "muse:ada", "teardown");
+        let routes = fl_wire::identity::RouteTable::load(Some(
+            &tmp.path().join(".cache/agent-bus/routes.json"),
+        ));
+        assert_eq!(
+            routes.get("ada").map(|e| &e.route),
+            Some(&muse_route("two", None))
+        );
+        assert_eq!(
+            routes.get("bob").map(|e| &e.route),
+            Some(&muse_route("three", None))
+        );
+        assert_eq!(torn.status, 409);
+        assert_eq!(state.session_queue("one"), [pending]);
+    }
+
+    #[test]
+    fn queue_teardown_preserves_wire_publication_after_validation() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("one", None));
+        let home = tmp.path().to_owned();
+        let concurrent = state.clone();
+        lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                install_route(&home, "ada", muse_route("two", None));
+                install_route(&home, "bob", muse_route("three", None));
+                queue_fixture(&concurrent, "ada");
+            })));
+        });
+        let torn = decommission_as(&state, OWNER, "one", "teardown");
+        let routes = fl_wire::identity::RouteTable::load(Some(
+            &tmp.path().join(".cache/agent-bus/routes.json"),
+        ));
+        assert_eq!(
+            routes.get("ada").map(|e| &e.route),
+            Some(&muse_route("two", None))
+        );
+        assert_eq!(
+            routes.get("bob").map(|e| &e.route),
+            Some(&muse_route("three", None))
+        );
+        assert_eq!(state.session_queue("two").len(), 1);
+        assert_eq!(torn.json_value().unwrap()["unregistered"], false);
+    }
+
+    #[test]
+    fn queue_teardown_standalone_keeps_an_unrelated_late_registration() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_standalone_route(tmp.path(), "ada", muse_route("one", None));
+        let home = tmp.path().to_owned();
+        lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                install_standalone_route(&home, "bob", muse_route("two", None));
+            })));
+        });
+        let torn = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(torn.status, 200, "{}", error_text(&torn));
+        let routes = fl_wire::identity::RouteTable::load(Some(
+            &tmp.path().join(".cache/agent-bus/routes.json"),
+        ));
+        assert!(routes.get("ada").is_none());
+        assert_eq!(
+            routes.get("bob").map(|e| &e.route),
+            Some(&muse_route("two", None))
+        );
     }
 
     #[test]
@@ -4492,19 +4708,13 @@ mod tests {
     }
 
     fn install_webhook_route(home: &std::path::Path, persona: &str, socket: &std::path::Path) {
-        use fl_core::at::At;
-        use fl_wire::identity::{RouteTable, VendorRoute};
-
-        let mut routes = RouteTable::default();
-        routes.upsert(
+        install_standalone_route(
+            home,
             persona,
             VendorRoute::Webhook {
                 socket_path: socket.to_path_buf(),
             },
-            At::from_unix_millis(1),
         );
-        let path = home.join(".cache").join("agent-bus").join("routes.json");
-        routes.save(Some(&path)).unwrap();
     }
 
     fn collect_webhook_lines(
@@ -6712,6 +6922,16 @@ mod tests {
         routes.save(Some(&path)).unwrap();
     }
 
+    fn install_standalone_route(home: &std::path::Path, persona: &str, route: VendorRoute) {
+        lifecycle::register_standalone_route(
+            home,
+            persona,
+            route,
+            fl_core::at::At::from_unix_millis(1),
+        )
+        .unwrap();
+    }
+
     fn muse_route(session_id: &str, tmux_target: Option<&str>) -> fl_wire::identity::VendorRoute {
         fl_wire::identity::VendorRoute::Muse {
             session_id: session_id.into(),
@@ -8577,6 +8797,40 @@ default_target = "wire:felicity"
                 versions: Vec::new(),
             });
         });
+    }
+
+    #[test]
+    fn teardown_conflicts_leave_artifacts_untouched() {
+        for ambiguous in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let wt = tmp.path().join("wt-ada");
+            fs::create_dir_all(&wt).unwrap();
+            fs::write(wt.join("report.md"), "# report").unwrap();
+            let mut body = spin_up_body("ada");
+            teardown_body(&mut body, &wt);
+            assert_eq!(spin_up(&state, &body).status, 200);
+            seed_artifact(&tmp, &wt.join("report.md"), "claude:ada");
+            let id = if ambiguous {
+                body["vendor"] = json!("codex");
+                assert_eq!(spin_up(&state, &body).status, 200);
+                "ada"
+            } else {
+                let home = tmp.path().to_owned();
+                api::BEFORE_TEARDOWN.with(|slot| {
+                    slot.replace(Some(Box::new(move || {
+                        install_route(&home, "ada", muse_route("new", None));
+                    })));
+                });
+                "claude:ada"
+            };
+            let torn = decommission_as(&state, OWNER, id, "teardown");
+            assert_eq!(torn.status, 409);
+            assert!(managed_files(&tmp).is_empty(), "{id}");
+            let reg = crate::artifacts::Registry::load(&artifacts_root_of(&tmp));
+            assert!(reg.entries[0].managed_path.is_none());
+            assert!(reg.entries[0].versions.is_empty());
+        }
     }
 
     #[test]
