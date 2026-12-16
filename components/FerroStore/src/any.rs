@@ -1472,6 +1472,88 @@ mod tests {
     }
 
     #[test]
+    fn removed_project_refuses_dependent_writes_on_both_engines() {
+        for kind in both() {
+            let (store, _dir) = on(kind);
+            let id = store.add_project("/old").unwrap();
+            assert!(store.remove_project(&id).unwrap());
+            assert_eq!(store.kind_of(id.iri()).unwrap(), Kind::Project);
+
+            let transition = Transition {
+                project: id.clone(),
+                name: "ship".into(),
+                from: State::Review,
+                to: State::Done,
+                regret: fl_core::Regret::High,
+                gates: vec![],
+            };
+            for result in [
+                add_test_gate(&store, &id).map(|_| ()),
+                store.add_transition(transition),
+                store
+                    .add_record_with_area(&id, "stale", Some("dev"))
+                    .map(|_| ()),
+                store.set_routes(&id, &RoutingMap::starting()),
+            ] {
+                assert!(
+                    matches!(result, Err(StoreError::InvalidState(_))),
+                    "{kind:?}: {result:?}"
+                );
+            }
+            assert!(store.list_gates(&id).unwrap().is_empty());
+            assert!(store.list_transitions(&id).unwrap().is_empty());
+            assert!(store.list_records(&id).unwrap().is_empty());
+            assert!(!store.holds_routing().unwrap());
+            assert!(store.get_project(&id).unwrap().is_none());
+
+            let live = store.add_project("/new").unwrap();
+            let gate = add_test_gate(&store, &live).unwrap();
+            let mut def = store.get_gate(&gate).unwrap().unwrap();
+            def.project = id;
+            assert!(matches!(
+                store.update_gate(&def),
+                Err(StoreError::InvalidState(_))
+            ));
+            assert_eq!(store.get_gate(&gate).unwrap().unwrap().project, live);
+        }
+    }
+
+    #[test]
+    fn project_removal_and_record_insert_are_serialized_on_both_engines() {
+        for kind in both() {
+            let (store, _dir) = on(kind);
+            for round in 0..8 {
+                let id = store.add_project(&format!("/race/{round}")).unwrap();
+                let start = std::sync::Barrier::new(2);
+                let (removed, inserted) = std::thread::scope(|scope| {
+                    let insert = scope.spawn(|| {
+                        start.wait();
+                        store.add_record(&id, "concurrent")
+                    });
+                    start.wait();
+                    let removed = store.remove_project(&id);
+                    (removed, insert.join().unwrap())
+                });
+                let project = store.get_project(&id).unwrap();
+                let records = store.list_records(&id).unwrap();
+                match (removed, inserted) {
+                    (Ok(true), Err(StoreError::InvalidState(_))) => {
+                        assert!(project.is_none());
+                        assert!(records.is_empty());
+                    }
+                    (Err(StoreError::InvalidState(_)), Ok(record)) => {
+                        assert!(project.is_some());
+                        assert_eq!(records.len(), 1);
+                        assert_eq!(records[0].id, record);
+                    }
+                    other => panic!("{kind:?}: inconsistent removal and insert: {other:?}"),
+                }
+            }
+            store.add_project("/next").unwrap();
+        }
+    }
+
+    #[test]
     fn conditional_state_checks_run_in_the_write_transaction() {
         // The trait defaults can reject a missing revision with a read alone.
         // The engine checks inside a write transaction, even for a missing key.
@@ -1701,29 +1783,31 @@ mod tests {
         })
     }
 
+    fn add_test_gate(store: &impl Catalog, project: &ProjectId) -> Result<GateId, StoreError> {
+        store.add_gate(
+            project,
+            "fmt",
+            GateKind::Command(CommandSpec {
+                program: "true".into(),
+                args: vec![],
+                delivery: PopulationDelivery::Args,
+                timeout_secs: 5,
+                pass_codes: vec![0],
+            }),
+            Selector::Glob {
+                pattern: "**/*.rs".into(),
+            },
+            1,
+            "c1",
+            "o",
+        )
+    }
+
     /// A project, a gate, a record, a state entry and a wire message, written
     /// through the traits.
     fn populate(store: &RedbStore) -> (ProjectId, GateId, RecordId) {
         let project = store.add_project("/work/app").unwrap();
-        let gate = store
-            .add_gate(
-                &project,
-                "fmt",
-                GateKind::Command(CommandSpec {
-                    program: "true".into(),
-                    args: vec![],
-                    delivery: PopulationDelivery::Args,
-                    timeout_secs: 5,
-                    pass_codes: vec![0],
-                }),
-                Selector::Glob {
-                    pattern: "**/*.rs".into(),
-                },
-                1,
-                "c1",
-                "o",
-            )
-            .unwrap();
+        let gate = add_test_gate(store, &project).unwrap();
         let record = store.add_record(&project, "keep this").unwrap();
         store
             .upsert_state(UpsertStateArgs {

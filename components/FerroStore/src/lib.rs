@@ -941,6 +941,31 @@ impl RedbStore {
         Ok(())
     }
 
+    /// Removal keeps the minted kind and handle. Read the project row in
+    /// the same transaction that writes its dependent data.
+    fn check_live_project(
+        &self,
+        tx: &redb::WriteTransaction,
+        project: &ProjectId,
+    ) -> Result<(), StoreError> {
+        let (primary, found) = self.locate_for_write(tx, project.iri())?;
+        if found != Kind::Project {
+            return Err(StoreError::WrongKind {
+                id: project.iri().clone(),
+                expected: Kind::Project,
+                found,
+            });
+        }
+        let projects = tx.open_table(PROJECTS).map_err(backend)?;
+        if projects.get(primary.as_str()).map_err(backend)?.is_none() {
+            return Err(StoreError::InvalidState(format!(
+                "no project {}",
+                project.iri()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether this store holds `id`. An I/O failure is an error, never
     /// `false`: "could not look" is not "not mine".
     pub fn owns(&self, id: &Iri) -> Result<bool, StoreError> {
@@ -984,22 +1009,6 @@ impl RedbStore {
             }
         }
         tx.commit().map_err(backend)
-    }
-
-    fn put_json<T: serde::Serialize>(
-        &self,
-        table: TableDefinition<&str, &str>,
-        key: &Iri,
-        value: &T,
-    ) -> Result<(), StoreError> {
-        let json = serde_json::to_string(value).map_err(backend)?;
-        let tx = self.db.begin_write().map_err(backend)?;
-        {
-            let mut t = tx.open_table(table).map_err(backend)?;
-            t.insert(key.as_str(), json.as_str()).map_err(backend)?;
-        }
-        tx.commit().map_err(backend)?;
-        Ok(())
     }
 
     /// Checks ownership first, so an id this store never held is `NotOwned`,
@@ -1160,13 +1169,13 @@ impl RedbStore {
     /// must author, and which must be its only project (decision 20) — and
     /// raise the store to format 5, in one transaction.
     pub fn set_routes(&self, project: &ProjectId, map: &RoutingMap) -> Result<(), StoreError> {
-        self.check_kind(project.iri(), Kind::Project)?;
+        let tx = self.db.begin_write().map_err(backend)?;
+        self.check_live_project(&tx, project)?;
         self.refuse_if_imported(project, CHANGE_ROUTING)?;
         self.refuse_a_second_project(project)?;
         map.check()
             .map_err(|why| backend(format!("the routing map is not valid: {why}")))?;
         let json = serde_json::to_string(map).map_err(backend)?;
-        let tx = self.db.begin_write().map_err(backend)?;
         tx.open_table(ROUTING)
             .map_err(backend)?
             .insert(project.iri().as_str(), json.as_str())
@@ -1221,7 +1230,10 @@ impl RedbStore {
             )?;
         }
 
-        let held_project = match self.locate(project.iri()) {
+        // Keep an existing imported project live from the catalog checks
+        // through the writes of its gates, transitions and routing map.
+        let tx = self.db.begin_write().map_err(backend)?;
+        let held_project = match self.locate_for_write(&tx, project.iri()) {
             Ok((_, Kind::Project)) => true,
             Ok((_, found)) => {
                 return Err(StoreError::WrongKind {
@@ -1341,7 +1353,6 @@ impl RedbStore {
             }
         }
 
-        let tx = self.db.begin_write().map_err(backend)?;
         if !held_project || report.root_moved.is_some() {
             if !held_project {
                 index_new(&tx, project.iri(), Kind::Project)?;
@@ -1463,18 +1474,20 @@ impl Catalog for RedbStore {
         authored_at_commit: &str,
         authored_by: &str,
     ) -> Result<GateId, StoreError> {
-        self.check_kind(project.iri(), Kind::Project)?;
-        self.refuse_if_imported(project, "add a gate to")?;
-        let id = self.insert_new(Kind::Gate, GATES, None, |id| GateDef {
-            id: GateId(id),
-            project: project.clone(),
-            name: name.to_string(),
-            kind,
-            selector,
-            min_population,
-            authored_at_commit: authored_at_commit.to_string(),
-            authored_by: authored_by.to_string(),
-            last_pass_commit: None,
+        let id = self.insert_new_in(Kind::Gate, GATES, None, |tx, id| {
+            self.check_live_project(tx, project)?;
+            self.refuse_if_imported(project, "add a gate to")?;
+            Ok(GateDef {
+                id: GateId(id),
+                project: project.clone(),
+                name: name.to_string(),
+                kind,
+                selector,
+                min_population,
+                authored_at_commit: authored_at_commit.to_string(),
+                authored_by: authored_by.to_string(),
+                last_pass_commit: None,
+            })
         })?;
         Ok(GateId(id))
     }
@@ -1490,6 +1503,7 @@ impl Catalog for RedbStore {
     }
 
     fn update_gate(&self, def: &GateDef) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
         let Some(held) = self.get_gate(&def.id)? else {
             return Err(StoreError::NoSuchGate(def.id.clone()));
         };
@@ -1506,14 +1520,20 @@ impl Catalog for RedbStore {
                 });
             }
         }
-        self.put_json(GATES, def.id.iri(), def)
+        self.check_live_project(&tx, &def.project)?;
+        let json = serde_json::to_string(def).map_err(backend)?;
+        tx.open_table(GATES)
+            .map_err(backend)?
+            .insert(def.id.iri().as_str(), json.as_str())
+            .map_err(backend)?;
+        tx.commit().map_err(backend)
     }
 
     fn add_transition(&self, t: Transition) -> Result<(), StoreError> {
-        self.check_kind(t.project.iri(), Kind::Project)?;
+        let tx = self.db.begin_write().map_err(backend)?;
+        self.check_live_project(&tx, &t.project)?;
         self.refuse_if_imported(&t.project, "add a transition to")?;
         let json = serde_json::to_string(&t).map_err(backend)?;
-        let tx = self.db.begin_write().map_err(backend)?;
         {
             let mut table = tx.open_table(TRANSITIONS).map_err(backend)?;
             table
@@ -1590,15 +1610,17 @@ impl Tracker for RedbStore {
         title: &str,
         area: Option<&str>,
     ) -> Result<RecordId, StoreError> {
-        self.check_kind(project.iri(), Kind::Project)?;
         let raise = area.map(|_| FORMAT_WITH_ROUTING);
-        let id = self.insert_new(Kind::Record, RECORDS, raise, |id| Record {
-            id: RecordId(id),
-            project: project.clone(),
-            title: title.to_string(),
-            state: State::Todo,
-            also_known_as: vec![],
-            area: area.map(str::to_string),
+        let id = self.insert_new_in(Kind::Record, RECORDS, raise, |tx, id| {
+            self.check_live_project(tx, project)?;
+            Ok(Record {
+                id: RecordId(id),
+                project: project.clone(),
+                title: title.to_string(),
+                state: State::Todo,
+                also_known_as: vec![],
+                area: area.map(str::to_string),
+            })
         })?;
         Ok(RecordId(id))
     }
