@@ -78,7 +78,7 @@ use fl_exec::stamp;
 use fl_store::AnyStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use session_actions::{ModelOverride, ModelOverrideKey, ModelOverrides, PublishedModel};
+use session_actions::{ModelOverride, ModelOverrides};
 use tokio::sync::broadcast;
 
 pub use api::{
@@ -1448,28 +1448,44 @@ impl HubState {
         self.clear_route_model_override(key, None);
     }
 
-    fn clear_route_model_override(&self, id: &str, selected: Option<(&str, &str)>) {
-        // A clear can precede the first discovery poll. Use saved identities only,
-        // without probing a terminal or holding the overrides lock during file I/O.
-        let routes = self.route_files().load();
-        let native_owner = |id: &str| {
-            routes.entries.iter().find_map(|(name, entry)| {
-                (discovery::route_session_id(name, &entry.route) == id)
-                    .then(|| (entry.route.canonical_vendor(), name.as_str()))
-            })
-        };
-        if let Some((vendor, name)) = selected.or_else(|| native_owner(id)) {
-            let name = name.to_ascii_lowercase();
-            self.model_overrides()
-                .clear_route(vendor, &name, id, native_owner(&name).is_some());
-        } else {
-            self.take_model_overrides(id);
+    // Resolve ownership before a launch or teardown changes the route file.
+    // Use discovery's registered, non-retired winners without probing terminals.
+    fn saved_model_targets(
+        &self,
+        store: &AnyStore,
+    ) -> Vec<(String, String, fl_wire::identity::VendorRoute)> {
+        if self.model_overrides().is_empty() {
+            return Vec::new();
         }
+        discovery::saved_reset_targets(
+            &discovery::snapshot_discovery_names(store),
+            self.route_files(),
+        )
     }
 
-    // Preserve the key kind and publication order if a failed remodel restores the old run.
-    fn take_model_overrides(&self, key: &str) -> Vec<(ModelOverrideKey, PublishedModel)> {
-        self.model_overrides().take(key)
+    fn clear_route_model_override(&self, id: &str, selected: Option<(&str, &str)>) {
+        if self.model_overrides().is_empty() {
+            return;
+        }
+        // Project deletion can already hold the store guard. Never reopen it
+        // recursively or hold the model lock across route file I/O.
+        let targets = self
+            .try_open_lifecycle_store()
+            .map(|store| self.saved_model_targets(&store))
+            .unwrap_or_default();
+        let mut overrides = self.model_overrides();
+        overrides.resolve_saved(&targets);
+        let owner = selected.or_else(|| {
+            targets
+                .iter()
+                .find(|(native, _, _)| native == id)
+                .map(|(_, name, route)| (route.canonical_vendor(), name.as_str()))
+        });
+        if let Some((vendor, name)) = owner {
+            overrides.clear_route(vendor, name, id);
+        } else {
+            overrides.clear_unrouted(id);
+        }
     }
 
     pub fn session_model_override(&self, session_id: &str) -> Option<ModelOverride> {
@@ -11479,6 +11495,34 @@ mod tests {
     }
 
     #[test]
+    fn mixed_case_host_cli_model_binds_and_clears_under_the_canonical_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "ada",
+            fl_wire::identity::VendorRoute::HostCli {
+                vendor: "ClAuDe".into(),
+                session_id: "Native-A".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        state.set_session_model_override(
+            "ada",
+            session_actions::ModelOverride::new("sonnet".into(), None),
+        );
+        assert_eq!(listed_model(&state, "Native-A"), "sonnet");
+        assert_eq!(
+            state.session_model_override("claude:ada").unwrap().model,
+            "sonnet"
+        );
+        state.clear_session_model_override("Native-A");
+        assert!(state.session_model_override("ada").is_none());
+    }
+
+    #[test]
     fn public_model_override_accepts_a_persona_when_no_exact_id_matches() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -11829,14 +11873,18 @@ mod tests {
         assert!(state.session_model_override("webhook-felicia").is_none());
         assert_eq!(listed_model(&state, "webhook-felicia"), Value::Null);
 
-        // A pending persona can resolve to a webhook ID during spin-up. Its
-        // old model must not survive a launch that chooses the default.
-        state.set_session_model_override(
-            "felicia",
-            session_actions::ModelOverride::new("model-a".into(), None),
-        );
-        assert_eq!(spin_up(&state, &spin_up_body("felicia")).status, 200);
-        assert!(state.session_model_override("webhook-felicia").is_none());
+        // A poll can bind the persona to its webhook before the model-less spin-up.
+        for poll_first in [false, true] {
+            state.set_session_model_override(
+                "felicia",
+                session_actions::ModelOverride::new("model-a".into(), None),
+            );
+            if poll_first {
+                assert_eq!(listed_model(&state, "webhook-felicia"), "model-a");
+            }
+            assert_eq!(spin_up(&state, &spin_up_body("felicia")).status, 200);
+            assert!(state.session_model_override("webhook-felicia").is_none());
+        }
 
         // Spin-up again of a persona with an override waiting.
         assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);

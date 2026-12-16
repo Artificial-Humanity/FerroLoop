@@ -778,6 +778,82 @@ fn clearing_a_native_model_alias_removes_only_its_hosted_choice() {
 }
 
 #[test]
+fn hosted_cleanup_preserves_a_different_owners_exact_model_on_the_queue_alias() {
+    for (action, body) in [
+        ("decommission", json!({"mode": "teardown"})),
+        ("remodel", json!({"vendor": "claude", "model": "sonnet"})),
+    ] {
+        for poll_first in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+            state.set_session_model_override(
+                "ada",
+                crate::session_actions::ModelOverride::new("grok-x".into(), None),
+            );
+            if poll_first {
+                assert_eq!(listed_model(&state, "ada"), "grok-x");
+            }
+            let response = send(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/grok:ada/{action}"),
+                OWNER,
+                Some(&body),
+            );
+            assert_eq!(response.status, 200, "{}", json_of(&response));
+            assert!(state.session_model_override("grok:ada").is_none());
+            assert_eq!(listed_model(&state, "ada"), "grok-x", "{action}");
+            assert_eq!(
+                state.session_model_override("grok:zoe").unwrap().model,
+                "grok-x"
+            );
+        }
+    }
+}
+
+#[test]
+fn reassigned_native_model_does_not_follow_its_former_owner() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+    install_grok_route(&tmp, "zoe", "gk-ada");
+    state.set_session_model_override(
+        "gk-ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-x");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    state.clear_session_model_override("grok:ada");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-x");
+}
+
+#[test]
+fn duplicate_saved_native_claims_clear_the_owner_selected_by_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    // Normal upsert transfers the ID. Seed a legacy file where Ada sorts
+    // first, Eve is newest but unregistered, and Zoe is newest among residents.
+    install_grok_route(&tmp, "eve", "gk-eve");
+    let path = tmp.path().join(".cache/agent-bus/routes.json");
+    let mut routes = fl_wire::identity::RouteTable::load(Some(&path));
+    routes.entries.get_mut("ada").unwrap().route = routes.entries["zoe"].route.clone();
+    routes.entries.get_mut("eve").unwrap().route = routes.entries["zoe"].route.clone();
+    routes.entries.get_mut("zoe").unwrap().updated_at = fl_core::at::At::from_unix_millis(2);
+    routes.entries.get_mut("eve").unwrap().updated_at = fl_core::at::At::from_unix_millis(3);
+    routes.save(Some(&path)).unwrap();
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    state.clear_session_model_override("ada");
+    assert!(state.session_model_override("grok:zoe").is_none());
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+}
+
+#[test]
 fn model_less_spin_up_supersedes_pending_persona_on_an_existing_route() {
     let tmp = TempDir::new().unwrap();
     let state = hub(&tmp);

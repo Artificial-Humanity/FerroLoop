@@ -10829,14 +10829,9 @@ fn handle_post_session_spin_up(
     }
     let persona = payload.persona.clone();
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
-        // A pending public key spelling this persona could be another route's
-        // exact ID. Resolve it before the launch can change discovery.
-        let sessions = if state.model_overrides().has_pending(&persona) {
-            lookup_sessions(&load_discovery_snapshot(state), state.route_files())
-        } else {
-            Vec::new()
-        };
         let store = state.open_store().map_err(LifecycleError::from)?;
+        // Include aliases that an intervening sessions poll has already bound.
+        let targets = state.saved_model_targets(&store);
         let caller = caller_of(authority);
         let assignments = lifecycle::protect_hosted_launch(&store)?;
         let scope_root = resolve_workspace_root(&state.config.repo_root);
@@ -10855,17 +10850,12 @@ fn handle_post_session_spin_up(
             |out| {
                 // A pending persona can bind to a pre-launch ID (including a
                 // webhook). Invalidate that choice even on a model-less launch.
-                let native = sessions.iter().find(|session| {
-                    (session.adapter == out.vendor || session.adapter == "webhook")
-                        && session
-                            .persona
-                            .as_deref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&out.persona))
-                });
-                state.model_overrides_for(&sessions).replace_hosted(
+                let mut overrides = state.model_overrides();
+                let native = overrides.resolve_hosted(&out.vendor, &out.persona, &targets);
+                overrides.replace_hosted(
                     &out.vendor,
                     &out.persona,
-                    native.map(|session| session.id.as_str()),
+                    native,
                     out.model
                         .as_ref()
                         .map(|model| ModelOverride::new(model.clone(), out.thinking_level.clone())),
@@ -11074,6 +11064,7 @@ fn handle_post_session_decommission(
                         );
                     }
                     let watermark = state.queued_prompt_admission_watermark();
+                    let targets = state.saved_model_targets(&store);
                     lifecycle::teardown_session_with_queue_cleanup(
                         &*store,
                         env,
@@ -11081,16 +11072,24 @@ fn handle_post_session_decommission(
                         by,
                         caller,
                         |cleanup| match cleanup {
-                            lifecycle::TeardownQueueCleanup::Started {
-                                vendor: "claude",
-                                persona,
-                            } => {
-                                state.invalidate_restarted_claude_prompts(persona, watermark);
+                            lifecycle::TeardownQueueCleanup::Started { vendor, persona } => {
+                                state
+                                    .model_overrides()
+                                    .take_hosted(vendor, persona, &targets);
+                                if vendor == "claude" {
+                                    state.invalidate_restarted_claude_prompts(persona, watermark);
+                                }
                             }
-                            lifecycle::TeardownQueueCleanup::Started { .. } => {}
                             lifecycle::TeardownQueueCleanup::Key(key) => {
                                 state.clear_session_prompt_queue(key);
-                                state.clear_session_model_override(key);
+                                // Supervisor handback emits only its own native thread.
+                                if target
+                                    .hosted
+                                    .as_ref()
+                                    .is_some_and(|r| r.supervisor_transfer)
+                                {
+                                    state.model_overrides().remove_native(key);
+                                }
                             }
                         },
                     )
@@ -11276,6 +11275,7 @@ pub(crate) fn run_remodel(
 ) -> RemodelRun {
     // The overrides the teardown clears, as they were, so a restore can put them back.
     let mut cleared_overrides = Vec::new();
+    let targets = state.saved_model_targets(store);
     let queue_watermark = state.queued_prompt_admission_watermark();
     let result = lifecycle::remodel_session_with_auth(
         store,
@@ -11287,12 +11287,14 @@ pub(crate) fn run_remodel(
         observations,
         |cleanup| match cleanup {
             lifecycle::TeardownQueueCleanup::Started { vendor, persona } => {
+                cleared_overrides = state
+                    .model_overrides()
+                    .take_hosted(vendor, persona, &targets);
                 if vendor == "claude" {
                     state.invalidate_restarted_claude_prompts(persona, queue_watermark);
                 }
             }
             lifecycle::TeardownQueueCleanup::Key(key) => {
-                cleared_overrides.extend(state.take_model_overrides(key));
                 state.clear_legacy_session_prompt_queue(key);
             }
         },

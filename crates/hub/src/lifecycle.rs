@@ -9235,8 +9235,8 @@ where
                 env,
                 &v.vendor,
                 &v.persona,
-                v.model.as_deref(),
-                v.thinking_level.as_deref(),
+                record.model.as_deref(),
+                record.thinking_level.as_deref(),
                 &v.permission,
                 &fresh_guidance.text,
                 v.cwd.as_deref(),
@@ -9410,9 +9410,9 @@ where
         }
     }
 
-    // A surviving resume reloaded this generation after releasing the store.
-    // Publish any settings written during the watch instead of the launch inputs.
-    let (model, thinking_level) = if resumed_existing {
+    // Both a surviving resume and its fresh fallback use the settings reloaded
+    // after the watch, which may have changed while the store was released.
+    let (model, thinking_level) = if is_claude_resume {
         (record.model, record.thinking_level)
     } else {
         (v.model, v.thinking_level)
@@ -23806,10 +23806,19 @@ mod tests {
 
     #[test]
     fn claude_resume_publishes_settings_written_during_the_survival_watch() {
+        for fallback in [false, true] {
+            assert_resume_settings(fallback);
+        }
+    }
+
+    fn assert_resume_settings(fallback: bool) {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let runtime = FakeRuntime::default();
         resume_ready_ada(&store, &runtime, home.path());
+        if fallback {
+            runtime.vanish_unit_after_owns_checks("Ada", 1);
+        }
         let env = runtime.env(home.path());
         let mut request = req("ada", "assistant", "claude");
         request.model = Some("opus".into());
@@ -23840,6 +23849,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     assert_eq!(saved.model.as_deref(), Some("sonnet"));
+                    assert_eq!(saved.thinking_level.as_deref(), Some("high"));
                     assert_eq!(saved.hydration_generation, out.hydration_generation);
                     assert_eq!(out.model, saved.model);
                     assert_eq!(out.thinking_level, saved.thinking_level);
@@ -23850,6 +23860,15 @@ mod tests {
         .unwrap();
         assert!(out.runtime_spawned && published.get());
         assert_eq!(out.thinking_level.as_deref(), Some("high"));
+        let launches = runtime.launches.borrow();
+        assert_eq!(launches.len(), if fallback { 2 } else { 1 });
+        let resume = &launches[0].1.as_ref().unwrap().argv;
+        assert!(resume.iter().any(|arg| arg == "--resume"));
+        if fallback {
+            let fresh = &launches[1].1.as_ref().unwrap().argv;
+            assert!(fresh.windows(2).any(|w| w == ["--model", "sonnet"]));
+            assert!(fresh.windows(2).any(|w| w == ["--effort", "high"]));
+        }
     }
 
     #[test]
