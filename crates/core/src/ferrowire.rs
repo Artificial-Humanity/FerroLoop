@@ -639,6 +639,8 @@ pub enum WireGroupStage {
     Hub,
     /// A daemon send has yet to select local and peer recipients.
     Daemon,
+    /// The one selection pass started. Recovery may publish history only.
+    Selecting,
     /// Partitioned. Only the remaining local recipients can claim transport.
     Local,
 }
@@ -677,6 +679,8 @@ impl WireGroupAdmission {
 /// consumes one exact local recipient before transport.
 #[derive(Clone, Copy)]
 pub enum WireGroupChange<'a> {
+    /// Consume a deferred origin's right to consult live routes before taking its snapshot.
+    BeginSelection(&'a WireGroupAdmission),
     Reserve {
         expected: Option<&'a WireGroupAdmission>,
         local: &'a WireGroupAdmission,

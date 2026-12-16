@@ -73,6 +73,88 @@ fn offer(message: &WireMessage, rows: &[DeliveryReceipt]) -> PeerFrame {
 }
 
 #[test]
+fn lost_deferred_reservation_cannot_expand_to_late_owners() {
+    use fl_core::ferrowire::WireHubDelivery;
+
+    for backend in [BackendKind::Ferro, BackendKind::Redb] {
+        for hub in [false, true] {
+            for fault in [Fault::Error, Fault::Missing] {
+                let tmp = TempDir::new().unwrap();
+                let open = || {
+                    let store = open_store_with(
+                        &tmp.path().join("origin"),
+                        &StoreOptions {
+                            backend: Some(backend),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    fault_rig_with_store(&tmp, store)
+                };
+                let inner = open();
+                for name in ["alice", "bob"] {
+                    inner.store.register_agent(group_member(name)).unwrap();
+                }
+                let (message, mut rows) = if hub {
+                    inner
+                        .store
+                        .inner
+                        .send_wire_from_hub(args(), &WireHubDelivery::Group(BTreeSet::new()))
+                } else {
+                    inner.store.send_wire_awaiting_daemon(args())
+                }
+                .unwrap();
+                rows.sort_by(|a, b| a.recipient_id.cmp(&b.recipient_id));
+                let (_, first) = connect(&inner, "first", 1, &["alice"]);
+                *lock(&inner.store.next_group_reservation) = fault;
+                let result = inner.drain_awaiting_daemon_messages_inner(true);
+                if hub {
+                    result.unwrap();
+                    assert_eq!(
+                        inner.store.list_wire_publications().unwrap(),
+                        std::slice::from_ref(&message.id)
+                    );
+                } else {
+                    result.unwrap_err();
+                }
+                assert!(matches!(
+                    *lock(&inner.store.next_group_reservation),
+                    Fault::Forward
+                ));
+                assert!(first.try_recv().is_err());
+                drop(inner);
+
+                // Neither a replacement for Alice nor a newly routed Bob was selected.
+                let inner = open();
+                let (_, late) = connect(&inner, "late", 2, &["alice"]);
+                hold(&inner, "bob");
+                inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+                assert_eq!(
+                    late.try_recv().unwrap(),
+                    PeerFrame::Publish {
+                        group_offer: false,
+                        message: message.clone(),
+                        receipts: rows.clone(),
+                        direct_delivery_proof: None,
+                    }
+                );
+                assert!(late.try_recv().is_err());
+                assert!(lock(&inner.dispatch_queues)["bob"].pending.is_empty());
+                assert_eq!(inner.store.list_wire_receipts(&message.id).unwrap(), rows);
+                assert!(inner.store.list_wire_publications().unwrap().is_empty());
+                assert!(
+                    inner
+                        .store
+                        .list_wire_delivery_admissions()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn interrupted_send_never_selects_a_new_owner_after_restart() {
     for backend in [BackendKind::Ferro, BackendKind::Redb] {
         for selected in [false, true] {
@@ -297,6 +379,89 @@ fn lost_acceptance_after_zero_key_hold_confirms_only_the_original_offer() {
         current
     );
     assert!(lock(&inner.dispatch_queues)["alice"].pending.is_empty());
+}
+
+#[test]
+fn parallel_group_import_precedes_positioned_receipts() {
+    for path in ["publish", "offer", "sync"] {
+        let relay = rig();
+        relay.source.register_agent(group_member("alice")).unwrap();
+        let (message, rows) = relay.source.send_wire(args()).unwrap();
+        let inner = &relay.inner;
+        lock(&inner.peers).clear();
+        hold(inner, "alice");
+        let (source, echo) = connect(inner, "source", 1, &[]);
+        let (parallel, replies) = connect(inner, "source", 1, &[]);
+        let (_, outgoing) = connect(inner, "dest", 2, &["alice"]);
+        let (_, duplicate) = connect(inner, "dest", 2, &["alice"]);
+        let deliver = |link, frame| inner.process_incoming_peer_frame(link, frame).unwrap();
+        deliver(
+            source,
+            PeerFrame::PositionedSyncBatch {
+                position: PeerSyncPosition {
+                    after: (0, 0, 0).into(),
+                    through: (1, 0, 0).into(),
+                    receipt_message_through: 1,
+                },
+                batch: PeerSyncBatch {
+                    messages: vec![message.clone()],
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(
+            matches!(outgoing.try_recv(), Ok(PeerFrame::Publish { receipts, .. }) if receipts.is_empty())
+        );
+        let live = match path {
+            "publish" => PeerFrame::Publish {
+                group_offer: false,
+                message: message.clone(),
+                receipts: rows.clone(),
+                direct_delivery_proof: None,
+            },
+            "offer" => offer(&message, &rows),
+            _ => PeerFrame::SyncBatch {
+                registry_events: vec![],
+                messages: vec![message.clone()],
+                receipts: rows.clone(),
+                direct_delivery_proofs: None,
+            },
+        };
+        deliver(parallel, live.clone());
+        assert_eq!(
+            outgoing.try_recv().ok(),
+            Some(PeerFrame::ReceiptUpdate {
+                receipt: rows[0].clone(),
+            }),
+            "{path}"
+        );
+        deliver(parallel, live);
+        deliver(
+            source,
+            PeerFrame::PositionedSyncBatch {
+                position: PeerSyncPosition {
+                    after: (1, 0, 0).into(),
+                    through: (1, 1, 0).into(),
+                    receipt_message_through: 1,
+                },
+                batch: PeerSyncBatch {
+                    receipts: rows,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(echo.try_recv().is_err());
+        assert!(
+            replies
+                .try_iter()
+                .all(|f| matches!(f, PeerFrame::GroupAccepted { .. }))
+        );
+        assert!(outgoing.try_recv().is_err() && duplicate.try_recv().is_err());
+        assert_eq!(
+            lock(&inner.dispatch_queues)["alice"].pending.len(),
+            usize::from(path == "offer")
+        );
+    }
 }
 
 #[test]
@@ -837,6 +1002,62 @@ fn negotiated_withdrawal_defers_the_whole_subset_until_resolved_or_reserved() {
         ws.close().unwrap();
         daemon.join().unwrap().unwrap();
     });
+}
+
+#[test]
+fn timed_group_recovery_expires_while_waiting_for_registration() {
+    let (_tmp, mut inner) = fault_rig();
+    inner.store.register_agent(group_member("alice")).unwrap();
+    let listener =
+        crate::test_isolation::bind_unix_fixture(inner.config.socket_path.with_extension("alice"))
+            .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    hold(&inner, "alice");
+    let entry = lock(&inner.routes).get("alice").unwrap().clone();
+    let mut send = args();
+    let deadline = send.at.unix_millis() + 1000;
+    send.deadline_at = Some(At::from_unix_millis(deadline));
+    CLOCK_MS.set(Some(deadline - 1));
+    let LocalResponse::Sent { message, receipts } = inner
+        .handle_local_request(LocalRequest::Send { args: send })
+        .0
+    else {
+        panic!()
+    };
+    // Runtime lookup runs under the registration lock. Model a wait which
+    // ends exactly at the deadline, with the registration still current.
+    let daemon = Arc::get_mut(&mut inner).unwrap();
+    daemon.hosted_codex_delivery_lookup = |_, _| {
+        CLOCK_MS.set(Some(CLOCK_MS.get().unwrap() + 1));
+        Ok((None, None))
+    };
+    let mut report = DispatchReport {
+        required_receipt_id: Some(receipts[0].recipient_id.clone()),
+        ..Default::default()
+    };
+    inner
+        .dispatch_and_propagate(
+            &message,
+            "alice",
+            now_at(),
+            Some((&entry, RecoveryTarget::FixtureWebhook, None)),
+            &DirectDispatchAttempt::new(DirectDispatch::Existing),
+            &mut report,
+        )
+        .unwrap();
+    assert_eq!(CLOCK_MS.take(), Some(deadline));
+    assert!(listener.accept().is_err());
+    assert_eq!(
+        inner.store.list_wire_receipts(&message.id).unwrap(),
+        receipts
+    );
+    assert!(
+        inner.store.list_wire_delivery_admissions().unwrap()[0]
+            .group
+            .as_ref()
+            .unwrap()
+            .matches(&receipts[0])
+    );
 }
 
 #[test]

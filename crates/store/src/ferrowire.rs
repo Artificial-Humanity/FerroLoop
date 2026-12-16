@@ -121,6 +121,18 @@ impl DaemonMarker {
         change: WireGroupChange<'_>,
     ) -> Option<WireGroupAdmission> {
         match change {
+            WireGroupChange::BeginSelection(expected) => {
+                let Self::Group(mut group) = current? else {
+                    return None;
+                };
+                if &group != expected
+                    || !matches!(group.stage, WireGroupStage::Daemon | WireGroupStage::Hub)
+                {
+                    return None;
+                }
+                group.stage = WireGroupStage::Selecting;
+                Some(group)
+            }
             WireGroupChange::Reserve { expected, local } => {
                 let previous = match &current {
                     Some(Self::Time(_)) => return None,

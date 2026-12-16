@@ -249,6 +249,10 @@ pub fn resolve_socket_path(
 }
 
 fn now_at() -> At {
+    #[cfg(test)]
+    if let Some(now) = tests::CLOCK_MS.get() {
+        return At::from_unix_millis(now);
+    }
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1974,6 +1978,10 @@ where
                         else {
                             return Err(FenceRecoveryOutcome::RouteChanged);
                         };
+                        // Registration and runtime lookup can outlast the deadline.
+                        if msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at()) {
+                            return Ok(false);
+                        }
                         return match self.store.change_wire_group_admission(
                             &msg.id,
                             WireGroupChange::Claim(&receipt, runtime.as_ref()),
@@ -6850,17 +6858,43 @@ where
             self.relay_group(message, receipts, None, Some(group), true);
             return Ok(Vec::new());
         }
+        if group.stage == WireGroupStage::Selecting {
+            // A previous selector lost its reservation. Close only its exact
+            // marker, leaving any concurrent winner and the Inbox intact.
+            if self
+                .store
+                .change_wire_group_admission(&message.id, WireGroupChange::Expire(group))?
+            {
+                self.relay_group(message, receipts, None, None, true);
+            }
+            return Ok(Vec::new());
+        }
+        // Socket sends already committed their partition. Deferred Daemon and
+        // Hub markers get one look at live routes, even across a failed write
+        // and restart. Keep the original stage for Hub's local exclusion.
+        if !self
+            .store
+            .change_wire_group_admission(&message.id, WireGroupChange::BeginSelection(group))?
+        {
+            return Err(StoreError::InvalidState(
+                "group selection already started".into(),
+            ));
+        }
         let reservation = self
             .group_selection(now_at())
             .partition(message, receipts, Some(group));
+        let selecting = WireGroupAdmission {
+            stage: WireGroupStage::Selecting,
+            ..group.clone()
+        };
         if !self.store.change_wire_group_admission(
             &message.id,
             WireGroupChange::Reserve {
-                expected: Some(group),
+                expected: Some(&selecting),
                 local: &reservation,
             },
         )? {
-            return Ok(Vec::new());
+            return Err(StoreError::InvalidState("group reservation lost".into()));
         }
         self.relay_group(message, receipts, None, Some(&reservation), true);
         Ok(receipts
@@ -7027,13 +7061,17 @@ where
             .collect();
         let report =
             self.import_peer_deliveries(std::slice::from_ref(&message), &history, &[], &now)?;
+        self.announce_imported_legacy_changes(from, &report, false);
         if report.rejects(&message.id) {
             return Err(StoreError::InvalidState("rejected group offer".into()));
         }
-        let committed = self.store.list_wire_receipts(&message.id)?;
-        if report.new_legacy.contains(&message.id) {
+        let committed = if report.new_legacy.contains(&message.id) {
+            let committed = Self::new_group_receipts(&report, &message.id);
             self.announce_imported_legacy_message(from, &message, &committed);
-        }
+            committed
+        } else {
+            self.store.list_wire_receipts(&message.id)?
+        };
         // Only explicit terminal or delivered rows discharge an owner without
         // a reservation. A missing, renamed or conflicting row never does.
         let current: BTreeMap<_, _> = committed.iter().map(|r| (&r.recipient_id, r)).collect();
@@ -7316,6 +7354,32 @@ where
         self.notify_subscribers_receipt(receipt);
     }
 
+    // A new group had no earlier rows. Relay the import transaction's final
+    // values without depending on another read after the commit.
+    fn new_group_receipts(report: &WireImportReport, id: &MessageId) -> Vec<DeliveryReceipt> {
+        report
+            .legacy_receipt_changes
+            .values()
+            .filter(|row| &row.message_id == id)
+            .cloned()
+            .collect()
+    }
+
+    fn announce_imported_legacy_changes(&self, from: u64, report: &WireImportReport, sync: bool) {
+        for receipt in report.legacy_receipt_changes.values() {
+            // A new envelope already carries its rows. For an existing group,
+            // whichever link committed the change must relay it: replay is a no-op.
+            let relay = report.changed_groups.contains(&receipt.message_id)
+                && !report.new_legacy.contains(&receipt.message_id);
+            if sync || relay {
+                self.announce_imported_legacy_receipt(receipt);
+            }
+            if relay {
+                self.relay_group_receipt(from, receipt);
+            }
+        }
+    }
+
     // A split group receipt is mailbox history. Use the same one-link-per-
     // journal rule as its envelope, without consulting or granting any route.
     fn relay_group_receipt(&self, from: u64, receipt: &DeliveryReceipt) {
@@ -7422,15 +7486,8 @@ where
                 && !report.rejects_message(&message.id)
                 && announced.insert(&message.id)
             {
-                // A new group had no earlier rows. Use its import result so
-                // a second read cannot lose a change after cursor confirmation.
-                let committed = if position.is_some() && message.to.is_legacy_group() {
-                    report
-                        .legacy_receipt_changes
-                        .values()
-                        .filter(|row| row.message_id == message.id)
-                        .cloned()
-                        .collect()
+                let committed = if message.to.is_legacy_group() {
+                    Self::new_group_receipts(&report, &message.id)
                 } else {
                     self.store
                         .list_wire_receipts(&message.id)
@@ -7452,17 +7509,7 @@ where
         }
         // Workers can append new receipts. Enqueue every tree relay first.
         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
-        if position.is_some() {
-            for receipt in report.legacy_receipt_changes.values() {
-                self.announce_imported_legacy_receipt(receipt);
-                // A newly announced envelope already carried its committed rows.
-                if report.changed_groups.contains(&receipt.message_id)
-                    && !announced.contains(&receipt.message_id)
-                {
-                    self.relay_group_receipt(from_peer_id, receipt);
-                }
-            }
-        }
+        self.announce_imported_legacy_changes(from_peer_id, &report, true);
         for (message, committed) in deferred_legacy {
             self.schedule_imported_delivery(
                 message,
@@ -7473,15 +7520,6 @@ where
             );
         }
         self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
-        if position.is_none() {
-            for receipt in &receipts {
-                if !report.tree.contains_key(&receipt.message_id)
-                    && !report.rejects(&receipt.message_id)
-                {
-                    self.announce_imported_legacy_receipt(receipt);
-                }
-            }
-        }
         drop(_order);
         log_first_holds(first_holds);
         Ok(())
@@ -7573,6 +7611,7 @@ where
                 if let Ok(report) = imported {
                     #[cfg(test)]
                     self.run_after_wire_accept_hook();
+                    self.announce_imported_legacy_changes(from_peer_id, &report, false);
                     if let Some(tree) = report.tree.get(&message.id) {
                         self.announce_imported_tree_message(from_peer_id, tree);
                         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
@@ -7581,10 +7620,12 @@ where
                         if report.new_legacy.contains(&message.id)
                             && !report.rejects_message(&message.id)
                         {
-                            let committed = match self.store.list_wire_receipts(&message.id) {
-                                Ok(rows) => rows,
-                                Err(_) if message.to.is_direct() => receipts.clone(),
-                                Err(error) => return Err(error),
+                            let committed = if message.to.is_legacy_group() {
+                                Self::new_group_receipts(&report, &message.id)
+                            } else {
+                                self.store
+                                    .list_wire_receipts(&message.id)
+                                    .unwrap_or_else(|_| receipts.clone())
                             };
                             self.announce_imported_legacy_message(
                                 from_peer_id,
@@ -7639,10 +7680,7 @@ where
                         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
                         self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
                     } else if report.changed_groups.contains(&receipt.message_id) {
-                        for committed in report.legacy_receipt_changes.values() {
-                            self.announce_imported_legacy_receipt(committed);
-                            self.relay_group_receipt(from_peer_id, committed);
-                        }
+                        self.announce_imported_legacy_changes(from_peer_id, &report, false);
                     } else if !tree_message
                         && report.is_clean()
                         && report.imported_receipts != 0
@@ -7859,11 +7897,11 @@ where
 
         for marker in &awaiting {
             let mid = &marker.message_id;
-            if marker
-                .group
-                .as_ref()
-                .is_some_and(|g| g.stage == WireGroupStage::Hub)
-            {
+            if marker.group.as_ref().is_some_and(|g| {
+                g.stage == WireGroupStage::Hub
+                    || (g.stage == WireGroupStage::Selecting
+                        && (published.contains(mid) || failed.contains(mid)))
+            }) {
                 continue;
             }
             let wait = hosted_waits.get(mid);
@@ -8583,6 +8621,7 @@ mod tests {
     use tempfile::TempDir;
 
     thread_local! {
+        pub(super) static CLOCK_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         pub(super) static TRANSPORT_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static TRANSPORT_RESULT: std::cell::RefCell<Option<Result<(), String>>> = const { std::cell::RefCell::new(None) };
         pub(super) static TRANSPORT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -8977,6 +9016,7 @@ mod tests {
         after_inbox_snapshot: SnapshotHook,
         after_queue_guard_inventory: SnapshotHook,
         at_delivery_claim: SnapshotHook,
+        next_group_reservation: Mutex<Fault>,
         before_delivery_runtime_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         fail_delivery_admission_reads: AtomicBool,
         fail_runtime_reads: AtomicBool,
@@ -9114,12 +9154,33 @@ mod tests {
             id: &MessageId,
             change: WireGroupChange<'_>,
         ) -> Result<bool, StoreError> {
+            if matches!(
+                change,
+                WireGroupChange::Reserve {
+                    expected: Some(_),
+                    ..
+                }
+            ) {
+                match std::mem::take(&mut *lock(&self.next_group_reservation)) {
+                    Fault::Error => return Err(StoreError::Backend("reservation failed".into())),
+                    Fault::Missing => return Ok(false),
+                    _ => {}
+                }
+            }
             if matches!(change, WireGroupChange::Claim(..))
                 && let Some(hook) = lock(&self.at_delivery_claim).take()
             {
                 hook();
             }
             self.inner.change_wire_group_admission(id, change)
+        }
+
+        fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError> {
+            self.inner.list_wire_publications()
+        }
+
+        fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError> {
+            self.inner.clear_wire_publication(id)
         }
 
         fn mark_wire_awaiting_daemon(
@@ -9328,6 +9389,7 @@ mod tests {
             after_inbox_snapshot: Mutex::new(None),
             after_queue_guard_inventory: Mutex::new(None),
             at_delivery_claim: Mutex::new(None),
+            next_group_reservation: Mutex::new(Fault::Forward),
             before_delivery_runtime_lookup: Mutex::new(None),
             fail_delivery_admission_reads: AtomicBool::new(false),
             fail_runtime_reads: AtomicBool::new(false),
