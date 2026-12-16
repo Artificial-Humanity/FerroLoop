@@ -15619,12 +15619,19 @@ default_target = "connector:parity:get_thing"
 
     #[test]
     fn wire_send_leaves_guarded_direct_and_group_receipts_pending_without_transport() {
+        for backend in [fl_store::BackendKind::Redb, fl_store::BackendKind::Ferro] {
+            assert_guarded_wire_send(backend);
+        }
+    }
+
+    fn assert_guarded_wire_send(backend: fl_store::BackendKind) {
         use fl_core::agent::{AgentRole, RegisterAgentArgs};
         use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireQueueGuardArm};
         use fl_core::store::{AgentRegistry, MessageStore};
 
         let tmp = TempDir::new().unwrap();
-        let state = test_hub_state(&tmp);
+        let mut state = test_hub_state(&tmp);
+        state.store_backend = Some(backend);
         let socket = tmp.path().join("guarded-wire.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let _socket_fixture = fl_wire::test_isolation::register_unix_socket(&socket).unwrap();
@@ -15645,9 +15652,16 @@ default_target = "connector:parity:get_thing"
                 by: "owner".into(),
             })
             .unwrap();
-        for to in ["recipient", "@all"] {
+        // Direct mail has a separate claim. Hub reserves the first local group
+        // attempt in the initial receipt, before a peer can see the envelope.
+        for (to, reserved) in [("recipient", 0), ("@all", 1)] {
             crate::api::BEFORE_WIRE_DELIVERY_PUSH.with(|hook| {
-                hook.replace(Some(Box::new(|state, receipt| {
+                hook.replace(Some(Box::new(move |state, receipt| {
+                    assert_eq!(
+                        (receipt.status, receipt.attempts),
+                        (DeliveryStatus::Pending, reserved),
+                        "{backend:?} {to} before transport"
+                    );
                     assert_eq!(
                         state
                             .open_store()
@@ -15683,11 +15697,16 @@ default_target = "connector:parity:get_thing"
                     .as_slice(),
                 std::slice::from_ref(&receipt)
             );
-            assert_eq!(
-                (receipt.status, receipt.attempts),
-                (DeliveryStatus::Pending, 0)
-            );
+            // The guard must leave the original journal row as the only event.
+            let journal = store
+                .wire_receipts_after(0)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, row)| row.message_id == receipt.message_id)
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>();
             assert!(store.wire_queue_guarded(&receipt).unwrap());
+            assert_eq!(journal, [receipt], "{backend:?} {to}");
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock
