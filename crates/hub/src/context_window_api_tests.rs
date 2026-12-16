@@ -778,6 +778,64 @@ fn clearing_a_native_model_alias_removes_only_its_hosted_choice() {
 }
 
 #[test]
+fn model_cleanup_defers_an_unresolved_alias_while_the_store_is_busy() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    let store = state.open_store().unwrap();
+    state.clear_session_model_override("ada");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    assert_eq!(
+        state.session_model_override("grok:zoe").unwrap().model,
+        "grok-x"
+    );
+    drop(store);
+    state.clear_session_model_override("ada");
+    assert!(state.session_model_override("grok:zoe").is_none());
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+}
+
+#[test]
+fn model_cleanup_takes_the_remembered_exact_choice_after_route_loss() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (action, body) in [
+        ("decommission", json!({"mode": "teardown"})),
+        ("remodel", json!({"vendor": "claude", "model": "sonnet"})),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+        state.set_session_model_override(
+            "ada",
+            crate::session_actions::ModelOverride::new("grok-x".into(), None),
+        );
+        assert_eq!(listed_model(&state, "ada"), "grok-x");
+        remove_zoe_route(&tmp);
+        let response = send(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/grok:zoe/{action}"),
+            OWNER,
+            Some(&body),
+        );
+        assert_eq!(response.status, 200, "{}", json_of(&response));
+        assert!(state.session_model_override("grok:zoe").is_none());
+        // With Zoe's exact ID gone, only Ada's persona matches this spelling.
+        assert_eq!(
+            state.session_model_override("ada").unwrap().model,
+            "grok-y",
+            "{action}"
+        );
+    }
+}
+
+#[test]
 fn hosted_cleanup_preserves_a_different_owners_exact_model_on_the_queue_alias() {
     for (action, body) in [
         ("decommission", json!({"mode": "teardown"})),
@@ -884,6 +942,38 @@ fn spin_up_supersedes_a_pending_persona_model() {
     assert_eq!(spun.status, 200, "{}", error_of(&spun));
     install_grok_route(&tmp, "ada", "gk-ada");
     assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+}
+
+#[test]
+fn spin_up_model_cleanup_preserves_a_pending_passive_native_id() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let sessions = tmp.path().join(".claude/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("4242.json"),
+        json!({"name":"zoe","sessionId":"ada","messagingSocketPath":tmp.path().join("zoe.sock")})
+            .to_string(),
+    )
+    .unwrap();
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("sonnet".into(), None),
+    );
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert_eq!(listed_model(&state, "ada"), "sonnet");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
 }
 
 #[test]

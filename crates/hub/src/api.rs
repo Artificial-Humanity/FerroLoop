@@ -10829,6 +10829,14 @@ fn handle_post_session_spin_up(
     }
     let persona = payload.persona.clone();
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
+        // A pending persona can be another session's unsaved native ID.
+        // Scan before launch, outside the store and model locks.
+        let sessions = if state.model_overrides().has_pending(&persona) {
+            let snap = crate::discovery::snapshot_discovery_names(&*state.open_store()?);
+            lookup_sessions(&snap, state.route_files())
+        } else {
+            Vec::new()
+        };
         let store = state.open_store().map_err(LifecycleError::from)?;
         // Include aliases that an intervening sessions poll has already bound.
         let targets = state.saved_model_targets(&store);
@@ -10850,7 +10858,7 @@ fn handle_post_session_spin_up(
             |out| {
                 // A pending persona can bind to a pre-launch ID (including a
                 // webhook). Invalidate that choice even on a model-less launch.
-                let mut overrides = state.model_overrides();
+                let mut overrides = state.model_overrides_for(&sessions);
                 let native = overrides.resolve_hosted(&out.vendor, &out.persona, &targets);
                 overrides.replace_hosted(
                     &out.vendor,
@@ -11082,14 +11090,9 @@ fn handle_post_session_decommission(
                             }
                             lifecycle::TeardownQueueCleanup::Key(key) => {
                                 state.clear_session_prompt_queue(key);
-                                // Supervisor handback emits only its own native thread.
-                                if target
-                                    .hosted
-                                    .as_ref()
-                                    .is_some_and(|r| r.supervisor_transfer)
-                                {
-                                    state.model_overrides().remove_native(key);
-                                }
+                                state
+                                    .model_overrides()
+                                    .take_supervisor_thread(&target, key, &targets);
                             }
                         },
                     )
@@ -11295,6 +11298,11 @@ pub(crate) fn run_remodel(
                 }
             }
             lifecycle::TeardownQueueCleanup::Key(key) => {
+                cleared_overrides.extend(
+                    state
+                        .model_overrides()
+                        .take_supervisor_thread(target, key, &targets),
+                );
                 state.clear_legacy_session_prompt_queue(key);
             }
         },

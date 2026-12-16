@@ -461,6 +461,9 @@ pub(crate) fn handle_delete_project(
         workspace_roots: &workspace_roots,
         lifecycle: &env,
     };
+    // Decommission calls the cleanup hook while the workspace guard is held.
+    // Capture the route owners with that guard before teardown removes routes.
+    let model_targets = std::cell::RefCell::new(Vec::new());
     let result = delete_project_in(
         &slug,
         &body,
@@ -468,13 +471,19 @@ pub(crate) fn handle_delete_project(
         &ctx,
         home.clone(),
         || {
-            state
+            let store = state
                 .open_store()
-                .map_err(|e| InitError::Failed(format!("workspace store: {e}")))
+                .map_err(|e| InitError::Failed(format!("workspace store: {e}")))?;
+            if body.decommission_agents {
+                *model_targets.borrow_mut() = state.saved_model_targets(&store);
+            }
+            Ok(store)
         },
         |key| {
             state.clear_session_prompt_queue(key);
-            state.clear_session_model_override(key);
+            state
+                .model_overrides()
+                .clear_saved(key, &model_targets.borrow());
         },
     );
     match result {

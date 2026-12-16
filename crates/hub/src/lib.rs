@@ -1467,24 +1467,18 @@ impl HubState {
         if self.model_overrides().is_empty() {
             return;
         }
-        // Project deletion can already hold the store guard. Never reopen it
-        // recursively or hold the model lock across route file I/O.
-        let targets = self
-            .try_open_lifecycle_store()
-            .map(|store| self.saved_model_targets(&store))
-            .unwrap_or_default();
+        // A reset already verified its route. For a public key, leave publication
+        // order intact when the store cannot distinguish a native ID from a persona.
+        let store = self.try_open_lifecycle_store().ok();
+        let targets = store.as_ref().map(|store| self.saved_model_targets(store));
         let mut overrides = self.model_overrides();
-        overrides.resolve_saved(&targets);
-        let owner = selected.or_else(|| {
-            targets
-                .iter()
-                .find(|(native, _, _)| native == id)
-                .map(|(_, name, route)| (route.canonical_vendor(), name.as_str()))
-        });
-        if let Some((vendor, name)) = owner {
+        if let Some((vendor, name)) = selected {
+            if let Some(targets) = targets {
+                overrides.resolve_saved(&targets);
+            }
             overrides.clear_route(vendor, name, id);
-        } else {
-            overrides.clear_unrouted(id);
+        } else if let Some(targets) = targets {
+            overrides.clear_saved(id, &targets);
         }
     }
 
@@ -11523,6 +11517,29 @@ mod tests {
     }
 
     #[test]
+    fn model_cleanup_by_webhook_persona_works_before_and_after_a_poll() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "felicia",
+            webhook_route(&tmp.path().join("felicia.sock")),
+        );
+        for poll_first in [false, true] {
+            state.set_session_model_override(
+                "felicia",
+                session_actions::ModelOverride::new("model-a".into(), None),
+            );
+            if poll_first {
+                assert_eq!(listed_model(&state, "webhook-felicia"), "model-a");
+            }
+            state.clear_session_model_override("felicia");
+            assert!(state.session_model_override("webhook-felicia").is_none());
+            assert_eq!(listed_model(&state, "webhook-felicia"), Value::Null);
+        }
+    }
+
+    #[test]
     fn public_model_override_accepts_a_persona_when_no_exact_id_matches() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -11844,6 +11861,93 @@ mod tests {
         assert_eq!(bea["model"], "claude-haiku-4-5");
         assert_eq!(bea["thinking_level"], "high");
         assert!(state.session_model_override("cs-bea").is_some());
+    }
+
+    #[test]
+    fn supervisor_handback_model_cleanup_tracks_only_the_verified_thread_and_its_slot() {
+        use fl_core::store::AgentRegistry;
+
+        let thread = "10000000-0000-4000-8000-000000000003";
+        for (action, fail) in [
+            ("decommission", false),
+            ("remodel", false),
+            ("remodel", true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let spun = spin_up(
+                &state,
+                &json!({
+                    "persona":"ada", "project":"FerroLoop", "role":"lead",
+                    "vendor":"codex", "model":"gpt-5"
+                }),
+            );
+            assert_eq!(spun.status, 200, "{}", error_text(&spun));
+            // The supervisor already archived this allocation. No live runtime is needed.
+            let store = state.open_store().unwrap();
+            let mut record = lifecycle::get_hosted_session_by_id(&*store, "codex:ada")
+                .unwrap()
+                .unwrap();
+            record.supervisor_transfer = true;
+            record.vendor_session_id = Some(thread.into());
+            lifecycle::persist_hosted_session(&*store, &record, "owner").unwrap();
+            let mut recovery =
+                lifecycle::load_hosted_respawn_state(&*store, &record.session_id).unwrap();
+            recovery.transfer = Some(serde_json::from_value(json!({
+                "generation":record.hydration_generation, "thread":thread,
+                "daemon":{"endpoint":{"config_home":tmp.path(),"socket":tmp.path().join("unused.sock")}},
+                "cleanup":"thread_archived", "prior_routes":{},
+                "assignment":store.agent_by_name("ada").unwrap().unwrap().id,
+            })).unwrap());
+            lifecycle::save_hosted_respawn_state(&*store, &record.session_id, &recovery, "owner")
+                .unwrap();
+            drop(store);
+            install_route(
+                tmp.path(),
+                "ada",
+                fl_wire::identity::VendorRoute::codex(thread.into(), None),
+            );
+            state.set_session_model_override(
+                thread,
+                session_actions::ModelOverride::new("gpt-5.1".into(), None),
+            );
+            assert_eq!(listed_model(&state, thread), "gpt-5.1");
+            assert_eq!(
+                state.session_model_override("codex:ada").unwrap().model,
+                "gpt-5.1"
+            );
+            if fail {
+                lifecycle::FAIL_SPIN_UP_VENDORS.with_borrow_mut(|v| v.push("claude".into()));
+            }
+            let body = if action == "remodel" {
+                json!({"vendor":"claude","model":"sonnet"})
+            } else {
+                json!({"mode":"teardown"})
+            };
+            let response = call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/codex:ada/{action}"),
+                OWNER,
+                &body,
+            );
+            lifecycle::FAIL_SPIN_UP_VENDORS.with_borrow_mut(Vec::clear);
+            if fail {
+                assert_eq!(response.status, 502, "{}", error_text(&response));
+                assert_eq!(response.json_value().unwrap()["outcome"], "restored");
+                for key in [thread, "codex:ada"] {
+                    assert_eq!(state.session_model_override(key).unwrap().model, "gpt-5.1");
+                }
+            } else {
+                assert_eq!(response.status, 200, "{}", error_text(&response));
+                for key in [thread, "codex:ada"] {
+                    assert!(
+                        state.session_model_override(key).is_none(),
+                        "{action} {key}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

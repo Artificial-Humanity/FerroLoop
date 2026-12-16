@@ -141,7 +141,13 @@ impl ModelOverrides {
         self.choices.is_empty()
     }
 
-    pub(crate) fn remove_native(&mut self, id: &str) {
+    pub(crate) fn has_pending(&self, persona: &str) -> bool {
+        self.choices.contains_key(&ModelOverrideKey::Unqualified(
+            persona.trim().to_ascii_lowercase(),
+        ))
+    }
+
+    fn remove_native(&mut self, id: &str) {
         self.choices.remove(&ModelOverrideKey::Id(id.to_owned()));
         self.choices
             .remove(&ModelOverrideKey::Unqualified(id.to_owned()));
@@ -312,9 +318,14 @@ impl ModelOverrides {
         persona: &str,
         targets: &[(String, String, VendorRoute)],
     ) -> Vec<(ModelOverrideKey, PublishedModel)> {
-        let native = self.resolve_hosted(vendor, persona, targets);
+        let hosted = ModelOverrideKey::hosted(vendor, persona);
+        let native = self.resolve_hosted(vendor, persona, targets).or_else(|| {
+            // Fall back only on route loss, never on ambiguous current claims.
+            self.native_alias(&hosted)
+                .filter(|id| !targets.iter().any(|(native, _, _)| native == id))
+        });
         let mut keys = vec![
-            ModelOverrideKey::hosted(vendor, persona),
+            hosted,
             ModelOverrideKey::Unqualified(persona.to_ascii_lowercase()),
             ModelOverrideKey::Unqualified(format!("{vendor}:{persona}")),
         ];
@@ -326,11 +337,53 @@ impl ModelOverrides {
             .collect()
     }
 
-    pub(crate) fn clear_unrouted(&mut self, key: &str) {
+    // Supervisor handback emits only the allocated thread, never the ordinary
+    // teardown's persona and queue aliases. A replacement route must survive.
+    pub(crate) fn take_supervisor_thread(
+        &mut self,
+        target: &crate::lifecycle::SessionTarget,
+        thread: &str,
+        targets: &[(String, String, VendorRoute)],
+    ) -> Vec<(ModelOverrideKey, PublishedModel)> {
+        let Some(record) = target
+            .hosted
+            .as_ref()
+            .filter(|r| r.supervisor_transfer && r.vendor_session_id.as_deref() == Some(thread))
+        else {
+            return Vec::new();
+        };
+        self.resolve_saved(targets);
+        let hosted = ModelOverrideKey::hosted(&record.vendor, &record.persona);
+        let mut keys = vec![
+            ModelOverrideKey::Id(thread.to_owned()),
+            ModelOverrideKey::Unqualified(thread.to_owned()),
+        ];
+        if self.native_alias(&hosted) == Some(thread) {
+            keys.push(hosted);
+        }
+        keys.into_iter()
+            .filter_map(|k| self.choices.remove_entry(&k))
+            .collect()
+    }
+
+    pub(crate) fn clear_saved(&mut self, key: &str, targets: &[(String, String, VendorRoute)]) {
+        self.resolve_saved(targets);
+        if let Some((_, name, route)) = targets.iter().find(|(id, _, _)| id == key) {
+            self.clear_route(route.canonical_vendor(), name, key);
+            return;
+        }
         // An exact native ID wins even when another persona has this spelling.
         let id = ModelOverrideKey::Id(key.to_owned());
         let mut owner = self.by_native(key).cloned();
         if owner.is_none() && !self.choices.contains_key(&id) {
+            // A webhook persona binds directly to its native ID, without a hosted slot.
+            let mut named = targets
+                .iter()
+                .filter(|(_, name, _)| name.eq_ignore_ascii_case(key));
+            if let (Some((native, name, route)), None) = (named.next(), named.next()) {
+                self.clear_route(route.canonical_vendor(), name, native);
+                return;
+            }
             owner = ModelOverrideKey::qualified(key)
                 .filter(|key| self.choices.contains_key(key))
                 .or_else(|| self.by_persona(&key.to_ascii_lowercase()).cloned());
