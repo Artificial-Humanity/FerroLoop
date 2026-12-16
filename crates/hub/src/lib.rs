@@ -11368,6 +11368,38 @@ mod tests {
     }
 
     #[test]
+    fn session_settings_prefer_exact_native_ids_to_case_insensitive_personas() {
+        for native in ["felicia", "Felicia"] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            // The webhook sorts first. A case-folded persona must never hide an exact ID.
+            install_route(
+                tmp.path(),
+                "felicia",
+                webhook_route(&tmp.path().join("felicia.sock")),
+            );
+            install_route(tmp.path(), "zoe", muse_route(native, None));
+            for (setting, body) in [
+                ("model", json!({"model":"model-a"})),
+                ("context-window", json!({"context_window":null})),
+            ] {
+                for (target, expected) in [(native, native), ("FELICIA", "webhook-felicia")] {
+                    let response = call(
+                        &state,
+                        "POST",
+                        &format!("/api/v1/sessions/{target}/{setting}"),
+                        OWNER,
+                        &body,
+                    );
+                    let data = response.json_value().unwrap();
+                    assert_eq!(response.status, 200, "{target}/{setting}: {data}");
+                    assert_eq!(data["session_id"], expected, "{target}/{setting}: {data}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn model_override_applies_when_the_session_matches_by_persona_only() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -15087,6 +15119,20 @@ default_target = "wire:felicity"
 
     #[test]
     fn bridge_webhook_codex_receipts_survive_stop_without_a_readable_transcript() {
+        check_bridge_codex_receipts("chan");
+    }
+
+    #[test]
+    fn bridge_webhook_resolves_native_session_id() {
+        check_bridge_codex_receipts("native");
+    }
+
+    #[test]
+    fn bridge_webhook_resolves_legacy_codex_alias() {
+        check_bridge_codex_receipts("legacy");
+    }
+
+    fn check_bridge_codex_receipts(channel: &str) {
         use fl_wire::identity::{RouteTable, VendorRoute};
         use std::os::unix::fs::PermissionsExt;
         const THREAD: &str = "019d9000-0000-7000-8000-000000000889";
@@ -15121,7 +15167,12 @@ default_target = "wire:felicity"
         for accepted in [true, false] {
             let tmp = TempDir::new().unwrap();
             let mut state = test_hub_state(&tmp);
-            install_wire_bridge(tmp.path());
+            install_wire_bridge_with(
+                tmp.path(),
+                &format!(
+                    r#"channel_routes = {{ native = "session:{THREAD}", legacy = "session:codex-{THREAD}" }}"#
+                ),
+            );
             let mut routes = RouteTable::default();
             routes.upsert_explicit(
                 "felicity",
@@ -15166,7 +15217,7 @@ default_target = "wire:felicity"
                 "POST",
                 "/api/v1/gate/bridges/bridge-hook/webhook",
                 OWNER,
-                &json!({"bridge_id":"ignored","sender_id":"alice","channel_id":"chan","content":"later"}),
+                &json!({"bridge_id":"ignored","sender_id":"alice","channel_id":channel,"content":"later"}),
             );
             let data = response.json_value().unwrap();
             assert_eq!(data["session_id"], THREAD, "{data}");
@@ -15206,6 +15257,7 @@ default_target = "wire:felicity"
                 .get(THREAD)
                 .expect("Stop lost bridge evidence");
             if accepted {
+                assert_eq!(flight.registration.as_ref().unwrap().persona(), "felicity");
                 assert!(
                     flight
                         .codex_completion
@@ -15218,6 +15270,39 @@ default_target = "wire:felicity"
         }
         let calls = fs::read_to_string(home.join("calls")).unwrap();
         assert_eq!(calls.matches(THREAD).count(), 2, "{calls}");
+    }
+
+    #[test]
+    fn bridge_webhook_rejects_shared_native_id_but_still_resolves_the_named_registration() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let listener = install_claude_tmux_route(tmp.path(), "felicity");
+        install_route(tmp.path(), "ada", muse_route("cs-felicity", None));
+        install_wire_bridge_with(
+            tmp.path(),
+            r#"channel_routes = { native = "session:cs-felicity" }"#,
+        );
+        let post = |channel: &str| {
+            call(
+                &state,
+                "POST",
+                "/api/v1/gate/bridges/bridge-hook/webhook",
+                OWNER,
+                &json!({"bridge_id":"ignored","sender_id":"owner","channel_id":channel,"content":"later"}),
+            ).json_value().unwrap()
+        };
+        let ambiguous = post("native");
+        assert_eq!(ambiguous["delivered"], false, "{ambiguous}");
+        assert!(listener.accept().is_err());
+        let named = post("chan");
+        assert_eq!(named["delivered"], true, "{named}");
+        assert_eq!(socket_from(&listener).as_deref(), Some("bridge"));
+        let guard = state.prompt_queues.lock().unwrap();
+        let pin = guard.in_flight["cs-felicity"]
+            .registration
+            .as_ref()
+            .unwrap();
+        assert_eq!(pin.persona(), "felicity");
     }
 
     #[test]

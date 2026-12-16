@@ -7612,16 +7612,59 @@ fn dispatch_operator_prompt_for_session(
     result
 }
 
+/// Check before discovery deduplicates native IDs. An ambiguous ID must not
+/// fall through to a persona or an inferred alias with the same spelling.
+fn unique_route_for_id<'a>(
+    routes: &'a RouteTable,
+    id: &str,
+) -> Result<Option<&'a fl_wire::identity::RouteEntry>, ()> {
+    let mut matches = routes.entries.iter().filter_map(|(name, entry)| {
+        (crate::discovery::route_session_id(name, &entry.route) == id).then_some(entry)
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
+}
+
+/// Select the candidate before looking up its transcript. Discovery still
+/// checks eligibility and validates the legacy spelling against the adapter.
+fn bridge_route<'a>(
+    routes: &'a RouteTable,
+    requested: &str,
+) -> Option<&'a fl_wire::identity::RouteEntry> {
+    unique_route_for_id(routes, requested)
+        .ok()?
+        .or_else(|| routes.get(requested))
+        .or_else(|| {
+            let native = requested.strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)?;
+            unique_route_for_id(routes, native).ok()?
+        })
+}
+
 /// Wire bridges deliver immediately as peer input. Reserve the same session keys as
 /// the composer until the receipt is recorded, without granting terminal or steer authority.
 fn dispatch_bridge_prompt(
     state: &HubState,
-    persona: &str,
+    requested: &str,
     sender: &str,
     body: &str,
 ) -> (String, Result<OperatorPromptOutcome, OperatorPromptError>) {
     let snap = load_discovery_snapshot(state);
     let routes = crate::discovery::discovered_route_table(state.route_files());
+    let missing = || {
+        (
+            requested.to_owned(),
+            Err(OperatorPromptError::Push(PushError::NotConnected(
+                no_route_error(None, requested),
+            ))),
+        )
+    };
+    let Some(entry) = bridge_route(&routes, requested) else {
+        return missing();
+    };
+    let persona = entry.persona.as_str();
     let sessions = crate::discovery::discover_sessions_from_routes(
         &snap,
         state.config.home_override.as_deref(),
@@ -7629,27 +7672,21 @@ fn dispatch_bridge_prompt(
         &routes,
         Some(persona),
     );
-    let Some(session) = sessions
-        .iter()
-        .find(|s| s.persona.as_deref() == Some(persona))
+    let Some(session) = discovered_session_target(&sessions, requested)
+        .filter(|s| s.source == "route" && s.persona.as_deref() == Some(persona))
     else {
-        return (
-            persona.to_owned(),
-            Err(OperatorPromptError::Push(PushError::NotConnected(
-                no_route_error(Some(persona), persona),
-            ))),
-        );
+        return missing();
     };
     let id = &session.id;
-    let registration = session_route_query(Some(persona), id).registration(&routes);
+    let registration = lifecycle::RouteRegistration::from_entry(entry);
     let thread = (session.adapter == codex_route::VENDOR_ID).then_some(id.as_str());
     let legacy = exact_codex_legacy_queue_key(state, &sessions, id).filter(|key| {
         crate::discovery::lookup_one_route_session_in(&snap, state.route_files(), key, &routes)
             .is_none_or(|s| s.id == *id && s.adapter == codex_route::VENDOR_ID)
     });
     let input = crate::DirectPromptInput {
-        queue_target: crate::PromptQueueTarget::observed(session, persona, registration.as_ref()),
-        registration,
+        queue_target: crate::PromptQueueTarget::observed(session, requested, Some(&registration)),
+        registration: Some(registration),
         claude_terminal: false,
         claude_binding: None,
         intended_vendor: None,
@@ -7666,7 +7703,7 @@ fn dispatch_bridge_prompt(
     let crate::DirectPromptDecision::Dispatch(mut claim) = state
         .admit_direct_prompt_with_codex_alias(
             id,
-            persona,
+            requested,
             legacy.as_deref(),
             true,
             crate::DirectPromptActivity::Idle,
@@ -9724,10 +9761,7 @@ fn handle_post_session_interrupt(
     };
     // Discovery deduplicates native IDs. An older, unpinned flight can only be
     // attributed to this registration if no other route shares its ID.
-    let unique = !routes.entries.iter().any(|(name, entry)| {
-        name != registration.persona()
-            && crate::discovery::route_session_id(name, &entry.route) == canonical_id
-    });
+    let unique = matches!(unique_route_for_id(&routes, &canonical_id), Ok(Some(_)));
     let Some(claim) = state.claim_interrupt(&canonical_id, key, legacy.as_deref(), |pin| {
         pin.map_or(unique, |pin| pin.same_registration(&registration))
     }) else {
@@ -10033,6 +10067,21 @@ fn handle_post_session_model(
     )
 }
 
+/// Settings accept case-insensitive persona names. Session IDs are exact and
+/// have priority regardless of the order in which discovery listed routes.
+fn settings_session_target<'a>(
+    sessions: &'a [DiscoveredSessionSummary],
+    requested: &str,
+) -> Option<&'a DiscoveredSessionSummary> {
+    sessions.iter().find(|s| s.id == requested).or_else(|| {
+        sessions.iter().find(|s| {
+            s.persona
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(requested))
+        })
+    })
+}
+
 pub(crate) fn handle_post_session_model_with(
     state: &HubState,
     authority: &HubAuthority,
@@ -10099,9 +10148,7 @@ pub(crate) fn handle_post_session_model_with(
     // Only `id`, `persona` and `adapter` are read, so skip model discovery.
     let sessions = lookup_sessions(&snap, state.route_files());
     let trimmed = session_id.trim();
-    let matched = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed));
+    let matched = settings_session_target(&sessions, trimmed);
     let (canonical_id, persona) = match matched {
         Some(s) => (s.id.clone(), s.persona.clone()),
         None => (trimmed.to_string(), Some(trimmed.to_ascii_lowercase())),
@@ -10357,9 +10404,7 @@ fn handle_post_session_context_window(
     // Only `id`, `persona` and `adapter` are read, so skip model discovery.
     let sessions = lookup_sessions(&snap, state.route_files());
     let trimmed = session_id.trim();
-    let matched = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed));
+    let matched = settings_session_target(&sessions, trimmed);
     let (canonical_id, persona) = match matched {
         Some(s) => (s.id.clone(), s.persona.clone()),
         None => (trimmed.to_string(), Some(trimmed.to_ascii_lowercase())),
