@@ -1131,6 +1131,15 @@ fn lock_decommissioned_sidecars<'a>(
     fallback: Option<&'a Path>,
     strict: bool,
 ) -> io::Result<(Vec<fs::File>, Option<&'a Path>)> {
+    lock_decommissioned_sidecars_with(primary, fallback, strict, fs::File::lock)
+}
+
+fn lock_decommissioned_sidecars_with<'a>(
+    primary: &Path,
+    fallback: Option<&'a Path>,
+    strict: bool,
+    acquire: impl Fn(&fs::File) -> io::Result<()>,
+) -> io::Result<(Vec<fs::File>, Option<&'a Path>)> {
     let (primary_id, primary_lock) = open_decommissioned_sidecar_lock(primary)?;
     // Order by the open file's identity so callers with different path aliases agree.
     let mut plan = BTreeMap::new();
@@ -1149,7 +1158,7 @@ fn lock_decommissioned_sidecars<'a>(
     plan.insert(primary_id, (primary_lock, None));
     let mut locks = Vec::with_capacity(plan.len());
     for (_, (lock, fallback_path)) in plan {
-        match lock.lock() {
+        match acquire(&lock) {
             Ok(()) => {
                 locks.push(lock);
                 locked_fallback = locked_fallback.or(fallback_path);
@@ -1159,6 +1168,43 @@ fn lock_decommissioned_sidecars<'a>(
         }
     }
     Ok((locks, locked_fallback))
+}
+
+/// Hold the returned locks through group retry admission. Use the fallback
+/// only for a missing primary and refuse admission on lock or read errors.
+pub(crate) fn lock_decommissioned_session_ids_until(
+    home_override: Option<&Path>,
+    deadline: Instant,
+) -> io::Result<(Vec<fs::File>, BTreeSet<String>)> {
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
+    let (locks, fallback) =
+        lock_decommissioned_sidecars_with(&primary, fallback.as_deref(), true, |file| {
+            lock_file_until(file, deadline, "decommission sidecar is busy; retry")
+        })?;
+    let mut payload = read_decommissioned_tombstones_strict(&primary)?;
+    if payload.is_none()
+        && let Some(path) = fallback
+    {
+        payload = read_decommissioned_tombstones_strict(path)?;
+    }
+    Ok((
+        locks,
+        decommissioned_session_ids_from(payload.map(Value::Object)),
+    ))
+}
+
+fn lock_file_until(file: &fs::File, deadline: Instant, busy: &'static str) -> io::Result<()> {
+    while Instant::now() < deadline {
+        match file.try_lock() {
+            Ok(()) if Instant::now() < deadline => return Ok(()),
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
+                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, busy))
 }
 
 fn write_decommissioned_session_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -3696,28 +3742,8 @@ impl RouteTable {
         let mut name = path.as_os_str().to_owned();
         name.push(".registration.lock");
         let guard = fl_store::private::open_private_lock(Path::new(&name))?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "route table writer is busy; retry",
-                ));
-            }
-            match guard.try_lock() {
-                Ok(()) if Instant::now() < deadline => return Ok(guard),
-                Ok(()) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "route table writer is busy; retry",
-                    ));
-                }
-                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
-                    Duration::from_millis(25)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                ),
-                Err(fs::TryLockError::Error(error)) => return Err(error),
-            }
-        }
+        lock_file_until(&guard, deadline, "route table writer is busy; retry")?;
+        Ok(guard)
     }
 
     /// Apply just the durable changes made between two snapshots. Preserve

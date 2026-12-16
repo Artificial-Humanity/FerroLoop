@@ -2367,19 +2367,24 @@ where
         {
             return None;
         }
-        self.lock_current_registration(&receipt.recipient_name, &retry.route)
+        self.lock_current_registration(
+            &receipt.recipient_name,
+            &retry.route,
+            Instant::now() + REGISTER_ROUTE_DEADLINE,
+        )
     }
 
     fn lock_current_registration(
         &self,
         recipient: &str,
         entry: &RouteEntry,
+        deadline: Instant,
     ) -> Option<LockedRouteSnapshot> {
         let (writer, latest) = RouteTable::lock_snapshot_for_deferred_admission(
             self.config.routes_path.as_deref(),
             #[cfg(test)]
             self.deferred_legacy_routes_path.as_deref(),
-            Instant::now() + REGISTER_ROUTE_DEADLINE,
+            deadline,
         )
         .ok()?;
         let live = self.apply_route_snapshot(latest);
@@ -2395,7 +2400,11 @@ where
         recipient: &str,
         entry: &RouteEntry,
     ) -> Option<(LockedRouteSnapshot, Option<WireDeliveryRuntime>)> {
-        let writer = self.lock_current_registration(recipient, entry)?;
+        let writer = self.lock_current_registration(
+            recipient,
+            entry,
+            Instant::now() + REGISTER_ROUTE_DEADLINE,
+        )?;
         let (binding, runtime) =
             (self.hosted_codex_delivery_lookup)(self.store.as_ref(), recipient).ok()?;
         permits_direct_hosted_route(binding.as_ref(), recipient, Some(entry), false)
@@ -2403,15 +2412,15 @@ where
     }
 
     // Only a persona delivery with a proven zero-input first call can change
-    // routes here. Keep the original registration locked through the merge
-    // and the Store recheck. A concurrent registration always wins.
+    // routes here. Keep registration and decommission writers out through
+    // publication and the Store recheck, then release before vendor I/O.
     fn lock_group_rediscovery(
         &self,
         recipient: &str,
         base: &RouteTable,
         prior: &QueueGuardRetry,
         fresh: &RouteEntry,
-    ) -> Option<(LockedRouteSnapshot, WireDeliveryRuntime)> {
+    ) -> Option<(LockedRouteSnapshot, Vec<fs::File>, WireDeliveryRuntime)> {
         use ferrohost_claude_route_evidence as claude;
 
         let target = fresh.route.claude_binding()?;
@@ -2419,7 +2428,21 @@ where
         if prior.route.explicit || fresh.explicit || fresh.persona != recipient {
             return None;
         }
-        let writer = self.lock_current_registration(recipient, &prior.route)?;
+        let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
+        let writer = self.lock_current_registration(recipient, &prior.route, deadline)?;
+        // Match Hub handback: registration first, then the ordered sidecars.
+        // Never wait for a sidecar while holding the live or disk table mutex.
+        let (sidecars, banned) = crate::identity::lock_decommissioned_session_ids_until(
+            self.config.home_override.as_deref(),
+            deadline,
+        )
+        .ok()?;
+        // A decommission can leave the named session record intact.
+        if crate::identity::route_is_decommissioned(&fresh.route, &banned) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::pause_group_rediscovery();
         let (binding, runtime) =
             (self.hosted_codex_delivery_lookup)(self.store.as_ref(), recipient).ok()?;
         if runtime != prior.runtime
@@ -2467,19 +2490,13 @@ where
         if !merged.get(recipient)?.same_registration_identity(fresh) {
             return None;
         }
-        // A decommission can leave the named session record intact.
-        let banned =
-            crate::identity::load_decommissioned_session_ids(self.config.home_override.as_deref());
-        if crate::identity::route_is_decommissioned(&fresh.route, &banned) {
-            return None;
-        }
         self.persist_route_change(live.clone(), &mut merged)
             .inspect_err(|error| {
                 warn(&format!("cannot save group route discovery: {error}"));
             })
             .ok()?;
         *live = merged;
-        Some((writer, runtime))
+        Some((writer, sidecars, runtime))
     }
 
     fn admit_direct_route(
@@ -2730,15 +2747,16 @@ where
                         if retry.is_some() || receipt != &prior.head {
                             return DirectAdmission::Skip;
                         }
-                        let Some((_writer, runtime)) =
+                        let Some((_writer, _sidecars, runtime)) =
                             self.lock_group_rediscovery(recipient, &base, &prior, entry)
                         else {
                             return DirectAdmission::Skip;
                         };
-                        return claim_group(
-                            receipt,
-                            WireGroupChange::RecheckClaim(receipt, &runtime),
-                        );
+                        let admission =
+                            claim_group(receipt, WireGroupChange::RecheckClaim(receipt, &runtime));
+                        #[cfg(test)]
+                        tests::pause_group_rediscovery();
+                        return admission;
                     }
                     let Some((_writer, runtime)) = self.lock_group_route(recipient, entry) else {
                         return if retry.is_some() {
@@ -8739,6 +8757,8 @@ mod tests {
     use tempfile::TempDir;
 
     thread_local! {
+        static GROUP_REDISCOVERY_PAUSE: RefCell<Option<(Sender<()>, Receiver<()>)>> =
+            const { RefCell::new(None) };
         pub(super) static CLOCK_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         pub(super) static TRANSPORT_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static TRANSPORT_RESULT: std::cell::RefCell<Option<Result<(), String>>> = const { std::cell::RefCell::new(None) };
@@ -8748,6 +8768,15 @@ mod tests {
         /// The warning lines `warn` wrote on this thread.
         pub(super) static WARNINGS: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn pause_group_rediscovery() {
+        GROUP_REDISCOVERY_PAUSE.with_borrow(|pause| {
+            if let Some((ready, resume)) = pause {
+                ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
     }
 
     fn take_warnings() -> Vec<String> {
@@ -14229,6 +14258,7 @@ mod tests {
             "sibling",
             "owner",
             "decommission",
+            "unavailable_lock",
             "none",
         ] {
             let node = group_rig();
@@ -14302,11 +14332,14 @@ mod tests {
             } else if change == "decommission" {
                 crate::identity::ensure_decommissioned_session_id(Some(home), "group-session")
                     .unwrap();
+            } else if change == "unavailable_lock" {
+                let path = crate::identity::decommissioned_sessions_path(Some(home));
+                fs::create_dir_all(path.with_added_extension("lock")).unwrap();
             }
             resume.send(()).unwrap();
             worker.join().unwrap();
 
-            if change == "decommission" {
+            if matches!(change, "decommission" | "unavailable_lock") {
                 assert!(
                     RouteTable::load(inner.config.routes_path.as_deref())
                         .get("held")
@@ -14330,6 +14363,57 @@ mod tests {
             assert_eq!(receipt.status, expected, "{change}");
             assert_eq!(receipt.attempts, 1);
         }
+    }
+
+    #[test]
+    fn group_claude_rediscovery_fences_decommission_through_recheck() {
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path();
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        crate::identity::save_decommissioned_session_ids(Some(home), &BTreeSet::new()).unwrap();
+        let path = crate::identity::decommissioned_sessions_path(Some(home));
+        let writer =
+            fl_store::private::open_private_lock(&path.with_added_extension("lock")).unwrap();
+        lock(&inner.routes).upsert(
+            "held",
+            stale_group_claude_route(home),
+            At::from_unix_millis(1),
+        );
+        let message = queue_group_composer(inner);
+        let fixture = home.to_path_buf();
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&fixture, &socket);
+        }));
+        let (ready, paused) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let worker = Arc::clone(inner);
+        let worker = std::thread::spawn(move || {
+            GROUP_REDISCOVERY_PAUSE.set(Some((ready, resumed)));
+            worker.run_recipient_queue("held".into());
+        });
+
+        // Probe the writer lock after the read and again just after the Store
+        // recheck. Neither probe relies on the timing of a blocked writer.
+        for published in [false, true] {
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            let saved = RouteTable::load(inner.config.routes_path.as_deref());
+            assert_eq!(saved.get("held").is_some(), published);
+            assert!(matches!(
+                writer.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            assert!(matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            resume.send(()).unwrap();
+        }
+        worker.join().unwrap();
+        writer.try_lock().unwrap();
+        peer.accept().expect("the admitted retry reached the peer");
+        let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Acked);
+        assert_eq!(receipt.attempts, 1);
     }
 
     #[test]
