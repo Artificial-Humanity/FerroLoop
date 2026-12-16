@@ -13854,7 +13854,7 @@ mod tests {
         let _lock = crate::dispatcher::TMUX_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let node = rig();
+        let node = group_rig();
         let inner = &node.inner;
         let home = node._tmp.path();
         let _tmux = crate::dispatcher::occupied_claude_terminal(home, true);
@@ -13882,7 +13882,7 @@ mod tests {
     #[test]
     fn group_claude_redispatch_after_no_submit_yields_to_concurrent_ack() {
         for ack in [false, true] {
-            let node = rig();
+            let node = group_rig();
             let inner = &node.inner;
             let home = node._tmp.path().to_path_buf();
             let peer_path = home.join("peer.sock");
@@ -13948,7 +13948,7 @@ mod tests {
         let _lock = crate::dispatcher::TMUX_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let node = rig();
+        let node = group_rig();
         let inner = &node.inner;
         let home = node._tmp.path();
         let _tmux = crate::dispatcher::occupied_claude_terminal(home, false);
