@@ -369,6 +369,12 @@ pub(crate) mod cost_counters {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Exercise two-file cleanup without changing the process home.
+    pub(crate) static TEST_LEGACY_ROUTES: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The launcher-selected route file and the home used for native session discovery.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RouteFiles<'a> {
@@ -435,6 +441,8 @@ impl<'a> RouteFiles<'a> {
         .then(fl_wire::identity::legacy_routes_path)
         .flatten()
         .filter(|path| path != &primary);
+        #[cfg(test)]
+        let legacy = TEST_LEGACY_ROUTES.with_borrow(Clone::clone).or(legacy);
         std::iter::once(primary).chain(legacy)
     }
 }

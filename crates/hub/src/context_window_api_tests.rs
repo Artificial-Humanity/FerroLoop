@@ -1343,6 +1343,68 @@ fn project_model_cleanup_refuses_a_losing_duplicate_before_any_teardown() {
 }
 
 #[test]
+fn project_model_cleanup_refuses_a_scan_that_transfers_a_legacy_claim_after_preflight() {
+    use crate::discovery::{TEST_LEGACY_ROUTES, save_route_scan};
+    use fl_core::at::At;
+    use std::time::Instant;
+
+    let tmp = TempDir::new().unwrap();
+    let mut state = projects_with_ada_and_zoe(&tmp);
+    install_grok_route(&tmp, "ada", "ada");
+    let legacy = state.route_files().primary();
+    let original = std::fs::read(&legacy).unwrap();
+    state.wire_routes_path = Some(tmp.path().join("primary.json"));
+    std::fs::write(state.route_files().primary(), &original).unwrap();
+    TEST_LEGACY_ROUTES.set(Some(legacy.clone()));
+    let projects = || json_of(&send(&state, "GET", "/api/v1/projects", OWNER, None));
+    let before = projects();
+    let hosted = record(&state, "grok:ada");
+    let (queued, _) = state.enqueue_session_prompt(
+        "grok:ada",
+        Some("ada".into()),
+        "keep".into(),
+        "keep".into(),
+        "owner".into(),
+        vec![],
+    );
+
+    // Both files agree at preflight. The scan transfers only the primary
+    // registration while deletion still holds Ada's lifecycle fence.
+    let writer = state.clone();
+    lifecycle::TEST_BEFORE_EDIT_SAVED_ROUTES.set(Some(Box::new(move || {
+        std::thread::spawn(move || {
+            let files = writer.route_files();
+            let base = files.load();
+            let mut scan = base.clone();
+            scan.upsert(
+                "zoe",
+                base.entries["ada"].route.clone(),
+                At::from_unix_millis(2),
+            );
+            let saved = save_route_scan(files, &base, &scan, Instant::now());
+            assert!(saved.get("ada").is_none() && saved.get("zoe").is_some());
+            writer.set_session_model_override("ada", ModelOverride::new("grok-x".into(), None));
+        })
+        .join()
+        .unwrap();
+    })));
+    let deleted = delete_alpha(&state);
+    TEST_LEGACY_ROUTES.take();
+    assert_eq!(deleted.status, 409, "{}", json_of(&deleted));
+    let error = error_of(&deleted);
+    assert!(error.contains("ada") && error.contains("zoe"), "{error}");
+    assert_eq!(std::fs::read(legacy).unwrap(), original);
+    assert_eq!(projects(), before);
+    assert_eq!(record(&state, "grok:ada"), hosted);
+    assert_eq!(state.session_queue("grok:ada"), [queued]);
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    assert_zoe_listed(&state, "grok-x");
+}
+
+#[test]
 fn project_model_cleanup_preserves_a_concurrent_native_choice_after_restart() {
     for passive in [false, true] {
         let tmp = TempDir::new().unwrap();

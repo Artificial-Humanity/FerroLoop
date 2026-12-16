@@ -29,7 +29,7 @@ use fl_core::agent::{
 use fl_core::store::{AgentRegistry, Catalog, StoreError, check_project_removable};
 use fl_store::AnyStore;
 use fl_store::director::{DirectorEditError, ProjectAreaEdit};
-use fl_wire::identity::{RouteTable, is_native_session_id};
+use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
 use serde::{Deserialize, Serialize};
 use toml_edit::DocumentMut;
 
@@ -941,6 +941,33 @@ where
     })?
 }
 
+fn decommission_route_owners(
+    snap: &discovery::DiscoveryStoreSnapshot,
+    home: Option<&Path>,
+    routes: &RouteTable,
+) -> BTreeMap<String, String> {
+    discovery::saved_route_winners(snap, home, routes.clone())
+        .into_iter()
+        .filter_map(|(id, name, route)| {
+            let (_, native) = route.session_identity()?;
+            (id == native && is_native_session_id(native)).then_some((id, name))
+        })
+        .collect()
+}
+
+fn decommission_route_conflict(
+    owners: &BTreeMap<String, String>,
+    persona: &str,
+    route: &VendorRoute,
+) -> Option<String> {
+    let (_, id) = route.session_identity()?;
+    let owner = owners.get(id)?;
+    (!owner.eq_ignore_ascii_case(persona)).then(|| format!(
+        "cannot decommission `{persona}`: its saved route claims session `{id}` owned by `{owner}`. \
+         Resolve the duplicate route before deleting the project"
+    ))
+}
+
 /// Teardown takes a route by persona, even if discovery assigned its native ID
 /// to someone else. Check every member before the first teardown can publish a
 /// tombstone or archive the winning session.
@@ -952,14 +979,7 @@ fn check_decommission_routes(
     let files = env.route_files();
     let routes = files.load();
     let snap = discovery::snapshot_discovery_names(store);
-    let owners: BTreeMap<_, _> =
-        discovery::saved_route_winners(&snap, files.home_override, routes.clone())
-            .into_iter()
-            .filter_map(|(id, name, route)| {
-                let (_, native) = route.session_identity()?;
-                (id == native && is_native_session_id(native)).then_some((id, name))
-            })
-            .collect();
+    let owners = decommission_route_owners(&snap, files.home_override, &routes);
     // Teardown also reads the legacy file when the primary exists.
     let legacy = files
         .cleanup_paths()
@@ -970,15 +990,10 @@ fn check_decommission_routes(
             let Some(entry) = table.get(&agent.name_key) else {
                 continue;
             };
-            let Some((_, id)) = entry.route.session_identity() else {
+            let Some(detail) = decommission_route_conflict(&owners, &agent.name_key, &entry.route)
+            else {
                 continue;
             };
-            let Some(owner) = owners.get(id) else {
-                continue;
-            };
-            if owner.eq_ignore_ascii_case(&agent.name_key) {
-                continue;
-            }
             let target = SessionTarget::resolve(store, &agent.name_key, None)
                 .map_err(|e| failed(e.to_string()))?;
             if target.hosted.is_some_and(|record| {
@@ -988,11 +1003,7 @@ fn check_decommission_routes(
             }) {
                 continue;
             }
-            return Err(conflict(format!(
-                "cannot decommission `{}`: its saved route claims session `{id}` owned by `{owner}`. \
-                 Resolve the duplicate route before deleting the project",
-                agent.name_key
-            )));
+            return Err(conflict(detail));
         }
     }
     Ok(())
@@ -1283,12 +1294,27 @@ where
                         target.raw_id.clone_from(&target.session_id);
                         target.discovered_id.clone_from(&target.session_id);
                     }
-                    lifecycle::teardown_session_with_queue_cleanup(
+                    // A scan can publish a new owner despite the persona fence.
+                    // Recheck this member against the snapshots teardown will edit.
+                    let snap = discovery::snapshot_discovery_names(&ws);
+                    let home = ctx.lifecycle.route_files().home_override;
+                    lifecycle::teardown_session_with_route_check(
                         &*ws,
                         ctx.lifecycle,
                         &target,
                         by,
                         caller,
+                        Some(&|visible, selected| {
+                            let owners = decommission_route_owners(&snap, home, visible);
+                            for route in selected {
+                                if let Some(detail) =
+                                    decommission_route_conflict(&owners, &agent.name_key, route)
+                                {
+                                    return Err(lifecycle::LifecycleError::Conflict(detail));
+                                }
+                            }
+                            Ok(())
+                        }),
                         |event| clear_queue(&target, event),
                     )
                 });

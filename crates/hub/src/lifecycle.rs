@@ -8015,15 +8015,29 @@ fn route_matches_removal(
 struct LockedRouteFile {
     path: PathBuf,
     table: RouteTable,
+    present: bool,
     changed: bool,
 }
 
 #[cfg(test)]
 thread_local! {
     static TEST_FAIL_CHECKED_ROUTE_SAVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static TEST_BEFORE_EDIT_SAVED_ROUTES: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 impl LockedRouteFile {
+    /// Discovery can fall back when the primary is missing, never when it is empty.
+    fn visible_table<'a>(files: &'a [Self], paths: RouteFiles<'_>) -> &'a RouteTable {
+        let primary = &files[0];
+        if !primary.present
+            && let Some(legacy) = files.get(1)
+            && paths.durable_fallback(&primary.path).as_ref() == Some(&legacy.path)
+        {
+            return &legacy.table;
+        }
+        &primary.table
+    }
+
     fn save(&self) -> std::io::Result<()> {
         #[cfg(test)]
         if TEST_FAIL_CHECKED_ROUTE_SAVE.with(|failure| {
@@ -8053,6 +8067,10 @@ fn edit_saved_routes<T>(
     route_files: RouteFiles<'_>,
     edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
 ) -> Result<T, LifecycleError> {
+    #[cfg(test)]
+    if let Some(publish) = TEST_BEFORE_EDIT_SAVED_ROUTES.take() {
+        publish();
+    }
     let (result, changed) = crate::discovery::with_route_file_lock(|| {
         let mut seen = BTreeSet::new();
         let paths: Vec<_> = route_files
@@ -8070,17 +8088,23 @@ fn edit_saved_routes<T>(
             .collect::<Result<Vec<_>, _>>()?;
         let mut files = Vec::new();
         for path in paths {
-            let table = match std::fs::symlink_metadata(&path) {
-                Ok(_) => RouteTable::load_for_write(Some(&path))
-                    .map_err(|err| route_file_error("read", &path, err))?,
+            let (table, present) = match std::fs::symlink_metadata(&path) {
+                Ok(_) => (
+                    RouteTable::load_for_write(Some(&path))
+                        .map_err(|err| route_file_error("read", &path, err))?,
+                    true,
+                ),
                 // The paths are checked individually. The legacy file has its own lock
                 // and must not be loaded or rewritten as a missing primary.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => RouteTable::default(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    (RouteTable::default(), false)
+                }
                 Err(err) => return Err(route_file_error("read", &path, err)),
             };
             files.push(LockedRouteFile {
                 path,
                 table,
+                present,
                 changed: false,
             });
         }
@@ -10936,9 +10960,25 @@ pub(crate) fn teardown_session_with_queue_cleanup<S: AgentRegistry + StateStore>
     caller: Caller,
     cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
+    teardown_session_with_route_check(store, env, target, by, caller, None, cleanup_queue)
+}
+
+/// The effective discovery table and every route selected for teardown, under
+/// the same writer locks. The check must not call vendors or reload routes.
+type TeardownRouteCheck<'a> = &'a dyn Fn(&RouteTable, &[VendorRoute]) -> Result<(), LifecycleError>;
+
+pub(crate) fn teardown_session_with_route_check<S: AgentRegistry + StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    target: &SessionTarget,
+    by: &str,
+    caller: Caller,
+    check_routes: Option<TeardownRouteCheck<'_>>,
+    cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
+) -> Result<DecommissionResponse, LifecycleError> {
     with_lifecycle_fence(env, &target.persona, "teardown", |env| {
         let target = reload_lifecycle_target_policy(store, target, true)?;
-        teardown_session_fenced(store, env, &target, by, caller, cleanup_queue)
+        teardown_session_fenced(store, env, &target, by, caller, check_routes, cleanup_queue)
     })
 }
 
@@ -10948,6 +10988,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     target: &SessionTarget,
     by: &str,
     caller: Caller,
+    check_routes: Option<TeardownRouteCheck<'_>>,
     mut cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
@@ -10991,8 +11032,11 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         None
     };
     let outgoing = || std::iter::once(&record).chain(&same_vendor_siblings);
-    for outgoing_record in outgoing() {
-        session_history::preserve_recorded(store, outgoing_record)?;
+    let preserve_records =
+        || outgoing().try_for_each(|r| session_history::preserve_recorded(store, r));
+    // Only project deletion must defer history writes until the locked check.
+    if check_routes.is_none() {
+        preserve_records()?;
     }
     let session_ids = [
         target.session_id.as_str(),
@@ -11009,12 +11053,22 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     let route_ids = bound_ids
         .as_ref()
         .map_or(session_ids.as_slice(), |ids| ids.as_slice());
-    let selected_routes = edit_saved_routes(env.route_files(), |files| {
-        let mut selected_routes = Vec::new();
+    let route_files = env.route_files();
+    let selected_routes = edit_saved_routes(route_files, |files| {
+        // A sibling vendor's persona route can be removed, but contributes a
+        // tombstone or archive target only if it also names this session.
+        let selected_routes: Vec<_> = files
+            .iter()
+            .filter_map(|file| route_for_teardown(&file.table, &record, target))
+            .collect();
+        if let Some(check) = check_routes {
+            if !selected_routes.is_empty() {
+                let visible = LockedRouteFile::visible_table(files, route_files);
+                check(visible, &selected_routes)?;
+            }
+            preserve_records()?;
+        }
         for file in files {
-            // A sibling vendor's persona route can be removed, but contributes a
-            // tombstone or archive target only if it also names this session.
-            selected_routes.extend(route_for_teardown(&file.table, &record, target));
             for (key, entry) in &file.table.entries {
                 if route_matches_removal(key, &entry.route, route_personas, route_ids) {
                     session_history::preserve_route_owner(store, &all_hosted, entry)?;
