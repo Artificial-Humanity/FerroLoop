@@ -319,7 +319,7 @@ fn lookup_cli_vendor_adapter(
 }
 
 impl<'a> LifecycleEnv<'a> {
-    fn route_files(&self) -> RouteFiles<'a> {
+    pub(crate) fn route_files(&self) -> RouteFiles<'a> {
         self.hub_route_files
             .unwrap_or_else(|| RouteFiles::for_home(self.home_override))
     }

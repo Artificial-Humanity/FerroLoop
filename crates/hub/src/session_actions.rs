@@ -219,8 +219,9 @@ impl ModelOverrides {
         if self.choices.is_empty() && !self.has_pending_clears() {
             return;
         }
-        // Bind once so an exact passive ID wins over a bare persona, but
-        // never displace a newer saved claim with an earlier discovery scan.
+        // A saved claim wins for its ID and persona independently. A passive
+        // session with a different ID can still own an exact choice without
+        // rebinding the saved persona to that ID.
         let saved = targets.iter().map(|(id, name, route)| ModelRoute {
             id,
             vendor: route.canonical_vendor(),
@@ -228,18 +229,15 @@ impl ModelOverrides {
         });
         let discovered = sessions
             .iter()
-            .filter(|s| {
-                !targets.iter().any(|(id, name, _)| {
-                    s.id == *id
-                        || s.persona
-                            .as_deref()
-                            .is_some_and(|p| p.eq_ignore_ascii_case(name))
-                })
-            })
+            .filter(|s| !targets.iter().any(|(id, _, _)| s.id == *id))
             .map(|s| ModelRoute {
                 id: &s.id,
                 vendor: &s.adapter,
-                persona: s.persona.as_deref(),
+                persona: s.persona.as_deref().filter(|persona| {
+                    !targets
+                        .iter()
+                        .any(|(_, name, _)| persona.eq_ignore_ascii_case(name))
+                }),
             });
         self.bind(saved.chain(discovered));
     }
@@ -1057,6 +1055,17 @@ mod tests {
             models.take_hosted("claude", "ada", &saved, &[earlier]);
             assert_eq!(models.get("grok:zoe"), Some(&over("native", None)));
         }
+
+        // A distinct passive ID survives without taking over Zoe's saved slot.
+        let mut earlier = session("other", Some("Zoe"));
+        earlier.adapter = "grok".into();
+        let mut models = ModelOverrides::default();
+        models.set("zoe", over("saved", None));
+        models.set("other", over("passive", None));
+        models.take_hosted("claude", "other", &saved, &[earlier]);
+        assert_eq!(models.get("other"), Some(&over("passive", None)));
+        assert_eq!(models.get("ada"), Some(&over("saved", None)));
+        assert_eq!(models.get("grok:zoe"), Some(&over("saved", None)));
     }
 
     #[test]

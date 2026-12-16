@@ -1047,13 +1047,10 @@ fn reassigned_native_model_does_not_follow_its_former_owner() {
     assert_eq!(listed_model(&state, "gk-ada"), "grok-x");
 }
 
-#[test]
-fn duplicate_saved_native_claims_clear_the_owner_selected_by_discovery() {
-    let tmp = TempDir::new().unwrap();
-    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+fn duplicate_zoes_saved_route(tmp: &TempDir) {
     // Normal upsert transfers the ID. Seed a legacy file where Ada sorts
     // first, Eve is newest but unregistered, and Zoe is newest among residents.
-    install_grok_route(&tmp, "eve", "gk-eve");
+    install_grok_route(tmp, "eve", "gk-eve");
     let path = tmp.path().join(".cache/agent-bus/routes.json");
     let mut routes = fl_wire::identity::RouteTable::load(Some(&path));
     routes.entries.get_mut("ada").unwrap().route = routes.entries["zoe"].route.clone();
@@ -1061,6 +1058,13 @@ fn duplicate_saved_native_claims_clear_the_owner_selected_by_discovery() {
     routes.entries.get_mut("zoe").unwrap().updated_at = fl_core::at::At::from_unix_millis(2);
     routes.entries.get_mut("eve").unwrap().updated_at = fl_core::at::At::from_unix_millis(3);
     routes.save(Some(&path)).unwrap();
+}
+
+#[test]
+fn duplicate_saved_native_claims_clear_the_owner_selected_by_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    duplicate_zoes_saved_route(&tmp);
     assert_eq!(listed_model(&state, "ada"), "grok-x");
     state.clear_session_model_override("ada");
     assert!(state.session_model_override("grok:zoe").is_none());
@@ -1222,14 +1226,18 @@ fn projects_with_ada_and_zoe(tmp: &TempDir) -> HubState {
     state
 }
 
-fn assert_zoe_survives_project_deletion(state: &HubState, zoe_model: &str) {
-    let deleted = send(
+fn delete_alpha(state: &HubState) -> HttpResponse {
+    send(
         state,
         "DELETE",
         "/api/v1/projects/alpha",
         OWNER,
         Some(&json!({"decommission_agents":true})),
-    );
+    )
+}
+
+fn assert_zoe_survives_project_deletion(state: &HubState, zoe_model: &str) {
+    let deleted = delete_alpha(state);
     assert_eq!(deleted.status, 200, "{}", json_of(&deleted));
     assert_eq!(json_of(&deleted)["decommissioned_agents"], 1);
     assert!(state.session_model_override("grok:ada").is_none());
@@ -1237,6 +1245,10 @@ fn assert_zoe_survives_project_deletion(state: &HubState, zoe_model: &str) {
         state.session_model_override("ada").unwrap().model,
         zoe_model
     );
+    assert_zoe_listed(state, zoe_model);
+}
+
+fn assert_zoe_listed(state: &HubState, zoe_model: &str) {
     let listed = send(state, "GET", "/api/v1/sessions", OWNER, None);
     assert_eq!(listed.status, 200);
     let body = json_of(&listed);
@@ -1275,6 +1287,59 @@ fn project_model_cleanup_preserves_a_passive_native_choice() {
     install_passive_zoe_session(&tmp);
     state.set_session_model_override("ada", ModelOverride::new("sonnet".into(), None));
     assert_zoe_survives_project_deletion(&state, "sonnet");
+}
+
+#[test]
+fn project_model_cleanup_preserves_a_passive_id_despite_a_stale_saved_route() {
+    let tmp = TempDir::new().unwrap();
+    let state = projects_with_ada_and_zoe(&tmp);
+    install_grok_route(&tmp, "zoe", "gk-old-zoe");
+    install_passive_zoe_session(&tmp);
+    // No list request has bound the public key before Ada's teardown.
+    state.set_session_model_override("ada", ModelOverride::new("sonnet".into(), None));
+    assert_zoe_survives_project_deletion(&state, "sonnet");
+}
+
+#[test]
+fn project_model_cleanup_refuses_a_losing_duplicate_before_any_teardown() {
+    let tmp = TempDir::new().unwrap();
+    let state = projects_with_ada_and_zoe(&tmp);
+    // An earlier member must survive even if the conflicting member is last.
+    let mut body = spin_up_body("aaron", "grok", Some("grok-y"), None);
+    body["project"] = json!("alpha");
+    let spun = spin_up(&state, OWNER, &body);
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    install_grok_route(&tmp, "zoe", "ada");
+    duplicate_zoes_saved_route(&tmp);
+    state.set_session_model_override("ada", ModelOverride::new("grok-x".into(), None));
+    let get = |path| {
+        let response = send(&state, "GET", path, OWNER, None);
+        assert_eq!(response.status, 200, "{}", json_of(&response));
+        json_of(&response)
+    };
+    let projects = get("/api/v1/projects");
+    let hosted = get("/api/v1/hosted-sessions");
+    let route_path = tmp.path().join(".cache/agent-bus/routes.json");
+    let routes = std::fs::read(&route_path).unwrap();
+    let deleted = delete_alpha(&state);
+    assert_eq!(deleted.status, 409, "{}", json_of(&deleted));
+    let error = error_of(&deleted);
+    assert!(error.contains("ada") && error.contains("zoe"), "{error}");
+    assert_eq!(get("/api/v1/projects"), projects);
+    assert_eq!(get("/api/v1/hosted-sessions"), hosted);
+    assert_eq!(std::fs::read(route_path).unwrap(), routes);
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    assert_zoe_listed(&state, "grok-x");
+
+    // Repair only Ada's claim. The duplicate between Zoe and Eve is unrelated.
+    install_grok_route(&tmp, "ada", "gk-ada");
+    let retry = delete_alpha(&state);
+    assert_eq!(retry.status, 200, "{}", json_of(&retry));
+    assert_eq!(json_of(&retry)["decommissioned_agents"], 2);
+    assert_zoe_listed(&state, "grok-x");
 }
 
 #[test]

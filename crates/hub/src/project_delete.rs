@@ -18,6 +18,7 @@
 //! `fl` does not hold a handle to the directory, so a workspace where another process can
 //! swap a directory ancestor for a symlink during removal is unsafe for this flow.
 
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,9 +29,11 @@ use fl_core::agent::{
 use fl_core::store::{AgentRegistry, Catalog, StoreError, check_project_removable};
 use fl_store::AnyStore;
 use fl_store::director::{DirectorEditError, ProjectAreaEdit};
+use fl_wire::identity::{RouteTable, is_native_session_id};
 use serde::{Deserialize, Serialize};
 use toml_edit::DocumentMut;
 
+use crate::discovery;
 use crate::lifecycle::{self, LifecycleEnv, SessionTarget};
 use crate::project_config_edit::{ConfigMutation, ConfigSnapshot};
 use crate::project_config_lock;
@@ -938,6 +941,63 @@ where
     })?
 }
 
+/// Teardown takes a route by persona, even if discovery assigned its native ID
+/// to someone else. Check every member before the first teardown can publish a
+/// tombstone or archive the winning session.
+fn check_decommission_routes(
+    store: &AnyStore,
+    env: &LifecycleEnv<'_>,
+    agents: &[&AgentRecord],
+) -> Result<(), InitError> {
+    let files = env.route_files();
+    let routes = files.load();
+    let snap = discovery::snapshot_discovery_names(store);
+    let owners: BTreeMap<_, _> =
+        discovery::saved_route_winners(&snap, files.home_override, routes.clone())
+            .into_iter()
+            .filter_map(|(id, name, route)| {
+                let (_, native) = route.session_identity()?;
+                (id == native && is_native_session_id(native)).then_some((id, name))
+            })
+            .collect();
+    // Teardown also reads the legacy file when the primary exists.
+    let legacy = files
+        .cleanup_paths()
+        .skip(1)
+        .map(|path| RouteTable::load(Some(&path)));
+    for table in std::iter::once(routes).chain(legacy) {
+        for agent in agents {
+            let Some(entry) = table.get(&agent.name_key) else {
+                continue;
+            };
+            let Some((_, id)) = entry.route.session_identity() else {
+                continue;
+            };
+            let Some(owner) = owners.get(id) else {
+                continue;
+            };
+            if owner.eq_ignore_ascii_case(&agent.name_key) {
+                continue;
+            }
+            let target = SessionTarget::resolve(store, &agent.name_key, None)
+                .map_err(|e| failed(e.to_string()))?;
+            if target.hosted.is_some_and(|record| {
+                record.supervisor_transfer
+                    || (record.vendor != "unknown"
+                        && !entry.route.matches_hosted_vendor(&record.vendor))
+            }) {
+                continue;
+            }
+            return Err(conflict(format!(
+                "cannot decommission `{}`: its saved route claims session `{id}` owned by `{owner}`. \
+                 Resolve the duplicate route before deleting the project",
+                agent.name_key
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delete_project_fenced<W>(
     slug: &str,
@@ -1206,7 +1266,8 @@ where
             })?;
             outcome.reassigned_agents += 1;
         }
-    } else if req.decommission_agents {
+    } else if req.decommission_agents && !agents.is_empty() {
+        check_decommission_routes(&ws, ctx.lifecycle, &agents)?;
         for agent in &agents {
             let done =
                 SessionTarget::resolve(&*ws, &agent.name_key, None).and_then(|mut target| {

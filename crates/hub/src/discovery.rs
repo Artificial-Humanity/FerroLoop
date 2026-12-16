@@ -974,9 +974,16 @@ pub(crate) fn saved_reset_targets(
     snap: &DiscoveryStoreSnapshot,
     files: RouteFiles<'_>,
 ) -> Vec<(String, String, VendorRoute)> {
-    let routes = files.load();
-    let file_decommissioned =
-        fl_wire::identity::load_decommissioned_session_ids(files.home_override);
+    saved_route_winners(snap, files.home_override, files.load())
+}
+
+/// Select owners from the same snapshot a caller uses to inspect duplicate claims.
+pub(crate) fn saved_route_winners(
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+    routes: RouteTable,
+) -> Vec<(String, String, VendorRoute)> {
+    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home_override);
     let mut ordered: Vec<_> = routes.entries.into_iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
