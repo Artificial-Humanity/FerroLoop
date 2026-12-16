@@ -1412,6 +1412,36 @@ impl Catalog for RedbStore {
         self.all_json(PROJECTS)
     }
 
+    fn set_project_root(&self, id: &ProjectId, root: &str) -> Result<(), StoreError> {
+        self.check_kind(id.iri(), Kind::Project)?;
+        let changed = self.rewrite(PROJECTS, id.iri(), |mut project: Project| {
+            project.root = root.to_owned();
+            project
+        })?;
+        if !changed {
+            return Err(StoreError::InvalidState(format!("no project {}", id.iri())));
+        }
+        Ok(())
+    }
+
+    fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
+        self.check_kind(id.iri(), Kind::Project)?;
+        if self.get_project(id)?.is_none() {
+            return Ok(false);
+        }
+        // Hold redb's single writer while Core checks the committed catalog.
+        let tx = self.db.begin_write().map_err(backend)?;
+        fl_core::store::check_project_removable(self, id)?;
+        let removed = tx
+            .open_table(PROJECTS)
+            .map_err(backend)?
+            .remove(id.iri().as_str())
+            .map_err(backend)?
+            .is_some();
+        tx.commit().map_err(backend)?;
+        Ok(removed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_gate(
         &self,
@@ -2002,6 +2032,10 @@ impl Handles for RedbStore {
             return Ok(None);
         };
         Iri::parse(v.value()).map(Some).map_err(decode)
+    }
+
+    fn projects_for_slug(&self) -> Result<Vec<Project>, StoreError> {
+        self.list_projects()
     }
 }
 

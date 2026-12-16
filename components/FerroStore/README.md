@@ -6,11 +6,11 @@
 
 **A single-file embedded store: JSON documents with BM25 search, a durable message queue (FerroMQ), columnar tables, and HNSW vector and hybrid search, all in one `.fls` file or entirely in memory, optionally served over a Unix socket, `ws://` or `wss://`, with a `ferrostore` command-line tool.**
 
-FerroStore is an independent sub-product of the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform) suite. The standalone `fl-store` library in `components/FerroStore` implements the store traits from a [pinned `fl-core` revision](#why-fl-core-is-pinned). The platform CLI uses the integrated `fl-store` in `crates/store`. The file format and the wire protocol are specified in [docs/ferrostore-spec.md](docs/ferrostore-spec.md); this README is the overview, and the spec is the authority.
+FerroStore is an independently installable component of [FerroLoop](https://github.com/FerroLoop/FerroLoop-Platform). This directory builds the standalone `fl-store` library and `ferrostore` binary. The platform CLI uses the integrated [`crates/store`](../../crates/store). Both use [Core from the same checkout](#core-compatibility). The [FerroStore specification](docs/ferrostore-spec.md) defines the file format and wire protocol.
 
 FerroStore is Unix-only: it takes an advisory `flock` on the file and uses Unix sockets, through `std::os::unix`.
 
-The crate builds a library and the `ferrostore` binary. The binary and the shared argument types in `fl_store::cli::args` are behind the `cli` feature, which is on by default.
+The default `cli` feature enables the binary and the shared argument types in `fl_store::cli::args`.
 
 ## Storage models
 
@@ -57,7 +57,7 @@ With a platform checkout next to your project directory, add the standalone crat
 
 ```toml
 [dependencies]
-fl-store = { path = "../Agent-Orchestration-Platform/components/FerroStore" }
+fl-store = { path = "../FerroLoop-Platform/components/FerroStore" }
 serde_json = "1"
 ```
 
@@ -72,12 +72,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Documents, the top-level field index, and BM25.
     store.put_doc("notes", "n1", &json!({"title": "durable queues", "tag": "mq"}))?;
     store.put_doc("notes", "n2", &json!({"title": "vector search", "tag": "ann"}))?;
-    let by_tag = store.query_by_field("notes", "tag", "mq")?;        // ["n1"]
-    let hits = store.search_bm25("notes", "queues", 10)?;            // [("n1", score)]
+    let by_tag = store.query_by_field("notes", "tag", "mq")?;
+    let hits = store.search_bm25("notes", "queues", 10)?;
+    assert_eq!(by_tag, ["n1"]);
+    assert_eq!(hits[0].0, "n1");
 
     // FerroMQ.
     let seq = store.publish_mq("orders", "k1", &json!({"n": 1}))?;
     let batch = store.poll_mq_group("orders", "workers", 10)?;
+    assert_eq!(batch[0].seq, seq);
     store.ack_mq("orders", "workers", batch[0].seq)?;
 
     // Vectors and hybrid search.
@@ -86,6 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     store.upsert_vector("emb", "n2", &[0.0, 1.0, 0.0], Some(&json!({"src": "demo"})))?;
     let near = store.search_vectors("emb", &[0.9, 0.1, 0.0], 5, None)?;
     let both = store.search_hybrid("notes", "emb", "queues", &[0.9, 0.1, 0.0], 5, Fusion::Rrf { k: 60 })?;
+    assert_eq!(near[0].0, "n1");
+    assert_eq!(both[0].0, "n1");
 
     store.checkpoint()?;
 
@@ -175,7 +180,14 @@ A process may attach one `SyncAdapter` to replicate commits to a cloud service o
 
 ## The `ferrostore` command
 
-From the platform checkout root, `cargo install --locked --path components/FerroStore --bin ferrostore` installs the `ferrostore` binary (spec, "Command line"). A store is named with `--store`; a path `x.redb` or `x` names `x.fls`. A failure prints `error: ...` on stderr and exits 2.
+After [installation](#installation), try writing and reading a document in a new store.
+
+```bash
+ferrostore put --store demo.fls --create notes n1 '{"title":"durable queues"}'
+ferrostore get --store demo.fls notes n1
+```
+
+For the default ferro engine, `--store x.redb` and `--store x` both name `x.fls`. The standalone binary ignores `FL_STORE_BACKEND`. To inspect a redb store, run `ferrostore status --engine redb --store x.redb`. A failure prints `error: ...` on stderr and exits 2.
 
 | Command | What it does |
 | --- | --- |
@@ -195,32 +207,40 @@ From the platform checkout root, `cargo install --locked --path components/Ferro
 
 ## Relation to FerroLoop and the redb store
 
-The crate also contains the redb-backed `RedbStore` and FerroLoop's store roles over it (catalog, routing, tracker, ledger, state, messaging and workflow roles, among others), and `FerroStore` implements those same `fl-core` store traits. `migrate_redb_to_ferrostore` copies a `RedbStore` into an empty `FerroStore`. These parts exist for FerroLoop and are not needed to use FerroStore as a document, queue, columnar or vector store.
+`fl_store::open_store(path)` returns an `AnyStore`. It delegates Core's store traits, including catalog, registry, state and messaging, to the selected `FerroStore` or `RedbStore`. The wrapper preserves the engine's transactional checks for conditional writes and Wire delivery claims.
 
-### Why `fl-core` is pinned
+A `.fls` path always selects FerroStore. For other paths the library defaults to FerroStore and accepts `FL_STORE_BACKEND=redb` to keep using redb. By default, opening a lone `.redb` with the ferro engine attempts a verified migration to its sibling `.fls` and keeps the original read-only on success. Use `open_store_with` and `StoreOptions` to set the engine and migration policy explicitly.
 
-`fl-store` depends on `fl-core`, FerroLoop's core crate, for its error and store trait types. `Cargo.toml` uses `crates/core` from the platform repository at `rev = "2573b2ad01ed8a8ed45fe37f07d4aa5403ca439c"`, and `Cargo.lock` is committed. The pin keeps the standalone build tied to the store traits this code implements. The dev-dependency on `fl-core` enables its `conformance` feature for the store test suite.
+For a manual copy, `migrate_redb_to_ferrostore` copies a `RedbStore` into an empty `FerroStore`.
+
+### Core compatibility
+
+Build from a full platform checkout. The standalone crate has its own `Cargo.lock` and uses [`../../crates/core`](../../crates/core) for its store traits and errors. Core also uses local crates in [FerroHost](../FerroHost). Keep these directories at the same revision. An application that imports Core traits directly should use the same path dependency, for example `fl-core = { path = "../FerroLoop-Platform/crates/core" }` alongside the [quick start](#quick-start) dependency. Cargo treats a separate Git source as a different crate even at the same version.
+
+Core's optional durable Wire queue guards and receipt retention require the integrated store. The standalone engines return errors for those operations, which `AnyStore` passes through to the caller.
 
 ## Installation
 
-FerroStore needs Rust 1.98 or newer (edition 2024):
+Use Rust 1.98 or newer (edition 2024) on Unix. From a fresh checkout, build and install just the standalone tool.
 
 ```bash
-git clone https://github.com/FerroLoop/Agent-Orchestration-Platform.git
-cd Agent-Orchestration-Platform/components/FerroStore
-cargo build --locked
+git clone https://github.com/FerroLoop/FerroLoop-Platform.git
+cd FerroLoop-Platform
+cargo install --locked --path components/FerroStore --bin ferrostore
 ```
 
-For library use, see [Quick start](#quick-start). Add `default-features = false` to leave out the `cli` feature and `clap`. Cargo fetches the pinned `fl-core` from GitHub on the first build.
+To build without installing, run `cargo build --locked --manifest-path components/FerroStore/Cargo.toml`. For library use, see [Quick start](#quick-start). Add `default-features = false` to the `fl-store` dependency to leave out the `cli` feature and `clap`.
 
 ## Verification
 
-Run these commands from `components/FerroStore` in the platform checkout.
+Run these commands from the platform root. The dev-dependency enables Core's `conformance` feature. The first test runs the shared contracts through `AnyStore` on both engines. The full suite also tests the engines directly and exercises the standalone CLI.
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --workspace -- -D warnings
-cargo test --workspace
+cd components/FerroStore
+cargo test --locked --lib any::tests::any_store_meets_every_store_contract_on_both_engines -- --exact
+cargo fmt --all --check
+cargo clippy --locked --all-targets --workspace -- -D warnings
+cargo test --locked --workspace
 ```
 
 The tests use temporary directories and in-process servers on Unix sockets and loopback TCP, and the test TLS certificates in `src/ferrostore/testdata/tls` (test-only keys, see the README there). They need no external service.
