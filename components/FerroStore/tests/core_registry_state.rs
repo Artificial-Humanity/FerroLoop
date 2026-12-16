@@ -431,6 +431,8 @@ fn import_through_a_legacy_alias_updates_only_its_live_primary() -> Result<(), S
         let history = open().state_revisions_after(0)?;
         rewrite_project_key(&dir, backend, "demo", "Demo", Some(&old.id));
 
+        let primary = next.entry_id.clone();
+        next.entry_id = old.id.clone();
         next.parent_revisions = vec![next.revision_id];
         next.revision_id = RevisionId(seq_iri(16));
         next.payload = runtime(3).payload;
@@ -447,13 +449,17 @@ fn import_through_a_legacy_alias_updates_only_its_live_primary() -> Result<(), S
         let saved = store
             .get_state_by_key(&old.scope, old.concern, "key")?
             .unwrap();
-        assert_eq!(saved.id, next.entry_id);
+        assert_eq!(saved.id, primary);
         assert_eq!(saved.head_revision, next.revision_id);
         assert_eq!(store.get_state(&old.id)?, Some(saved));
         let log = store.state_revisions_after(0)?;
         assert_eq!(log.len(), 3);
         assert_eq!(&log[..2], history);
         assert_eq!(log[2].1, next);
+        assert_eq!(store.state_revisions(&primary)?.last(), Some(&next));
+        let (_peer_dir, peer) = fixture(backend);
+        peer().import_state_revisions(&export(&store, 0)?, at(5))?;
+        assert_eq!(peer().state_revisions_after(0)?, log);
     }
     Ok(())
 }
@@ -657,11 +663,9 @@ fn check_legacy_slug_import(backend: BackendKind, relocate: bool) -> Result<(), 
     let history = [original.clone(), next.clone()];
     store.import_state_revisions(&history, at(4))?;
     assert_eq!(store.state_revisions(&original.entry_id)?, history);
-    let mut exported = original.clone();
-    exported.entry_id = next.entry_id.clone();
     assert_eq!(
         store.state_revisions_after(0)?,
-        [(1, exported), (2, next.clone())]
+        [(1, original.clone()), (2, next.clone())]
     );
     assert!(matches!(
         store.import_state_revisions(&[changed], at(4)),
@@ -728,6 +732,7 @@ fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), St
             primary.id,
             "{local:?} export"
         );
+        assert_eq!(peer.get_state(&old.id)?.unwrap().id, primary.id);
         sync(&peer, &store)?;
         assert_eq!(store.get_state(&old.id)?.unwrap().id, primary.id);
         let history = store.state_revisions(&primary.id)?;
@@ -752,12 +757,14 @@ fn overlapping_export_needs_a_verified_relocation() -> Result<(), StoreError> {
         let primary = other().upsert_state(runtime(3))?;
         store.import_state_revisions(&export(&other(), 0)?, at(4))?;
         let overlap = export(&store, 0)?;
-        assert_eq!(overlap[0].entry_id, primary.id);
+        assert_eq!(&overlap[..original.len()], original);
+        let mut projected = overlap[0].clone();
+        projected.entry_id = primary.id.clone();
         let mut forged = overlap.clone();
         forged[0].entry_id = StateId(seq_iri(31));
         let mut changed = overlap.clone();
         changed[0].slug.make_ascii_uppercase();
-        for invalid in [&overlap[..1], &forged, &changed] {
+        for invalid in [std::slice::from_ref(&projected), &forged, &changed] {
             assert!(matches!(
                 open_peer().import_state_revisions(invalid, at(5)),
                 Err(StoreError::Tampered { id, .. }) if id == old.head_revision.0
@@ -821,6 +828,26 @@ fn linked_memories(store: &AnyStore) -> Result<(StateId, StateId), StoreError> {
     Ok((old.id, dependent.id))
 }
 
+// The integrated test starts this executable to get bytes from the standalone
+// package. Both packages are named fl-store and are built separately.
+#[test]
+#[ignore = "invoked by the integrated State interoperability test"]
+fn write_state_overlap_fixture() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::var_os("FERROSTORE_STATE_FIXTURE_DIR").unwrap());
+    for ((local, remote), file) in PEERS.into_iter().zip(["redb.json", "ferro.json"]) {
+        let (_local_dir, open) = fixture(local);
+        let (_remote_dir, other) = fixture(remote);
+        linked_memories(&open())?;
+        let before = open().state_revisions_after(0)?;
+        other().upsert_state(memory("target", "remote"))?;
+        open().import_state_revisions(&export(&other(), 0)?, at(4))?;
+        let after = open().state_revisions_after(0)?;
+        let output = std::fs::File::create(dir.join(file))?;
+        serde_json::to_writer(output, &[before, after])?;
+    }
+    Ok(())
+}
+
 #[test]
 fn relocated_memory_references_round_trip_without_rewriting_history() -> Result<(), StoreError> {
     for (local, remote) in PEERS {
@@ -833,28 +860,26 @@ fn relocated_memory_references_round_trip_without_rewriting_history() -> Result<
         let primary = peer.upsert_state(memory("target", "peer"))?;
         store.import_state_revisions(&export(&peer, 0)?, at(3))?;
         peer.import_state_revisions(&export(&store, 0)?, at(4))?;
-        let mut expected = history.clone();
-        memory_payload(&mut expected[1]).superseded_by = Some(primary.id.clone());
-        assert_eq!(peer.state_revisions(&dependent)?, expected);
-        assert_eq!(export(&store, 2)?[0], expected[1]);
+        assert_eq!(peer.state_revisions(&dependent)?, history);
+        assert_eq!(export(&store, 2)?[0], history[1]);
         store.import_state_revisions(&export(&peer, 0)?, at(5))?;
         assert_eq!(store.state_revisions(&dependent)?, history);
 
-        // Only the source has proof that the old target names this memory.
-        assert!(matches!(
-            peer.import_state_revisions(&history, at(6)),
-            Err(StoreError::Tampered { .. })
-        ));
+        // Older standalone senders projected the same live target on replay.
+        let mut projected = history.clone();
+        memory_payload(&mut projected[1]).superseded_by = Some(primary.id.clone());
+        peer.import_state_revisions(&projected, at(6))?;
+        assert_eq!(peer.state_revisions(&dependent)?, history);
         let other = store.upsert_state(memory("other", "unrelated"))?;
-        let mut changed = expected[1].clone();
+        let mut changed = projected[1].clone();
         memory_payload(&mut changed).superseded_by = Some(other.id);
         assert!(matches!(
             store.import_state_revisions(&[changed], at(6)),
             Err(StoreError::Tampered { .. })
         ));
-        memory_payload(&mut expected[1]).body = primary.id.to_string();
+        memory_payload(&mut projected[1]).body = primary.id.to_string();
         assert!(matches!(
-            store.import_state_revisions(&expected, at(6)),
+            store.import_state_revisions(&projected, at(6)),
             Err(StoreError::Tampered { .. })
         ));
         assert_eq!(store.state_revisions(&dependent)?, history);
@@ -882,7 +907,6 @@ fn memory_alias_and_live_id_name_the_same_replacement() -> Result<(), StoreError
             supersede(&store, &dependent.slug, id)?;
             let mut logged = store.state_revisions(&dependent.id)?.pop().unwrap();
             assert_eq!(memory_payload(&mut logged).superseded_by.as_ref(), Some(id));
-            memory_payload(&mut logged).superseded_by = Some(next.entry_id.clone());
             assert_eq!(export(&store, 0)?.last(), Some(&logged));
             memory_payload(&mut logged).superseded_by = Some(equivalent.clone());
             store.import_state_revisions(&[logged], at(4))?;
@@ -908,12 +932,8 @@ fn deleted_generations_round_trip_without_rewriting_history() -> Result<(), Stor
         drop(store);
 
         open_peer().import_state_revisions(&original, at(4))?;
-        let mut returned = export(&open_peer(), 0)?;
-        assert_eq!(returned[0].entry_id, replacement.id);
-        assert_eq!(
-            memory_payload(&mut returned[2]).superseded_by.as_ref(),
-            Some(&replacement.id)
-        );
+        let returned = export(&open_peer(), 0)?;
+        assert_eq!(returned, original);
         let store = open();
         for invalid in [StateId(seq_iri(41)), dependent] {
             let mut changed = returned.clone();
@@ -924,6 +944,10 @@ fn deleted_generations_round_trip_without_rewriting_history() -> Result<(), Stor
             ));
         }
         store.import_state_revisions(&returned, at(6))?;
+        let mut projected = returned;
+        projected[0].entry_id = replacement.id.clone();
+        memory_payload(&mut projected[2]).superseded_by = Some(replacement.id.clone());
+        store.import_state_revisions(&projected, at(7))?;
         assert_eq!(export(&store, 0)?, original);
         assert!(store.get_state(&old)?.is_none());
         assert_eq!(store.list_state(None, None)?.len(), 2);
@@ -1010,19 +1034,20 @@ fn overlapping_memory_export_resolves_new_and_replayed_targets() -> Result<(), S
         let original = export(&store, 0)?;
         let primary = other().upsert_state(memory("target", "peer"))?;
         store.import_state_revisions(&export(&other(), 0)?, at(3))?;
-        // The replacement target appears in the dependent revision before
-        // the new same-key revision proves the relocation on this peer.
         let suffix = export(&store, 2)?;
-        // Row 3 is either new (logged with the live ID) or a replay of the old ID.
-        for (known, logged_target) in [(2, &primary.id), (3, &old)] {
+        assert_eq!(suffix[0], original[2]);
+        // Simulate the old export that projected a target before its move.
+        let mut projected = suffix.clone();
+        memory_payload(&mut projected[0]).superseded_by = Some(primary.id.clone());
+        for known in [2, 3] {
             let (_peer_dir, open_peer) = fixture(remote);
             let peer = open_peer();
             peer.import_state_revisions(&original[..known], at(4))?;
-            let mut missing = suffix.clone();
+            let mut missing = projected.clone();
             memory_payload(&mut missing[0]).superseded_by = Some(StateId(seq_iri(32)));
-            let mut unrelated = suffix.clone();
+            let mut unrelated = projected.clone();
             unrelated[1].slug = "unrelated".into();
-            let mut self_reference = suffix.clone();
+            let mut self_reference = projected.clone();
             self_reference[1].slug = "dependent".into();
             for bad in [missing, unrelated, self_reference] {
                 let error = peer.import_state_revisions(&bad, at(5)).unwrap_err();
@@ -1042,8 +1067,21 @@ fn overlapping_memory_export_resolves_new_and_replayed_targets() -> Result<(), S
             let mut logged = peer.state_revisions(&dependent)?.pop().unwrap();
             assert_eq!(
                 memory_payload(&mut logged).superseded_by.as_ref(),
-                Some(logged_target)
+                Some(&old)
             );
+
+            // A peer that first accepted the old projection keeps those bytes,
+            // even when another peer replays the same revision with the old ID.
+            let (_legacy_dir, legacy) = fixture(remote);
+            legacy().import_state_revisions(&original[..known], at(4))?;
+            legacy().import_state_revisions(&projected, at(6))?;
+            let logged = export(&legacy(), 2)?;
+            assert_eq!(
+                logged,
+                if known == 2 { &projected } else { &suffix }.as_slice()
+            );
+            legacy().import_state_revisions(&suffix, at(7))?;
+            assert_eq!(export(&legacy(), 2)?, logged);
         }
     }
     Ok(())

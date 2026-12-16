@@ -69,8 +69,8 @@ pub(crate) fn canonical_scope(scope: &StateScope) -> Result<StateScope, StoreErr
     StateScope::from_wire(&scope.as_wire()).map_err(|e| StoreError::InvalidState(e.to_string()))
 }
 
-// These are the only fields that can change identity on the wire. In
-// particular, parent revision IDs and ID-shaped payload text stay exact.
+// Older senders projected these two fields. A replay may only accept those
+// spellings with local identity evidence. The retained revision stays exact.
 fn state_ids(rev: &mut StateRevision) -> impl Iterator<Item = &mut StateId> {
     let target = match &mut rev.payload {
         StatePayload::Memory(memory) => memory.superseded_by.as_mut(),
@@ -79,29 +79,10 @@ fn state_ids(rev: &mut StateRevision) -> impl Iterator<Item = &mut StateId> {
     std::iter::once(&mut rev.entry_id).chain(target)
 }
 
-/// Publish live primaries from one snapshot. Only the exported copy changes.
-pub(crate) fn export_revision(
-    mut rev: StateRevision,
-    locate: impl Fn(&Iri) -> Result<(Iri, Kind), StoreError>,
-) -> Result<StateRevision, StoreError> {
-    for id in state_ids(&mut rev) {
-        let (primary, found) = locate(id.iri())?;
-        if found != Kind::State {
-            return Err(StoreError::WrongKind {
-                id: id.0.clone(),
-                expected: Kind::State,
-                found,
-            });
-        }
-        *id = StateId(primary);
-    }
-    Ok(rev)
-}
-
-/// A replay or a dependent memory can precede the revision that moves its
-/// target. Only normal same-key imports can establish aliases in the batch.
 #[derive(Default)]
-pub(crate) struct StateImportChecks {
+pub(crate) struct StateImportChecks<'a> {
+    by_entry: BTreeMap<&'a StateId, Vec<(usize, &'a StateRevision)>>,
+    retained_through: u64,
     replay_ids: Vec<(RevisionId, StateId, StateId)>,
     pending_targets: BTreeMap<StateId, Vec<StateId>>,
 }
@@ -133,7 +114,7 @@ fn check_replacement(source: &Iri, target: &StateId) -> Result<(), StoreError> {
 pub(crate) fn check_memory_target(
     source: &StateId,
     payload: &StatePayload,
-    import: Option<&mut StateImportChecks>,
+    import: Option<&mut StateImportChecks<'_>>,
     load: impl FnOnce(&Iri) -> Result<Option<StateEntry>, StoreError>,
 ) -> Result<(), StoreError> {
     if let StatePayload::Memory(memory) = payload
@@ -154,7 +135,52 @@ pub(crate) fn check_memory_target(
     Ok(())
 }
 
-impl StateImportChecks {
+impl<'a> StateImportChecks<'a> {
+    pub(crate) fn new(revs: &'a [StateRevision], retained_through: u64) -> Self {
+        let mut checks = Self {
+            retained_through,
+            ..Self::default()
+        };
+        for (position, rev) in revs.iter().enumerate() {
+            checks
+                .by_entry
+                .entry(&rev.entry_id)
+                .or_default()
+                .push((position, rev));
+        }
+        checks
+    }
+
+    /// An immutable history can introduce an old ID before replaying the live
+    /// primary. Require a later exact same-key replay before aliasing the
+    /// previously unseen ID to the primary already held by this peer.
+    pub(crate) fn has_later_primary_replay(
+        &self,
+        position: usize,
+        key: &StateRevision,
+        primary: &StateId,
+        load: impl Fn(&RevisionId) -> Result<Option<(u64, StateRevision)>, StoreError>,
+    ) -> Result<bool, StoreError> {
+        let Some(revisions) = self.by_entry.get(primary) else {
+            return Ok(false);
+        };
+        for &(later, rev) in revisions.iter().rev() {
+            if later <= position {
+                break;
+            }
+            if rev.concern == key.concern
+                && rev.slug.eq_ignore_ascii_case(&key.slug)
+                && canonical_scope(&rev.scope)? == key.scope
+                && let Some((seq, stored)) = load(&rev.revision_id)?
+                && seq <= self.retained_through
+                && stored == *rev
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn replay(
         &mut self,
         mut existing: StateRevision,
@@ -201,9 +227,9 @@ impl StateImportChecks {
         live: impl Fn(&StateId) -> Result<bool, StoreError>,
         history: impl Fn(&StateId) -> Result<Vec<StateRevision>, StoreError>,
     ) -> Result<(), StoreError> {
-        // Hard deletes are local. A peer that received both generations
-        // exports the replacement ID for both. Require independent evidence
-        // for each primary from before this batch, without creating an alias.
+        // An older peer that received both generations could export the
+        // replacement ID for both. Require independent evidence for each
+        // primary from before this batch, without creating an alias.
         // Two distinct live entries can be ambiguous legacy keys.
         let mut keys = BTreeMap::new();
         for (revision, stored, incoming) in self.replay_ids {
@@ -680,6 +706,25 @@ impl RedbStore {
         Ok(seq)
     }
 
+    fn state_revision_in(
+        tx: &redb::WriteTransaction,
+        id: &RevisionId,
+    ) -> Result<Option<(u64, StateRevision)>, StoreError> {
+        let by_id = tx.open_table(STATE_REVISION_IDS).map_err(backend)?;
+        let Some(seq) = by_id.get(id.as_str()).map_err(backend)?.map(|g| g.value()) else {
+            return Ok(None);
+        };
+        let revs = tx.open_table(STATE_REVISIONS).map_err(backend)?;
+        let raw = revs
+            .get(seq)
+            .map_err(backend)?
+            .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
+        Ok(Some((
+            seq,
+            serde_json::from_str(raw.value()).map_err(decode)?,
+        )))
+    }
+
     // Relocation changes the live ID, never an already logged revision.
     fn state_history(
         revs: &impl ReadableTable<u64, &'static str>,
@@ -706,9 +751,10 @@ impl RedbStore {
     fn apply_imported_state_revision_in(
         &self,
         tx: &redb::WriteTransaction,
-        mut rev: StateRevision,
+        rev: StateRevision,
         merge_at: At,
-        checks: &mut StateImportChecks,
+        position: usize,
+        checks: &mut StateImportChecks<'_>,
     ) -> Result<(), StoreError> {
         rev.payload
             .validate(&rev.entry_id)
@@ -726,22 +772,20 @@ impl RedbStore {
             }
         }
 
-        let resolved_entry_id =
+        let mut resolved_entry_id =
             StateId(self.resolve_typed_id(tx, rev.entry_id.iri(), Kind::State)?);
-        rev.entry_id = resolved_entry_id.clone();
         let key_rev = revision_key(&rev)?;
         let mut existing_entry: Option<StateEntry> = json_at(
             &tx.open_table(STATE_ENTRIES).map_err(backend)?,
             resolved_entry_id.iri(),
         )?;
-        if existing_entry.is_none()
-            && tx
-                .open_table(IDS)
-                .map_err(backend)?
-                .get(resolved_entry_id.as_str())
-                .map_err(backend)?
-                .is_some()
-        {
+        let known_id = tx
+            .open_table(IDS)
+            .map_err(backend)?
+            .get(resolved_entry_id.as_str())
+            .map_err(backend)?
+            .is_some();
+        if existing_entry.is_none() && known_id {
             check_retained_key(
                 &key_rev,
                 &Self::state_history(
@@ -777,7 +821,7 @@ impl RedbStore {
         if let Some((physical, indexed_id)) = indexed {
             let existing_id = StateId(indexed_id);
             let primary = self.resolve_typed_id(tx, existing_id.iri(), Kind::State)?;
-            if &primary == rev.entry_id.iri() {
+            if &primary == resolved_entry_id.iri() {
                 existing_entry = Some(checked_state_entry(
                     existing_id.0.clone(),
                     (primary, Kind::State),
@@ -795,24 +839,32 @@ impl RedbStore {
                     )?
                     .map(canonical_entry),
                 )?;
-                self.alias_unpublished_id_in(
-                    tx,
-                    Kind::State,
-                    existing_id.iri(),
-                    rev.entry_id.iri(),
-                )?;
+                if !known_id
+                    && existing_entry.is_none()
+                    && checks.has_later_primary_replay(position, &key_rev, &existing_id, |id| {
+                        Self::state_revision_in(tx, id)
+                    })?
                 {
-                    let mut entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-                    entries.remove(existing_id.as_str()).map_err(backend)?;
-                    local_entry.id = rev.entry_id.clone();
-                    checks.relocated(&local_entry, |id| self.resolve_in_wtx(tx, id))?;
-                    let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
-                    entries
-                        .insert(rev.entry_id.as_str(), updated_json.as_str())
+                    self.alias_unpublished_id_in(
+                        tx,
+                        Kind::State,
+                        resolved_entry_id.iri(),
+                        existing_id.iri(),
+                    )?;
+                    resolved_entry_id = existing_id.clone();
+                } else {
+                    self.alias_unpublished_id_in(
+                        tx,
+                        Kind::State,
+                        existing_id.iri(),
+                        resolved_entry_id.iri(),
+                    )?;
+                    tx.open_table(STATE_ENTRIES)
+                        .map_err(backend)?
+                        .remove(existing_id.as_str())
                         .map_err(backend)?;
-                    existing_entry = Some(local_entry);
-                }
-                {
+                    local_entry.id = resolved_entry_id.clone();
+                    checks.relocated(&local_entry, |id| self.resolve_in_wtx(tx, id))?;
                     let mut conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
                     let removed = conflicts
                         .remove(existing_id.as_str())
@@ -820,24 +872,31 @@ impl RedbStore {
                         .map(|g| g.value().to_owned());
                     if let Some(json) = removed {
                         let mut c: StateConflict = serde_json::from_str(&json).map_err(decode)?;
-                        c.entry_id = rev.entry_id.clone();
+                        c.entry_id = resolved_entry_id.clone();
                         let updated_json = serde_json::to_string(&c).map_err(backend)?;
                         conflicts
-                            .insert(rev.entry_id.as_str(), updated_json.as_str())
+                            .insert(resolved_entry_id.as_str(), updated_json.as_str())
                             .map_err(backend)?;
                     }
                 }
+                let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
+                tx.open_table(STATE_ENTRIES)
+                    .map_err(backend)?
+                    .insert(resolved_entry_id.as_str(), updated_json.as_str())
+                    .map_err(backend)?;
+                existing_entry = Some(local_entry);
             }
-            if physical.parts() != key || existing_id != rev.entry_id {
-                put_state_key(tx, key, Some(&physical), &rev.entry_id)?;
+            if physical.parts() != key || existing_id != resolved_entry_id {
+                put_state_key(tx, key, Some(&physical), &resolved_entry_id)?;
             }
         }
 
-        check_memory_target(&rev.entry_id, &rev.payload, Some(checks), |id| {
+        check_memory_target(&resolved_entry_id, &rev.payload, Some(checks), |id| {
             let primary = self.resolve_in_wtx(tx, id)?;
             json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, &primary)
         })?;
-        self.index_imported_in(tx, Kind::State, rev.entry_id.iri())?;
+        self.index_imported_in(tx, Kind::State, resolved_entry_id.iri())?;
+        // Resolve aliases for the live state and keep the wire revision intact.
         self.append_state_revision_in(tx, &rev)?;
 
         let Some(existing) = existing_entry else {
@@ -2136,7 +2195,6 @@ impl StateStore for RedbStore {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
             Err(e) => return Err(backend(e)),
         };
-        let ids = tx.open_table(IDS).map_err(backend)?;
         let mut out = Vec::new();
         for row in revs
             .range((std::ops::Bound::Excluded(seq), std::ops::Bound::Unbounded))
@@ -2144,11 +2202,6 @@ impl StateStore for RedbStore {
         {
             let (k, v) = row.map_err(backend)?;
             let rev = serde_json::from_str(v.value()).map_err(decode)?;
-            let rev = export_revision(rev, |id| {
-                locate_in(&self.label, id, &ids, || {
-                    tx.open_table(ALIASES).map_err(backend)
-                })
-            })?;
             out.push((k.value(), rev));
         }
         Ok(out)
@@ -2167,27 +2220,20 @@ impl StateStore for RedbStore {
             .get(NEXT_STATE_REV)
             .map_err(backend)?
             .map_or(0, |seq| seq.value());
-        let mut checks = StateImportChecks::default();
-        for mut rev in revs.iter().cloned() {
+        let mut checks = StateImportChecks::new(revs, retained_through);
+        for (position, mut rev) in revs.iter().cloned().enumerate() {
             rev.scope = canonical_scope(&rev.scope)?;
-            let existing_seq = {
-                let by_id = tx.open_table(STATE_REVISION_IDS).map_err(backend)?;
-                by_id
-                    .get(rev.revision_id.as_str())
-                    .map_err(backend)?
-                    .map(|g| g.value())
-            };
-            if let Some(seq) = existing_seq {
-                let tbl = tx.open_table(STATE_REVISIONS).map_err(backend)?;
-                let raw = tbl
-                    .get(seq)
-                    .map_err(backend)?
-                    .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
-                let existing: StateRevision = serde_json::from_str(raw.value()).map_err(decode)?;
+            if let Some((_, existing)) = Self::state_revision_in(&tx, &rev.revision_id)? {
                 checks.replay(existing, rev)?;
                 continue;
             }
-            self.apply_imported_state_revision_in(&tx, rev, merge_at.clone(), &mut checks)?;
+            self.apply_imported_state_revision_in(
+                &tx,
+                rev,
+                merge_at.clone(),
+                position,
+                &mut checks,
+            )?;
         }
         checks.finish(
             |id| self.resolve_in_wtx(&tx, id),

@@ -10,8 +10,8 @@ use super::doc::{
 };
 use crate::state::{
     RegistryImportMode, StateAccess, StateImportChecks, canonical_entry, canonical_scope,
-    check_live_key, check_memory_target, check_retained_key, checked_state_entry, export_revision,
-    find_state_key, registry_event_format, retire_memory_if_current, revision_key,
+    check_live_key, check_memory_target, check_retained_key, checked_state_entry, find_state_key,
+    registry_event_format, retire_memory_if_current, revision_key,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -115,22 +115,31 @@ fn state_history(
         .collect())
 }
 
-fn revision_at(txn: &super::Txn, rev_id: &RevisionId) -> Result<StateRevision, StoreError> {
+fn stored_revision(
+    txn: &super::Txn,
+    rev_id: &RevisionId,
+) -> Result<Option<(u64, StateRevision)>, StoreError> {
     let Some(seq) = doc::get_json::<u64>(txn, STATE_REVISION_IDS, rev_id.as_str())? else {
-        return Err(StoreError::InvalidState(format!(
-            "unknown revision `{rev_id}`"
-        )));
+        return Ok(None);
     };
-    doc::get_json(txn, STATE_REVISIONS, &doc::key_u64(seq))?
-        .ok_or_else(|| decode("state_revision_ids points to missing sequence"))
+    let rev = doc::get_json(txn, STATE_REVISIONS, &doc::key_u64(seq))?
+        .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
+    Ok(Some((seq, rev)))
+}
+
+fn revision_at(txn: &super::Txn, rev_id: &RevisionId) -> Result<StateRevision, StoreError> {
+    stored_revision(txn, rev_id)?
+        .map(|(_, rev)| rev)
+        .ok_or_else(|| StoreError::InvalidState(format!("unknown revision `{rev_id}`")))
 }
 
 fn apply_imported_state_revision(
     txn: &mut super::Txn,
     label: &str,
-    mut rev: StateRevision,
+    rev: StateRevision,
     merge_at: At,
-    checks: &mut StateImportChecks,
+    position: usize,
+    checks: &mut StateImportChecks<'_>,
 ) -> Result<(), StoreError> {
     rev.payload
         .validate(&rev.entry_id)
@@ -145,17 +154,17 @@ fn apply_imported_state_revision(
         }
     }
 
-    let resolved_entry_id = StateId(doc::resolve_if_kind(
+    let mut resolved_entry_id = StateId(doc::resolve_if_kind(
         txn,
         label,
         rev.entry_id.iri(),
         Kind::State,
     )?);
-    rev.entry_id = resolved_entry_id.clone();
     let key_rev = revision_key(&rev)?;
     let mut existing_entry =
         doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
-    if existing_entry.is_none() && txn.get(doc::IDS, resolved_entry_id.as_str()).is_some() {
+    let known_id = txn.get(doc::IDS, resolved_entry_id.as_str()).is_some();
+    if existing_entry.is_none() && known_id {
         check_retained_key(&key_rev, &state_history(txn, &resolved_entry_id, u64::MAX)?)?;
     }
     if let Some(existing) = &mut existing_entry
@@ -174,7 +183,7 @@ fn apply_imported_state_revision(
     {
         let existing_id = StateId(indexed_id);
         let primary = doc::resolve_if_kind(txn, label, existing_id.iri(), Kind::State)?;
-        if &primary == rev.entry_id.iri() {
+        if &primary == resolved_entry_id.iri() {
             existing_entry = Some(checked_state_entry(
                 existing_id.0.clone(),
                 (primary, Kind::State),
@@ -188,29 +197,50 @@ fn apply_imported_state_revision(
                 &primary,
                 doc::get_json(txn, STATE_ENTRIES, existing_id.as_str())?.map(canonical_entry),
             )?;
-            doc::alias_unpublished(txn, Kind::State, existing_id.iri(), rev.entry_id.iri())?;
-            txn.delete(STATE_ENTRIES, existing_id.as_str());
-            local_entry.id = rev.entry_id.clone();
-            checks.relocated(&local_entry, |id| doc::resolve_iri(txn, label, id))?;
-            doc::put_json(txn, STATE_ENTRIES, rev.entry_id.as_str(), &local_entry)?;
-            existing_entry = Some(local_entry);
-            if let Some(mut conflict) =
-                doc::take_json::<StateConflict>(txn, STATE_CONFLICTS, existing_id.as_str())?
+            if !known_id
+                && existing_entry.is_none()
+                && checks.has_later_primary_replay(position, &key_rev, &existing_id, |id| {
+                    stored_revision(txn, id)
+                })?
             {
-                conflict.entry_id = rev.entry_id.clone();
-                doc::put_json(txn, STATE_CONFLICTS, rev.entry_id.as_str(), &conflict)?;
+                doc::alias_unpublished(
+                    txn,
+                    Kind::State,
+                    resolved_entry_id.iri(),
+                    existing_id.iri(),
+                )?;
+                resolved_entry_id = existing_id.clone();
+            } else {
+                doc::alias_unpublished(
+                    txn,
+                    Kind::State,
+                    existing_id.iri(),
+                    resolved_entry_id.iri(),
+                )?;
+                txn.delete(STATE_ENTRIES, existing_id.as_str());
+                local_entry.id = resolved_entry_id.clone();
+                checks.relocated(&local_entry, |id| doc::resolve_iri(txn, label, id))?;
+                if let Some(mut conflict) =
+                    doc::take_json::<StateConflict>(txn, STATE_CONFLICTS, existing_id.as_str())?
+                {
+                    conflict.entry_id = resolved_entry_id.clone();
+                    doc::put_json(txn, STATE_CONFLICTS, resolved_entry_id.as_str(), &conflict)?;
+                }
             }
+            doc::put_json(txn, STATE_ENTRIES, resolved_entry_id.as_str(), &local_entry)?;
+            existing_entry = Some(local_entry);
         }
-        if physical != key || existing_id != rev.entry_id {
-            put_state_key(txn, &key, Some(&physical), &rev.entry_id)?;
+        if physical != key || existing_id != resolved_entry_id {
+            put_state_key(txn, &key, Some(&physical), &resolved_entry_id)?;
         }
     }
 
-    check_memory_target(&rev.entry_id, &rev.payload, Some(checks), |id| {
+    check_memory_target(&resolved_entry_id, &rev.payload, Some(checks), |id| {
         let primary = doc::resolve_iri(txn, label, id)?;
         doc::get_json(txn, STATE_ENTRIES, primary.as_str())
     })?;
-    doc::index_imported(txn, Kind::State, rev.entry_id.iri())?;
+    doc::index_imported(txn, Kind::State, resolved_entry_id.iri())?;
+    // Resolve aliases for the live state and keep the wire revision intact.
     append_state_revision(txn, &rev)?;
 
     let Some(existing) = existing_entry else {
@@ -1219,14 +1249,10 @@ impl StateStore for FerroStore {
 
     fn state_revisions_after(&self, seq: u64) -> Result<Vec<(u64, StateRevision)>, StoreError> {
         self.with_read(|txn| {
-            doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
+            Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
                 .into_iter()
                 .filter(|(row, _)| *row > seq)
-                .map(|(row, rev)| {
-                    let rev = export_revision(rev, |id| doc::locate(txn, &self.label, id))?;
-                    Ok((row, rev))
-                })
-                .collect()
+                .collect())
         })
     }
 
@@ -1239,18 +1265,10 @@ impl StateStore for FerroStore {
             doc::raise_format(txn, FORMAT_WITH_STATE)?;
             let retained_through =
                 doc::get_json::<u64>(txn, doc::META, NEXT_STATE_REV)?.unwrap_or(0);
-            let mut checks = StateImportChecks::default();
-            for mut rev in revs.iter().cloned() {
+            let mut checks = StateImportChecks::new(revs, retained_through);
+            for (position, mut rev) in revs.iter().cloned().enumerate() {
                 rev.scope = canonical_scope(&rev.scope)?;
-                if let Some(seq) =
-                    doc::get_json::<u64>(txn, STATE_REVISION_IDS, rev.revision_id.as_str())?
-                {
-                    let existing = doc::get_json::<StateRevision>(
-                        txn,
-                        STATE_REVISIONS,
-                        &doc::key_u64(seq),
-                    )?
-                    .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
+                if let Some((_, existing)) = stored_revision(txn, &rev.revision_id)? {
                     checks.replay(existing, rev)?;
                     continue;
                 }
@@ -1259,6 +1277,7 @@ impl StateStore for FerroStore {
                     &self.label,
                     rev,
                     merge_at.clone(),
+                    position,
                     &mut checks,
                 )?;
             }
