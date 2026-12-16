@@ -2538,13 +2538,17 @@ where
                 direct.skipped.set(true);
                 return DirectAdmission::Skip;
             }
-            if *direct.authorization.borrow() == DirectDispatch::Claimed {
-                return DirectAdmission::Permit;
-            }
-            match self
-                .store
-                .change_wire_group_admission(&msg.id, WireGroupChange::Claim(receipt))
-            {
+            // Both callers hold enqueue_gate. Rediscovery reuses the original
+            // receipt, but an ACK can arrive while the first route fails.
+            let admitted = if *direct.authorization.borrow() == DirectDispatch::Claimed {
+                self.store
+                    .list_wire_receipts(&msg.id)
+                    .map(|current| current.contains(receipt))
+            } else {
+                self.store
+                    .change_wire_group_admission(&msg.id, WireGroupChange::Claim(receipt))
+            };
+            match admitted {
                 Ok(true) => {
                     direct.authorization.replace(DirectDispatch::Claimed);
                     DirectAdmission::Permit
@@ -13873,6 +13877,70 @@ mod tests {
         assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
         assert!(!lock(&inner.composer_occupied_reprobes).contains_key("held"));
         assert!(peer.accept().is_err());
+    }
+
+    #[test]
+    fn group_claude_redispatch_after_no_submit_yields_to_concurrent_ack() {
+        for ack in [false, true] {
+            let node = rig();
+            let inner = &node.inner;
+            let home = node._tmp.path().to_path_buf();
+            let peer_path = home.join("peer.sock");
+            let peer = crate::test_isolation::bind_unix_fixture(&peer_path).unwrap();
+            peer.set_nonblocking(true).unwrap();
+            // The first session has neither a socket nor a terminal.
+            let stale_key = home.join("stale.key");
+            fs::write(&stale_key, "{}").unwrap();
+            lock(&inner.routes).upsert(
+                "held",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id: String::new(),
+                    socket_path: home.join("stale.sock"),
+                    key_path: Some(stale_key),
+                },
+                now_at(),
+            );
+            let message = queue_group_composer(inner);
+            // Publish the replacement after selection, then pause at its admission.
+            let (at_retry, retry) = mpsc::channel();
+            let (resume, resumed) = mpsc::channel();
+            let daemon = Arc::clone(inner);
+            *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+                write_group_claude_session(&home, &peer_path);
+                *lock(&daemon.before_direct_route_admission) = Some(Box::new(move || {
+                    at_retry.send(()).unwrap();
+                    resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+            }));
+            let worker = Arc::clone(inner);
+            let worker = std::thread::spawn(move || worker.run_recipient_queue("held".into()));
+            retry.recv_timeout(Duration::from_secs(5)).unwrap();
+            if ack {
+                let request = LocalRequest::Ack {
+                    recipient: "held".into(),
+                    message_ids: vec![message.id.clone()],
+                };
+                assert!(matches!(
+                    inner.handle_local_request(request).0,
+                    LocalResponse::Acked { receipts } if receipts.len() == 1
+                ));
+            }
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+
+            if !ack {
+                peer.accept()
+                    .expect("the pending receipt permits one retry");
+            }
+            assert!(
+                matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "unexpected connection to the replacement after ack={ack}"
+            );
+            let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+            assert_eq!(receipt.status, DeliveryStatus::Acked);
+            assert_eq!(receipt.attempts, 1);
+        }
     }
 
     #[test]
