@@ -665,11 +665,7 @@ impl AgentRegistry for FerroStore {
 }
 
 impl FerroStore {
-    #[expect(
-        private_interfaces,
-        reason = "Txn stays private to FerroStore and its trait modules"
-    )]
-    pub(crate) fn authority_state_in(
+    pub(super) fn authority_state_in(
         &self,
         txn: &super::Txn,
         slug: &str,

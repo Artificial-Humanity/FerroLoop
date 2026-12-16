@@ -186,6 +186,65 @@ fn a_lost_compare_and_swap_runs_the_body_again_on_the_new_state() {
     );
 }
 
+#[test]
+fn retirement_refuses_to_write_after_a_delete_wins_the_swap() {
+    use fl_core::at::At;
+    use fl_core::state::{
+        MemoryBasis, MemoryCategory, MemoryEntry, MemoryLifecycle, SensitivityPatch, StatePayload,
+        StateScope, UpsertStateArgs,
+    };
+    use fl_core::store::StateStore;
+
+    let served = served();
+    let other = client(&served);
+    let entry = other
+        .upsert_state(UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: "rule".into(),
+            sensitivity: SensitivityPatch::Inherit,
+            payload: StatePayload::Memory(MemoryEntry {
+                category: MemoryCategory::Rule,
+                basis: MemoryBasis::Ruling,
+                lifecycle: MemoryLifecycle::Active,
+                superseded_by: None,
+                pinned: false,
+                summary: "Rule".into(),
+                body: "Original memory".into(),
+            }),
+            at: At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let store = client(&served);
+    let history = store.state_revisions_after(0).unwrap();
+    let (scope, concern, slug) = (entry.scope.clone(), entry.concern, entry.slug.clone());
+    let _hook = hook::install(
+        move |cas: &Cas<'_>| {
+            if cas.attempt == 1 {
+                // Retirement has staged its write using the original head.
+                assert!(other.delete_state_by_key(&scope, concern, &slug).unwrap());
+            }
+            false
+        },
+        false,
+    );
+
+    let result = store.retire_memory(
+        &entry.scope,
+        &entry.slug,
+        MemoryLifecycle::Retired,
+        None,
+        At::from_unix_millis(2),
+        "owner",
+    );
+    assert!(
+        matches!(result, Err(StoreError::InvalidState(_))),
+        "{result:?}"
+    );
+    assert!(store.list_state(None, None).unwrap().is_empty());
+    assert_eq!(store.state_revisions_after(0).unwrap(), history);
+}
+
 // ---- every write body twice --------------------------------------------------
 
 /// The sources whose write call sites the test enumerates.
@@ -517,11 +576,63 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
             .unwrap();
     }
 
+    exact_receipt_update(&store);
+
     let dir = tempfile::tempdir().unwrap();
     let redb = crate::RedbStore::open(&dir.path().join("src.redb")).unwrap();
     fl_core::store::Catalog::add_project(&redb, "/migrated").unwrap();
     let (target, _target_guard) = fresh();
     super::migrate_redb_to_ferrostore(&redb, &target).unwrap();
+}
+
+fn exact_receipt_update(store: &FerroStore) {
+    use fl_core::at::At;
+    use fl_core::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+    };
+    use fl_core::store::MessageStore;
+
+    let (message, receipts) = store
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "ada".into(),
+            sender_host: None,
+            to: WireAddress::parse("bea").unwrap(),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: false,
+            subject: "Dispatch".into(),
+            body: "Ready".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: At::from_unix_millis(1),
+        })
+        .unwrap();
+    let [sent] = receipts.as_slice() else {
+        panic!("expected one receipt, got {receipts:?}");
+    };
+    let updated = store
+        .update_wire_receipt_for_recipient_id(
+            &message.id,
+            &sent.recipient_id,
+            DeliveryStatus::Delivered,
+            true,
+            At::from_unix_millis(2),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.status, DeliveryStatus::Delivered);
+    assert_eq!(updated.attempts, 1);
+    assert_eq!(
+        store.list_wire_receipts(&message.id).unwrap(),
+        std::slice::from_ref(&updated)
+    );
+    assert_eq!(
+        store.wire_receipts_after(0).unwrap(),
+        [(1, sent.clone()), (2, updated)]
+    );
 }
 
 #[test]
