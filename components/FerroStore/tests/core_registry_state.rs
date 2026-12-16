@@ -5,13 +5,17 @@ use fl_core::at::At;
 use fl_core::authority::{DIRECTOR_SETTING_SLUG, authority_runtime_args};
 use fl_core::ids::{RevisionId, StateId, seq_iri};
 use fl_core::state::{
-    MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateRevision,
-    StateScope, UpsertStateArgs,
+    MemoryBasis, MemoryCategory, MemoryEntry, MemoryLifecycle, MergeMode, RuntimeEntry,
+    SensitivityPatch, StateConcern, StatePayload, StateRevision, StateScope, UpsertStateArgs,
 };
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use fl_store::{AnyStore, BackendKind, FerroStore, StoreOptions, open_store_with, physical_path};
 
 const ENGINES: [BackendKind; 2] = [BackendKind::Redb, BackendKind::Ferro];
+const PEERS: [(BackendKind, BackendKind); 2] = [
+    (BackendKind::Redb, BackendKind::Ferro),
+    (BackendKind::Ferro, BackendKind::Redb),
+];
 
 fn fixture(backend: BackendKind) -> (tempfile::TempDir, impl Fn() -> AnyStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -696,20 +700,20 @@ fn legacy_slug_collision_keeps_alias_and_original_log() -> Result<(), StoreError
     Ok(())
 }
 
+fn export(store: &AnyStore, after: u64) -> Result<Vec<StateRevision>, StoreError> {
+    Ok(store
+        .state_revisions_after(after)?
+        .into_iter()
+        .map(|(_, rev)| rev)
+        .collect())
+}
+
 #[test]
 fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), StoreError> {
     let sync = |source: &AnyStore, peer: &AnyStore| {
-        let revisions: Vec<_> = source
-            .state_revisions_after(0)?
-            .into_iter()
-            .map(|(_, rev)| rev)
-            .collect();
-        peer.import_state_revisions(&revisions, at(3))
+        peer.import_state_revisions(&export(source, 0)?, at(3))
     };
-    for (local, remote) in [
-        (BackendKind::Redb, BackendKind::Ferro),
-        (BackendKind::Ferro, BackendKind::Redb),
-    ] {
+    for (local, remote) in PEERS {
         let (_dir, open) = fixture(local);
         let (_peer_dir, open_peer) = fixture(remote);
         let store = open();
@@ -730,6 +734,208 @@ fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), St
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].entry_id, old.id);
         assert_eq!(peer.state_revisions(&primary.id)?.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_export_needs_a_verified_relocation() -> Result<(), StoreError> {
+    for (local, remote) in PEERS {
+        let (_dir, open) = fixture(local);
+        let (_peer_dir, open_peer) = fixture(remote);
+        let (_other_dir, other) = fixture(remote);
+        let store = open();
+        let old = store.upsert_state(runtime(1))?;
+        let original = export(&store, 0)?;
+        open_peer().import_state_revisions(&original, at(2))?;
+
+        let primary = other().upsert_state(runtime(3))?;
+        store.import_state_revisions(&export(&other(), 0)?, at(4))?;
+        let overlap = export(&store, 0)?;
+        assert_eq!(overlap[0].entry_id, primary.id);
+        let mut forged = overlap.clone();
+        forged[0].entry_id = StateId(seq_iri(31));
+        let mut changed = overlap.clone();
+        changed[0].slug.make_ascii_uppercase();
+        for invalid in [&overlap[..1], &forged, &changed] {
+            assert!(matches!(
+                open_peer().import_state_revisions(invalid, at(5)),
+                Err(StoreError::Tampered { id, .. }) if id == old.head_revision.0
+            ));
+            let peer = open_peer();
+            assert_eq!(peer.get_state(&old.id)?, Some(old.clone()));
+            assert_eq!(export(&peer, 0)?, original);
+            assert!(peer.list_conflicts()?.is_empty());
+        }
+        open_peer().import_state_revisions(&overlap, at(6))?;
+        let peer = open_peer();
+        peer.import_state_revisions(&overlap, at(7))?;
+        assert_eq!(peer.get_state(&old.id)?.unwrap().id, primary.id);
+        assert_eq!(peer.state_revisions(&primary.id)?[0], original[0]);
+        assert_eq!(export(&peer, 0)?, overlap);
+        assert_eq!(peer.list_conflicts()?.len(), 1);
+    }
+    Ok(())
+}
+
+fn memory(slug: &str, body: &str) -> UpsertStateArgs {
+    UpsertStateArgs {
+        slug: slug.into(),
+        payload: StatePayload::Memory(MemoryEntry {
+            category: MemoryCategory::Rule,
+            basis: MemoryBasis::Ruling,
+            lifecycle: MemoryLifecycle::Active,
+            superseded_by: None,
+            pinned: false,
+            summary: slug.into(),
+            body: body.into(),
+        }),
+        ..runtime(1)
+    }
+}
+
+fn memory_payload(rev: &mut StateRevision) -> &mut MemoryEntry {
+    let StatePayload::Memory(memory) = &mut rev.payload else {
+        panic!("expected a memory revision")
+    };
+    memory
+}
+
+fn supersede(store: &AnyStore, slug: &str, target: &StateId) -> Result<(), StoreError> {
+    store.retire_memory(
+        &StateScope::Workspace,
+        slug,
+        MemoryLifecycle::Superseded,
+        Some(target.clone()),
+        at(3),
+        "owner",
+    )?;
+    Ok(())
+}
+
+fn linked_memories(store: &AnyStore) -> Result<(StateId, StateId), StoreError> {
+    let old = store.upsert_state(memory("target", "local"))?;
+    // The same ID is literal text in the body and a reference in superseded_by.
+    let dependent = store.upsert_state(memory("dependent", old.id.as_str()))?;
+    supersede(store, &dependent.slug, &old.id)?;
+    Ok((old.id, dependent.id))
+}
+
+#[test]
+fn relocated_memory_references_round_trip_without_rewriting_history() -> Result<(), StoreError> {
+    for (local, remote) in PEERS {
+        let (_dir, open) = fixture(local);
+        let (_peer_dir, open_peer) = fixture(remote);
+        let store = open();
+        let peer = open_peer();
+        let (_, dependent) = linked_memories(&store)?;
+        let history = store.state_revisions(&dependent)?;
+        let primary = peer.upsert_state(memory("target", "peer"))?;
+        store.import_state_revisions(&export(&peer, 0)?, at(3))?;
+        peer.import_state_revisions(&export(&store, 0)?, at(4))?;
+        let mut expected = history.clone();
+        memory_payload(&mut expected[1]).superseded_by = Some(primary.id.clone());
+        assert_eq!(peer.state_revisions(&dependent)?, expected);
+        assert_eq!(export(&store, 2)?[0], expected[1]);
+        store.import_state_revisions(&export(&peer, 0)?, at(5))?;
+        assert_eq!(store.state_revisions(&dependent)?, history);
+
+        // Only the source has proof that the old target names this memory.
+        assert!(matches!(
+            peer.import_state_revisions(&history, at(6)),
+            Err(StoreError::Tampered { .. })
+        ));
+        let other = store.upsert_state(memory("other", "unrelated"))?;
+        let mut changed = expected[1].clone();
+        memory_payload(&mut changed).superseded_by = Some(other.id);
+        assert!(matches!(
+            store.import_state_revisions(&[changed], at(6)),
+            Err(StoreError::Tampered { .. })
+        ));
+        memory_payload(&mut expected[1]).body = primary.id.to_string();
+        assert!(matches!(
+            store.import_state_revisions(&expected, at(6)),
+            Err(StoreError::Tampered { .. })
+        ));
+        assert_eq!(store.state_revisions(&dependent)?, history);
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_alias_and_live_id_name_the_same_replacement() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (_dir, open) = fixture(backend);
+        let store = open();
+        let old = store.upsert_state(memory("target", "local"))?;
+        let mut next = store.state_revisions(&old.id)?.remove(0);
+        next.entry_id = StateId(seq_iri(33));
+        next.parent_revisions = vec![next.revision_id];
+        next.revision_id = RevisionId(seq_iri(34));
+        store.import_state_revisions(std::slice::from_ref(&next), at(2))?;
+        let dependent = store.upsert_state(memory("dependent", "details"))?;
+        for (id, equivalent) in [(&next.entry_id, &old.id), (&old.id, &next.entry_id)] {
+            assert!(matches!(
+                supersede(&store, &old.slug, id),
+                Err(StoreError::InvalidState(_))
+            ));
+            supersede(&store, &dependent.slug, id)?;
+            let mut logged = store.state_revisions(&dependent.id)?.pop().unwrap();
+            assert_eq!(memory_payload(&mut logged).superseded_by.as_ref(), Some(id));
+            memory_payload(&mut logged).superseded_by = Some(next.entry_id.clone());
+            assert_eq!(export(&store, 0)?.last(), Some(&logged));
+            memory_payload(&mut logged).superseded_by = Some(equivalent.clone());
+            store.import_state_revisions(&[logged], at(4))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_memory_export_resolves_new_and_replayed_targets() -> Result<(), StoreError> {
+    for (local, remote) in PEERS {
+        let (_dir, open) = fixture(local);
+        let (_other_dir, other) = fixture(remote);
+        let store = open();
+        let (old, dependent) = linked_memories(&store)?;
+        let original = export(&store, 0)?;
+        let primary = other().upsert_state(memory("target", "peer"))?;
+        store.import_state_revisions(&export(&other(), 0)?, at(3))?;
+        // The replacement target appears in the dependent revision before
+        // the new same-key revision proves the relocation on this peer.
+        let suffix = export(&store, 2)?;
+        // Row 3 is either new (logged with the live ID) or a replay of the old ID.
+        for (known, logged_target) in [(2, &primary.id), (3, &old)] {
+            let (_peer_dir, open_peer) = fixture(remote);
+            let peer = open_peer();
+            peer.import_state_revisions(&original[..known], at(4))?;
+            let mut missing = suffix.clone();
+            memory_payload(&mut missing[0]).superseded_by = Some(StateId(seq_iri(32)));
+            let mut unrelated = suffix.clone();
+            unrelated[1].slug = "unrelated".into();
+            let mut self_reference = suffix.clone();
+            self_reference[1].slug = "dependent".into();
+            for bad in [missing, unrelated, self_reference] {
+                let error = peer.import_state_revisions(&bad, at(5)).unwrap_err();
+                if known == 2 {
+                    assert!(matches!(error, StoreError::InvalidState(_)));
+                } else {
+                    assert!(matches!(error, StoreError::Tampered { .. }));
+                }
+                assert_eq!(export(&peer, 0)?, &original[..known]);
+                assert!(peer.list_conflicts()?.is_empty());
+            }
+            // Exercise both a cursor suffix and an overlapping full export.
+            let after = if known == 2 { 2 } else { 0 };
+            peer.import_state_revisions(&export(&store, after)?, at(6))?;
+            assert_eq!(peer.get_state(&old)?.unwrap().id, primary.id);
+            assert_eq!(export(&peer, 2)?, suffix);
+            let mut logged = peer.state_revisions(&dependent)?.pop().unwrap();
+            assert_eq!(
+                memory_payload(&mut logged).superseded_by.as_ref(),
+                Some(logged_target)
+            );
+        }
     }
     Ok(())
 }

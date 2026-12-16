@@ -9,8 +9,8 @@ use super::doc::{
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
 use crate::state::{
-    RegistryImportMode, StateAccess, canonical_entry, canonical_scope, check_live_key,
-    check_state_revision_replay, checked_state_entry, export_revision, find_state_key,
+    RegistryImportMode, StateAccess, StateImportChecks, canonical_entry, canonical_scope,
+    check_live_key, check_memory_target, checked_state_entry, export_revision, find_state_key,
     registry_event_format, revision_key,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
@@ -125,6 +125,7 @@ fn apply_imported_state_revision(
     label: &str,
     mut rev: StateRevision,
     merge_at: At,
+    checks: &mut StateImportChecks,
 ) -> Result<(), StoreError> {
     rev.payload
         .validate(&rev.entry_id)
@@ -136,20 +137,6 @@ fn apply_imported_state_revision(
                 "revision `{}` references unknown parent `{}`",
                 rev.revision_id, parent
             )));
-        }
-    }
-
-    if let StatePayload::Memory(ref memory) = rev.payload
-        && let Some(ref target_id) = memory.superseded_by
-    {
-        let resolved_target = doc::resolve_iri(txn, label, target_id.iri())?;
-        match doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_target.as_str())? {
-            Some(target) if target.concern == StateConcern::Memory => {}
-            _ => {
-                return Err(StoreError::InvalidState(format!(
-                    "superseded_by target `{target_id}` does not exist as a Memory entry"
-                )));
-            }
         }
     }
 
@@ -196,6 +183,7 @@ fn apply_imported_state_revision(
             doc::alias_unpublished(txn, Kind::State, existing_id.iri(), rev.entry_id.iri())?;
             txn.delete(STATE_ENTRIES, existing_id.as_str());
             local_entry.id = rev.entry_id.clone();
+            checks.relocated(&local_entry, |id| doc::resolve_iri(txn, label, id))?;
             doc::put_json(txn, STATE_ENTRIES, rev.entry_id.as_str(), &local_entry)?;
             existing_entry = Some(local_entry);
             if let Some(mut conflict) =
@@ -210,6 +198,10 @@ fn apply_imported_state_revision(
         }
     }
 
+    check_memory_target(&rev.entry_id, &rev.payload, Some(checks), |id| {
+        let primary = doc::resolve_iri(txn, label, id)?;
+        doc::get_json(txn, STATE_ENTRIES, primary.as_str())
+    })?;
     doc::index_imported(txn, Kind::State, rev.entry_id.iri())?;
     append_state_revision(txn, &rev)?;
 
@@ -952,19 +944,10 @@ impl FerroStore {
             args.payload
                 .validate(&entry_id)
                 .map_err(|err| StoreError::InvalidState(err.to_string()))?;
-            if let StatePayload::Memory(ref memory) = args.payload
-                && let Some(ref target_id) = memory.superseded_by
-            {
-                let resolved_target = doc::resolve_iri(txn, &self.label, target_id.iri())?;
-                match doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_target.as_str())? {
-                    Some(target) if target.concern == StateConcern::Memory => {}
-                    _ => {
-                        return Err(StoreError::InvalidState(format!(
-                            "superseded_by target `{target_id}` does not exist as a Memory entry"
-                        )));
-                    }
-                }
-            }
+            check_memory_target(&entry_id, &args.payload, None, |id| {
+                let primary = doc::resolve_iri(txn, &self.label, id)?;
+                doc::get_json(txn, STATE_ENTRIES, primary.as_str())
+            })?;
             let (sensitive, ever_sensitive, parent_revisions) = match existing {
                 Some(ref existing) => {
                     let sensitive = match args.sensitivity {
@@ -1270,6 +1253,7 @@ impl StateStore for FerroStore {
     ) -> Result<(), StoreError> {
         self.with_write(|txn| {
             doc::raise_format(txn, FORMAT_WITH_STATE)?;
+            let mut checks = StateImportChecks::default();
             for mut rev in revs.iter().cloned() {
                 rev.scope = canonical_scope(&rev.scope)?;
                 if let Some(seq) =
@@ -1281,14 +1265,18 @@ impl StateStore for FerroStore {
                         &doc::key_u64(seq),
                     )?
                     .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
-                    check_state_revision_replay(existing, rev, |id| {
-                        doc::resolve_iri(txn, &self.label, id)
-                    })?;
+                    checks.replay(existing, rev)?;
                     continue;
                 }
-                apply_imported_state_revision(txn, &self.label, rev, merge_at.clone())?;
+                apply_imported_state_revision(
+                    txn,
+                    &self.label,
+                    rev,
+                    merge_at.clone(),
+                    &mut checks,
+                )?;
             }
-            Ok(())
+            checks.finish(|id| doc::resolve_iri(txn, &self.label, id))
         })
     }
 

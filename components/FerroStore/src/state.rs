@@ -13,8 +13,8 @@ use fl_core::ids::{AgentId, Kind, RevisionId, StateId};
 use fl_core::iri::Iri;
 use fl_core::state::{
     MemoryLifecycle, MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StateConflict,
-    StateEntry, StatePayload, StateRevision, StateScope, StateSyncCursor, UpsertStateArgs,
-    compute_append_merge, compute_last_writer_merge, is_ancestor_in_dag,
+    StateEntry, StateError, StatePayload, StateRevision, StateScope, StateSyncCursor,
+    UpsertStateArgs, compute_append_merge, compute_last_writer_merge, is_ancestor_in_dag,
     lowest_common_ancestor_in_dag, sorted_parents, validate_slug,
 };
 use fl_core::store::{
@@ -69,42 +69,146 @@ pub(crate) fn canonical_scope(scope: &StateScope) -> Result<StateScope, StoreErr
     StateScope::from_wire(&scope.as_wire()).map_err(|e| StoreError::InvalidState(e.to_string()))
 }
 
-/// Publish the live primary so a peer cannot reverse a relocation. Only the
-/// exported copy changes; the log keeps the original ID and slug spelling.
+// These are the only fields that can change identity on the wire. In
+// particular, parent revision IDs and ID-shaped payload text stay exact.
+fn state_ids(rev: &mut StateRevision) -> impl Iterator<Item = &mut StateId> {
+    let target = match &mut rev.payload {
+        StatePayload::Memory(memory) => memory.superseded_by.as_mut(),
+        _ => None,
+    };
+    std::iter::once(&mut rev.entry_id).chain(target)
+}
+
+/// Publish live primaries from one snapshot. Only the exported copy changes.
 pub(crate) fn export_revision(
     mut rev: StateRevision,
-    locate: impl FnOnce(&Iri) -> Result<(Iri, Kind), StoreError>,
+    locate: impl Fn(&Iri) -> Result<(Iri, Kind), StoreError>,
 ) -> Result<StateRevision, StoreError> {
-    let (primary, found) = locate(rev.entry_id.iri())?;
-    if found != Kind::State {
-        return Err(StoreError::WrongKind {
-            id: rev.entry_id.0,
-            expected: Kind::State,
-            found,
-        });
+    for id in state_ids(&mut rev) {
+        let (primary, found) = locate(id.iri())?;
+        if found != Kind::State {
+            return Err(StoreError::WrongKind {
+                id: id.0.clone(),
+                expected: Kind::State,
+                found,
+            });
+        }
+        *id = StateId(primary);
     }
-    rev.entry_id = StateId(primary);
     Ok(rev)
 }
 
-pub(crate) fn check_state_revision_replay(
-    mut existing: StateRevision,
-    mut rev: StateRevision,
-    resolve: impl Fn(&Iri) -> Result<Iri, StoreError>,
-) -> Result<(), StoreError> {
-    // A collision may have aliased either ID since the row was appended.
-    // The slug, unlike the live key, must retain its exact spelling.
-    if existing.entry_id != rev.entry_id {
-        existing.entry_id = StateId(resolve(existing.entry_id.iri())?);
-        rev.entry_id = StateId(resolve(rev.entry_id.iri())?);
+/// A replay or a dependent memory can precede the revision that moves its
+/// target. Only normal same-key imports can establish aliases in the batch.
+#[derive(Default)]
+pub(crate) struct StateImportChecks {
+    replay_ids: Vec<(RevisionId, StateId, StateId)>,
+    pending_targets: BTreeMap<StateId, Vec<StateId>>,
+}
+
+fn changed_revision(id: RevisionId) -> StoreError {
+    StoreError::Tampered {
+        id: id.0,
+        detail: "state revision payload differs from stored copy".into(),
     }
-    if existing != rev {
-        return Err(StoreError::Tampered {
-            id: rev.revision_id.0,
-            detail: "state revision payload differs from stored copy".into(),
-        });
+}
+
+fn invalid_target(id: &StateId) -> StoreError {
+    StoreError::InvalidState(format!(
+        "superseded_by target `{id}` does not exist as a Memory entry"
+    ))
+}
+
+fn check_replacement(source: &Iri, target: &StateId) -> Result<(), StoreError> {
+    if source == target.iri() {
+        return Err(StoreError::InvalidState(
+            StateError::SelfSupersede(target.clone()).to_string(),
+        ));
     }
     Ok(())
+}
+
+/// Compare live IDs even if the caller used an alias. Only an import can
+/// supply a missing primary through a later relocation in this transaction.
+pub(crate) fn check_memory_target(
+    source: &StateId,
+    payload: &StatePayload,
+    import: Option<&mut StateImportChecks>,
+    load: impl FnOnce(&Iri) -> Result<Option<StateEntry>, StoreError>,
+) -> Result<(), StoreError> {
+    if let StatePayload::Memory(memory) = payload
+        && let Some(target) = &memory.superseded_by
+    {
+        match (load(target.iri())?, import) {
+            (Some(entry), _) if entry.concern == StateConcern::Memory => {
+                check_replacement(source.iri(), &entry.id)?;
+            }
+            (None, Some(checks)) => checks
+                .pending_targets
+                .entry(target.clone())
+                .or_default()
+                .push(source.clone()),
+            _ => return Err(invalid_target(target)),
+        }
+    }
+    Ok(())
+}
+
+impl StateImportChecks {
+    pub(crate) fn replay(
+        &mut self,
+        mut existing: StateRevision,
+        mut rev: StateRevision,
+    ) -> Result<(), StoreError> {
+        // Compare everything else immediately, including the original slug.
+        // Keep only the differing ID pairs until the transaction is complete.
+        if existing == rev {
+            return Ok(());
+        }
+        let revision_id = rev.revision_id.clone();
+        for (stored, incoming) in state_ids(&mut existing).zip(state_ids(&mut rev)) {
+            if stored != incoming {
+                self.replay_ids
+                    .push((revision_id.clone(), stored.clone(), incoming.clone()));
+                *stored = incoming.clone();
+            }
+        }
+        if existing != rev {
+            return Err(changed_revision(rev.revision_id));
+        }
+        Ok(())
+    }
+
+    // Called only after a verified same-key move, never a new entry.
+    pub(crate) fn relocated(
+        &mut self,
+        entry: &StateEntry,
+        resolve: impl Fn(&Iri) -> Result<Iri, StoreError>,
+    ) -> Result<(), StoreError> {
+        if entry.concern == StateConcern::Memory
+            && let Some(sources) = self.pending_targets.remove(&entry.id)
+        {
+            for source in sources {
+                check_replacement(&resolve(source.iri())?, &entry.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        self,
+        resolve: impl Fn(&Iri) -> Result<Iri, StoreError>,
+    ) -> Result<(), StoreError> {
+        for (revision, stored, incoming) in self.replay_ids {
+            if resolve(stored.iri())? != resolve(incoming.iri())? {
+                return Err(changed_revision(revision));
+            }
+        }
+        if let Some(target) = self.pending_targets.keys().next() {
+            return Err(invalid_target(target));
+        }
+        Ok(())
+    }
 }
 
 /// Use the validated slug for Core's immutable-key checks, never for replay.
@@ -545,6 +649,7 @@ impl RedbStore {
         tx: &redb::WriteTransaction,
         mut rev: StateRevision,
         merge_at: At,
+        checks: &mut StateImportChecks,
     ) -> Result<(), StoreError> {
         rev.payload
             .validate(&rev.entry_id)
@@ -557,32 +662,6 @@ impl RedbStore {
                     return Err(StoreError::InvalidState(format!(
                         "revision `{}` references unknown parent `{}`",
                         rev.revision_id, parent
-                    )));
-                }
-            }
-        }
-
-        if let StatePayload::Memory(ref m) = rev.payload
-            && let Some(ref target_id) = m.superseded_by
-        {
-            let resolved_target = self.resolve_in_wtx(tx, target_id.iri())?;
-            let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-            let raw = entries
-                .get(resolved_target.as_str())
-                .map_err(backend)?
-                .map(|g| g.value().to_owned());
-            match raw {
-                Some(json) => {
-                    let target: StateEntry = serde_json::from_str(&json).map_err(decode)?;
-                    if target.concern != StateConcern::Memory {
-                        return Err(StoreError::InvalidState(format!(
-                            "superseded_by target `{target_id}` does not exist as a Memory entry"
-                        )));
-                    }
-                }
-                None => {
-                    return Err(StoreError::InvalidState(format!(
-                        "superseded_by target `{target_id}` does not exist as a Memory entry"
                     )));
                 }
             }
@@ -649,6 +728,7 @@ impl RedbStore {
                     let mut entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
                     entries.remove(existing_id.as_str()).map_err(backend)?;
                     local_entry.id = rev.entry_id.clone();
+                    checks.relocated(&local_entry, |id| self.resolve_in_wtx(tx, id))?;
                     let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
                     entries
                         .insert(rev.entry_id.as_str(), updated_json.as_str())
@@ -676,6 +756,10 @@ impl RedbStore {
             }
         }
 
+        check_memory_target(&rev.entry_id, &rev.payload, Some(checks), |id| {
+            let primary = self.resolve_in_wtx(tx, id)?;
+            json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, &primary)
+        })?;
         self.index_imported_in(tx, Kind::State, rev.entry_id.iri())?;
         self.append_state_revision_in(tx, &rev)?;
 
@@ -1585,31 +1669,10 @@ impl RedbStore {
             .validate(&entry_id)
             .map_err(|e| StoreError::InvalidState(e.to_string()))?;
 
-        if let StatePayload::Memory(ref m) = args.payload
-            && let Some(ref target_id) = m.superseded_by
-        {
-            let resolved_target = self.resolve_in_wtx(&tx, target_id.iri())?;
-            let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-            let raw = entries
-                .get(resolved_target.as_str())
-                .map_err(backend)?
-                .map(|g| g.value().to_owned());
-            match raw {
-                Some(json) => {
-                    let target: StateEntry = serde_json::from_str(&json).map_err(decode)?;
-                    if target.concern != StateConcern::Memory {
-                        return Err(StoreError::InvalidState(format!(
-                            "superseded_by target `{target_id}` does not exist as a Memory entry"
-                        )));
-                    }
-                }
-                None => {
-                    return Err(StoreError::InvalidState(format!(
-                        "superseded_by target `{target_id}` does not exist as a Memory entry"
-                    )));
-                }
-            }
-        }
+        check_memory_target(&entry_id, &args.payload, None, |id| {
+            let primary = self.resolve_in_wtx(&tx, id)?;
+            json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, &primary)
+        })?;
 
         let (sensitive, ever_sensitive, parent_revisions) = match existing {
             Some(ref ex) => {
@@ -1993,6 +2056,7 @@ impl StateStore for RedbStore {
     ) -> Result<(), StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_STATE)?;
+        let mut checks = StateImportChecks::default();
         for mut rev in revs.iter().cloned() {
             rev.scope = canonical_scope(&rev.scope)?;
             let existing_seq = {
@@ -2009,11 +2073,12 @@ impl StateStore for RedbStore {
                     .map_err(backend)?
                     .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
                 let existing: StateRevision = serde_json::from_str(raw.value()).map_err(decode)?;
-                check_state_revision_replay(existing, rev, |id| self.resolve_in_wtx(&tx, id))?;
+                checks.replay(existing, rev)?;
                 continue;
             }
-            self.apply_imported_state_revision_in(&tx, rev, merge_at.clone())?;
+            self.apply_imported_state_revision_in(&tx, rev, merge_at.clone(), &mut checks)?;
         }
+        checks.finish(|id| self.resolve_in_wtx(&tx, id))?;
         tx.commit().map_err(backend)?;
         Ok(())
     }
