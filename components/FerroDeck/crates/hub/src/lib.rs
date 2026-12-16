@@ -1065,8 +1065,7 @@ impl HubState {
 
     // A replacement can reuse a native ID, including on a different pane.
     // Only unresolved rows may use aliases without registration evidence.
-    fn clear_teardown_prompt_queue(&self, target: &PromptTarget) {
-        let unique = target.unique_registration();
+    fn clear_teardown_prompt_queue(&self, target: &PromptTarget, unique: bool) {
         self.clear_pending_prompts(
             |row| {
                 row.session_id == target.canonical
@@ -1077,13 +1076,10 @@ impl HubState {
         );
     }
 
-    fn clear_unregistered_prompts(&self, target: &lifecycle::SessionTarget, key: &str) {
+    fn clear_unregistered_prompts(&self, target: &lifecycle::SessionTarget) {
         let Some((native, prepared)) = target.prepared_registration() else {
             return;
         };
-        if key != native {
-            return;
-        }
         let matches = |route: &PromptRoute| prepared.matches(route).unwrap_or(false);
         self.clear_pending_prompts(
             |row| {
@@ -1188,8 +1184,15 @@ impl HubState {
         turns: &[TranscriptTurn],
     ) -> bool {
         let transcript_busy = is_transcript_busy(turns);
-        let idle = !turns.is_empty() && !transcript_busy;
         let unique = target.is_none_or(PromptTarget::unique_registration);
+        // The Claude key may have changed during the transcript read. Probe
+        // the live pane before taking the queue lock.
+        let can_complete = !turns.is_empty()
+            && !transcript_busy
+            && unique
+            && target
+                .and_then(|t| t.route.as_ref())
+                .is_none_or(PromptRoute::pane_unchanged);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let mut busy = transcript_busy;
@@ -1203,8 +1206,7 @@ impl HubState {
             let single_legacy = !key.resolved && marker.accepted.len() == 1;
             marker.accepted.retain(|accepted| {
                 // An ID-only observation cannot distinguish registrations.
-                let completed = idle
-                    && unique
+                let completed = can_complete
                     && (turns.len() > accepted.baseline_turn_count || accepted.baseline_busy)
                     && target.map_or(single_legacy && accepted.registration.is_none(), |t| {
                         accepted.matches_registration(key, t, unique)
@@ -4352,6 +4354,36 @@ mod tests {
     }
 
     #[test]
+    fn queue_teardown_prepared_native_id_equal_to_protected_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!("muse");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        let legacy = queue_fixture(&state, "ada");
+        install_route(tmp.path(), "ada", muse_pane("ada", "%11"));
+        api::stub_prompt_transport(Ok(()));
+        assert_eq!(decommission_as(&state, OWNER, "ada", "prepare").status, 200);
+        queue_fixture(&state, "ada");
+        state.mark_session_in_flight_from_turns("ada", &[]);
+
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "ada".into(),
+                cwd: None,
+            },
+        );
+        let replacement = queue_fixture(&state, "ada");
+        let torn = decommission_as(&state, OWNER, "muse:ada", "teardown");
+        assert_eq!(torn.status, 200, "{}", error_text(&torn));
+        assert_eq!(torn.json_value().unwrap()["unregistered"], false);
+        assert_eq!(state.session_queue("ada"), [legacy, replacement]);
+        assert!(!state.is_session_busy_from_turns("ada", &[]));
+    }
+
+    #[test]
     fn queue_teardown_model_requires_current_native_ownership() {
         for owner in [Some("bob"), None, Some("ada")] {
             let tmp = TempDir::new().unwrap();
@@ -4411,6 +4443,44 @@ mod tests {
         assert!(state.session_queue("webhook-one").is_empty());
         assert_eq!(state.session_queue("one"), [unresolved]);
         assert!(state.is_session_busy_from_turns("one", &[]));
+    }
+
+    #[test]
+    fn queue_teardown_webhook_preserves_native_owner_acquired_at_route_write() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("one")).status, 200);
+        let legacy = queue_fixture(&state, "one");
+        state.mark_session_in_flight_from_turns("one", &[]);
+        install_route(
+            tmp.path(),
+            "one",
+            webhook_route(&tmp.path().join("one.sock")),
+        );
+        queue_fixture(&state, "webhook-one");
+        let home = tmp.path().to_owned();
+        let concurrent = state.clone();
+        lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                install_route(&home, "bob", muse_pane("one", "%12"));
+                concurrent.set_session_model_override(
+                    "one",
+                    session_actions::ModelOverride {
+                        model: "bob-model".into(),
+                        thinking_level: None,
+                    },
+                );
+            })));
+        });
+        let torn = decommission_as(&state, OWNER, "claude:one", "teardown");
+        assert_eq!(torn.status, 200, "{}", error_text(&torn));
+        assert!(state.session_queue("webhook-one").is_empty());
+        assert_eq!(state.session_queue("one"), [legacy]);
+        assert!(state.is_session_busy_from_turns("one", &[]));
+        assert_eq!(
+            state.session_model_override("one").unwrap().model,
+            "bob-model"
+        );
     }
 
     #[test]
@@ -4901,6 +4971,44 @@ mod tests {
         let receipt = post_prompt(&state, "muse-one", OWNER, None, &json!({"prompt":"hello"}));
         assert_eq!(receipt["delivery_stage"], "refused");
         assert_eq!(receipt["delivered"], false);
+    }
+
+    #[test]
+    fn queue_claude_transcript_rechecks_pane_after_selection() {
+        let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let _tmux = FakeTmux::install(tmp.path());
+        let _listener = install_claude_tmux_route(tmp.path(), "ada");
+        state.mark_session_in_flight_from_turns("cs-ada", &[]);
+        let project = tmp.path().join(".claude/projects/p");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("cs-ada.jsonl");
+        fs::write(&path, "").unwrap();
+        let home = tmp.path().to_owned();
+        api::BEFORE_TRANSCRIPT_READ.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                rewrite_ada_pane(&home, 13);
+                fs::write(path, r#"{"role":"assistant","content":"done"}"#).unwrap();
+            })));
+        });
+        let transcript = || {
+            call(
+                &state,
+                "GET",
+                "/api/v1/sessions/ada/transcript",
+                OWNER,
+                &json!({}),
+            )
+            .json_value()
+            .unwrap()
+        };
+        let read = transcript();
+        assert_eq!(read["turns"][0]["content"], "done");
+        assert_eq!(read["is_busy"], true);
+        assert!(state.is_session_busy_from_turns("cs-ada", &[]));
+        rewrite_ada_pane(tmp.path(), 12);
+        assert_eq!(transcript()["is_busy"], false);
     }
 
     #[test]

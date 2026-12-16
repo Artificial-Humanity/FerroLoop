@@ -4341,6 +4341,10 @@ impl PromptTarget {
         snap: &DiscoveryStoreSnapshot,
         home: Option<&Path>,
     ) -> Vec<crate::TranscriptTurn> {
+        #[cfg(test)]
+        if let Some(replace) = BEFORE_TRANSCRIPT_READ.with(|slot| slot.take()) {
+            replace();
+        }
         read_native_transcript(&self.canonical, snap, home, self.session())
     }
 }
@@ -4395,6 +4399,8 @@ thread_local! {
     pub(crate) static BEFORE_TEARDOWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_MODEL_UPDATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_TRANSCRIPT_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -5815,32 +5821,43 @@ fn handle_post_session_decommission(
                 by,
                 caller,
                 || archive_session_artifacts(state, &target, &discovered_id, artifact_candidates),
-                |key| {
+                |keys, remaining| {
                     if removed_from_wire {
-                        state.clear_unregistered_prompts(&target, key);
+                        state.clear_unregistered_prompts(&target);
                     }
-                    let owner = native.as_ref().filter(|(owner, _)| key == *owner);
-                    if let Some((_, prompt_target)) = owner
-                        && prompt_target.route.is_some()
-                    {
-                        state.clear_teardown_prompt_queue(prompt_target);
-                    }
-                    // The callback can include a historical native ID. Only a
-                    // current owner can clear evidence stored by spelling alone.
-                    let persona = key == target.persona && native.is_some();
-                    let hosted =
-                        key == target.session_id && lifecycle::split_vendor_id(key).is_some();
-                    let live = native
-                        .as_ref()
-                        .is_some_and(|(_, t)| t.route.is_some() && t.canonical == key);
-                    if (persona || hosted || live)
-                        && discovery.unique_native_id(&target.persona, key)
-                    {
-                        if hosted || (persona && owner.is_some()) {
-                            state.clear_legacy_prompt_queue(key);
+                    // Spelling alone is safe only if the original selection was
+                    // unambiguous and no surviving route now owns that key.
+                    let claimed: BTreeSet<_> = remaining
+                        .entries
+                        .iter()
+                        .map(|(name, entry)| crate::discovery::route_session_id(name, &entry.route))
+                        .collect();
+                    let exclusive = |key: &str| {
+                        discovery.unique_native_id(&target.persona, key) && !claimed.contains(key)
+                    };
+                    for key in keys {
+                        let owner = native.as_ref().filter(|(owner, _)| key == *owner);
+                        if let Some((_, prompt_target)) = owner
+                            && prompt_target.route.is_some()
+                        {
+                            state.clear_teardown_prompt_queue(
+                                prompt_target,
+                                exclusive(&prompt_target.canonical),
+                            );
                         }
-                        if discovery.unique_native_id(&target.persona, &key.to_ascii_lowercase()) {
-                            state.clear_session_model_override(key);
+                        let persona = key == target.persona && native.is_some();
+                        let hosted =
+                            key == target.session_id && lifecycle::split_vendor_id(key).is_some();
+                        let live = native
+                            .as_ref()
+                            .is_some_and(|(_, t)| t.route.is_some() && t.canonical == key);
+                        if (persona || hosted || live) && exclusive(key) {
+                            if hosted || (persona && owner.is_some()) {
+                                state.clear_legacy_prompt_queue(key);
+                            }
+                            if exclusive(&key.to_ascii_lowercase()) {
+                                state.clear_session_model_override(key);
+                            }
                         }
                     }
                 },

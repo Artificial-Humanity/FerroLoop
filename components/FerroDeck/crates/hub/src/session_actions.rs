@@ -100,7 +100,10 @@ impl ModelOverrides {
             BoundModel {
                 key: key.to_owned(),
                 owner,
-                registration: route.map(|r| PromptRoute(std::sync::Arc::new(r.clone()))),
+                registration: route.map(|r| PromptRoute {
+                    route: std::sync::Arc::new(r.clone()),
+                    pane: None,
+                }),
                 choice,
             },
         );

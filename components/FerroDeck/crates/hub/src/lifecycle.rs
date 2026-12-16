@@ -1025,6 +1025,8 @@ impl PrivateRoutes {
 #[derive(Debug)]
 struct RouteRemoval {
     keep_agent: bool,
+    // Effective registrations left under the standalone publication lock.
+    remaining: Option<RouteTable>,
     _guard: Option<File>,
 }
 
@@ -1059,6 +1061,7 @@ impl TeardownTarget<'_> {
             }
             return Ok(RouteRemoval {
                 keep_agent,
+                remaining: None,
                 _guard: None,
             });
         };
@@ -1086,6 +1089,7 @@ impl TeardownTarget<'_> {
         if !needs_removal {
             return Ok(RouteRemoval {
                 keep_agent,
+                remaining: Some(effective),
                 _guard: Some(guard),
             });
         }
@@ -1114,6 +1118,7 @@ impl TeardownTarget<'_> {
             .map_err(|e| LifecycleError::Store(e.to_string()))?;
         Ok(RouteRemoval {
             keep_agent: shared || passive.is_some(),
+            remaining: Some(remaining),
             _guard: Some(guard),
         })
     }
@@ -1921,7 +1926,7 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         by,
         caller,
         || {},
-        clear_queue,
+        |keys, _| keys.into_iter().for_each(clear_queue),
     )
 }
 
@@ -1934,7 +1939,7 @@ pub(crate) fn teardown_session_pinned<S: AgentRegistry + StateStore>(
     by: &str,
     caller: Caller,
     archive: impl FnOnce(),
-    mut clear_queue: impl FnMut(&str),
+    clear_queues: impl FnOnce(Vec<&str>, &RouteTable),
 ) -> Result<DecommissionResponse, LifecycleError> {
     let target = pinned.target;
     authorize_teardown(store, target, caller)?;
@@ -2062,11 +2067,15 @@ pub(crate) fn teardown_session_pinned<S: AgentRegistry + StateStore>(
     {
         keys.push(native);
     }
-    for key in keys {
-        if clear_persona || !key.eq_ignore_ascii_case(&target.persona) {
-            clear_queue(key);
-        }
+    if !clear_persona {
+        keys.retain(|key| !key.eq_ignore_ascii_case(&target.persona));
     }
+    // Complete the exact registration once even when no bare key is safe.
+    // Shared Wire has no publication lock, so refresh its owners here.
+    let remaining = removal
+        .remaining
+        .unwrap_or_else(|| decommission_routes(env));
+    clear_queues(keys, &remaining);
 
     let runtime_stopped = match (&record.tmux_target, record.runtime_spawned) {
         (Some(tmux_target), true) if env.spawn_runtime => {
@@ -2765,7 +2774,7 @@ mod tests {
             "owner",
             Caller::Owner,
             || panic!("archived"),
-            |_| panic!("cleared queue"),
+            |_, _| panic!("cleared queue"),
         )
         .unwrap_err();
         assert_eq!(err.status(), 409);
@@ -2899,7 +2908,7 @@ mod tests {
             "owner",
             Caller::Owner,
             check,
-            |_| check(),
+            |_, _| check(),
         )
         .unwrap();
         lock.try_lock().unwrap();
@@ -2940,7 +2949,7 @@ mod tests {
                 latest.upsert("ada", successor.clone(), stamp::now());
                 latest.save(Some(&path)).unwrap();
             },
-            |_| {},
+            |_, _| {},
         )
         .unwrap();
         assert!(!out.unregistered);
@@ -3302,7 +3311,7 @@ mod tests {
             "owner",
             Caller::Owner,
             || panic!("archived shared registration"),
-            |_| panic!("cleared queue"),
+            |_, _| panic!("cleared queue"),
         )
         .unwrap_err();
         assert_eq!(torn.status(), 409);
