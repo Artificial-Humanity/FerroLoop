@@ -64,6 +64,124 @@ pub(crate) fn registry_event_format(event: &RegistryEvent) -> u64 {
     }
 }
 
+pub(crate) fn canonical_scope(scope: &StateScope) -> Result<StateScope, StoreError> {
+    StateScope::from_wire(&scope.as_wire()).map_err(|e| StoreError::InvalidState(e.to_string()))
+}
+
+pub(crate) enum StateAccess<'a> {
+    Read(&'a StateScope),
+    Write,
+}
+
+/// Look up a canonical scope within one (concern, slug) in the caller's transaction.
+/// Keep exact spellings readable for inspection. A write must exclude *all* other
+/// spellings, even when the canonical key exists and points to the same ID.
+pub(crate) fn state_key_scope(
+    scope: &StateScope,
+    access: StateAccess<'_>,
+    get: impl Fn(&str) -> Result<Option<Iri>, StoreError>,
+    visit: impl FnOnce(&str, &mut dyn FnMut(&str)) -> Result<(), StoreError>,
+) -> Result<Option<(String, Iri)>, StoreError> {
+    let canonical = scope.as_wire();
+    if let StateAccess::Read(requested) = access
+        && requested != scope
+    {
+        let wire = requested.as_wire();
+        if let Some(id) = get(&wire)? {
+            return Ok(Some((wire, id)));
+        }
+    }
+    let indexed = get(&canonical)?;
+    if *scope == StateScope::Workspace
+        || (indexed.is_some() && matches!(access, StateAccess::Read(_)))
+    {
+        return Ok(indexed.map(|id| (canonical, id)));
+    }
+
+    // Older stores used as_wire directly for the key. Core's validated wire
+    // form differs only in ASCII case. Never search entries or the revision log.
+    let mut legacy = None;
+    let mut ambiguous = false;
+    visit(&canonical, &mut |wire| {
+        if wire != canonical && wire.eq_ignore_ascii_case(&canonical) {
+            if legacy.is_some() {
+                ambiguous = true;
+            } else {
+                legacy = Some(wire.to_owned());
+            }
+        }
+    })?;
+    let Some(legacy) = legacy else {
+        return Ok(indexed.map(|id| (canonical, id)));
+    };
+    let id = get(&legacy)?.ok_or_else(|| decode("state key disappeared during lookup"))?;
+    if ambiguous || indexed.is_some() {
+        return Err(StoreError::Tampered {
+            id,
+            detail: "multiple state keys have the same canonical (scope, concern, slug)".into(),
+        });
+    }
+    Ok(Some((legacy, id)))
+}
+
+fn state_index(
+    keys: &impl ReadableTable<(&'static str, &'static str, &'static str), &'static str>,
+    scope: &StateScope,
+    concern: StateConcern,
+    slug: &str,
+    access: StateAccess<'_>,
+) -> Result<Option<(String, Iri)>, StoreError> {
+    let concern = concern.as_wire();
+    state_key_scope(
+        scope,
+        access,
+        |wire| {
+            keys.get((wire, concern, slug))
+                .map_err(backend)?
+                .map(|id| Iri::parse(id.value()).map_err(decode))
+                .transpose()
+        },
+        |canonical, visit| {
+            // Partition possible legacy spellings by their first uppercase
+            // letter. For "demo", seek DEMO..=Demo, dEMO..=dEmo, etc.
+            // These ranges skip every unrelated all-lowercase scope.
+            let mut first = canonical.to_ascii_uppercase();
+            let mut last = canonical.to_owned();
+            for (i, byte) in canonical.bytes().enumerate() {
+                if !byte.is_ascii_lowercase() {
+                    continue;
+                }
+                last[i..=i].make_ascii_uppercase();
+                let range = (first.as_str(), concern, slug)..=(last.as_str(), concern, slug);
+                for row in keys.range(range).map_err(backend)? {
+                    let (key, _) = row.map_err(backend)?;
+                    let (wire, kind, name) = key.value();
+                    if kind == concern && name == slug {
+                        visit(wire);
+                    }
+                }
+                first[i..=i].make_ascii_lowercase();
+                last[i..=i].make_ascii_lowercase();
+            }
+            Ok(())
+        },
+    )
+}
+
+fn put_state_key(
+    tx: &redb::WriteTransaction,
+    key: (&str, &str, &str),
+    previous: Option<&str>,
+    id: &StateId,
+) -> Result<(), StoreError> {
+    let mut keys = tx.open_table(STATE_KEYS).map_err(backend)?;
+    if let Some(old) = previous.filter(|wire| *wire != key.0) {
+        keys.remove((old, key.1, key.2)).map_err(backend)?;
+    }
+    keys.insert(key, id.as_str()).map_err(backend)?;
+    Ok(())
+}
+
 /// An old key may name an alias, but only its live primary with the exact
 /// immutable key can be updated or removed. A dangling key is not a vacancy.
 pub(crate) fn checked_state_entry(
@@ -71,7 +189,6 @@ pub(crate) fn checked_state_entry(
     (primary, kind): (Iri, Kind),
     (scope, concern, slug): (&StateScope, StateConcern, &str),
     load: impl FnOnce(&Iri) -> Result<Option<StateEntry>, StoreError>,
-    has_canonical_key: impl FnOnce(&str) -> Result<bool, StoreError>,
 ) -> Result<StateEntry, StoreError> {
     if kind != Kind::State {
         return Err(StoreError::WrongKind {
@@ -84,9 +201,7 @@ pub(crate) fn checked_state_entry(
         entry.id.iri() == &primary
             && entry.concern == concern
             && entry.slug == slug
-            && (&entry.scope == scope
-                || StateScope::from_wire(&scope.as_wire())
-                    .is_ok_and(|canonical| entry.scope == canonical))
+            && &entry.scope == scope
     }) else {
         return Err(StoreError::Tampered {
             id: indexed,
@@ -94,14 +209,6 @@ pub(crate) fn checked_state_entry(
                 .into(),
         });
     };
-    // Core normalizes scopes on read. Accept the original spelling only when
-    // the canonical key is absent, or a delete could leave a dangling index.
-    if &entry.scope != scope && has_canonical_key(&entry.scope.as_wire())? {
-        return Err(StoreError::Tampered {
-            id: indexed,
-            detail: "state key index conflicts with the canonical scope key".into(),
-        });
-    }
     Ok(entry)
 }
 
@@ -384,15 +491,16 @@ impl RedbStore {
         let concern_wire = rev.concern.as_wire();
         let slug = rev.slug.clone();
 
-        let existing_key_id = {
-            let by_key = tx.open_table(STATE_KEYS).map_err(backend)?;
-            by_key
-                .get((scope_wire.as_str(), concern_wire, slug.as_str()))
-                .map_err(backend)?
-                .map(|g| g.value().to_owned())
-        };
-        if let Some(existing_id_str) = existing_key_id {
-            let existing_id = StateId(Iri::parse(&existing_id_str).map_err(decode)?);
+        let key = (scope_wire.as_str(), concern_wire, slug.as_str());
+        let indexed = state_index(
+            &tx.open_table(STATE_KEYS).map_err(backend)?,
+            &rev.scope,
+            rev.concern,
+            &slug,
+            StateAccess::Write,
+        )?;
+        if let Some((physical, indexed_id)) = indexed {
+            let existing_id = StateId(indexed_id);
             if existing_id != rev.entry_id {
                 let primary = self.resolve_typed_id(tx, existing_id.iri(), Kind::State)?;
                 let mut local_entry = check_state_revision_relocation_source(
@@ -454,15 +562,9 @@ impl RedbStore {
                         revs.insert(seq, json.as_str()).map_err(backend)?;
                     }
                 }
-                {
-                    let mut by_key = tx.open_table(STATE_KEYS).map_err(backend)?;
-                    by_key
-                        .insert(
-                            (scope_wire.as_str(), concern_wire, slug.as_str()),
-                            rev.entry_id.as_str(),
-                        )
-                        .map_err(backend)?;
-                }
+            }
+            if physical != scope_wire || existing_id != rev.entry_id {
+                put_state_key(tx, key, Some(&physical), &rev.entry_id)?;
             }
         }
 
@@ -487,13 +589,7 @@ impl RedbStore {
                 .map_err(backend)?
                 .insert(resolved_entry_id.as_str(), entry_json.as_str())
                 .map_err(backend)?;
-            tx.open_table(STATE_KEYS)
-                .map_err(backend)?
-                .insert(
-                    (scope_wire.as_str(), concern_wire, slug.as_str()),
-                    resolved_entry_id.as_str(),
-                )
-                .map_err(backend)?;
+            put_state_key(tx, key, None, &resolved_entry_id)?;
             return Ok(());
         };
 
@@ -1028,18 +1124,8 @@ impl RedbStore {
         tx: &redb::WriteTransaction,
         slug: &str,
     ) -> Result<Option<StateEntry>, StoreError> {
-        let by_key = tx.open_table(STATE_KEYS).map_err(backend)?;
-        let workspace = StateScope::Workspace.as_wire();
-        let key = (workspace.as_str(), StateConcern::Runtime.as_wire(), slug);
-        let Some(id) = by_key.get(key).map_err(backend)? else {
-            return Ok(None);
-        };
-        let id = Iri::parse(id.value()).map_err(decode)?;
-        let (primary, kind) = self.locate_for_write(tx, &id)?;
-        if kind != Kind::State {
-            return Ok(None);
-        }
-        json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, &primary)
+        self.state_for_write(tx, &StateScope::Workspace, StateConcern::Runtime, slug)
+            .map(|found| found.map(|(_, entry)| entry))
     }
 
     fn registry_agent_in(
@@ -1288,29 +1374,16 @@ impl RedbStore {
         scope: &StateScope,
         concern: StateConcern,
         slug: &str,
-    ) -> Result<Option<StateEntry>, StoreError> {
+    ) -> Result<Option<(String, StateEntry)>, StoreError> {
         let keys = tx.open_table(STATE_KEYS).map_err(backend)?;
-        let Some(raw) = keys
-            .get((scope.as_wire().as_str(), concern.as_wire(), slug))
-            .map_err(backend)?
-        else {
+        let Some((wire, id)) = state_index(&keys, scope, concern, slug, StateAccess::Write)? else {
             return Ok(None);
         };
-        let id = Iri::parse(raw.value()).map_err(decode)?;
         let target = self.locate_for_write(tx, &id)?;
-        checked_state_entry(
-            id,
-            target,
-            (scope, concern, slug),
-            |primary| json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, primary),
-            |canonical| {
-                Ok(keys
-                    .get((canonical, concern.as_wire(), slug))
-                    .map_err(backend)?
-                    .is_some())
-            },
-        )
-        .map(Some)
+        let entry = checked_state_entry(id, target, (scope, concern, slug), |primary| {
+            json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, primary)
+        })?;
+        Ok(Some((wire, entry)))
     }
 
     /// Delete a state key, when `expected` is set only while its head revision agrees.
@@ -1323,8 +1396,9 @@ impl RedbStore {
         expected: Option<&RevisionId>,
     ) -> Result<bool, StoreError> {
         let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+        let scope = canonical_scope(scope)?;
         let tx = self.db.begin_write().map_err(backend)?;
-        let Some(entry) = self.state_for_write(&tx, scope, concern, &slug)? else {
+        let Some((wire, entry)) = self.state_for_write(&tx, &scope, concern, &slug)? else {
             return Ok(false);
         };
         if expected.is_some_and(|head| head != &entry.head_revision) {
@@ -1333,7 +1407,7 @@ impl RedbStore {
         raise_format(&tx, FORMAT_WITH_STATE)?;
         tx.open_table(STATE_KEYS)
             .map_err(backend)?
-            .remove((scope.as_wire().as_str(), concern.as_wire(), slug.as_str()))
+            .remove((wire.as_str(), concern.as_wire(), slug.as_str()))
             .map_err(backend)?;
         tx.open_table(STATE_ENTRIES)
             .map_err(backend)?
@@ -1349,17 +1423,20 @@ impl RedbStore {
 
     fn upsert_state_when(
         &self,
-        args: UpsertStateArgs,
+        mut args: UpsertStateArgs,
         expected: Option<Option<&RevisionId>>,
     ) -> Result<Option<StateEntry>, StoreError> {
         let slug =
             validate_slug(&args.slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
         let concern = args.payload.concern();
+        args.scope = canonical_scope(&args.scope)?;
         let scope_wire = args.scope.as_wire();
         let concern_wire = concern.as_wire();
 
         let tx = self.db.begin_write().map_err(backend)?;
-        let existing = self.state_for_write(&tx, &args.scope, concern, &slug)?;
+        let (physical, existing) = self
+            .state_for_write(&tx, &args.scope, concern, &slug)?
+            .unzip();
 
         if let Some(expected) = expected
             && existing.as_ref().map(|entry| &entry.head_revision) != expected
@@ -1467,13 +1544,12 @@ impl RedbStore {
             .map_err(backend)?
             .insert(entry_id.as_str(), entry_json.as_str())
             .map_err(backend)?;
-        tx.open_table(STATE_KEYS)
-            .map_err(backend)?
-            .insert(
-                (scope_wire.as_str(), concern_wire, slug.as_str()),
-                entry_id.as_str(),
-            )
-            .map_err(backend)?;
+        put_state_key(
+            &tx,
+            (&scope_wire, concern_wire, &slug),
+            physical.as_deref(),
+            &entry_id,
+        )?;
         tx.commit().map_err(backend)?;
         Ok(Some(entry))
     }
@@ -1545,29 +1621,31 @@ impl StateStore for RedbStore {
         slug: &str,
     ) -> Result<Option<StateEntry>, StoreError> {
         let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
-        let scope_wire = scope.as_wire();
-        let concern_wire = concern.as_wire();
+        let canonical = canonical_scope(scope)?;
         let tx = self.db.begin_read().map_err(backend)?;
         let by_key = match tx.open_table(STATE_KEYS) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(e) => return Err(backend(e)),
         };
-        let Some(id_guard) = by_key
-            .get((scope_wire.as_str(), concern_wire, slug.as_str()))
-            .map_err(backend)?
+        let Some((_, id_iri)) = state_index(
+            &by_key,
+            &canonical,
+            concern,
+            &slug,
+            StateAccess::Read(scope),
+        )?
         else {
             return Ok(None);
         };
-        let id_iri = Iri::parse(id_guard.value()).map_err(decode)?;
         let ids = tx.open_table(IDS).map_err(backend)?;
-        let (target, kind) = locate_in(&self.label, &id_iri, &ids, || {
+        let target = locate_in(&self.label, &id_iri, &ids, || {
             tx.open_table(ALIASES).map_err(backend)
         })?;
-        if kind != Kind::State {
-            return Ok(None);
-        }
-        additive(&tx, STATE_ENTRIES, &target)
+        checked_state_entry(id_iri, target, (&canonical, concern, &slug), |primary| {
+            additive(&tx, STATE_ENTRIES, primary)
+        })
+        .map(Some)
     }
 
     fn delete_state_by_key(
@@ -1594,6 +1672,7 @@ impl StateStore for RedbStore {
         scope: Option<&StateScope>,
         concern: Option<StateConcern>,
     ) -> Result<Vec<StateEntry>, StoreError> {
+        let scope = scope.map(canonical_scope).transpose()?;
         let tx = self.db.begin_read().map_err(backend)?;
         let entries = match tx.open_table(STATE_ENTRIES) {
             Ok(t) => t,
@@ -1604,7 +1683,7 @@ impl StateStore for RedbStore {
         for row in entries.iter().map_err(backend)? {
             let (_k, v) = row.map_err(backend)?;
             let entry: StateEntry = serde_json::from_str(v.value()).map_err(decode)?;
-            if scope.is_some_and(|s| &entry.scope != s) {
+            if scope.as_ref().is_some_and(|s| &entry.scope != s) {
                 continue;
             }
             if concern.is_some_and(|c| entry.concern != c) {
@@ -1717,14 +1796,19 @@ impl StateStore for RedbStore {
             )
         };
 
-        let existing: StateEntry = {
-            let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-            let raw = entries
-                .get(resolved.as_str())
-                .map_err(backend)?
-                .ok_or_else(|| StoreError::NoSuchState(resolved.to_string()))?;
-            serde_json::from_str(raw.value()).map_err(decode)?
-        };
+        let (physical, existing) = self
+            .state_for_write(&tx, &chosen_rev.scope, chosen_rev.concern, &chosen_rev.slug)?
+            .filter(|(_, entry)| entry.id == resolved)
+            .ok_or_else(|| StoreError::NoSuchState(resolved.to_string()))?;
+        let wire = existing.scope.as_wire();
+        if physical != wire {
+            put_state_key(
+                &tx,
+                (&wire, existing.concern.as_wire(), &existing.slug),
+                Some(&physical),
+                &resolved,
+            )?;
+        }
 
         let merge_rev_id = RevisionId(mint()?);
         let sensitive = local_rev.sensitive || remote_rev.sensitive;
@@ -1798,7 +1882,8 @@ impl StateStore for RedbStore {
     ) -> Result<(), StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_STATE)?;
-        for rev in revs {
+        for mut rev in revs.iter().cloned() {
+            rev.scope = canonical_scope(&rev.scope)?;
             let existing_seq = {
                 let by_id = tx.open_table(STATE_REVISION_IDS).map_err(backend)?;
                 by_id
@@ -1813,9 +1898,8 @@ impl StateStore for RedbStore {
                     .map_err(backend)?
                     .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
                 let existing: StateRevision = serde_json::from_str(raw.value()).map_err(decode)?;
-                let mut normalized_rev = rev.clone();
-                normalized_rev.entry_id = StateId(self.resolve_in_wtx(&tx, rev.entry_id.iri())?);
-                if existing != normalized_rev {
+                rev.entry_id = StateId(self.resolve_in_wtx(&tx, rev.entry_id.iri())?);
+                if existing != rev {
                     return Err(StoreError::Tampered {
                         id: rev.revision_id.0.clone(),
                         detail: "state revision payload differs from stored copy".into(),
@@ -1823,7 +1907,7 @@ impl StateStore for RedbStore {
                 }
                 continue;
             }
-            self.apply_imported_state_revision_in(&tx, rev.clone(), merge_at.clone())?;
+            self.apply_imported_state_revision_in(&tx, rev, merge_at.clone())?;
         }
         tx.commit().map_err(backend)?;
         Ok(())
@@ -2010,10 +2094,19 @@ pub(crate) mod tests {
         let slug = &canonical.slug;
         let log = store.state_revisions_after(0).unwrap();
         check_stale_key(&stale, concern, slug, &canonical.id);
+        // The canonical spelling must not bypass the stale-key guard either.
+        check_stale_key(&canonical.scope, concern, slug, &canonical.id);
         for scope in [&canonical.scope, &stale] {
             let saved = store.get_state_by_key(scope, concern, slug).unwrap();
             assert_eq!(saved.as_ref(), Some(&canonical));
         }
+        let mut incoming = store.state_revisions(&canonical.id).unwrap().remove(0);
+        incoming.parent_revisions = vec![incoming.revision_id];
+        incoming.revision_id = RevisionId(mint().unwrap());
+        assert!(matches!(
+            store.import_state_revisions(&[incoming], At::from_unix_millis(21)),
+            Err(StoreError::Tampered { .. })
+        ));
         assert_eq!(store.state_revisions_after(0).unwrap(), log);
 
         // A key can still point to the old ID after a same-key offline collision.

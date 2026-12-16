@@ -8,7 +8,10 @@ use super::doc::{
     NEXT_STATE_REV, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
-use crate::state::{RegistryImportMode, checked_state_entry, registry_event_format};
+use crate::state::{
+    RegistryImportMode, StateAccess, canonical_scope, checked_state_entry, registry_event_format,
+    state_key_scope,
+};
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
@@ -43,25 +46,46 @@ fn append_state_revision(txn: &mut super::Txn, rev: &StateRevision) -> Result<u6
     Ok(seq)
 }
 
-fn state_key(scope: &StateScope, concern: StateConcern, slug: &str) -> Result<String, StoreError> {
-    let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
-    Ok(doc::triple(&scope.as_wire(), concern.as_wire(), &slug))
+fn state_index(
+    txn: &super::Txn,
+    scope: &StateScope,
+    concern: StateConcern,
+    slug: &str,
+    access: StateAccess<'_>,
+) -> Result<Option<(String, Iri)>, StoreError> {
+    let tail = doc::pair(concern.as_wire(), slug);
+    let indexed = state_key_scope(
+        scope,
+        access,
+        |wire| {
+            doc::get_json::<String>(txn, STATE_KEYS, &doc::pair(wire, &tail))?
+                .map(|id| Iri::parse(&id).map_err(decode))
+                .transpose()
+        },
+        |_, visit| {
+            txn.visit(STATE_KEYS, |key, _| {
+                if let Some((wire, rest)) = doc::split_pair(key)
+                    && rest == tail
+                {
+                    visit(wire);
+                }
+            });
+            Ok(())
+        },
+    )?;
+    Ok(indexed.map(|(wire, id)| (doc::pair(&wire, &tail), id)))
 }
 
-fn state_by_key(
-    txn: &super::Txn,
-    label: &str,
+fn put_state_key(
+    txn: &mut super::Txn,
     key: &str,
-) -> Result<Option<StateEntry>, StoreError> {
-    let Some(id_str) = doc::get_json::<String>(txn, STATE_KEYS, key)? else {
-        return Ok(None);
-    };
-    let id_iri = Iri::parse(&id_str).map_err(decode)?;
-    let (target, kind) = doc::locate(txn, label, &id_iri)?;
-    if kind != Kind::State {
-        return Ok(None);
+    previous: Option<&str>,
+    id: &StateId,
+) -> Result<(), StoreError> {
+    if let Some(old) = previous.filter(|old| *old != key) {
+        txn.delete(STATE_KEYS, old);
     }
-    doc::get_json(txn, STATE_ENTRIES, target.as_str())
+    doc::put_json(txn, STATE_KEYS, key, &id.as_str())
 }
 
 fn load_revisions(
@@ -138,8 +162,10 @@ fn apply_imported_state_revision(
     let slug = rev.slug.clone();
     let key = doc::triple(&scope_wire, concern_wire, &slug);
 
-    if let Some(existing_id_str) = doc::get_json::<String>(txn, STATE_KEYS, &key)? {
-        let existing_id = StateId(Iri::parse(&existing_id_str).map_err(decode)?);
+    if let Some((physical, indexed_id)) =
+        state_index(txn, &rev.scope, rev.concern, &slug, StateAccess::Write)?
+    {
+        let existing_id = StateId(indexed_id);
         if existing_id != rev.entry_id {
             let primary = doc::resolve_if_kind(txn, label, existing_id.iri(), Kind::State)?;
             let mut local_entry = check_state_revision_relocation_source(
@@ -169,7 +195,9 @@ fn apply_imported_state_revision(
             for (seq, stored) in updates {
                 doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), &stored)?;
             }
-            doc::put_json(txn, STATE_KEYS, &key, &rev.entry_id.as_str())?;
+        }
+        if physical != key || existing_id != rev.entry_id {
+            put_state_key(txn, &key, Some(&physical), &rev.entry_id)?;
         }
     }
 
@@ -190,7 +218,7 @@ fn apply_imported_state_revision(
             by: rev.by,
         };
         doc::put_json(txn, STATE_ENTRIES, resolved_entry_id.as_str(), &entry)?;
-        doc::put_json(txn, STATE_KEYS, &key, &resolved_entry_id.as_str())?;
+        put_state_key(txn, &key, None, &resolved_entry_id)?;
         return Ok(());
     };
 
@@ -630,8 +658,14 @@ impl FerroStore {
         txn: &super::Txn,
         slug: &str,
     ) -> Result<Option<StateEntry>, StoreError> {
-        let key = state_key(&StateScope::Workspace, StateConcern::Runtime, slug)?;
-        state_by_key(txn, &self.label, &key)
+        self.state_by_key(
+            txn,
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            slug,
+            StateAccess::Read(&StateScope::Workspace),
+        )
+        .map(|found| found.map(|(_, entry)| entry))
     }
 
     fn registry_agent_id_by_name_in(
@@ -817,30 +851,22 @@ impl FerroStore {
 }
 
 impl FerroStore {
-    fn state_for_write(
+    fn state_by_key(
         &self,
         txn: &super::Txn,
-        key: &str,
         scope: &StateScope,
         concern: StateConcern,
         slug: &str,
-    ) -> Result<Option<StateEntry>, StoreError> {
-        let Some(raw) = doc::get_json::<String>(txn, STATE_KEYS, key)? else {
+        access: StateAccess<'_>,
+    ) -> Result<Option<(String, StateEntry)>, StoreError> {
+        let Some((key, id)) = state_index(txn, scope, concern, slug, access)? else {
             return Ok(None);
         };
-        let id = Iri::parse(&raw).map_err(decode)?;
         let target = doc::locate(txn, &self.label, &id)?;
-        checked_state_entry(
-            id,
-            target,
-            (scope, concern, slug),
-            |primary| doc::get_json(txn, STATE_ENTRIES, primary.as_str()),
-            |canonical| {
-                let key = doc::triple(canonical, concern.as_wire(), slug);
-                Ok(txn.get(STATE_KEYS, &key).is_some())
-            },
-        )
-        .map(Some)
+        let entry = checked_state_entry(id, target, (scope, concern, slug), |primary| {
+            doc::get_json(txn, STATE_ENTRIES, primary.as_str())
+        })?;
+        Ok(Some((key, entry)))
     }
 
     /// Delete a state key, when `expected` is set only while its head revision agrees.
@@ -853,9 +879,11 @@ impl FerroStore {
         expected: Option<&RevisionId>,
     ) -> Result<bool, StoreError> {
         let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
-        let key = doc::triple(&scope.as_wire(), concern.as_wire(), &slug);
+        let scope = canonical_scope(scope)?;
         self.with_write(|txn| {
-            let Some(entry) = self.state_for_write(txn, &key, scope, concern, &slug)? else {
+            let Some((key, entry)) =
+                self.state_by_key(txn, &scope, concern, &slug, StateAccess::Write)?
+            else {
                 return Ok(false);
             };
             if expected.is_some_and(|head| head != &entry.head_revision) {
@@ -871,17 +899,20 @@ impl FerroStore {
 
     fn upsert_state_when(
         &self,
-        args: UpsertStateArgs,
+        mut args: UpsertStateArgs,
         expected: Option<Option<&RevisionId>>,
     ) -> Result<Option<StateEntry>, StoreError> {
         let slug =
             validate_slug(&args.slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
         let concern = args.payload.concern();
+        args.scope = canonical_scope(&args.scope)?;
         let scope_wire = args.scope.as_wire();
         let concern_wire = concern.as_wire();
         self.with_write(|txn| {
             let key = doc::triple(&scope_wire, concern_wire, &slug);
-            let existing = self.state_for_write(txn, &key, &args.scope, concern, &slug)?;
+            let (physical, existing) = self
+                .state_by_key(txn, &args.scope, concern, &slug, StateAccess::Write)?
+                .unzip();
             if let Some(expected) = expected
                 && existing.as_ref().map(|entry| &entry.head_revision) != expected
             {
@@ -968,7 +999,7 @@ impl FerroStore {
             };
             append_state_revision(txn, &rev)?;
             doc::put_json(txn, STATE_ENTRIES, entry_id.as_str(), &entry)?;
-            doc::put_json(txn, STATE_KEYS, &key, &entry_id.as_str())?;
+            put_state_key(txn, &key, physical.as_deref(), &entry_id)?;
             Ok(Some(entry))
         })
     }
@@ -1041,8 +1072,12 @@ impl StateStore for FerroStore {
         concern: StateConcern,
         slug: &str,
     ) -> Result<Option<StateEntry>, StoreError> {
-        let key = state_key(scope, concern, slug)?;
-        self.with_read(|txn| state_by_key(txn, &self.label, &key))
+        let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
+        let canonical = canonical_scope(scope)?;
+        self.with_read(|txn| {
+            self.state_by_key(txn, &canonical, concern, &slug, StateAccess::Read(scope))
+                .map(|found| found.map(|(_, entry)| entry))
+        })
     }
 
     fn delete_state_by_key(
@@ -1069,7 +1104,7 @@ impl StateStore for FerroStore {
         scope: Option<&StateScope>,
         concern: Option<StateConcern>,
     ) -> Result<Vec<StateEntry>, StoreError> {
-        let scope = scope.cloned();
+        let scope = scope.map(canonical_scope).transpose()?;
         self.with_read(|txn| {
             let mut out = Vec::new();
             for entry in doc::scan_json::<StateEntry>(txn, STATE_ENTRIES)? {
@@ -1150,8 +1185,24 @@ impl StateStore for FerroStore {
             let chosen = revision_at(txn, &keep)?;
             let local_rev = revision_at(txn, &conflict.local_head)?;
             let remote_rev = revision_at(txn, &conflict.remote_head)?;
-            let existing = doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved.as_str())?
+            let (physical, existing) = self
+                .state_by_key(
+                    txn,
+                    &chosen.scope,
+                    chosen.concern,
+                    &chosen.slug,
+                    StateAccess::Write,
+                )?
+                .filter(|(_, entry)| entry.id == resolved)
                 .ok_or_else(|| StoreError::NoSuchState(resolved.to_string()))?;
+            let key = doc::triple(
+                &existing.scope.as_wire(),
+                existing.concern.as_wire(),
+                &existing.slug,
+            );
+            if physical != key {
+                put_state_key(txn, &key, Some(&physical), &resolved)?;
+            }
             let merge_rev_id = RevisionId(mint()?);
             let sensitive = local_rev.sensitive || remote_rev.sensitive;
             let ever_sensitive = existing.ever_sensitive
@@ -1204,10 +1255,10 @@ impl StateStore for FerroStore {
         revs: &[StateRevision],
         merge_at: At,
     ) -> Result<(), StoreError> {
-        let revs = revs.to_vec();
         self.with_write(|txn| {
             doc::raise_format(txn, FORMAT_WITH_STATE)?;
-            for rev in &revs {
+            for mut rev in revs.iter().cloned() {
+                rev.scope = canonical_scope(&rev.scope)?;
                 if let Some(seq) =
                     doc::get_json::<u64>(txn, STATE_REVISION_IDS, rev.revision_id.as_str())?
                 {
@@ -1217,10 +1268,8 @@ impl StateStore for FerroStore {
                         &doc::key_u64(seq),
                     )?
                     .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
-                    let mut normalized = rev.clone();
-                    normalized.entry_id =
-                        StateId(doc::resolve_iri(txn, &self.label, rev.entry_id.iri())?);
-                    if existing != normalized {
+                    rev.entry_id = StateId(doc::resolve_iri(txn, &self.label, rev.entry_id.iri())?);
+                    if existing != rev {
                         return Err(StoreError::Tampered {
                             id: rev.revision_id.0.clone(),
                             detail: "state revision payload differs from stored copy".into(),
@@ -1228,7 +1277,7 @@ impl StateStore for FerroStore {
                     }
                     continue;
                 }
-                apply_imported_state_revision(txn, &self.label, rev.clone(), merge_at.clone())?;
+                apply_imported_state_revision(txn, &self.label, rev, merge_at.clone())?;
             }
             Ok(())
         })

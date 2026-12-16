@@ -8,7 +8,7 @@ use fl_core::state::{
     UpsertStateArgs,
 };
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
-use fl_store::{AnyStore, BackendKind, StoreOptions, open_store_with};
+use fl_store::{AnyStore, BackendKind, FerroStore, StoreOptions, open_store_with, physical_path};
 
 const ENGINES: [BackendKind; 2] = [BackendKind::Redb, BackendKind::Ferro];
 
@@ -272,6 +272,291 @@ fn redb_mixed_case_project_key_survives_reopen() {
 #[test]
 fn ferro_mixed_case_project_key_survives_reopen() {
     check_mixed_case_project_key(BackendKind::Ferro);
+}
+
+fn project(scope: &str, value: u64) -> UpsertStateArgs {
+    UpsertStateArgs {
+        scope: StateScope::Project(scope.into()),
+        ..runtime(value)
+    }
+}
+
+// Reproduce the old physical index independently of how upsert spells new keys.
+fn move_project_key(dir: &tempfile::TempDir, backend: BackendKind, from: &str, to: &str) {
+    let path = physical_path(&dir.path().join("store.redb"), backend);
+    let from = format!("project:{from}");
+    let to = format!("project:{to}");
+    match backend {
+        BackendKind::Redb => {
+            let db = redb::Database::open(path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut keys = tx
+                    .open_table(redb::TableDefinition::<(&str, &str, &str), &str>::new(
+                        "state_keys",
+                    ))
+                    .unwrap();
+                let id = keys
+                    .remove((from.as_str(), "runtime", "key"))
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .to_owned();
+                assert!(
+                    keys.insert((to.as_str(), "runtime", "key"), id.as_str())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            tx.commit().unwrap();
+        }
+        BackendKind::Ferro => {
+            let store = FerroStore::open(path).unwrap();
+            let from = format!("{from}\x1fruntime\x1fkey");
+            let to = format!("{to}\x1fruntime\x1fkey");
+            let id = store.get_doc("state_keys", &from).unwrap().unwrap();
+            assert!(store.get_doc("state_keys", &to).unwrap().is_none());
+            store.delete_doc("state_keys", &from).unwrap();
+            store.put_doc("state_keys", &to, &id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn legacy_project_scope_key_keeps_its_id_and_history() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (dir, open) = fixture(backend);
+        let initial = open().upsert_state(project("Demo", 1))?;
+        let log = open().state_revisions_after(0)?;
+        move_project_key(&dir, backend, "demo", "Demo");
+        let store = open();
+        for name in ["Demo", "demo", "dEMo"] {
+            let args = project(name, 2);
+            assert_eq!(
+                store
+                    .get_state_by_key(&args.scope, initial.concern, "key")?
+                    .as_ref(),
+                Some(&initial)
+            );
+            assert!(store.upsert_state_if_current(args, None)?.is_none());
+        }
+        assert_eq!(store.state_revisions_after(0)?, log);
+        let current = store
+            .upsert_state_if_current(project("dEMo", 3), Some(&initial.head_revision))?
+            .unwrap();
+        assert_eq!(current.id, initial.id);
+        drop(store);
+
+        // A successful update must leave just the canonical index. Move it
+        // back once more to exercise deletion of a legacy key directly.
+        move_project_key(&dir, backend, "demo", "Demo");
+        let store = open();
+        let delete =
+            |head| store.delete_state_if_current(&initial.scope, initial.concern, "key", head);
+        assert!(!delete(&initial.head_revision)?);
+        assert!(delete(&current.head_revision)?);
+        drop(store);
+        let store = open();
+        assert!(store.list_state(None, None)?.is_empty());
+        let history = store.state_revisions_after(0)?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], log[0]);
+        assert_eq!(history[1].1.parent_revisions, [initial.head_revision]);
+        assert!(
+            store
+                .upsert_state_if_current(project("Demo", 4), None)?
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_project_scope_uses_the_existing_legacy_key() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (dir, open) = fixture(backend);
+        let initial = open().upsert_state(project("demo", 1))?;
+        let mut next = open().state_revisions(&initial.id)?.remove(0);
+        next.scope = StateScope::Project("DEmo".into());
+        next.parent_revisions = vec![next.revision_id];
+        next.revision_id = RevisionId(seq_iri(12));
+        next.payload = runtime(2).payload;
+        move_project_key(&dir, backend, "demo", "Demo");
+        for _ in 0..2 {
+            open().import_state_revisions(std::slice::from_ref(&next), at(3))?;
+        }
+        let store = open();
+        let saved = store
+            .get_state_by_key(&initial.scope, initial.concern, "key")?
+            .unwrap();
+        assert_eq!(saved.id, initial.id);
+        assert_eq!(saved.head_revision, next.revision_id);
+        assert_eq!(store.state_revisions_after(0)?.len(), 2);
+        assert!(
+            store
+                .upsert_state_if_current(project("Demo", 4), Some(&next.revision_id))?
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_project_scope_keys_preserve_both_histories() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (dir, open) = fixture(backend);
+        // Temporarily move the first index aside to reproduce two distinct
+        // live entries created by the old case-sensitive store.
+        let first = open().upsert_state(project("demo", 1))?;
+        let mut divergent = open().state_revisions(&first.id)?.remove(0);
+        divergent.revision_id = RevisionId(seq_iri(13));
+        divergent.payload = runtime(3).payload;
+        open().import_state_revisions(&[divergent], at(4))?;
+        let conflicts = open().list_conflicts()?;
+        assert_eq!(conflicts.len(), 1);
+        move_project_key(&dir, backend, "demo", "aside");
+        let second = open().upsert_state(project("demo", 2))?;
+        move_project_key(&dir, backend, "aside", "Demo");
+        let log = open().state_revisions_after(0)?;
+        assert_ne!(first.id, second.id);
+        for spelling in ["demo", "deMO"] {
+            if spelling != "demo" {
+                move_project_key(&dir, backend, "demo", spelling);
+            }
+            let store = open();
+            for (name, entry) in [("Demo", &first), (spelling, &second)] {
+                let args = project(name, 3);
+                assert_eq!(
+                    store
+                        .get_state_by_key(&args.scope, entry.concern, "key")?
+                        .as_ref(),
+                    Some(entry)
+                );
+                assert!(matches!(
+                    store.upsert_state_if_current(args.clone(), Some(&entry.head_revision)),
+                    Err(StoreError::Tampered { .. })
+                ));
+                assert!(matches!(
+                    store.delete_state_by_key(&args.scope, entry.concern, "key"),
+                    Err(StoreError::Tampered { .. })
+                ));
+            }
+            assert!(matches!(
+                store.upsert_state_if_current(project("dEmo", 4), None),
+                Err(StoreError::Tampered { .. })
+            ));
+            assert!(matches!(
+                store.resolve_conflict(&first.id, &first.head_revision, at(5), "owner"),
+                Err(StoreError::Tampered { .. })
+            ));
+            drop(store);
+            let store = open();
+            assert_eq!(store.list_conflicts()?, conflicts);
+            assert_eq!(store.get_state(&first.id)?.as_ref(), Some(&first));
+            assert_eq!(store.get_state(&second.id)?.as_ref(), Some(&second));
+            assert_eq!(store.state_revisions_after(0)?, log);
+        }
+    }
+    Ok(())
+}
+
+fn check_project_scope_orders(backend: BackendKind) -> Result<(), StoreError> {
+    for (first, second) in [("Demo", "demo"), ("demo", "Demo")] {
+        let (_dir, open) = fixture(backend);
+        let initial = open()
+            .upsert_state_if_current(project(first, 1), None)?
+            .unwrap();
+        let store = open();
+        assert!(
+            store
+                .upsert_state_if_current(project(second, 2), None)?
+                .is_none(),
+            "{backend:?} accepted a second create for {first} then {second}"
+        );
+        assert_eq!(initial.scope, StateScope::Project("demo".into()));
+        assert_eq!(
+            store.list_state(None, None)?,
+            std::slice::from_ref(&initial)
+        );
+        assert_eq!(store.state_revisions_after(0)?.len(), 1);
+        let current = store
+            .upsert_state_if_current(project(second, 3), Some(&initial.head_revision))?
+            .unwrap();
+        assert_eq!(current.id, initial.id);
+        drop(store);
+
+        let store = open();
+        for name in [first, second, "DEMO"] {
+            let scope = StateScope::Project(name.into());
+            assert_eq!(
+                store
+                    .get_state_by_key(&scope, current.concern, "KEY")?
+                    .as_ref(),
+                Some(&current)
+            );
+            assert_eq!(
+                store.list_state(Some(&scope), None)?,
+                std::slice::from_ref(&current)
+            );
+            assert!(
+                store
+                    .upsert_state_if_current(project(name, 4), Some(&initial.head_revision))?
+                    .is_none()
+            );
+        }
+        let latest = store.upsert_state(project(first, 5))?;
+        assert_eq!(latest.id, current.id);
+        assert_eq!(store.list_state(None, None)?, std::slice::from_ref(&latest));
+        let history = store.state_revisions(&latest.id)?;
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].parent_revisions, [initial.head_revision]);
+        assert_eq!(history[2].parent_revisions, [current.head_revision]);
+        assert!(store.delete_state_if_current(
+            &StateScope::Project(second.into()),
+            latest.concern,
+            "key",
+            &latest.head_revision
+        )?);
+        drop(store);
+        assert!(open().list_state(None, None)?.is_empty());
+        assert_eq!(open().state_revisions(&latest.id)?, history);
+    }
+    Ok(())
+}
+
+#[test]
+fn redb_project_scope_orders_share_one_head() -> Result<(), StoreError> {
+    check_project_scope_orders(BackendKind::Redb)
+}
+
+#[test]
+fn ferro_project_scope_orders_share_one_head() -> Result<(), StoreError> {
+    check_project_scope_orders(BackendKind::Ferro)
+}
+
+#[test]
+fn concurrent_project_scope_creates_share_one_head() {
+    for backend in ENGINES {
+        let (_dir, open) = fixture(backend);
+        let store = open();
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|threads| {
+            let (start, store) = (&start, &store);
+            let writers = [project("Demo", 1), project("demo", 2)].map(|args| {
+                threads.spawn(move || {
+                    start.wait();
+                    store.upsert_state_if_current(args, None).unwrap()
+                })
+            });
+            writers.map(|writer| writer.join().unwrap())
+        });
+        let winners: Vec<_> = results.into_iter().flatten().collect();
+        assert_eq!(winners.len(), 1, "{backend:?}");
+        drop(store);
+        let store = open();
+        assert_eq!(store.list_state(None, None).unwrap(), winners);
+        assert_eq!(store.state_revisions_after(0).unwrap().len(), 1);
+    }
 }
 
 #[test]
