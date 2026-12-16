@@ -1,0 +1,418 @@
+use std::{
+    env, fs,
+    io::{self, BufRead, BufReader},
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use fl_core::{
+    agent::{AgentRole, RegisterAgentArgs, RegistryEvent},
+    at::At,
+    ferrowire::{
+        DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+        WireMessage,
+    },
+    store::{AgentRegistry, MessageStore},
+};
+use fl_store::RedbStore;
+use fl_wire::{
+    daemon::{DaemonConfig, DaemonHandle, LocalClient, LocalRequest, LocalResponse, spawn_daemon},
+    identity::VendorRoute,
+};
+
+const RECIPIENT: &str = "fixture-recipient";
+const MAILBOX_ONLY: &str = "fixture-mailbox";
+const PSK: &[u8] = b"private-loopback-group-fixture-key";
+const POLL: Duration = Duration::from_millis(10);
+
+fn now() -> At {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    At::from_unix_millis(millis)
+}
+
+fn timeout() -> Duration {
+    Duration::from_secs(
+        env::var("WIRE_FIXTURE_TIMEOUT_SECS")
+            .unwrap()
+            .parse()
+            .unwrap(),
+    )
+}
+
+fn wait(event: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout();
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {event}");
+        thread::sleep(POLL);
+    }
+}
+
+fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) {
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, contents).unwrap();
+    fs::rename(temporary, path).unwrap();
+}
+
+fn open_store(work: &Path) -> Arc<RedbStore> {
+    fs::create_dir(work).unwrap();
+    Arc::new(RedbStore::open(&work.join("store.redb")).unwrap())
+}
+
+fn start_daemon(
+    store: &Arc<RedbStore>,
+    work: &Path,
+    node: &str,
+    listen: bool,
+    peers: Vec<String>,
+) -> (DaemonHandle, LocalClient) {
+    let socket_path = work.join("wire.sock");
+    let daemon = spawn_daemon(
+        Arc::clone(store),
+        DaemonConfig {
+            node_id: node.into(),
+            host: node.into(),
+            socket_path: socket_path.clone(),
+            routes_path: Some(work.join("routes.json")),
+            home_override: Some(work.into()),
+            listen_addr: listen.then(|| "127.0.0.1:0".into()),
+            peers,
+            psk: PSK.to_vec(),
+        },
+    )
+    .unwrap();
+    let client = LocalClient::connect(&socket_path, timeout()).unwrap();
+    (daemon, client)
+}
+
+fn connected(client: &mut LocalClient, expected: &[String]) -> bool {
+    #[cfg(integrated)]
+    let request = LocalRequest::Status {
+        include_codex_queues: false,
+    };
+    #[cfg(not(integrated))]
+    let request = LocalRequest::Status;
+
+    let LocalResponse::Status(status) = client.request(&request).unwrap() else {
+        panic!("unexpected response to status");
+    };
+    let mut connected = status.connected_peers;
+    connected.sort();
+    connected == expected
+}
+
+fn seed_registry(store: &RedbStore, shared: &Path, node: &str) {
+    let path = shared.join("registry.json");
+    if node == "owner0" {
+        for name in [RECIPIENT, MAILBOX_ONLY] {
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: name.into(),
+                    email: None,
+                    project: "group-fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: now(),
+                    by: "fixture".into(),
+                })
+                .unwrap();
+        }
+        let events: Vec<_> = store
+            .registry_events_after(0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        write_atomic(&path, serde_json::to_vec(&events).unwrap());
+    } else {
+        let events: Vec<RegistryEvent> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        store.import_registry_events(&events).unwrap();
+    }
+}
+
+fn group() -> SendWireArgs {
+    SendWireArgs {
+        id: None,
+        sender_id: None,
+        sender_name: "fixture-sender".into(),
+        sender_host: None,
+        to: WireAddress::All,
+        kind: MessageKind::Mail,
+        urgency: MessageUrgency::Normal,
+        durable: true,
+        subject: "Loopback group handoff".into(),
+        body: "Exact original group envelope for the integration fixture.".into(),
+        reply_to: None,
+        thread_id: None,
+        deadline_at: None,
+        at: now(),
+    }
+}
+
+fn sorted(mut receipts: Vec<DeliveryReceipt>) -> Vec<DeliveryReceipt> {
+    receipts.sort_by(|left, right| left.recipient_id.cmp(&right.recipient_id));
+    receipts
+}
+
+fn check_receipts(
+    receipts: Vec<DeliveryReceipt>,
+    expected: &[DeliveryReceipt],
+    handoff: bool,
+) -> bool {
+    let receipts = sorted(receipts);
+    if receipts.len() != expected.len() {
+        return false;
+    }
+    let mut complete = true;
+    for (actual, pending) in receipts.iter().zip(expected) {
+        assert_eq!(actual.message_id, pending.message_id);
+        assert_eq!(actual.recipient_id, pending.recipient_id);
+        assert_eq!(actual.recipient_name, pending.recipient_name);
+        if handoff && actual.recipient_name == RECIPIENT {
+            assert!(
+                actual.attempts <= 1,
+                "repeated native submission: {actual:?}"
+            );
+            complete &= actual.status == DeliveryStatus::Acked && actual.attempts == 1;
+        } else {
+            assert_eq!(actual, pending, "mailbox-only recipient changed");
+        }
+    }
+    complete
+}
+
+fn take_webhook(listener: &UnixListener) -> Option<WireMessage> {
+    match listener.accept() {
+        Ok((stream, _)) => {
+            stream.set_read_timeout(Some(timeout())).unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            Some(serde_json::from_str(&line).unwrap())
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+        Err(error) => panic!("webhook accept failed: {error}"),
+    }
+}
+
+fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
+    let work = shared.join(node);
+    let store = open_store(&work);
+    seed_registry(&store, shared, node);
+    let socket_path = work.join("webhook.sock");
+    let webhook = UnixListener::bind(&socket_path).unwrap();
+    webhook.set_nonblocking(true).unwrap();
+
+    let (daemon, mut client) = start_daemon(&store, &work, node, true, vec![]);
+    let route = VendorRoute::Webhook { socket_path };
+    #[cfg(integrated)]
+    let register = LocalRequest::register(RECIPIENT, route, true);
+    #[cfg(not(integrated))]
+    let register = LocalRequest::RegisterRoute {
+        persona: RECIPIENT.into(),
+        route,
+    };
+    assert!(matches!(
+        client.request(&register).unwrap(),
+        LocalResponse::RouteRegistered
+    ));
+
+    // The route is registered before any peer can dial. Status includes a link after
+    // mutual authentication and the initial route exchange on a negotiated link.
+    write_atomic(&work.join("address"), daemon.listen_addr().unwrap());
+    wait("authenticated origin links", || {
+        connected(&mut client, &vec!["origin@origin".into(); links])
+    });
+    write_atomic(&work.join("connected"), []);
+
+    let expectation = shared.join("envelope.json");
+    wait("origin's committed envelope", || expectation.is_file());
+    let (message, receipts): (WireMessage, Vec<DeliveryReceipt>) =
+        serde_json::from_slice(&fs::read(expectation).unwrap()).unwrap();
+    let mut submitted = false;
+    wait("exact group mailbox and webhook outcome", || {
+        if let Some(pushed) = take_webhook(&webhook) {
+            assert!(handoff, "mailbox history triggered a native submission");
+            assert!(!submitted, "group envelope was submitted twice");
+            assert_eq!(pushed, message);
+            submitted = true;
+        }
+        let Some(stored) = store.get_wire_message(&message.id).unwrap() else {
+            return false;
+        };
+        assert_eq!(stored, message);
+        check_receipts(
+            store.list_wire_receipts(&message.id).unwrap(),
+            &receipts,
+            handoff,
+        ) && (submitted == handoff)
+    });
+
+    let quiet_ms = env::var("WIRE_FIXTURE_QUIET_MS").unwrap().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(quiet_ms);
+    loop {
+        assert!(
+            take_webhook(&webhook).is_none(),
+            "unexpected extra webhook submission"
+        );
+        assert!(check_receipts(
+            store.list_wire_receipts(&message.id).unwrap(),
+            &receipts,
+            handoff,
+        ));
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(POLL);
+    }
+    write_atomic(&work.join("done"), []);
+}
+
+#[cfg(not(integrated))]
+fn legacy_connect(daemon: &DaemonHandle) -> fl_wire::ws::WsStream {
+    use fl_wire::{peer::handshake_peer, ws::WsStream};
+
+    // The public compatibility handshake authenticates v2 while omitting
+    // the route-advertisement capability. The daemon should see a live peer.
+    let url = format!("ws://{}/wire", daemon.listen_addr().unwrap());
+    let mut ws = WsStream::connect(&url, timeout()).unwrap();
+    let authentication = handshake_peer(&mut ws, "legacy", "legacy", PSK, 0, 0, 0).unwrap();
+    assert_eq!(authentication.remote_node_id, "origin");
+    ws.set_read_timeout(Some(timeout())).unwrap();
+    ws
+}
+
+#[cfg(not(integrated))]
+fn legacy_history(
+    ws: &mut fl_wire::ws::WsStream,
+    message: &WireMessage,
+    receipts: &[DeliveryReceipt],
+) {
+    let deadline = Instant::now() + timeout();
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "legacy peer did not receive history"
+        );
+        let frame: serde_json::Value = ws.recv_json().unwrap();
+        match frame["type"].as_str() {
+            Some("publish") => {
+                assert!(frame.get("group_offer").is_none());
+                assert!(frame.get("direct_delivery_proof").is_none());
+                assert_eq!(&frame["message"], &serde_json::to_value(message).unwrap());
+                let rows: Vec<DeliveryReceipt> =
+                    serde_json::from_value(frame["receipts"].clone()).unwrap();
+                assert_eq!(sorted(rows), receipts);
+                break;
+            }
+            Some("sync_batch" | "registry_update" | "receipt_update") => {}
+            kind => panic!("unexpected frame on legacy link: {kind:?}"),
+        }
+    }
+}
+
+fn send(shared: &Path, case: &str, links: Vec<usize>) {
+    let work = shared.join("origin");
+    let store = open_store(&work);
+    let mut peers = Vec::new();
+    let mut expected_peers = Vec::new();
+    let owners: Vec<_> = links
+        .iter()
+        .enumerate()
+        .map(|(index, &count)| {
+            let node = format!("owner{index}");
+            let owner = shared.join(&node);
+            let address = fs::read_to_string(owner.join("address")).unwrap();
+            peers.extend(std::iter::repeat_n(format!("ws://{address}/wire"), count));
+            expected_peers.extend(std::iter::repeat_n(format!("{node}@{node}"), count));
+            owner
+        })
+        .collect();
+
+    let downgrade = case == "downgrade";
+    let (_daemon, mut client) = start_daemon(&store, &work, "origin", downgrade, peers);
+    #[cfg(not(integrated))]
+    let mut legacy = downgrade.then(|| legacy_connect(&_daemon));
+    if downgrade {
+        expected_peers.push("legacy@legacy".into());
+    }
+    expected_peers.sort();
+
+    wait("authenticated peers, routes and registry catch-up", || {
+        owners.iter().all(|owner| owner.join("connected").is_file())
+            && connected(&mut client, &expected_peers)
+            && [RECIPIENT, MAILBOX_ONLY]
+                .iter()
+                .all(|name| store.agent_by_name(name).unwrap().is_some())
+    });
+
+    let LocalResponse::Sent { message, receipts } = client
+        .request(&LocalRequest::Send { args: group() })
+        .unwrap()
+    else {
+        panic!("unexpected response to group send");
+    };
+    assert_eq!(message.to, WireAddress::All);
+    let receipts = sorted(receipts);
+    assert_eq!(receipts.len(), 2);
+    for name in [RECIPIENT, MAILBOX_ONLY] {
+        let agent = store.agent_by_name(name).unwrap().unwrap();
+        let receipt = receipts
+            .iter()
+            .find(|row| row.recipient_name == name)
+            .unwrap();
+        assert_eq!(receipt.recipient_id, agent.id.0);
+        assert!(
+            receipt.is_unattempted(),
+            "staged receipt was already attempted"
+        );
+    }
+    write_atomic(
+        &shared.join("envelope.json"),
+        serde_json::to_vec(&(&message, &receipts)).unwrap(),
+    );
+
+    #[cfg(not(integrated))]
+    if let Some(peer) = &mut legacy {
+        legacy_history(peer, &message, &receipts);
+    }
+    wait(
+        "recipient observations and origin receipt convergence",
+        || {
+            check_receipts(
+                store.list_wire_receipts(&message.id).unwrap(),
+                &receipts,
+                case == "handoff",
+            ) && owners.iter().all(|owner| owner.join("done").is_file())
+        },
+    );
+}
+
+fn main() {
+    let mut arguments = env::args().skip(1);
+    let mode = arguments.next().unwrap();
+    let shared = PathBuf::from(arguments.next().unwrap());
+    match mode.as_str() {
+        "receive" => {
+            let node = arguments.next().unwrap();
+            let links = arguments.next().unwrap().parse().unwrap();
+            let handoff = arguments.next().unwrap() == "handoff";
+            receive(&shared, &node, links, handoff);
+        }
+        "send" => {
+            let case = arguments.next().unwrap();
+            send(
+                &shared,
+                &case,
+                arguments.map(|count| count.parse().unwrap()).collect(),
+            );
+        }
+        _ => panic!("unexpected fixture mode {mode:?}"),
+    }
+}

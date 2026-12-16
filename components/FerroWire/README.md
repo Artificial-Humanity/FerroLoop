@@ -72,6 +72,20 @@ A receiver running an older standalone build may automatically submit proofless 
 Upgrade those receivers or keep them outside the peer topology used for automatic delivery
 before connecting them to proof-aware peers.
 
+**Live group mail across builds.** Both peers must advertise `group_handoff` during v2
+authentication. They exchange `GroupRoutes` snapshots of their live persona names. A directed
+`GroupOffer` carries the original group envelope and all its receipts, with the exact recipient
+IDs selected for that owner. `GroupAccepted` acknowledges the handoff. Other peer frames carry
+group mailbox history, which may arrive before the offer.
+
+Standalone FerroWire selects from the local routes and connected peer snapshots at the time of
+the send. A persona must have one unambiguous owner. Overlapping local and remote routes, claims
+from distinct peers, or a connected peer without a route snapshot can leave a group recipient
+mailbox-only. These snapshots cover the direct peer topology. Standalone makes a single outbound
+offer per selected owner. If that handoff stalls, the group remains available for mailbox reads.
+Upgrade or isolate peers that can automatically submit unproved group history before putting
+them on the same relay topology.
+
 ### Push delivery to five vendor CLIs
 
 The dispatcher keeps a route table (persona → live vendor session) and pushes eligible messages to the recipient's session. Routes are registered explicitly or discovered passively from the host.
@@ -138,6 +152,22 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --workspace -- -D warnings
 cargo test --workspace
 ```
+
+Run the mixed-build group handoff check from the FerroLoop platform root with both the integrated
+and standalone handoff implementations present. Stage the harness and source changes if the
+test sandbox has yet to index those paths.
+
+```bash
+scripts/test-sandboxed.sh -- /usr/bin/env CARGO_BUILD_JOBS=2 \
+  python3 components/FerroWire/tests/mixed_group_handoff.py
+```
+
+The script builds both libraries offline and runs each daemon with its own temporary Store and
+loopback sockets. It checks one webhook with the exact group envelope in each direction and
+includes parallel links to the same owner. A peer using the capability-absent v2 handshake and a
+separate two-owner case each exercise mailbox-only delivery with zero webhook submissions.
+Use `--timeout` to adjust the readiness timeout in seconds and `--quiet-ms` to adjust the
+observation interval after mailbox and webhook checks converge.
 
 ## License
 
