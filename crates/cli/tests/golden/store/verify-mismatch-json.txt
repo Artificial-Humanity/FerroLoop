@@ -364,6 +364,30 @@ exit: 1
       "clean": true,
       "ferro_hash": "<HASH#5>",
       "ferro_rows": 0,
+      "name": "wire_pending_publication",
+      "redb_hash": "<HASH#5>",
+      "redb_rows": 0
+    },
+    {
+      "clean": true,
+      "ferro_hash": "<HASH#5>",
+      "ferro_rows": 0,
+      "name": "wire_pending_receipts",
+      "redb_hash": "<HASH#5>",
+      "redb_rows": 0
+    },
+    {
+      "clean": true,
+      "ferro_hash": "<HASH#5>",
+      "ferro_rows": 0,
+      "name": "wire_hub_local",
+      "redb_hash": "<HASH#5>",
+      "redb_rows": 0
+    },
+    {
+      "clean": true,
+      "ferro_hash": "<HASH#5>",
+      "ferro_rows": 0,
       "name": "wire_awaiting_hosted",
       "redb_hash": "<HASH#5>",
       "redb_rows": 0
