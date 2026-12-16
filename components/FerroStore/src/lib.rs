@@ -148,13 +148,21 @@ pub const FORMAT_WITH_WIRE: u64 = 7;
 /// ⚠ The format of a store that holds workflow definitions or workflow runs.
 /// The first workflow write raises the store to 8 in the same transaction, so
 /// an older fl refuses the store with `FormatVersion` rather than ignoring its
-/// workflow tables. This build opens 2 to 8.
+/// workflow tables.
 pub const FORMAT_WITH_WORKFLOW: u64 = 8;
+
+/// The first area deletion raises the format in the transaction that logs
+/// it. Older builds cannot decode the registry event, even after a later upsert.
+pub const FORMAT_WITH_AREA_DELETE: u64 = 9;
+
+/// The first local or imported area with a parent raises the format so an
+/// older writer cannot silently discard the parent.
+pub const FORMAT_WITH_AREA_PARENT: u64 = 10;
 
 /// Every schema version this build opens, oldest first. Both `RedbStore` and
 /// `FerroStore` use this one ladder, so `format_version()` means the same on
 /// both; a new schema step adds a constant here and an upgrade for both.
-pub(crate) const FORMAT_LADDER: [u64; 7] = [
+pub(crate) const FORMAT_LADDER: [u64; 9] = [
     FORMAT_VERSION,
     FORMAT_WITH_IMPORTS,
     FORMAT_WITH_LEDGER_ROOT,
@@ -162,6 +170,8 @@ pub(crate) const FORMAT_LADDER: [u64; 7] = [
     FORMAT_WITH_STATE,
     FORMAT_WITH_WIRE,
     FORMAT_WITH_WORKFLOW,
+    FORMAT_WITH_AREA_DELETE,
+    FORMAT_WITH_AREA_PARENT,
 ];
 
 /// `FormatVersion` unless `found` is on [`FORMAT_LADDER`].
@@ -171,7 +181,7 @@ pub(crate) fn check_format(found: Option<u64>) -> Result<(), StoreError> {
         _ => Err(StoreError::FormatVersion {
             found,
             oldest: FORMAT_VERSION,
-            newest: FORMAT_WITH_WORKFLOW,
+            newest: FORMAT_WITH_AREA_PARENT,
         }),
     }
 }
@@ -452,9 +462,8 @@ pub(crate) fn index_new(
     Ok(())
 }
 
-/// Raise the store's format to at least `to`, inside `tx`. Never lowers it:
-/// an import into a store that records a ledger root must leave it at 4.
-pub(crate) fn raise_format(tx: &redb::WriteTransaction, to: u64) -> Result<(), StoreError> {
+/// Raise the store's format to at least `to` inside `tx`, returning whether it changed.
+pub(crate) fn raise_format(tx: &redb::WriteTransaction, to: u64) -> Result<bool, StoreError> {
     let mut meta = tx.open_table(META).map_err(backend)?;
     let now = meta
         .get(FORMAT_KEY)
@@ -464,7 +473,7 @@ pub(crate) fn raise_format(tx: &redb::WriteTransaction, to: u64) -> Result<(), S
     if now < to {
         meta.insert(FORMAT_KEY, to).map_err(backend)?;
     }
-    Ok(())
+    Ok(now < to)
 }
 
 /// ⚠ An anchor never changes (spec §3.5): a different root for a
@@ -497,7 +506,8 @@ fn record_ledger_root(
         .map_err(backend)?
         .insert(node_id, commit)
         .map_err(backend)?;
-    raise_format(tx, FORMAT_WITH_LEDGER_ROOT)
+    raise_format(tx, FORMAT_WITH_LEDGER_ROOT)?;
+    Ok(())
 }
 
 /// The entries `index` lists with an id after `after` that `repo` has not
@@ -931,6 +941,31 @@ impl RedbStore {
         Ok(())
     }
 
+    /// Removal keeps the minted kind and handle. Read the project row in
+    /// the same transaction that writes its dependent data.
+    fn check_live_project(
+        &self,
+        tx: &redb::WriteTransaction,
+        project: &ProjectId,
+    ) -> Result<(), StoreError> {
+        let (primary, found) = self.locate_for_write(tx, project.iri())?;
+        if found != Kind::Project {
+            return Err(StoreError::WrongKind {
+                id: project.iri().clone(),
+                expected: Kind::Project,
+                found,
+            });
+        }
+        let projects = tx.open_table(PROJECTS).map_err(backend)?;
+        if projects.get(primary.as_str()).map_err(backend)?.is_none() {
+            return Err(StoreError::InvalidState(format!(
+                "no project {}",
+                project.iri()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether this store holds `id`. An I/O failure is an error, never
     /// `false`: "could not look" is not "not mine".
     pub fn owns(&self, id: &Iri) -> Result<bool, StoreError> {
@@ -974,22 +1009,6 @@ impl RedbStore {
             }
         }
         tx.commit().map_err(backend)
-    }
-
-    fn put_json<T: serde::Serialize>(
-        &self,
-        table: TableDefinition<&str, &str>,
-        key: &Iri,
-        value: &T,
-    ) -> Result<(), StoreError> {
-        let json = serde_json::to_string(value).map_err(backend)?;
-        let tx = self.db.begin_write().map_err(backend)?;
-        {
-            let mut t = tx.open_table(table).map_err(backend)?;
-            t.insert(key.as_str(), json.as_str()).map_err(backend)?;
-        }
-        tx.commit().map_err(backend)?;
-        Ok(())
     }
 
     /// Checks ownership first, so an id this store never held is `NotOwned`,
@@ -1150,13 +1169,13 @@ impl RedbStore {
     /// must author, and which must be its only project (decision 20) — and
     /// raise the store to format 5, in one transaction.
     pub fn set_routes(&self, project: &ProjectId, map: &RoutingMap) -> Result<(), StoreError> {
-        self.check_kind(project.iri(), Kind::Project)?;
+        let tx = self.db.begin_write().map_err(backend)?;
+        self.check_live_project(&tx, project)?;
         self.refuse_if_imported(project, CHANGE_ROUTING)?;
         self.refuse_a_second_project(project)?;
         map.check()
             .map_err(|why| backend(format!("the routing map is not valid: {why}")))?;
         let json = serde_json::to_string(map).map_err(backend)?;
-        let tx = self.db.begin_write().map_err(backend)?;
         tx.open_table(ROUTING)
             .map_err(backend)?
             .insert(project.iri().as_str(), json.as_str())
@@ -1211,7 +1230,10 @@ impl RedbStore {
             )?;
         }
 
-        let held_project = match self.locate(project.iri()) {
+        // Keep an existing imported project live from the catalog checks
+        // through the writes of its gates, transitions and routing map.
+        let tx = self.db.begin_write().map_err(backend)?;
+        let held_project = match self.locate_for_write(&tx, project.iri()) {
             Ok((_, Kind::Project)) => true,
             Ok((_, found)) => {
                 return Err(StoreError::WrongKind {
@@ -1331,7 +1353,6 @@ impl RedbStore {
             }
         }
 
-        let tx = self.db.begin_write().map_err(backend)?;
         if !held_project || report.root_moved.is_some() {
             if !held_project {
                 index_new(&tx, project.iri(), Kind::Project)?;
@@ -1412,6 +1433,36 @@ impl Catalog for RedbStore {
         self.all_json(PROJECTS)
     }
 
+    fn set_project_root(&self, id: &ProjectId, root: &str) -> Result<(), StoreError> {
+        self.check_kind(id.iri(), Kind::Project)?;
+        let changed = self.rewrite(PROJECTS, id.iri(), |mut project: Project| {
+            project.root = root.to_owned();
+            project
+        })?;
+        if !changed {
+            return Err(StoreError::InvalidState(format!("no project {}", id.iri())));
+        }
+        Ok(())
+    }
+
+    fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
+        self.check_kind(id.iri(), Kind::Project)?;
+        if self.get_project(id)?.is_none() {
+            return Ok(false);
+        }
+        // Hold redb's single writer while Core checks the committed catalog.
+        let tx = self.db.begin_write().map_err(backend)?;
+        fl_core::store::check_project_removable(self, id)?;
+        let removed = tx
+            .open_table(PROJECTS)
+            .map_err(backend)?
+            .remove(id.iri().as_str())
+            .map_err(backend)?
+            .is_some();
+        tx.commit().map_err(backend)?;
+        Ok(removed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_gate(
         &self,
@@ -1423,18 +1474,20 @@ impl Catalog for RedbStore {
         authored_at_commit: &str,
         authored_by: &str,
     ) -> Result<GateId, StoreError> {
-        self.check_kind(project.iri(), Kind::Project)?;
-        self.refuse_if_imported(project, "add a gate to")?;
-        let id = self.insert_new(Kind::Gate, GATES, None, |id| GateDef {
-            id: GateId(id),
-            project: project.clone(),
-            name: name.to_string(),
-            kind,
-            selector,
-            min_population,
-            authored_at_commit: authored_at_commit.to_string(),
-            authored_by: authored_by.to_string(),
-            last_pass_commit: None,
+        let id = self.insert_new_in(Kind::Gate, GATES, None, |tx, id| {
+            self.check_live_project(tx, project)?;
+            self.refuse_if_imported(project, "add a gate to")?;
+            Ok(GateDef {
+                id: GateId(id),
+                project: project.clone(),
+                name: name.to_string(),
+                kind,
+                selector,
+                min_population,
+                authored_at_commit: authored_at_commit.to_string(),
+                authored_by: authored_by.to_string(),
+                last_pass_commit: None,
+            })
         })?;
         Ok(GateId(id))
     }
@@ -1450,6 +1503,7 @@ impl Catalog for RedbStore {
     }
 
     fn update_gate(&self, def: &GateDef) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
         let Some(held) = self.get_gate(&def.id)? else {
             return Err(StoreError::NoSuchGate(def.id.clone()));
         };
@@ -1466,14 +1520,20 @@ impl Catalog for RedbStore {
                 });
             }
         }
-        self.put_json(GATES, def.id.iri(), def)
+        self.check_live_project(&tx, &def.project)?;
+        let json = serde_json::to_string(def).map_err(backend)?;
+        tx.open_table(GATES)
+            .map_err(backend)?
+            .insert(def.id.iri().as_str(), json.as_str())
+            .map_err(backend)?;
+        tx.commit().map_err(backend)
     }
 
     fn add_transition(&self, t: Transition) -> Result<(), StoreError> {
-        self.check_kind(t.project.iri(), Kind::Project)?;
+        let tx = self.db.begin_write().map_err(backend)?;
+        self.check_live_project(&tx, &t.project)?;
         self.refuse_if_imported(&t.project, "add a transition to")?;
         let json = serde_json::to_string(&t).map_err(backend)?;
-        let tx = self.db.begin_write().map_err(backend)?;
         {
             let mut table = tx.open_table(TRANSITIONS).map_err(backend)?;
             table
@@ -1550,15 +1610,17 @@ impl Tracker for RedbStore {
         title: &str,
         area: Option<&str>,
     ) -> Result<RecordId, StoreError> {
-        self.check_kind(project.iri(), Kind::Project)?;
         let raise = area.map(|_| FORMAT_WITH_ROUTING);
-        let id = self.insert_new(Kind::Record, RECORDS, raise, |id| Record {
-            id: RecordId(id),
-            project: project.clone(),
-            title: title.to_string(),
-            state: State::Todo,
-            also_known_as: vec![],
-            area: area.map(str::to_string),
+        let id = self.insert_new_in(Kind::Record, RECORDS, raise, |tx, id| {
+            self.check_live_project(tx, project)?;
+            Ok(Record {
+                id: RecordId(id),
+                project: project.clone(),
+                title: title.to_string(),
+                state: State::Todo,
+                also_known_as: vec![],
+                area: area.map(str::to_string),
+            })
         })?;
         Ok(RecordId(id))
     }
@@ -2003,6 +2065,10 @@ impl Handles for RedbStore {
         };
         Iri::parse(v.value()).map(Some).map_err(decode)
     }
+
+    fn projects_for_slug(&self) -> Result<Vec<Project>, StoreError> {
+        self.list_projects()
+    }
 }
 
 impl Bindings for RedbStore {
@@ -2259,7 +2325,7 @@ mod tests {
                 StoreError::FormatVersion {
                     found: Some(1),
                     oldest: 2,
-                    newest: FORMAT_WITH_WORKFLOW
+                    newest: FORMAT_WITH_AREA_PARENT
                 }
             ),
             "{err:?}"
@@ -2990,6 +3056,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn supported_schema_versions_survive_migration_and_upgrade_on_area_writes() {
+        use fl_core::agent::AreaRecord;
+        use fl_core::store::AgentRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        for version in FORMAT_VERSION..=FORMAT_WITH_AREA_PARENT {
+            let path = dir.path().join(format!("v{version}.redb"));
+            {
+                let store = RedbStore::open(&path).unwrap();
+                let tx = store.db.begin_write().unwrap();
+                tx.open_table(META)
+                    .unwrap()
+                    .insert(FORMAT_KEY, version)
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+            let source = RedbStore::open_read_only(&path, 0).unwrap();
+            assert_eq!(source.format_version().unwrap(), Some(version));
+            let dest = path.with_extension("fls");
+            let target = FerroStore::open(&dest).unwrap();
+            migrate_redb_to_ferrostore(&source, &target).unwrap();
+            drop(target);
+            drop(source);
+            let ferro = FerroStore::open(&dest).unwrap();
+            let redb = RedbStore::open(&path).unwrap();
+            let check_versions = |expected| {
+                assert_eq!(ferro.format_version().unwrap(), Some(expected));
+                assert_eq!(redb.format_version().unwrap(), Some(expected));
+            };
+            check_versions(version);
+            let at = fl_core::At::from_unix_millis(1);
+            let mut area = AreaRecord::new("child", None, "purpose", at.clone(), "owner").unwrap();
+            redb.upsert_area(area.clone()).unwrap();
+            ferro.upsert_area(area.clone()).unwrap();
+            check_versions(version.max(FORMAT_WITH_STATE));
+            assert!(redb.delete_area("child", at.clone(), "owner").unwrap());
+            assert!(ferro.delete_area("child", at, "owner").unwrap());
+            check_versions(version.max(FORMAT_WITH_AREA_DELETE));
+            area.parent = Some("root".into());
+            redb.upsert_area(area.clone()).unwrap();
+            ferro.upsert_area(area).unwrap();
+            check_versions(FORMAT_WITH_AREA_PARENT);
+        }
+    }
+
     // Ruling 12: a store a newer fl wrote says to upgrade, not to start over.
     #[test]
     fn a_store_from_a_newer_fl_says_to_upgrade_not_to_start_a_new_store() {
@@ -3000,11 +3112,27 @@ mod tests {
             let tx = db.begin_write().unwrap();
             tx.open_table(META)
                 .unwrap()
-                .insert(FORMAT_KEY, FORMAT_WITH_WORKFLOW + 1)
+                .insert(FORMAT_KEY, FORMAT_WITH_AREA_PARENT + 1)
                 .unwrap();
             tx.commit().unwrap();
         }
-        let msg = RedbStore::open(&path).err().unwrap().to_string();
+        let err = RedbStore::open(&path).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::FormatVersion {
+                found: Some(v),
+                oldest: FORMAT_VERSION,
+                newest: FORMAT_WITH_AREA_PARENT
+            } if v == FORMAT_WITH_AREA_PARENT + 1
+        ));
+        assert!(matches!(
+            RedbStore::open_read_only(&path, 0),
+            Err(StoreError::FormatVersion {
+                found: Some(v),
+                ..
+            }) if v == FORMAT_WITH_AREA_PARENT + 1
+        ));
+        let msg = err.to_string();
         assert!(msg.contains("Upgrade fl"), "{msg}");
         assert!(!msg.contains("start a new store"), "{msg}");
     }

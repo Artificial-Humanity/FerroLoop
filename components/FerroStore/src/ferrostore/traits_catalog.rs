@@ -18,6 +18,23 @@ use fl_core::routing::{ForeignRecord, Routes, RoutingMap, check_foreign_for_loca
 use fl_core::split::{CachedSegment, LedgerCache, Outbox, Pending};
 use fl_core::store::{Bindings, Catalog, Handles, Ledger, StoreError, Tracker};
 
+// Removal keeps the minted kind and handle. Only a project row in this
+// write transaction can own a new gate, transition, record or routing map.
+fn check_live_project(
+    txn: &super::Txn,
+    label: &str,
+    project: &ProjectId,
+) -> Result<(), StoreError> {
+    doc::check_kind(txn, label, project.iri(), Kind::Project)?;
+    if txn.get(PROJECTS, project.iri().as_str()).is_none() {
+        return Err(StoreError::InvalidState(format!(
+            "no project {}",
+            project.iri()
+        )));
+    }
+    Ok(())
+}
+
 fn imported_hash(
     txn: &super::Txn,
     label: &str,
@@ -64,7 +81,7 @@ impl FerroStore {
         let project = project.clone();
         let map = map.clone();
         self.with_write(|txn| {
-            doc::check_kind(txn, &self.label, project.iri(), Kind::Project)?;
+            check_live_project(txn, &self.label, &project)?;
             refuse_if_imported(txn, &self.label, &project, CHANGE_ROUTING)?;
             if let Some(other) = doc::scan_json::<Project>(txn, PROJECTS)?
                 .into_iter()
@@ -110,6 +127,54 @@ impl Catalog for FerroStore {
         self.with_read(|txn| doc::scan_json(txn, PROJECTS))
     }
 
+    fn set_project_root(&self, id: &ProjectId, root: &str) -> Result<(), StoreError> {
+        self.with_write(|txn| {
+            doc::check_kind(txn, &self.label, id.iri(), Kind::Project)?;
+            let Some(mut held) = doc::get_owned::<Project>(txn, &self.label, PROJECTS, id.iri())?
+            else {
+                return Err(StoreError::InvalidState(format!("no project {}", id.iri())));
+            };
+            held.root = root.to_owned();
+            doc::put_json(txn, PROJECTS, id.iri().as_str(), &held)
+        })
+    }
+
+    fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError> {
+        self.with_write(|txn| {
+            doc::check_kind(txn, &self.label, id.iri(), Kind::Project)?;
+            let key = id.iri().as_str();
+            if txn.get(PROJECTS, key).is_none() {
+                return Ok(false);
+            }
+            let gates = doc::scan_json::<GateDef>(txn, GATES)?
+                .iter()
+                .filter(|g| &g.project == id)
+                .count();
+            let transitions = doc::scan_json::<Transition>(txn, TRANSITIONS)?
+                .iter()
+                .filter(|t| &t.project == id)
+                .count();
+            let gone = doc::tombstoned(txn)?;
+            let records = doc::scan_json::<Record>(txn, RECORDS)?
+                .iter()
+                .filter(|r| &r.project == id && !gone.contains(r.id.iri().as_str()))
+                .count();
+            let routing = doc::get_json::<RoutingMap>(txn, ROUTING, key)?;
+            if let Some(map) = &routing {
+                map.check().map_err(decode)?;
+            }
+            fl_core::store::check_project_data_counts(
+                id,
+                gates,
+                transitions,
+                records,
+                routing.is_some(),
+            )?;
+            txn.delete(PROJECTS, key);
+            Ok(true)
+        })
+    }
+
     fn add_gate(
         &self,
         project: &ProjectId,
@@ -125,7 +190,7 @@ impl Catalog for FerroStore {
         let authored_at_commit = authored_at_commit.to_string();
         let authored_by = authored_by.to_string();
         self.with_write(|txn| {
-            doc::check_kind(txn, &self.label, project.iri(), Kind::Project)?;
+            check_live_project(txn, &self.label, &project)?;
             refuse_if_imported(txn, &self.label, &project, "add a gate to")?;
             let id = doc::insert_new(txn, Kind::Gate, GATES, None, |id| GateDef {
                 id: GateId(id),
@@ -177,6 +242,7 @@ impl Catalog for FerroStore {
                     });
                 }
             }
+            check_live_project(txn, &self.label, &def.project)?;
             doc::put_json(txn, GATES, def.id.iri().as_str(), &def)?;
             Ok(())
         })
@@ -184,7 +250,7 @@ impl Catalog for FerroStore {
 
     fn add_transition(&self, transition: Transition) -> Result<(), StoreError> {
         self.with_write(|txn| {
-            doc::check_kind(txn, &self.label, transition.project.iri(), Kind::Project)?;
+            check_live_project(txn, &self.label, &transition.project)?;
             refuse_if_imported(txn, &self.label, &transition.project, "add a transition to")?;
             let key = doc::pair(transition.project.iri().as_str(), transition.name.as_str());
             doc::put_json(txn, TRANSITIONS, &key, &transition)?;
@@ -252,7 +318,7 @@ impl Tracker for FerroStore {
         let title = title.to_string();
         let area = area.map(str::to_string);
         self.with_write(|txn| {
-            doc::check_kind(txn, &self.label, project.iri(), Kind::Project)?;
+            check_live_project(txn, &self.label, &project)?;
             let raise = area.as_ref().map(|_| FORMAT_WITH_ROUTING);
             let id = doc::insert_new(txn, Kind::Record, RECORDS, raise, |id| Record {
                 id: RecordId(id),
@@ -702,6 +768,10 @@ impl Handles for FerroStore {
             };
             Iri::parse(&raw).map(Some).map_err(decode)
         })
+    }
+
+    fn projects_for_slug(&self) -> Result<Vec<Project>, StoreError> {
+        self.list_projects()
     }
 }
 

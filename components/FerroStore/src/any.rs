@@ -1,9 +1,8 @@
 //! One handle for either store engine.
 //!
-//! Every command, the hub and the wire daemon open their store through
-//! [`open_store`] and hold an [`AnyStore`], so the engine behind a store is
-//! chosen in one place. `AnyStore` implements all thirteen store traits by
-//! delegation and carries the inherent methods callers use beyond them.
+//! [`open_store`] selects the engine and returns an [`AnyStore`]. The handle
+//! delegates Core's store traits to that engine, including its overrides
+//! of default methods.
 //!
 //! * The engine is chosen by [`choose_backend`]: a `.fls` path is always a
 //!   [`FerroStore`]; any other path takes `FL_STORE_BACKEND` (`redb` or
@@ -20,18 +19,28 @@
 
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
+use fl_core::agent::AgentRegistrationPolicy;
+use fl_core::ferrowire::{
+    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
+    WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardQuery,
+};
+use fl_core::store::WireReceiptSnapshot;
+use fl_core::wire_queue_retention::{
+    WireQueueRetentionOp, WireQueueRetentionResult, WireQueueTailAdmission, WireQueueTailClaim,
+    WireSendEnrollment,
+};
 use fl_core::{
     AgentId, AgentRecord, AgentRegistry, AreaRecord, At, Attempt, Bindings, CachedSegment, Catalog,
     Decision, DeliveryReceipt, DeliveryStatus, Escalations, Finding, FindingId, Flushed,
     ForeignRecord, GateDef, GateId, GateKind, GateRun, Handles, Iri, Kind, Ledger, LedgerCache,
     Mark, MemoryLifecycle, MessageId, MessageStore, Outbox, Pending, Project, ProjectId, Record,
-    RecordId, RegisterAgentArgs, RegistryEvent, RevisionId, Routes, RoutingMap, Selector,
-    SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId, StateRevision,
-    StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone, Tracker, Transition,
-    UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage, WorkflowDef,
-    WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
+    RecordId, RegisterAgentArgs, RegistryEvent, RegistryImportReport, RevisionId, Routes,
+    RoutingMap, Selector, SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId,
+    StateRevision, StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone,
+    Tracker, Transition, UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage,
+    WorkflowDef, WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -1076,6 +1085,8 @@ delegate! {
         fn add_project(&self, root: &str) -> Result<ProjectId, StoreError>;
         fn get_project(&self, id: &ProjectId) -> Result<Option<Project>, StoreError>;
         fn list_projects(&self) -> Result<Vec<Project>, StoreError>;
+        fn set_project_root(&self, id: &ProjectId, root: &str) -> Result<(), StoreError>;
+        fn remove_project(&self, id: &ProjectId) -> Result<bool, StoreError>;
         fn add_gate(&self, project: &ProjectId, name: &str, kind: GateKind, selector: Selector, min_population: u64, authored_at_commit: &str, authored_by: &str) -> Result<GateId, StoreError>;
         fn get_gate(&self, id: &GateId) -> Result<Option<GateDef>, StoreError>;
         fn list_gates(&self, project: &ProjectId) -> Result<Vec<GateDef>, StoreError>;
@@ -1127,6 +1138,7 @@ delegate! {
     Handles {
         fn handle_of(&self, kind: Kind, id: &Iri) -> Result<Option<u64>, StoreError>;
         fn resolve_handle(&self, kind: Kind, handle: u64) -> Result<Option<Iri>, StoreError>;
+        fn projects_for_slug(&self) -> Result<Vec<Project>, StoreError>;
     }
     Bindings {
         fn bound_node_id(&self, repo: &str) -> Result<Option<String>, StoreError>;
@@ -1144,19 +1156,26 @@ delegate! {
         fn upsert_area(&self, area: AreaRecord) -> Result<AreaRecord, StoreError>;
         fn get_area(&self, area_key: &str) -> Result<Option<AreaRecord>, StoreError>;
         fn list_areas(&self) -> Result<Vec<AreaRecord>, StoreError>;
+        fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError>;
         fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError>;
+        fn register_agent_with_policy(&self, args: RegisterAgentArgs, policy: AgentRegistrationPolicy) -> Result<AgentRecord, StoreError>;
         fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError>;
+        fn retire_agent_with_policy(&self, id: &AgentId, at: At, by: &str, policy: AgentRegistrationPolicy) -> Result<AgentRecord, StoreError>;
         fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError>;
         fn agent_by_name(&self, name_key: &str) -> Result<Option<AgentRecord>, StoreError>;
         fn list_agents(&self, project: Option<&str>, include_retired: bool) -> Result<Vec<AgentRecord>, StoreError>;
         fn registry_events_after(&self, after_seq: u64) -> Result<Vec<(u64, RegistryEvent)>, StoreError>;
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError>;
+        fn import_ordinary_registry_events(&self, events: &[RegistryEvent]) -> Result<RegistryImportReport, StoreError>;
     }
     StateStore {
         fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError>;
+        fn upsert_state_if_current(&self, args: UpsertStateArgs, expected: Option<&RevisionId>) -> Result<Option<StateEntry>, StoreError>;
         fn retire_memory(&self, scope: &StateScope, slug: &str, lifecycle: MemoryLifecycle, superseded_by: Option<StateId>, at: At, by: &str) -> Result<StateEntry, StoreError>;
         fn get_state(&self, id: &StateId) -> Result<Option<StateEntry>, StoreError>;
         fn get_state_by_key(&self, scope: &StateScope, concern: StateConcern, slug: &str) -> Result<Option<StateEntry>, StoreError>;
+        fn delete_state_by_key(&self, scope: &StateScope, concern: StateConcern, slug: &str) -> Result<bool, StoreError>;
+        fn delete_state_if_current(&self, scope: &StateScope, concern: StateConcern, slug: &str, expected: &RevisionId) -> Result<bool, StoreError>;
         fn list_state(&self, scope: Option<&StateScope>, concern: Option<StateConcern>) -> Result<Vec<StateEntry>, StoreError>;
         fn state_revisions(&self, id: &StateId) -> Result<Vec<StateRevision>, StoreError>;
         fn list_conflicts(&self) -> Result<Vec<StateConflict>, StoreError>;
@@ -1168,16 +1187,40 @@ delegate! {
     }
     MessageStore {
         fn send_wire(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn send_wire_enrolled(&self, args: SendWireArgs, term: &RevisionId, queued_at: At) -> Result<WireSendEnrollment, StoreError>;
+        fn send_wire_once_awaiting_daemon(&self, args: SendWireArgs) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError>;
         fn get_wire_message(&self, id: &MessageId) -> Result<Option<WireMessage>, StoreError>;
         fn list_wire_inbox(&self, filter: &WireFilter) -> Result<Vec<WireInboxItem>, StoreError>;
         fn list_wire_thread(&self, thread_id: &ThreadId) -> Result<Vec<WireMessage>, StoreError>;
         fn list_wire_replies(&self, correlation_id: &MessageId) -> Result<Vec<WireMessage>, StoreError>;
         fn list_wire_receipts(&self, message_id: &MessageId) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn update_wire_receipt(&self, message_id: &MessageId, recipient: &str, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
+        fn update_wire_receipt_for_recipient_id(&self, message_id: &MessageId, recipient_id: &Iri, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
         fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
         fn wire_receipts_after(&self, after_seq: u64) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
+        fn wire_receipt_snapshot_after(&self, after_seq: u64) -> Result<WireReceiptSnapshot, StoreError>;
         fn import_wire_batch(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt]) -> Result<WireImportReport, StoreError>;
+        fn import_wire_batch_with_delivery(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt], queued_at: Option<At>, proved: &BTreeSet<MessageId>) -> Result<WireImportReport, StoreError>;
         fn prune_wire(&self, before: At) -> Result<usize, StoreError>;
+        fn send_wire_awaiting_daemon(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn send_wire_recover_hosted(&self, args: SendWireArgs, queued_at: At) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError>;
+        fn wire_unattempted_delivery_proofs(&self, messages: &[&MessageId]) -> Result<Vec<DeliveryReceipt>, StoreError>;
+        fn wire_guarded_delivery_messages(&self, messages: &[&MessageId]) -> Result<BTreeSet<MessageId>, StoreError>;
+        fn wire_peer_inbox_only_messages(&self, messages: &[&MessageId]) -> Result<BTreeSet<MessageId>, StoreError>;
+        fn arm_wire_queue_guard(&self, receipt: &DeliveryReceipt, allow_format_raise: bool) -> Result<WireQueueGuardArm, StoreError>;
+        fn wire_queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+        fn wire_queue_guarded_receipts(&self, receipts: &[DeliveryReceipt]) -> Result<BTreeSet<(Iri, MessageId)>, StoreError>;
+        fn wire_queue_guard_evidence(&self, query: &WireQueueGuardQuery) -> Result<Vec<WireQueueGuardEvidence>, StoreError>;
+        fn wire_queue_retention(&self, op: &WireQueueRetentionOp) -> Result<WireQueueRetentionResult, StoreError>;
+        fn clear_wire_queue_guard_after_no_spawn(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+        fn claim_wire_delivery(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+        fn claim_wire_delivery_if_runtime(&self, receipt: &DeliveryReceipt, runtime: Option<&WireDeliveryRuntime>) -> Result<WireDeliveryClaim, StoreError>;
+        fn claim_wire_delivery_with_guard(&self, receipt: &DeliveryReceipt, runtime: Option<&WireDeliveryRuntime>, guard: WireDeliveryClaimGuard) -> Result<WireDeliveryClaim, StoreError>;
+        fn claim_wire_delivery_after_ack(&self, selected: &WireMessage, receipt: &DeliveryReceipt, runtime: &WireDeliveryRuntime, admission: &WireQueueTailAdmission) -> Result<WireQueueTailClaim, StoreError>;
+        fn mark_wire_awaiting_daemon(&self, message_id: &MessageId, queued_at: At) -> Result<(), StoreError>;
+        fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;
+        fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError>;
     }
     WorkflowStore {
         fn upsert_workflow_def(&self, def: WorkflowDef) -> Result<WorkflowDef, StoreError>;
@@ -1404,6 +1447,141 @@ mod tests {
     }
 
     #[test]
+    fn slug_lookup_tracks_root_changes_and_removal_on_both_engines() {
+        for kind in both() {
+            let (store, _dir) = on(kind);
+            let id = store.add_project("/work/app").unwrap();
+            let handle = store.handle_of(Kind::Project, id.iri()).unwrap().unwrap();
+            store.set_project_root(&id, "/work/renamed").unwrap();
+            assert_eq!(
+                store.projects_for_slug().unwrap(),
+                [Project {
+                    id: id.clone(),
+                    root: "/work/renamed".into(),
+                }]
+            );
+            assert!(store.remove_project(&id).unwrap());
+            assert!(store.projects_for_slug().unwrap().is_empty());
+            assert!(store.set_project_root(&id, "/work/restored").is_err());
+            assert!(store.get_project(&id).unwrap().is_none());
+            assert_eq!(
+                store.resolve_handle(Kind::Project, handle).unwrap(),
+                Some(id.iri().clone())
+            );
+        }
+    }
+
+    #[test]
+    fn removed_project_refuses_dependent_writes_on_both_engines() {
+        for kind in both() {
+            let (store, _dir) = on(kind);
+            let id = store.add_project("/old").unwrap();
+            assert!(store.remove_project(&id).unwrap());
+            assert_eq!(store.kind_of(id.iri()).unwrap(), Kind::Project);
+
+            let transition = Transition {
+                project: id.clone(),
+                name: "ship".into(),
+                from: State::Review,
+                to: State::Done,
+                regret: fl_core::Regret::High,
+                gates: vec![],
+            };
+            for result in [
+                add_test_gate(&store, &id).map(|_| ()),
+                store.add_transition(transition),
+                store
+                    .add_record_with_area(&id, "stale", Some("dev"))
+                    .map(|_| ()),
+                store.set_routes(&id, &RoutingMap::starting()),
+            ] {
+                assert!(
+                    matches!(result, Err(StoreError::InvalidState(_))),
+                    "{kind:?}: {result:?}"
+                );
+            }
+            assert!(store.list_gates(&id).unwrap().is_empty());
+            assert!(store.list_transitions(&id).unwrap().is_empty());
+            assert!(store.list_records(&id).unwrap().is_empty());
+            assert!(!store.holds_routing().unwrap());
+            assert!(store.get_project(&id).unwrap().is_none());
+
+            let live = store.add_project("/new").unwrap();
+            let gate = add_test_gate(&store, &live).unwrap();
+            let mut def = store.get_gate(&gate).unwrap().unwrap();
+            def.project = id;
+            assert!(matches!(
+                store.update_gate(&def),
+                Err(StoreError::InvalidState(_))
+            ));
+            assert_eq!(store.get_gate(&gate).unwrap().unwrap().project, live);
+        }
+    }
+
+    #[test]
+    fn project_removal_and_record_insert_are_serialized_on_both_engines() {
+        for kind in both() {
+            let (store, _dir) = on(kind);
+            for round in 0..8 {
+                let id = store.add_project(&format!("/race/{round}")).unwrap();
+                let start = std::sync::Barrier::new(2);
+                let (removed, inserted) = std::thread::scope(|scope| {
+                    let insert = scope.spawn(|| {
+                        start.wait();
+                        store.add_record(&id, "concurrent")
+                    });
+                    start.wait();
+                    let removed = store.remove_project(&id);
+                    (removed, insert.join().unwrap())
+                });
+                let project = store.get_project(&id).unwrap();
+                let records = store.list_records(&id).unwrap();
+                match (removed, inserted) {
+                    (Ok(true), Err(StoreError::InvalidState(_))) => {
+                        assert!(project.is_none());
+                        assert!(records.is_empty());
+                    }
+                    (Err(StoreError::InvalidState(_)), Ok(record)) => {
+                        assert!(project.is_some());
+                        assert_eq!(records.len(), 1);
+                        assert_eq!(records[0].id, record);
+                    }
+                    other => panic!("{kind:?}: inconsistent removal and insert: {other:?}"),
+                }
+            }
+            store.add_project("/next").unwrap();
+        }
+    }
+
+    #[test]
+    fn conditional_state_checks_run_in_the_write_transaction() {
+        // The trait defaults can reject a missing revision with a read alone.
+        // The engine checks inside a write transaction, even for a missing key.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("s.redb");
+        drop(RedbStore::open(&path).unwrap());
+        let store = AnyStore::from(RedbStore::open_read_only(&path, 0).unwrap());
+        let expected = RevisionId(fl_core::ids::seq_iri(1));
+        let args = UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: "rule".into(),
+            sensitivity: SensitivityPatch::Inherit,
+            payload: handoff("v1"),
+            at: At::from_unix_millis(10),
+            by: "carol".into(),
+        };
+        let delete = store
+            .delete_state_if_current(&args.scope, StateConcern::Handoff, &args.slug, &expected)
+            .unwrap_err();
+        let upsert = store
+            .upsert_state_if_current(args, Some(&expected))
+            .unwrap_err();
+        for error in [delete, upsert] {
+            assert!(error.to_string().contains("read-only"), "{error}");
+        }
+    }
+
+    #[test]
     fn the_default_engine_is_ferrostore_and_redb_is_the_environments_rollback() {
         assert_eq!(DEFAULT_BACKEND, BackendKind::Ferro);
         // No engine named: a `.redb` name opens a FerroStore at the sibling `.fls`.
@@ -1605,29 +1783,31 @@ mod tests {
         })
     }
 
+    fn add_test_gate(store: &impl Catalog, project: &ProjectId) -> Result<GateId, StoreError> {
+        store.add_gate(
+            project,
+            "fmt",
+            GateKind::Command(CommandSpec {
+                program: "true".into(),
+                args: vec![],
+                delivery: PopulationDelivery::Args,
+                timeout_secs: 5,
+                pass_codes: vec![0],
+            }),
+            Selector::Glob {
+                pattern: "**/*.rs".into(),
+            },
+            1,
+            "c1",
+            "o",
+        )
+    }
+
     /// A project, a gate, a record, a state entry and a wire message, written
     /// through the traits.
     fn populate(store: &RedbStore) -> (ProjectId, GateId, RecordId) {
         let project = store.add_project("/work/app").unwrap();
-        let gate = store
-            .add_gate(
-                &project,
-                "fmt",
-                GateKind::Command(CommandSpec {
-                    program: "true".into(),
-                    args: vec![],
-                    delivery: PopulationDelivery::Args,
-                    timeout_secs: 5,
-                    pass_codes: vec![0],
-                }),
-                Selector::Glob {
-                    pattern: "**/*.rs".into(),
-                },
-                1,
-                "c1",
-                "o",
-            )
-            .unwrap();
+        let gate = add_test_gate(store, &project).unwrap();
         let record = store.add_record(&project, "keep this").unwrap();
         store
             .upsert_state(UpsertStateArgs {
@@ -2837,6 +3017,11 @@ mod tests {
             assert!(!store.holds_routing().unwrap(), "{kind:?}");
             store.set_routes(&project, &RoutingMap::starting()).unwrap();
             assert!(store.holds_routing().unwrap(), "{kind:?}");
+            assert!(matches!(
+                store.remove_project(&project),
+                Err(StoreError::InvalidState(_))
+            ));
+            assert!(store.get_project(&project).unwrap().is_some());
             assert_eq!(
                 store.routes(&project).unwrap(),
                 Some(RoutingMap::starting()),
