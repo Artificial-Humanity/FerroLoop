@@ -198,9 +198,31 @@ impl StateImportChecks {
     pub(crate) fn finish(
         self,
         resolve: impl Fn(&Iri) -> Result<Iri, StoreError>,
+        live: impl Fn(&StateId) -> Result<bool, StoreError>,
+        history: impl Fn(&StateId) -> Result<Vec<StateRevision>, StoreError>,
     ) -> Result<(), StoreError> {
+        // Hard deletes are local. A peer that received both generations
+        // exports the replacement ID for both. Require independent evidence
+        // for each primary from before this batch, without creating an alias.
+        // Two distinct live entries can be ambiguous legacy keys.
+        let mut keys = BTreeMap::new();
         for (revision, stored, incoming) in self.replay_ids {
-            if resolve(stored.iri())? != resolve(incoming.iri())? {
+            let stored = StateId(resolve(stored.iri())?);
+            let incoming = StateId(resolve(incoming.iri())?);
+            if stored == incoming {
+                continue;
+            }
+            for id in [&stored, &incoming] {
+                if !keys.contains_key(id) {
+                    let Some(key) = retained_key(&history(id)?) else {
+                        return Err(changed_revision(revision));
+                    };
+                    keys.insert(id.clone(), (key, live(id)?));
+                }
+            }
+            let (stored_key, stored_live) = &keys[&stored];
+            let (incoming_key, incoming_live) = &keys[&incoming];
+            if stored_key != incoming_key || (*stored_live && *incoming_live) {
                 return Err(changed_revision(revision));
             }
         }
@@ -243,6 +265,7 @@ pub(crate) enum StateAccess<'a> {
     Write,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct StateKey {
     scope: String,
     concern: StateConcern,
@@ -250,9 +273,44 @@ pub(crate) struct StateKey {
 }
 
 impl StateKey {
+    fn from_revision(rev: &StateRevision) -> Self {
+        Self {
+            scope: rev.scope.as_wire(),
+            concern: rev.concern,
+            slug: rev.slug.to_ascii_lowercase(),
+        }
+    }
+
     pub(crate) fn parts(&self) -> (&str, &str, &str) {
         (&self.scope, self.concern.as_wire(), &self.slug)
     }
+}
+
+// Neither a missing history nor a history with conflicting keys proves identity.
+fn retained_key(history: &[StateRevision]) -> Option<StateKey> {
+    let (first, rest) = history.split_first()?;
+    rest.iter()
+        .all(|rev| {
+            rev.scope == first.scope
+                && rev.concern == first.concern
+                && rev.slug.eq_ignore_ascii_case(&first.slug)
+        })
+        .then(|| StateKey::from_revision(first))
+}
+
+/// Deletion removes the live entry but leaves the ID and its immutable key
+/// in the revision log. Check it before a collision can relocate another row.
+pub(crate) fn check_retained_key(
+    rev: &StateRevision,
+    history: &[StateRevision],
+) -> Result<(), StoreError> {
+    if retained_key(history) != Some(StateKey::from_revision(rev)) {
+        return Err(StoreError::Tampered {
+            id: rev.entry_id.0.clone(),
+            detail: "revision does not match retained (scope, concern, slug)".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Reads can inspect an exact spelling. Writes must rule out every other
@@ -627,9 +685,10 @@ impl RedbStore {
         revs: &impl ReadableTable<u64, &'static str>,
         aliases: &impl ReadableTable<&'static str, &'static str>,
         entry_id: &StateId,
+        through: u64,
     ) -> Result<Vec<StateRevision>, StoreError> {
         let mut history = Vec::new();
-        for row in revs.iter().map_err(backend)? {
+        for row in revs.range(..=through).map_err(backend)? {
             let (_, raw) = row.map_err(backend)?;
             let rev: StateRevision = serde_json::from_str(raw.value()).map_err(decode)?;
             if &rev.entry_id == entry_id
@@ -675,6 +734,24 @@ impl RedbStore {
             &tx.open_table(STATE_ENTRIES).map_err(backend)?,
             resolved_entry_id.iri(),
         )?;
+        if existing_entry.is_none()
+            && tx
+                .open_table(IDS)
+                .map_err(backend)?
+                .get(resolved_entry_id.as_str())
+                .map_err(backend)?
+                .is_some()
+        {
+            check_retained_key(
+                &key_rev,
+                &Self::state_history(
+                    &tx.open_table(STATE_REVISIONS).map_err(backend)?,
+                    &tx.open_table(ALIASES).map_err(backend)?,
+                    &resolved_entry_id,
+                    u64::MAX,
+                )?,
+            )?;
+        }
         if let Some(existing) = &mut existing_entry
             && check_live_key(&key_rev, existing)?
         {
@@ -789,6 +866,7 @@ impl RedbStore {
             &tx.open_table(STATE_REVISIONS).map_err(backend)?,
             &tx.open_table(ALIASES).map_err(backend)?,
             &resolved_entry_id,
+            u64::MAX,
         )?
         .into_iter()
         .map(|r| (r.revision_id.clone(), r))
@@ -1318,7 +1396,7 @@ impl AgentRegistry for RedbStore {
 }
 
 impl RedbStore {
-    fn authority_state_in(
+    pub(crate) fn authority_state_in(
         &self,
         tx: &redb::WriteTransaction,
         slug: &str,
@@ -1734,6 +1812,52 @@ impl RedbStore {
     }
 }
 
+/// Commit against the head that supplied the memory body. A concurrent edit
+/// or deletion must not be overwritten with the stale snapshot.
+pub(crate) fn retire_memory_if_current(
+    store: &impl StateStore,
+    scope: &StateScope,
+    slug: &str,
+    lifecycle: MemoryLifecycle,
+    superseded_by: Option<StateId>,
+    at: At,
+    by: &str,
+) -> Result<StateEntry, StoreError> {
+    let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+    if matches!(lifecycle, MemoryLifecycle::Active) {
+        return Err(StoreError::InvalidState(
+            "retire_memory requires `retired` or `superseded` lifecycle".into(),
+        ));
+    }
+    let current = store
+        .get_state_by_key(scope, StateConcern::Memory, &slug)?
+        .ok_or_else(|| StoreError::NoSuchState(format!("{}:memory:{slug}", scope.as_wire())))?;
+    let StatePayload::Memory(mut memory) = current.payload else {
+        return Err(StoreError::InvalidState(format!(
+            "state entry `{}` is not a Memory entry",
+            current.id
+        )));
+    };
+    memory.lifecycle = lifecycle;
+    memory.superseded_by = superseded_by;
+    let args = UpsertStateArgs {
+        scope: scope.clone(),
+        slug,
+        sensitivity: SensitivityPatch::Inherit,
+        payload: StatePayload::Memory(memory),
+        at,
+        by: by.to_string(),
+    };
+    store
+        .upsert_state_if_current(args, Some(&current.head_revision))?
+        .ok_or_else(|| {
+            StoreError::InvalidState(format!(
+                "memory `{}` changed or was deleted during retirement",
+                current.id
+            ))
+        })
+}
+
 impl StateStore for RedbStore {
     fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError> {
         self.upsert_state_when(args, None)
@@ -1757,31 +1881,7 @@ impl StateStore for RedbStore {
         at: At,
         by: &str,
     ) -> Result<StateEntry, StoreError> {
-        let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
-        if matches!(lifecycle, MemoryLifecycle::Active) {
-            return Err(StoreError::InvalidState(
-                "retire_memory requires `retired` or `superseded` lifecycle".into(),
-            ));
-        }
-        let current = self
-            .get_state_by_key(scope, StateConcern::Memory, &slug)?
-            .ok_or_else(|| StoreError::NoSuchState(format!("{}:memory:{slug}", scope.as_wire())))?;
-        let StatePayload::Memory(mut mem) = current.payload else {
-            return Err(StoreError::InvalidState(format!(
-                "state entry `{}` is not a Memory entry",
-                current.id
-            )));
-        };
-        mem.lifecycle = lifecycle;
-        mem.superseded_by = superseded_by;
-        self.upsert_state(UpsertStateArgs {
-            scope: scope.clone(),
-            slug,
-            sensitivity: SensitivityPatch::Inherit,
-            payload: StatePayload::Memory(mem),
-            at,
-            by: by.to_string(),
-        })
+        retire_memory_if_current(self, scope, slug, lifecycle, superseded_by, at, by)
     }
 
     fn get_state(&self, id: &StateId) -> Result<Option<StateEntry>, StoreError> {
@@ -1884,7 +1984,12 @@ impl StateStore for RedbStore {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
             Err(e) => return Err(backend(e)),
         };
-        Self::state_history(&revs, &tx.open_table(ALIASES).map_err(backend)?, &resolved)
+        Self::state_history(
+            &revs,
+            &tx.open_table(ALIASES).map_err(backend)?,
+            &resolved,
+            u64::MAX,
+        )
     }
 
     fn list_conflicts(&self) -> Result<Vec<StateConflict>, StoreError> {
@@ -2056,6 +2161,12 @@ impl StateStore for RedbStore {
     ) -> Result<(), StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_STATE)?;
+        let retained_through = tx
+            .open_table(META)
+            .map_err(backend)?
+            .get(NEXT_STATE_REV)
+            .map_err(backend)?
+            .map_or(0, |seq| seq.value());
         let mut checks = StateImportChecks::default();
         for mut rev in revs.iter().cloned() {
             rev.scope = canonical_scope(&rev.scope)?;
@@ -2078,7 +2189,25 @@ impl StateStore for RedbStore {
             }
             self.apply_imported_state_revision_in(&tx, rev, merge_at.clone(), &mut checks)?;
         }
-        checks.finish(|id| self.resolve_in_wtx(&tx, id))?;
+        checks.finish(
+            |id| self.resolve_in_wtx(&tx, id),
+            |id| {
+                Ok(tx
+                    .open_table(STATE_ENTRIES)
+                    .map_err(backend)?
+                    .get(id.as_str())
+                    .map_err(backend)?
+                    .is_some())
+            },
+            |id| {
+                Self::state_history(
+                    &tx.open_table(STATE_REVISIONS).map_err(backend)?,
+                    &tx.open_table(ALIASES).map_err(backend)?,
+                    id,
+                    retained_through,
+                )
+            },
+        )?;
         tx.commit().map_err(backend)?;
         Ok(())
     }

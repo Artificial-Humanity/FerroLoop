@@ -10,8 +10,8 @@ use super::doc::{
 };
 use crate::state::{
     RegistryImportMode, StateAccess, StateImportChecks, canonical_entry, canonical_scope,
-    check_live_key, check_memory_target, checked_state_entry, export_revision, find_state_key,
-    registry_event_format, revision_key,
+    check_live_key, check_memory_target, check_retained_key, checked_state_entry, export_revision,
+    find_state_key, registry_event_format, retire_memory_if_current, revision_key,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -96,7 +96,11 @@ fn put_state_key(
 }
 
 // Include revisions logged before the live ID was relocated.
-fn state_history(txn: &super::Txn, entry_id: &StateId) -> Result<Vec<StateRevision>, StoreError> {
+fn state_history(
+    txn: &super::Txn,
+    entry_id: &StateId,
+    through: u64,
+) -> Result<Vec<StateRevision>, StoreError> {
     let mut aliases = std::collections::BTreeSet::new();
     txn.visit(doc::ALIASES, |id, target| {
         if target.as_str() == Some(entry_id.as_str()) {
@@ -105,6 +109,7 @@ fn state_history(txn: &super::Txn, entry_id: &StateId) -> Result<Vec<StateRevisi
     });
     Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
         .into_iter()
+        .take_while(|(seq, _)| *seq <= through)
         .map(|(_, rev)| rev)
         .filter(|rev| &rev.entry_id == entry_id || aliases.contains(rev.entry_id.as_str()))
         .collect())
@@ -150,6 +155,9 @@ fn apply_imported_state_revision(
     let key_rev = revision_key(&rev)?;
     let mut existing_entry =
         doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
+    if existing_entry.is_none() && txn.get(doc::IDS, resolved_entry_id.as_str()).is_some() {
+        check_retained_key(&key_rev, &state_history(txn, &resolved_entry_id, u64::MAX)?)?;
+    }
     if let Some(existing) = &mut existing_entry
         && check_live_key(&key_rev, existing)?
     {
@@ -223,7 +231,7 @@ fn apply_imported_state_revision(
         return Ok(());
     };
 
-    let dag: BTreeMap<_, _> = state_history(txn, &resolved_entry_id)?
+    let dag: BTreeMap<_, _> = state_history(txn, &resolved_entry_id, u64::MAX)?
         .into_iter()
         .map(|r| (r.revision_id.clone(), r))
         .collect();
@@ -657,7 +665,11 @@ impl AgentRegistry for FerroStore {
 }
 
 impl FerroStore {
-    fn authority_state_in(
+    #[expect(
+        private_interfaces,
+        reason = "Txn stays private to FerroStore and its trait modules"
+    )]
+    pub(crate) fn authority_state_in(
         &self,
         txn: &super::Txn,
         slug: &str,
@@ -1023,31 +1035,7 @@ impl StateStore for FerroStore {
         at: At,
         by: &str,
     ) -> Result<StateEntry, StoreError> {
-        let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
-        if matches!(lifecycle, MemoryLifecycle::Active) {
-            return Err(StoreError::InvalidState(
-                "retire_memory requires `retired` or `superseded` lifecycle".into(),
-            ));
-        }
-        let current = self
-            .get_state_by_key(scope, StateConcern::Memory, &slug)?
-            .ok_or_else(|| StoreError::NoSuchState(format!("{}:memory:{slug}", scope.as_wire())))?;
-        let StatePayload::Memory(mut memory) = current.payload else {
-            return Err(StoreError::InvalidState(format!(
-                "state entry `{}` is not a Memory entry",
-                current.id
-            )));
-        };
-        memory.lifecycle = lifecycle;
-        memory.superseded_by = superseded_by;
-        self.upsert_state(UpsertStateArgs {
-            scope: scope.clone(),
-            slug,
-            sensitivity: SensitivityPatch::Inherit,
-            payload: StatePayload::Memory(memory),
-            at,
-            by: by.to_string(),
-        })
+        retire_memory_if_current(self, scope, slug, lifecycle, superseded_by, at, by)
     }
 
     fn get_state(&self, id: &StateId) -> Result<Option<StateEntry>, StoreError> {
@@ -1128,7 +1116,7 @@ impl StateStore for FerroStore {
                     found: kind,
                 });
             }
-            state_history(txn, &StateId(primary))
+            state_history(txn, &StateId(primary), u64::MAX)
         })
     }
 
@@ -1253,6 +1241,8 @@ impl StateStore for FerroStore {
     ) -> Result<(), StoreError> {
         self.with_write(|txn| {
             doc::raise_format(txn, FORMAT_WITH_STATE)?;
+            let retained_through =
+                doc::get_json::<u64>(txn, doc::META, NEXT_STATE_REV)?.unwrap_or(0);
             let mut checks = StateImportChecks::default();
             for mut rev in revs.iter().cloned() {
                 rev.scope = canonical_scope(&rev.scope)?;
@@ -1276,7 +1266,11 @@ impl StateStore for FerroStore {
                     &mut checks,
                 )?;
             }
-            checks.finish(|id| doc::resolve_iri(txn, &self.label, id))
+            checks.finish(
+                |id| doc::resolve_iri(txn, &self.label, id),
+                |id| Ok(txn.get(STATE_ENTRIES, id.as_str()).is_some()),
+                |id| state_history(txn, id, retained_through),
+            )
         })
     }
 

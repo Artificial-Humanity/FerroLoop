@@ -892,6 +892,115 @@ fn memory_alias_and_live_id_name_the_same_replacement() -> Result<(), StoreError
 }
 
 #[test]
+fn deleted_generations_round_trip_without_rewriting_history() -> Result<(), StoreError> {
+    for (local, remote) in PEERS {
+        let (_dir, open) = fixture(local);
+        let (_peer_dir, open_peer) = fixture(remote);
+        let store = open();
+        let (old, dependent) = linked_memories(&store)?;
+        assert!(store.delete_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Memory,
+            "target"
+        )?);
+        let replacement = store.upsert_state(memory("target", "new"))?;
+        let original = export(&store, 0)?;
+        drop(store);
+
+        open_peer().import_state_revisions(&original, at(4))?;
+        let mut returned = export(&open_peer(), 0)?;
+        assert_eq!(returned[0].entry_id, replacement.id);
+        assert_eq!(
+            memory_payload(&mut returned[2]).superseded_by.as_ref(),
+            Some(&replacement.id)
+        );
+        let store = open();
+        for invalid in [StateId(seq_iri(41)), dependent] {
+            let mut changed = returned.clone();
+            changed[0].entry_id = invalid;
+            assert!(matches!(
+                store.import_state_revisions(&changed, at(5)),
+                Err(StoreError::Tampered { id, .. }) if id == original[0].revision_id.0
+            ));
+        }
+        store.import_state_revisions(&returned, at(6))?;
+        assert_eq!(export(&store, 0)?, original);
+        assert!(store.get_state(&old)?.is_none());
+        assert_eq!(store.list_state(None, None)?.len(), 2);
+        assert_eq!(
+            store.get_state(&replacement.id)?.as_ref(),
+            Some(&replacement)
+        );
+        assert!(store.list_conflicts()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_cannot_use_a_fresh_row_as_proof_of_a_deleted_generation() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (_dir, open) = fixture(backend);
+        let store = open();
+        let old = store.upsert_state(runtime(1))?;
+        assert!(store.delete_state_by_key(&old.scope, old.concern, &old.slug)?);
+        let original = export(&store, 0)?;
+        let mut replay = original[0].clone();
+        replay.entry_id = StateId(seq_iri(45));
+        let mut fresh = replay.clone();
+        fresh.revision_id = RevisionId(seq_iri(46));
+        assert!(matches!(
+            store.import_state_revisions(&[fresh, replay], at(2)),
+            Err(StoreError::Tampered { id, .. }) if id == old.head_revision.0
+        ));
+        assert_eq!(export(&store, 0)?, original);
+        assert!(store.list_state(None, None)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn deleted_id_rejects_a_different_key_and_rolls_back_the_batch() -> Result<(), StoreError> {
+    for (local, remote) in PEERS {
+        let (_dir, open) = fixture(local);
+        let (_peer_dir, open_peer) = fixture(remote);
+        let old = open().upsert_state(runtime(1))?;
+        assert!(open().delete_state_by_key(&old.scope, old.concern, &old.slug)?);
+        let original = export(&open(), 0)?;
+        let mut next = original[0].clone();
+        next.parent_revisions = vec![next.revision_id];
+        next.revision_id = RevisionId(seq_iri(42));
+        let mut other_scope = next.clone();
+        other_scope.scope = StateScope::Project("demo".into());
+        let mut other_concern = next.clone();
+        other_concern.concern = StateConcern::Memory;
+        other_concern.payload = memory("key", "rule").payload;
+        next.slug = "other".into();
+        for wrong_key in [other_scope, other_concern, next.clone()] {
+            assert!(matches!(
+                open().import_state_revisions(&[wrong_key], at(2)),
+                Err(StoreError::Tampered { id, .. }) if id == old.id.0
+            ));
+        }
+        // A collision with an earlier row must not relocate that row onto the deleted ID.
+        let mut prefix = next.clone();
+        prefix.entry_id = StateId(seq_iri(43));
+        prefix.revision_id = RevisionId(seq_iri(44));
+        prefix.parent_revisions.clear();
+        assert!(matches!(
+            open().import_state_revisions(&[prefix, next.clone()], at(2)),
+            Err(StoreError::Tampered { id, .. }) if id == old.id.0
+        ));
+        assert!(open().list_state(None, None)?.is_empty());
+        assert_eq!(export(&open(), 0)?, original);
+        next.slug = "KEY".into();
+        open().import_state_revisions(&[next], at(3))?;
+        open_peer().import_state_revisions(&export(&open(), 0)?, at(4))?;
+        assert_eq!(open_peer().get_state(&old.id)?, open().get_state(&old.id)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn overlapping_memory_export_resolves_new_and_replayed_targets() -> Result<(), StoreError> {
     for (local, remote) in PEERS {
         let (_dir, open) = fixture(local);
@@ -1012,6 +1121,13 @@ fn conflicting_project_scope_keys_preserve_both_histories() -> Result<(), StoreE
         move_project_key(&dir, backend, "aside", "Demo");
         let log = open().state_revisions_after(0)?;
         assert_ne!(first.id, second.id);
+        // Two ambiguous live keys are not a deleted and recreated generation.
+        let mut replay = log[0].1.clone();
+        replay.entry_id = second.id.clone();
+        assert!(matches!(
+            open().import_state_revisions(&[replay], at(5)),
+            Err(StoreError::Tampered { id, .. }) if id == first.head_revision.0
+        ));
         for spelling in ["demo", "deMO"] {
             if spelling != "demo" {
                 move_project_key(&dir, backend, "demo", spelling);
@@ -1183,6 +1299,44 @@ fn only_one_concurrent_writer_can_replace_the_same_revision() {
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].parent_revisions, [initial.head_revision]);
     }
+}
+
+#[test]
+fn concurrent_retirement_cannot_resurrect_a_deleted_memory() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (_dir, open) = fixture(backend);
+        let store = open();
+        for _ in 0..8 {
+            let entry = store.upsert_state(memory("rule", "original"))?;
+            let start = std::sync::Barrier::new(2);
+            let (deleted, retired) = std::thread::scope(|threads| {
+                let delete = threads.spawn(|| {
+                    start.wait();
+                    store.delete_state_by_key(&entry.scope, entry.concern, &entry.slug)
+                });
+                start.wait();
+                let retired = store.retire_memory(
+                    &entry.scope,
+                    &entry.slug,
+                    MemoryLifecycle::Retired,
+                    None,
+                    at(2),
+                    "owner",
+                );
+                (delete.join().unwrap(), retired)
+            });
+            assert!(deleted?);
+            assert!(store.list_state(None, None)?.is_empty(), "{backend:?}");
+            match retired {
+                Ok(retired) => assert_eq!(retired.id, entry.id),
+                Err(StoreError::NoSuchState(_) | StoreError::InvalidState(_)) => {
+                    assert_eq!(store.state_revisions(&entry.id)?.len(), 1);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
