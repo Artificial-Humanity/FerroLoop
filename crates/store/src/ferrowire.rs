@@ -190,6 +190,15 @@ impl DaemonMarker {
                     .insert(receipt.recipient_id.clone(), receipt.recipient_name.clone());
                 Some(group)
             }
+            WireGroupChange::RecheckClaim(receipt, _) => {
+                let Self::Group(group) = current? else {
+                    return None;
+                };
+                (group.stage == WireGroupStage::Local
+                    && receipt.is_unattempted()
+                    && group.claimed.get(&receipt.recipient_id) == Some(&receipt.recipient_name))
+                .then_some(group)
+            }
             WireGroupChange::RestoreZero(receipt) => {
                 let Self::Group(mut group) = current? else {
                     return None;
@@ -1834,12 +1843,16 @@ impl MessageStore for RedbStore {
         change: WireGroupChange<'_>,
     ) -> Result<bool, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
-        if let WireGroupChange::Claim(receipt, _) | WireGroupChange::RestoreZero(receipt) = change
+        if let WireGroupChange::Claim(receipt, _)
+        | WireGroupChange::RecheckClaim(receipt, _)
+        | WireGroupChange::RestoreZero(receipt) = change
             && (&receipt.message_id != id || !Self::has_exact_pending_wire_receipt(&tx, receipt)?)
         {
             return Ok(false);
         }
-        if let WireGroupChange::Claim(_, Some(runtime)) = change {
+        if let WireGroupChange::Claim(_, Some(runtime))
+        | WireGroupChange::RecheckClaim(_, runtime) = change
+        {
             let head = if Self::wtx_has_table(&tx, STATE_KEYS.name())? {
                 self.authority_state_in(&tx, &runtime.slug)?
                     .map(|entry| entry.head_revision)

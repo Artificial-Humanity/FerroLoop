@@ -686,6 +686,9 @@ pub enum WireGroupChange<'a> {
         local: &'a WireGroupAdmission,
     },
     Claim(&'a DeliveryReceipt, Option<&'a WireDeliveryRuntime>),
+    /// The same worker proved zero submission. Check its consumed claim,
+    /// exact Inbox row and original runtime together without reopening it.
+    RecheckClaim(&'a DeliveryReceipt, &'a WireDeliveryRuntime),
     /// A replay can acknowledge pending recipients already reserved or consumed.
     Confirm {
         pending: &'a BTreeMap<Iri, &'a DeliveryReceipt>,
@@ -1004,6 +1007,8 @@ pub struct WireImportReport {
     pub imported_messages: usize,
     /// New legacy messages, identified in the import transaction.
     pub new_legacy: BTreeSet<MessageId>,
+    /// The committed group envelope, even when another copy of its ID was rejected.
+    pub new_groups: BTreeMap<MessageId, WireMessage>,
     /// New direct messages durably admitted for hosted delivery in this import.
     pub hosted_delivery: BTreeSet<MessageId>,
     /// Receipts stored or advanced by this call.
@@ -1177,6 +1182,11 @@ impl WireImportBatch {
             self.targets.insert(message.id.clone(), ReceiptTarget::Tree);
         } else {
             self.report.new_legacy.insert(message.id.clone());
+            if message.to.is_legacy_group() {
+                self.report
+                    .new_groups
+                    .insert(message.id.clone(), message.clone());
+            }
             self.targets.insert(
                 message.id.clone(),
                 if message.to.is_group() {

@@ -75,9 +75,22 @@ Upgrade receivers first, including standalone Wire. Keep older receivers that
 can submit proofless history out of automatic delivery. Protocol version 2 alone
 does not establish that a receiver enforces this policy. Positioned peers without
 group handoff retain direct proofs and positioned catch-up. Legacy peers can
-still exchange mailbox history. Before rollback, drain outstanding publications
-and reconcile pinned or uncertain deliveries with a compatible Store owner.
-Preserve the original IDs and receipts during recovery.
+still exchange mailbox history.
+
+### Rollback
+
+The Store at `dd810213` reads only timestamps in `wire_awaiting_daemon`.
+It cannot read object-form group markers, including closed partitions kept
+until prune. Both Store backends at `84bf0415` reject the `Selecting` stage.
+An incompatible row can prevent the older owner from listing admissions.
+
+Before rollback, stop new submissions and drain outstanding publications
+with a compatible Store owner. Use that owner to reconcile pending, pinned
+or uncertain deliveries against their original IDs and receipts. Keep the
+compatible owner until the target version can read every remaining marker.
+Do not rewrite or drop markers or resubmit messages to clear them. Keep
+automatic delivery disabled on older Wire receivers that cannot enforce
+the current admission policy.
 
 Run the isolated checks from the repository root.
 

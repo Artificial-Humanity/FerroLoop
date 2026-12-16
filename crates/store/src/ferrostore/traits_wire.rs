@@ -1564,8 +1564,9 @@ impl MessageStore for FerroStore {
         change: WireGroupChange<'_>,
     ) -> Result<bool, StoreError> {
         self.with_write(|txn| {
-            if let WireGroupChange::Claim(receipt, _) | WireGroupChange::RestoreZero(receipt) =
-                change
+            if let WireGroupChange::Claim(receipt, _)
+            | WireGroupChange::RecheckClaim(receipt, _)
+            | WireGroupChange::RestoreZero(receipt) = change
                 && (&receipt.message_id != id
                     || !has_exact_pending_wire_receipt(
                         txn,
@@ -1575,7 +1576,8 @@ impl MessageStore for FerroStore {
             {
                 return Ok(false);
             }
-            if let WireGroupChange::Claim(_, Some(runtime)) = change
+            if let WireGroupChange::Claim(_, Some(runtime))
+            | WireGroupChange::RecheckClaim(_, runtime) = change
                 && wire_delivery_runtime_state(txn, &self.label, &runtime.slug)?
                     .map(|entry| entry.head_revision)
                     != runtime.head_revision

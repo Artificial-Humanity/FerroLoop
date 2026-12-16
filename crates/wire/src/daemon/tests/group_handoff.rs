@@ -564,7 +564,42 @@ fn split_positioned_group_changes_reach_connected_mailboxes_once() {
     assert!(
         matches!(together.as_slice(), [PeerFrame::Publish { receipts, group_offer: false, .. }] if receipts == &rows)
     );
+    // A rejection belongs to the conflicting copy. Both positioned links
+    // advance, but only the link that committed the group can relay it.
+    let (valid, rows) = relay.source.send_wire(args()).unwrap();
+    let mut conflict = valid.clone();
+    conflict.body.push_str(" conflicting copy");
+    let frames = forward(
+        (2, 4, 0),
+        (4, 5, 0),
+        PeerSyncBatch {
+            messages: vec![valid.clone(), conflict],
+            receipts: rows.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        frames,
+        [PeerFrame::Publish {
+            group_offer: false,
+            message: valid.clone(),
+            receipts: rows.clone(),
+            direct_delivery_proof: None,
+        }]
+    );
+    for link in [source, overlap] {
+        let peers = lock(&relay.inner.peers);
+        assert_eq!(
+            peers[&link].sync.as_ref().unwrap().confirmed,
+            (4, 5, 0).into()
+        );
+    }
     for inner in [&relay.inner, &dest.inner] {
+        assert_eq!(
+            inner.store.get_wire_message(&valid.id).unwrap().as_ref(),
+            Some(&valid)
+        );
+        assert_eq!(inner.store.list_wire_receipts(&valid.id).unwrap(), rows);
         assert!(
             inner
                 .store
@@ -674,6 +709,45 @@ fn runtime_replacement_during_group_claim_prevents_transport() {
                 .unwrap()
                 .matches(&receipts[0])
         );
+    }
+}
+
+#[test]
+fn group_retry_requires_the_consumed_claim_and_original_runtime() {
+    for backend in [BackendKind::Ferro, BackendKind::Redb] {
+        let tmp = TempDir::new().unwrap();
+        let store = open_store_with(
+            &tmp.path().join("retry"),
+            &StoreOptions {
+                backend: Some(backend),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inner = fault_rig_with_store(&tmp, store);
+        inner.store.register_agent(group_member("alice")).unwrap();
+        hold(&inner, "alice");
+        let LocalResponse::Sent { message, receipts } = inner
+            .handle_local_request(LocalRequest::Send { args: args() })
+            .0
+        else {
+            panic!()
+        };
+        let store = &inner.store.inner;
+        let (_, Some(runtime)) = hosted_codex_delivery_binding(store, "alice").unwrap() else {
+            panic!()
+        };
+        let claim = WireGroupChange::Claim(&receipts[0], Some(&runtime));
+        let retry = WireGroupChange::RecheckClaim(&receipts[0], &runtime);
+        let change = |op| store.change_wire_group_admission(&message.id, op).unwrap();
+        assert!(!change(retry));
+        assert!(change(claim));
+        assert!(change(retry));
+        assert!(!change(claim));
+        // The runtime changes after the worker's lookup but before the Store check.
+        set_hosted_codex_assistant(store, "alice", "gen-2", Some("replacement"));
+        assert!(!change(retry));
+        assert_eq!(store.list_wire_receipts(&message.id).unwrap(), receipts);
     }
 }
 

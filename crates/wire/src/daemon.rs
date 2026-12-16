@@ -2402,6 +2402,86 @@ where
             .then_some((writer, runtime))
     }
 
+    // Only a persona delivery with a proven zero-input first call can change
+    // routes here. Keep the original registration locked through the merge
+    // and the Store recheck. A concurrent registration always wins.
+    fn lock_group_rediscovery(
+        &self,
+        recipient: &str,
+        base: &RouteTable,
+        prior: &QueueGuardRetry,
+        fresh: &RouteEntry,
+    ) -> Option<(LockedRouteSnapshot, WireDeliveryRuntime)> {
+        use ferrohost_claude_route_evidence as claude;
+
+        let target = fresh.route.claude_binding()?;
+        let session = target.session_identity()?;
+        if prior.route.explicit || fresh.explicit || fresh.persona != recipient {
+            return None;
+        }
+        let writer = self.lock_current_registration(recipient, &prior.route)?;
+        let (binding, runtime) =
+            (self.hosted_codex_delivery_lookup)(self.store.as_ref(), recipient).ok()?;
+        if runtime != prior.runtime
+            || !permits_direct_hosted_route(binding.as_ref(), recipient, Some(fresh), false)
+        {
+            return None;
+        }
+        let runtime = runtime?;
+        let mut live = lock(&self.routes);
+        if live.get(recipient) != base.get(recipient)
+            || live.entries.iter().any(|(name, entry)| {
+                name != recipient
+                    && entry.route.claude_binding().is_some_and(|other| {
+                        other.session_identity() == Some(session)
+                            || other.socket_path() == target.socket_path()
+                            || (target.route_pid().is_some()
+                                && target.route_pid() == other.route_pid())
+                    })
+            })
+        {
+            return None;
+        }
+        // The scan ran outside the lock. Check the current named session and
+        // endpoint again before publishing it as the winner for this persona.
+        let home = self
+            .config
+            .home_override
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+        let sessions = claude::sessions_root(&home);
+        let record = claude::read_pid_session_record(&sessions, target.raw_pid())?;
+        if (self.config.home_override.is_none()
+            && !crate::identity::pid_proven_live(target.route_pid(), fresh.pid_start_time))
+            || claude::session_name_is_derived(&record)
+            || crate::identity::normalize_claude_session_name(claude::session_name(&record)?)?
+                != recipient
+            || claude::session_id(&record)? != target.raw_session_id()
+            || Path::new(claude::messaging_socket_path(&record)?) != target.socket_path()
+            || claude::resolve_claude_key_path(&sessions, target.raw_pid(), target.socket_path())
+                .as_deref()
+                != target.key_path()
+        {
+            return None;
+        }
+        let mut candidate = RouteTable::default();
+        candidate
+            .entries
+            .insert(recipient.to_owned(), fresh.clone());
+        let mut merged = live.clone();
+        merged.merge_newer(candidate);
+        if !merged.get(recipient)?.same_registration_identity(fresh) {
+            return None;
+        }
+        self.persist_route_change(live.clone(), &mut merged)
+            .inspect_err(|error| {
+                warn(&format!("cannot save group route discovery: {error}"));
+            })
+            .ok()?;
+        *live = merged;
+        Some((writer, runtime))
+    }
+
     fn admit_direct_route(
         &self,
         receipt: &DeliveryReceipt,
@@ -2580,7 +2660,9 @@ where
         report.rechecking_queue_guard = direct.guard_retry.is_some();
         let admitted_recipient = std::cell::RefCell::new(None);
         let group_claim = msg.to.is_legacy_group() && report.required_receipt_id.is_some();
-        let claim_group = |receipt: &DeliveryReceipt, runtime: Option<&WireDeliveryRuntime>| {
+        let claimed_group = RefCell::new(None::<QueueGuardRetry>);
+        let group_rediscovered = Cell::new(false);
+        let claim_group = |receipt: &DeliveryReceipt, change: WireGroupChange<'_>| {
             if !receipt.is_unattempted()
                 || msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at())
             {
@@ -2589,15 +2671,7 @@ where
             }
             // The caller holds enqueue_gate. Rediscovery reuses the original
             // receipt, but an ACK can arrive while the first route fails.
-            let admitted = if *direct.authorization.borrow() == DirectDispatch::Claimed {
-                self.store
-                    .list_wire_receipts(&msg.id)
-                    .map(|current| current.contains(receipt))
-            } else {
-                self.store
-                    .change_wire_group_admission(&msg.id, WireGroupChange::Claim(receipt, runtime))
-            };
-            match admitted {
+            match self.store.change_wire_group_admission(&msg.id, change) {
                 Ok(true) => {
                     direct.authorization.replace(DirectDispatch::Claimed);
                     DirectAdmission::Permit
@@ -2648,6 +2722,24 @@ where
                         return DirectAdmission::Skip;
                     }
                     let _order = lock(&self.enqueue_gate);
+                    if *direct.authorization.borrow() == DirectDispatch::Claimed {
+                        group_rediscovered.set(true);
+                        let Some(prior) = claimed_group.take() else {
+                            return DirectAdmission::Skip;
+                        };
+                        if retry.is_some() || receipt != &prior.head {
+                            return DirectAdmission::Skip;
+                        }
+                        let Some((_writer, runtime)) =
+                            self.lock_group_rediscovery(recipient, &base, &prior, entry)
+                        else {
+                            return DirectAdmission::Skip;
+                        };
+                        return claim_group(
+                            receipt,
+                            WireGroupChange::RecheckClaim(receipt, &runtime),
+                        );
+                    }
                     let Some((_writer, runtime)) = self.lock_group_route(recipient, entry) else {
                         return if retry.is_some() {
                             DirectAdmission::DeferQueueGuard
@@ -2658,7 +2750,16 @@ where
                     if retry.is_some_and(|retry| retry.runtime != runtime) {
                         return DirectAdmission::DeferQueueGuard;
                     }
-                    return claim_group(receipt, runtime.as_ref());
+                    let result =
+                        claim_group(receipt, WireGroupChange::Claim(receipt, runtime.as_ref()));
+                    if result == DirectAdmission::Permit {
+                        claimed_group.replace(Some(QueueGuardRetry {
+                            head: receipt.clone(),
+                            route: entry.clone(),
+                            runtime,
+                        }));
+                    }
+                    return result;
                 }
                 if let Some(retry) = &direct.guard_retry {
                     if !msg.to.is_direct() {
@@ -2707,6 +2808,11 @@ where
             .as_ref()
             .and_then(|hold| hold.attempted_route.clone())
             .or_else(|| working.get(recipient).cloned());
+        // The retry already published or refused its candidate under the
+        // registration locks. A later merge must not resurrect a refused scan.
+        if group_rediscovered.get() {
+            working = base.clone();
+        }
         let changed = !working.same_routes(&base);
         let (writer, mut live) =
             match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
@@ -7061,7 +7167,7 @@ where
             .collect();
         let report =
             self.import_peer_deliveries(std::slice::from_ref(&message), &history, &[], &now)?;
-        self.announce_imported_legacy_changes(from, &report, false);
+        self.announce_imported_legacy_changes(from, &report, None);
         if report.rejects(&message.id) {
             return Err(StoreError::InvalidState("rejected group offer".into()));
         }
@@ -7365,13 +7471,21 @@ where
             .collect()
     }
 
-    fn announce_imported_legacy_changes(&self, from: u64, report: &WireImportReport, sync: bool) {
+    fn announce_imported_legacy_changes(
+        &self,
+        from: u64,
+        report: &WireImportReport,
+        sync_announced: Option<&BTreeSet<&MessageId>>,
+    ) {
         for receipt in report.legacy_receipt_changes.values() {
-            // A new envelope already carries its rows. For an existing group,
-            // whichever link committed the change must relay it: replay is a no-op.
-            let relay = report.changed_groups.contains(&receipt.message_id)
-                && !report.new_legacy.contains(&receipt.message_id);
-            if sync || relay {
+            // Live frames announce their single new envelope after this call.
+            // A sync batch covers only rows actually sent with an envelope.
+            let covered = sync_announced.map_or_else(
+                || report.new_groups.contains_key(&receipt.message_id),
+                |sent| sent.contains(&receipt.message_id),
+            );
+            let relay = report.changed_groups.contains(&receipt.message_id) && !covered;
+            if sync_announced.is_some() || relay {
                 self.announce_imported_legacy_receipt(receipt);
             }
             if relay {
@@ -7482,17 +7596,21 @@ where
                 if announced.insert(&message.id) {
                     self.announce_imported_tree_message(from_peer_id, tree);
                 }
+            } else if let Some(group) = report.new_groups.get(&message.id) {
+                // A rejected sibling can share this ID. Relay only the copy
+                // committed by the transaction, as mailbox history.
+                if announced.insert(&group.id) {
+                    let committed = Self::new_group_receipts(&report, &group.id);
+                    self.announce_imported_legacy_message(from_peer_id, group, &committed);
+                }
             } else if report.new_legacy.contains(&message.id)
                 && !report.rejects_message(&message.id)
                 && announced.insert(&message.id)
             {
-                let committed = if message.to.is_legacy_group() {
-                    Self::new_group_receipts(&report, &message.id)
-                } else {
-                    self.store
-                        .list_wire_receipts(&message.id)
-                        .unwrap_or_default()
-                };
+                let committed = self
+                    .store
+                    .list_wire_receipts(&message.id)
+                    .unwrap_or_default();
                 self.announce_imported_legacy_message(from_peer_id, message, &committed);
                 if position.is_none() && report.tree_receipt_appends.is_empty() {
                     self.schedule_imported_delivery(
@@ -7509,7 +7627,7 @@ where
         }
         // Workers can append new receipts. Enqueue every tree relay first.
         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
-        self.announce_imported_legacy_changes(from_peer_id, &report, true);
+        self.announce_imported_legacy_changes(from_peer_id, &report, Some(&announced));
         for (message, committed) in deferred_legacy {
             self.schedule_imported_delivery(
                 message,
@@ -7611,7 +7729,7 @@ where
                 if let Ok(report) = imported {
                     #[cfg(test)]
                     self.run_after_wire_accept_hook();
-                    self.announce_imported_legacy_changes(from_peer_id, &report, false);
+                    self.announce_imported_legacy_changes(from_peer_id, &report, None);
                     if let Some(tree) = report.tree.get(&message.id) {
                         self.announce_imported_tree_message(from_peer_id, tree);
                         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
@@ -7680,7 +7798,7 @@ where
                         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
                         self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
                     } else if report.changed_groups.contains(&receipt.message_id) {
-                        self.announce_imported_legacy_changes(from_peer_id, &report, false);
+                        self.announce_imported_legacy_changes(from_peer_id, &report, None);
                     } else if !tree_message
                         && report.is_clean()
                         && report.imported_receipts != 0
@@ -14092,7 +14210,7 @@ mod tests {
 
     #[test]
     fn group_claude_redispatch_after_no_submit_yields_to_concurrent_ack() {
-        for ack in [false, true] {
+        for change in ["ack", "registration", "runtime", "sibling", "owner", "none"] {
             let node = group_rig();
             let inner = &node.inner;
             let home = node._tmp.path().to_path_buf();
@@ -14127,7 +14245,8 @@ mod tests {
             let worker = Arc::clone(inner);
             let worker = std::thread::spawn(move || worker.run_recipient_queue("held".into()));
             retry.recv_timeout(Duration::from_secs(5)).unwrap();
-            if ack {
+            let home = node._tmp.path();
+            if change == "ack" {
                 let request = LocalRequest::Ack {
                     recipient: "held".into(),
                     message_ids: vec![message.id.clone()],
@@ -14136,20 +14255,59 @@ mod tests {
                     inner.handle_local_request(request).0,
                     LocalResponse::Acked { receipts } if receipts.len() == 1
                 ));
+            } else if change == "registration" || change == "sibling" {
+                let mut routes = RouteTable::default();
+                if change == "registration" {
+                    routes.upsert_explicit(
+                        "held",
+                        VendorRoute::Webhook {
+                            socket_path: home.join("new.sock"),
+                        },
+                        now_at(),
+                    );
+                } else {
+                    routes.upsert_explicit(
+                        "sibling",
+                        VendorRoute::Claude {
+                            pid: 0,
+                            session_id: "other-session".into(),
+                            socket_path: home.join("peer.sock"),
+                            key_path: None,
+                        },
+                        now_at(),
+                    );
+                }
+                routes.save(inner.config.routes_path.as_deref()).unwrap();
+            } else if change == "runtime" {
+                // Even a stopped runtime changes the revision without claiming the route.
+                set_hosted_codex_status(
+                    inner.store.as_ref(),
+                    "held",
+                    "gen-2",
+                    None,
+                    Some("clean_exit"),
+                );
+            } else if change == "owner" {
+                let record = ferrohost_claude_route_evidence::sessions_root(home).join("0.json");
+                fs::remove_file(record).unwrap();
             }
             resume.send(()).unwrap();
             worker.join().unwrap();
 
-            if !ack {
+            if change == "none" {
                 peer.accept()
                     .expect("the pending receipt permits one retry");
             }
             assert!(
                 matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
-                "unexpected connection to the replacement after ack={ack}"
+                "unexpected connection to the replacement after {change}"
             );
             let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
-            assert_eq!(receipt.status, DeliveryStatus::Acked);
+            let expected = match change {
+                "none" | "ack" => DeliveryStatus::Acked,
+                _ => DeliveryStatus::Pending,
+            };
+            assert_eq!(receipt.status, expected, "{change}");
             assert_eq!(receipt.attempts, 1);
         }
     }
