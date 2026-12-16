@@ -336,6 +336,36 @@ describe.each([
 });
 
 describe("App session settings selection", () => {
+  it("refreshes the queue and busy badge before polling when spin-up reuses the selected ID", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const registrationId = "codex:ferris";
+    const { apiClient } = dashboard({ registrationId });
+    render(<App apiClient={apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);
+    await screen.findByTestId("session-selector");
+    const transcript = (id: string, busy: boolean) => ({
+      session_id: registrationId, turns: [], is_busy: busy,
+      queue: [{ id, session_id: registrationId, prompt: id, by: "owner", created_at: "2026-01-01T00:00:00Z" }],
+    });
+    const transcripts = vi.spyOn(apiClient, "getSessionTranscript").mockResolvedValue(transcript("previous", true));
+    await spinUpFerris();
+    expect(await screen.findByTestId("queued-prompt-item-previous")).toBeInTheDocument();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+
+    // Let the new registration commit before the old selection's discovery request returns.
+    const discovery = deferred<{ sessions: typeof sibling[] }>();
+    const sessions = vi.spyOn(apiClient, "getSessions").mockReturnValueOnce(discovery.promise);
+    transcripts.mockResolvedValue(transcript("current", false));
+    const spinUp = spinUpFerris();
+    await waitFor(() => expect(sessions).toHaveBeenCalled());
+    await act(async () => discovery.resolve({ sessions: [sibling] }));
+    await spinUp;
+
+    expect(screen.queryByTestId("queued-prompt-item-previous")).toBeNull();
+    expect(screen.getByTestId("queued-prompt-item-current")).toBeInTheDocument();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+  });
+
   it("keeps the catalog unavailable for an exact session with an unknown adapter and a known same-persona route", async () => {
     const { apiClient, catalog } = dashboard({ unknown: true, model: "gpt-6-astra" });
     render(<App apiClient={apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);

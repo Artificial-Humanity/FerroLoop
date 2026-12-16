@@ -1617,7 +1617,7 @@ export const App: React.FC<AppProps> = ({
 
   const prevLoadedAgentKeyRef = useRef<string>("");
 
-  // Load transcript when activeSession or selectedAgentName changes
+  // A fresh registration can reuse the selected session ID.
   useEffect(() => {
     const nextAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
     const selection = selectionRef.current;
@@ -1684,7 +1684,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, exactSessionId, selectedAgent?.name_key, authority, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, ownsSelection, updateQueue, transcriptTarget]);
+  }, [apiClient, exactSessionId, registrationGeneration, selectedAgent?.name_key, authority, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, ownsSelection, updateQueue, transcriptTarget]);
 
   // The hub emits no WebSocket event for raw transcript.jsonl appends, so
   // poll the active transcript while the chat is on screen.
