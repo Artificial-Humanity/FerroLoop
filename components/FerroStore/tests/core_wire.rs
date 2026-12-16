@@ -1,15 +1,18 @@
 //! Standalone Wire behavior at the persistence and migration boundaries.
 
-use fl_core::agent::{AgentRole, AreaRecord, RegisterAgentArgs};
+use fl_core::agent::{AgentRole, AreaRecord, RegisterAgentArgs, RegistryEvent, RegistryEventKind};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DURABLE_WIRE_RETENTION_MS, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs,
-    WireAddress,
+    WireAddress, WireDeliveryClaim, WireDeliveryRuntime,
 };
-use fl_core::ids::{MessageId, seq_iri};
-use fl_core::store::{AgentRegistry, MessageStore, StoreError};
+use fl_core::ids::{AgentId, MessageId, seq_iri};
+use fl_core::state::{
+    MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+};
+use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError};
 use fl_store::ferrostore::verify_redb_vs_ferrostore;
-use fl_store::{FerroStore, RedbStore, migrate_redb_to_ferrostore};
+use fl_store::{AnyStore, BackendKind, FerroStore, RedbStore, migrate_redb_to_ferrostore};
 use std::path::Path;
 
 fn args(n: u64, to: &str) -> SendWireArgs {
@@ -247,6 +250,166 @@ fn ferro_concurrent_send_once_and_claim_each_have_one_winner() {
     concurrent_send_and_claim(&FerroStore::open(dir.path().join("wire.fls")).unwrap());
 }
 
+fn exact_receipt_after_claim(store: AnyStore) -> Result<(), StoreError> {
+    let mut agent = store.register_agent(RegisterAgentArgs {
+        display_name: "Bea".into(),
+        email: None,
+        project: "project".into(),
+        role: AgentRole::Assistant,
+        extra_areas: vec![],
+        create_area: true,
+        replace: false,
+        at: At::from_unix_millis(1),
+        by: "owner".into(),
+    })?;
+    let (message, receipts) = store.send_wire_awaiting_daemon(args(1, "bea"))?;
+    let sent = &receipts[0];
+    assert!(store.claim_wire_delivery(sent)?);
+
+    // A peer aliases the sent ID to a new ID that sorts first in the Inbox.
+    let mut other = sent.clone();
+    other.recipient_id = seq_iri(2);
+    agent.id = AgentId(other.recipient_id.clone());
+    store.import_registry_events(&[RegistryEvent {
+        event_id: seq_iri(3),
+        at: At::from_unix_millis(11),
+        by: "owner".into(),
+        kind: RegistryEventKind::AgentUpsert(agent),
+    }])?;
+    let resolved = store
+        .get_agent(&AgentId(sent.recipient_id.clone()))?
+        .unwrap();
+    assert_eq!(resolved.id.iri(), &other.recipient_id);
+    let record = |id: &MessageId, recipient| {
+        store.update_wire_receipt_for_recipient_id(
+            id,
+            recipient,
+            DeliveryStatus::Delivered,
+            true,
+            At::from_unix_millis(12),
+        )
+    };
+    assert_eq!(record(&message.id, &other.recipient_id)?, None);
+    let missing = MessageId(seq_iri(4));
+    assert!(matches!(
+        record(&missing, &sent.recipient_id),
+        Err(StoreError::MessageNotFound(id)) if id == missing
+    ));
+    let report = store.import_wire_batch(&[], std::slice::from_ref(&other))?;
+    assert_eq!(report.imported_receipts, 1);
+    assert_eq!(
+        store.list_wire_receipts(&message.id)?,
+        [other.clone(), sent.clone()]
+    );
+
+    let updated = record(&message.id, &sent.recipient_id)?.unwrap();
+    assert_eq!(updated.message_id, message.id);
+    assert_eq!(updated.recipient_id, sent.recipient_id);
+    assert_eq!(updated.status, DeliveryStatus::Delivered);
+    assert_eq!(updated.attempts, 1);
+    assert_eq!(updated.updated_at, At::from_unix_millis(12));
+    assert_eq!(
+        store.list_wire_receipts(&message.id)?,
+        [other, updated.clone()]
+    );
+    assert_eq!(store.wire_receipts_after(2)?, [(3, updated)]);
+    assert!(!store.claim_wire_delivery(sent)?);
+    Ok(())
+}
+
+#[test]
+fn redb_records_the_claimed_recipient_despite_an_alias() -> Result<(), StoreError> {
+    let dir = tempfile::tempdir().unwrap();
+    exact_receipt_after_claim(RedbStore::open(&dir.path().join("wire.redb"))?.into())
+}
+
+#[test]
+fn ferro_records_the_claimed_recipient_despite_an_alias() -> Result<(), StoreError> {
+    let dir = tempfile::tempdir().unwrap();
+    exact_receipt_after_claim(FerroStore::open(dir.path().join("wire.fls"))?.into())
+}
+
+fn legacy_runtime_claim(backend: BackendKind) -> Result<(), StoreError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wire.redb");
+    let entry = RedbStore::open(&path)?.upsert_state(UpsertStateArgs {
+        scope: StateScope::Workspace,
+        slug: "route-bea".into(),
+        sensitivity: SensitivityPatch::Inherit,
+        payload: StatePayload::Runtime(RuntimeEntry {
+            value: 1.into(),
+            merge_mode: MergeMode::Conflict,
+        }),
+        at: At::from_unix_millis(1),
+        by: "owner".into(),
+    })?;
+    // Keep the same head, but store its index key with the legacy spelling.
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let mut keys = tx
+                .open_table(redb::TableDefinition::<(&str, &str, &str), &str>::new(
+                    "state_keys",
+                ))
+                .unwrap();
+            keys.remove(("workspace", "runtime", "route-bea"))
+                .unwrap()
+                .unwrap();
+            keys.insert(("workspace", "runtime", "ROUTE-BEA"), entry.id.as_str())
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let redb = RedbStore::open(&path)?;
+    let store = match backend {
+        BackendKind::Redb => AnyStore::from(redb),
+        BackendKind::Ferro => {
+            let ferro = FerroStore::open(dir.path().join("wire.fls"))?;
+            migrate_redb_to_ferrostore(&redb, &ferro)?;
+            AnyStore::from(ferro)
+        }
+    };
+    let (message, receipts) = store.send_wire_awaiting_daemon(args(1, "bea"))?;
+    let admissions = store.list_wire_delivery_admissions()?;
+    let mut runtime = WireDeliveryRuntime {
+        slug: "Route-Bea".into(),
+        head_revision: None,
+    };
+    assert_eq!(
+        store.claim_wire_delivery_if_runtime(&receipts[0], Some(&runtime))?,
+        WireDeliveryClaim::RuntimeChanged
+    );
+    assert_eq!(store.list_wire_delivery_admissions()?, admissions);
+    assert_eq!(
+        store.wire_unattempted_delivery_proofs(&[&message.id])?,
+        receipts
+    );
+    runtime.head_revision = Some(entry.head_revision);
+    assert_eq!(
+        store.claim_wire_delivery_if_runtime(&receipts[0], Some(&runtime))?,
+        WireDeliveryClaim::Claimed
+    );
+    assert!(store.list_wire_delivery_admissions()?.is_empty());
+    assert!(
+        store
+            .wire_unattempted_delivery_proofs(&[&message.id])?
+            .is_empty()
+    );
+    assert!(!store.claim_wire_delivery(&receipts[0])?);
+    Ok(())
+}
+
+#[test]
+fn redb_claim_checks_the_legacy_runtime_key() -> Result<(), StoreError> {
+    legacy_runtime_claim(BackendKind::Redb)
+}
+
+#[test]
+fn ferro_claim_checks_the_legacy_runtime_key() -> Result<(), StoreError> {
+    legacy_runtime_claim(BackendKind::Ferro)
+}
+
 #[test]
 fn on_disk_ferro_meets_the_message_store_contract() {
     fl_core::conformance::message_store(|| {
@@ -271,11 +434,8 @@ fn assert_receipt_failure_rolls_back(store: &impl MessageStore) {
     assert!(store.list_wire_receipts(&id).unwrap().is_empty());
 }
 
-#[test]
-fn receipt_journal_failure_rolls_back_both_engines() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("wire.redb");
-    drop(RedbStore::open(&path).unwrap());
+fn stores_with_full_receipt_journal(dir: &Path) -> [AnyStore; 2] {
+    let path = dir.join("wire.redb");
     {
         let db = redb::Database::open(&path).unwrap();
         let tx = db.begin_write().unwrap();
@@ -286,10 +446,46 @@ fn receipt_journal_failure_rolls_back_both_engines() {
         tx.commit().unwrap();
     }
     let redb = RedbStore::open(&path).unwrap();
-    let ferro = FerroStore::open(dir.path().join("wire.fls")).unwrap();
+    let ferro = FerroStore::open(dir.join("wire.fls")).unwrap();
     migrate_redb_to_ferrostore(&redb, &ferro).unwrap();
-    assert_receipt_failure_rolls_back(&redb);
-    assert_receipt_failure_rolls_back(&ferro);
+    [redb.into(), ferro.into()]
+}
+
+#[test]
+fn receipt_journal_failure_rolls_back_both_engines() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(RedbStore::open(&dir.path().join("wire.redb")).unwrap());
+    for store in stores_with_full_receipt_journal(dir.path()) {
+        assert_receipt_failure_rolls_back(&store);
+    }
+}
+
+#[test]
+fn exact_receipt_update_rolls_back_on_journal_failure() -> Result<(), StoreError> {
+    let dir = tempfile::tempdir().unwrap();
+    let redb = RedbStore::open(&dir.path().join("wire.redb"))?;
+    let (message, receipts) = redb.send_wire_awaiting_daemon(args(1, "bea"))?;
+    assert!(redb.claim_wire_delivery(&receipts[0])?);
+    drop(redb);
+    for store in stores_with_full_receipt_journal(dir.path()) {
+        let error = store
+            .update_wire_receipt_for_recipient_id(
+                &message.id,
+                &receipts[0].recipient_id,
+                DeliveryStatus::Delivered,
+                true,
+                At::from_unix_millis(11),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::Backend(ref detail) if detail.contains("overflow")),
+            "{error:?}"
+        );
+        assert_eq!(store.list_wire_receipts(&message.id)?, receipts);
+        assert_eq!(store.wire_receipts_after(0)?, [(1, receipts[0].clone())]);
+        assert!(!store.claim_wire_delivery(&receipts[0])?);
+    }
+    Ok(())
 }
 
 fn groups<S: MessageStore + AgentRegistry>(store: S) {

@@ -11,12 +11,12 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
-use fl_core::state::{StateConcern, StateEntry, StateError, StateScope, validate_slug};
+use fl_core::state::{StateError, validate_slug};
 use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshot};
 use redb::{ReadOnlyTable, ReadableTable, TableDefinition, TableHandle};
 use std::collections::BTreeSet;
 
-use crate::state::{AGENT_BY_NAME, AGENTS, AREAS, STATE_ENTRIES, STATE_KEYS};
+use crate::state::{AGENT_BY_NAME, AGENTS, AREAS};
 use crate::{
     ALIASES, FORMAT_WITH_WIRE, IDS, META, RedbStore, backend, decode, json_at, locate_in, mint,
     raise_format,
@@ -414,6 +414,20 @@ impl RedbStore {
             .insert(seq, json.as_str())
             .map_err(backend)?;
         Ok(())
+    }
+
+    fn put_wire_receipt_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        key: (&str, &str),
+        receipt: &DeliveryReceipt,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(receipt).map_err(backend)?;
+        tx.open_table(WIRE_INBOX)
+            .map_err(backend)?
+            .insert(key, json.as_str())
+            .map_err(backend)?;
+        self.append_wire_receipt_in(tx, receipt)
     }
 
     fn all_agents_in_wtx(
@@ -833,24 +847,9 @@ impl RedbStore {
         slug: &str,
     ) -> Result<Option<RevisionId>, StoreError> {
         let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
-        let keys = tx.open_table(STATE_KEYS).map_err(backend)?;
-        let workspace = StateScope::Workspace.as_wire();
-        let key = (
-            workspace.as_str(),
-            StateConcern::Runtime.as_wire(),
-            slug.as_str(),
-        );
-        let Some(id) = keys.get(key).map_err(backend)? else {
-            return Ok(None);
-        };
-        let iri = Iri::parse(id.value()).map_err(decode)?;
-        let (primary, kind) = self.locate_for_write(tx, &iri)?;
-        if kind != Kind::State {
-            return Ok(None);
-        }
-        let entry: Option<StateEntry> =
-            json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, &primary)?;
-        Ok(entry.map(|e| e.head_revision))
+        Ok(self
+            .authority_state_in(tx, &slug)?
+            .map(|entry| entry.head_revision))
     }
 }
 
@@ -1359,31 +1358,44 @@ impl MessageStore for RedbStore {
             return Ok(None);
         };
 
-        let attempts = if increment_attempts {
-            existing.attempts.saturating_add(1)
-        } else {
-            existing.attempts
-        };
-        let incoming = DeliveryReceipt {
-            message_id: existing.message_id.clone(),
-            recipient_id: existing.recipient_id.clone(),
-            recipient_name: existing.recipient_name.clone(),
-            status,
-            attempts,
-            updated_at: at.clone(),
-            acked_at: if status == DeliveryStatus::Acked {
-                Some(at)
-            } else {
-                None
-            },
-        };
-        let merged = existing.merge(&incoming);
-        let json = serde_json::to_string(&merged).map_err(backend)?;
-        tx.open_table(WIRE_INBOX)
+        let merged = existing.with_status_update(status, increment_attempts, at);
+        self.put_wire_receipt_in(&tx, (rec_key.as_str(), message_id.as_str()), &merged)?;
+        tx.commit().map_err(backend)?;
+        Ok(Some(merged))
+    }
+
+    fn update_wire_receipt_for_recipient_id(
+        &self,
+        message_id: &MessageId,
+        recipient_id: &Iri,
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        if tx
+            .open_table(WIRE_MESSAGES)
             .map_err(backend)?
-            .insert((rec_key.as_str(), message_id.as_str()), json.as_str())
-            .map_err(backend)?;
-        self.append_wire_receipt_in(&tx, &merged)?;
+            .get(message_id.as_str())
+            .map_err(backend)?
+            .is_none()
+        {
+            return Err(StoreError::MessageNotFound(message_id.clone()));
+        }
+        let key = (recipient_id.as_str(), message_id.as_str());
+        let existing: DeliveryReceipt = {
+            let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
+            let Some(row) = inbox.get(key).map_err(backend)? else {
+                return Ok(None);
+            };
+            serde_json::from_str(row.value()).map_err(decode)?
+        };
+        if &existing.recipient_id != recipient_id || &existing.message_id != message_id {
+            return Err(decode("Wire receipt does not match its Inbox key"));
+        }
+        let merged = existing.with_status_update(status, increment_attempts, at);
+        raise_format(&tx, FORMAT_WITH_WIRE)?;
+        self.put_wire_receipt_in(&tx, key, &merged)?;
         tx.commit().map_err(backend)?;
         Ok(Some(merged))
     }

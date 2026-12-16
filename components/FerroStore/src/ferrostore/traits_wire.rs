@@ -2,10 +2,9 @@
 
 use super::FerroStore;
 use super::doc::{
-    self, AGENT_BY_NAME, AGENTS, AREAS, IDS, NEXT_WIRE_MSG_SEQ, NEXT_WIRE_RCPT_SEQ, STATE_ENTRIES,
-    STATE_KEYS, WIRE_AWAITING_DAEMON, WIRE_AWAITING_HOSTED, WIRE_CLAIMED_HOSTED, WIRE_INBOX,
-    WIRE_MESSAGES, WIRE_MSG_LOG, WIRE_MSG_SEQ, WIRE_PEER_INBOX_ONLY, WIRE_RCPT_LOG, WIRE_REPLIES,
-    WIRE_THREADS,
+    self, AGENT_BY_NAME, AGENTS, AREAS, IDS, NEXT_WIRE_MSG_SEQ, NEXT_WIRE_RCPT_SEQ,
+    WIRE_AWAITING_DAEMON, WIRE_AWAITING_HOSTED, WIRE_CLAIMED_HOSTED, WIRE_INBOX, WIRE_MESSAGES,
+    WIRE_MSG_LOG, WIRE_MSG_SEQ, WIRE_PEER_INBOX_ONLY, WIRE_RCPT_LOG, WIRE_REPLIES, WIRE_THREADS,
 };
 use crate::ferrowire::{
     DeliveryMarker, DeliveryState, PreparedWireSend, ResolvedWireSend, SendMode,
@@ -21,7 +20,7 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
-use fl_core::state::{StateConcern, StateEntry, StateScope, validate_slug};
+use fl_core::state::validate_slug;
 use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshot};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +89,16 @@ fn append_wire_receipt(txn: &mut super::Txn, rcpt: &DeliveryReceipt) -> Result<(
     let seq = doc::bump_meta(txn, NEXT_WIRE_RCPT_SEQ)?;
     doc::put_json(txn, WIRE_RCPT_LOG, &doc::key_u64(seq), rcpt)?;
     Ok(())
+}
+
+fn put_wire_receipt(
+    txn: &mut super::Txn,
+    key: &str,
+    receipt: &DeliveryReceipt,
+) -> Result<(), StoreError> {
+    doc::raise_format(txn, FORMAT_WITH_WIRE)?;
+    doc::put_json(txn, WIRE_INBOX, key, receipt)?;
+    append_wire_receipt(txn, receipt)
 }
 
 fn recipient_candidates(
@@ -217,20 +226,9 @@ impl FerroStore {
         slug: &str,
     ) -> Result<Option<RevisionId>, StoreError> {
         let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
-        let key = doc::triple(
-            &StateScope::Workspace.as_wire(),
-            StateConcern::Runtime.as_wire(),
-            &slug,
-        );
-        let Some(id) = doc::get_json::<String>(txn, STATE_KEYS, &key)? else {
-            return Ok(None);
-        };
-        let (target, kind) = doc::locate(txn, &self.label, &Iri::parse(&id).map_err(decode)?)?;
-        if kind != Kind::State {
-            return Ok(None);
-        }
-        let entry = doc::get_json::<StateEntry>(txn, STATE_ENTRIES, target.as_str())?;
-        Ok(entry.map(|e| e.head_revision))
+        Ok(self
+            .authority_state_in(txn, &slug)?
+            .map(|entry| entry.head_revision))
     }
 }
 
@@ -554,33 +552,33 @@ impl MessageStore for FerroStore {
             let Some((rec_key, existing)) = matched else {
                 return Ok(None);
             };
-            doc::raise_format(txn, FORMAT_WITH_WIRE)?;
-            let attempts = if increment_attempts {
-                existing.attempts.saturating_add(1)
-            } else {
-                existing.attempts
+            let merged = existing.with_status_update(status, increment_attempts, at.clone());
+            put_wire_receipt(txn, &doc::pair(&rec_key, message_id.as_str()), &merged)?;
+            Ok(Some(merged))
+        })
+    }
+
+    fn update_wire_receipt_for_recipient_id(
+        &self,
+        message_id: &MessageId,
+        recipient_id: &Iri,
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        let key = doc::pair(recipient_id.as_str(), message_id.as_str());
+        self.with_write(|txn| {
+            if txn.get(WIRE_MESSAGES, message_id.as_str()).is_none() {
+                return Err(StoreError::MessageNotFound(message_id.clone()));
+            }
+            let Some(existing) = doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)? else {
+                return Ok(None);
             };
-            let incoming = DeliveryReceipt {
-                message_id: existing.message_id.clone(),
-                recipient_id: existing.recipient_id.clone(),
-                recipient_name: existing.recipient_name.clone(),
-                status,
-                attempts,
-                updated_at: at.clone(),
-                acked_at: if status == DeliveryStatus::Acked {
-                    Some(at.clone())
-                } else {
-                    None
-                },
-            };
-            let merged = existing.merge(&incoming);
-            doc::put_json(
-                txn,
-                WIRE_INBOX,
-                &doc::pair(&rec_key, message_id.as_str()),
-                &merged,
-            )?;
-            append_wire_receipt(txn, &merged)?;
+            if &existing.recipient_id != recipient_id || &existing.message_id != message_id {
+                return Err(decode("Wire receipt does not match its Inbox key"));
+            }
+            let merged = existing.with_status_update(status, increment_attempts, at.clone());
+            put_wire_receipt(txn, &key, &merged)?;
             Ok(Some(merged))
         })
     }
