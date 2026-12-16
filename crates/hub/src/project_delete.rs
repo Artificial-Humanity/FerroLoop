@@ -838,8 +838,37 @@ pub(crate) fn delete_project_in<'a, W>(
     actor: impl Into<DeleteActor<'a>>,
     ctx: &DeleteContext<'_>,
     env_home: Option<PathBuf>,
-    mut open_workspace: impl FnMut() -> Result<W, InitError>,
+    open_workspace: impl FnMut() -> Result<W, InitError>,
     mut clear_queue: impl FnMut(&str),
+) -> Result<DeleteOutcome, DeleteError>
+where
+    W: Deref<Target = AnyStore>,
+{
+    delete_project_with_cleanup(
+        slug,
+        req,
+        actor,
+        ctx,
+        env_home,
+        open_workspace,
+        |_, event| {
+            if let lifecycle::TeardownQueueCleanup::Key(key) = event {
+                clear_queue(key);
+            }
+        },
+    )
+}
+
+/// The Hub also needs the verified teardown owner. A queue key alone can
+/// identify a different session when interpreted as a native model ID.
+pub(crate) fn delete_project_with_cleanup<'a, W>(
+    slug: &str,
+    req: &DeleteRequest,
+    actor: impl Into<DeleteActor<'a>>,
+    ctx: &DeleteContext<'_>,
+    env_home: Option<PathBuf>,
+    mut open_workspace: impl FnMut() -> Result<W, InitError>,
+    mut clear_queue: impl FnMut(&SessionTarget, lifecycle::TeardownQueueCleanup<'_>),
 ) -> Result<DeleteOutcome, DeleteError>
 where
     W: Deref<Target = AnyStore>,
@@ -917,7 +946,7 @@ fn delete_project_fenced<W>(
     ctx: &DeleteContext<'_>,
     env_home: Option<PathBuf>,
     mut open_workspace: impl FnMut() -> Result<W, InitError>,
-    mut clear_queue: impl FnMut(&str),
+    mut clear_queue: impl FnMut(&SessionTarget, lifecycle::TeardownQueueCleanup<'_>),
 ) -> Result<DeleteOutcome, DeleteError>
 where
     W: Deref<Target = AnyStore>,
@@ -1180,13 +1209,13 @@ where
     } else if req.decommission_agents {
         for agent in &agents {
             let done = SessionTarget::resolve(&*ws, &agent.name_key, None).and_then(|target| {
-                lifecycle::teardown_session(
+                lifecycle::teardown_session_with_queue_cleanup(
                     &*ws,
                     ctx.lifecycle,
                     &target,
                     by,
                     caller,
-                    &mut clear_queue,
+                    |event| clear_queue(&target, event),
                 )
             });
             done.map_err(|e| {

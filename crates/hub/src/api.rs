@@ -10829,14 +10829,11 @@ fn handle_post_session_spin_up(
     }
     let persona = payload.persona.clone();
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
-        // A pending persona can be another session's unsaved native ID.
-        // Scan before launch, outside the store and model locks.
-        let sessions = if state.model_overrides().has_pending(&persona) {
-            let snap = crate::discovery::snapshot_discovery_names(&*state.open_store()?);
-            lookup_sessions(&snap, state.route_files())
-        } else {
-            Vec::new()
-        };
+        // A public choice can arrive during launch, and this persona can be
+        // another session's unsaved native ID. Capture lookup-only discovery
+        // before routes change, outside both locks, without model or quota probes.
+        let snap = crate::discovery::snapshot_discovery_names(&*state.open_store()?);
+        let sessions = lookup_sessions(&snap, state.route_files());
         let store = state.open_store().map_err(LifecycleError::from)?;
         // Include aliases that an intervening sessions poll has already bound.
         let targets = state.saved_model_targets(&store);
@@ -10856,6 +10853,12 @@ fn handle_post_session_spin_up(
             authority.actor_name(),
             caller,
             |out| {
+                #[cfg(test)]
+                BEFORE_SPIN_UP_MODEL_PUBLISH.with_borrow_mut(|hook| {
+                    if let Some(publish) = hook.take() {
+                        publish();
+                    }
+                });
                 // A pending persona can bind to a pre-launch ID (including a
                 // webhook). Invalidate that choice even on a model-less launch.
                 let mut overrides = state.model_overrides_for(&sessions);
@@ -10901,6 +10904,8 @@ thread_local! {
     static BEFORE_LIFECYCLE_ARTIFACT_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     pub(crate) static BEFORE_REMODEL_STORE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    pub(crate) static BEFORE_SPIN_UP_MODEL_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
 }
 

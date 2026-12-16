@@ -1445,7 +1445,21 @@ impl HubState {
     /// A session that is cleared, reforged, spun up or torn down no longer runs the model the
     /// operator chose for its previous run, so the override must not mask what it reports now.
     pub fn clear_session_model_override(&self, key: &str) {
-        self.clear_route_model_override(key, None);
+        self.model_overrides().request_clear(key);
+        self.resolve_pending_model_clears();
+    }
+
+    // A caller can hold the workspace guard itself. Never wait for it or take
+    // the store while holding the model mutex. If busy, the next public read
+    // or discovery binding completes the clear using its publication cutoff.
+    fn resolve_pending_model_clears(&self) {
+        if !self.model_overrides().has_pending_clears() {
+            return;
+        }
+        if let Ok(store) = self.try_open_lifecycle_store() {
+            let targets = self.saved_model_targets(&store);
+            self.model_overrides().resolve_saved(&targets);
+        }
     }
 
     // Resolve ownership before a launch or teardown changes the route file.
@@ -1464,25 +1478,24 @@ impl HubState {
     }
 
     fn clear_route_model_override(&self, id: &str, selected: Option<(&str, &str)>) {
+        let Some((vendor, name)) = selected else {
+            return self.clear_session_model_override(id);
+        };
         if self.model_overrides().is_empty() {
             return;
         }
-        // A reset already verified its route. For a public key, leave publication
-        // order intact when the store cannot distinguish a native ID from a persona.
+        // A reset already verified its route.
         let store = self.try_open_lifecycle_store().ok();
         let targets = store.as_ref().map(|store| self.saved_model_targets(store));
         let mut overrides = self.model_overrides();
-        if let Some((vendor, name)) = selected {
-            if let Some(targets) = targets {
-                overrides.resolve_saved(&targets);
-            }
-            overrides.clear_route(vendor, name, id);
-        } else if let Some(targets) = targets {
-            overrides.clear_saved(id, &targets);
+        if let Some(targets) = targets {
+            overrides.resolve_saved(&targets);
         }
+        overrides.clear_route(vendor, name, id);
     }
 
     pub fn session_model_override(&self, session_id: &str) -> Option<ModelOverride> {
+        self.resolve_pending_model_clears();
         self.model_overrides().get(session_id).cloned()
     }
 

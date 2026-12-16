@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 
 use crate::api::{HttpRequest, HttpResponse, hub_home_dir, percent_decode};
 use crate::auth::HubAuthority;
+use crate::lifecycle::TeardownQueueCleanup;
 use crate::project_delete::{
-    DeleteActor, DeleteContext, DeleteError, DeleteRequest, delete_project_in,
+    DeleteActor, DeleteContext, DeleteError, DeleteRequest, delete_project_with_cleanup,
     locate_workspace_roots,
 };
 use crate::project_hierarchy::HierarchyProjection;
@@ -464,7 +465,7 @@ pub(crate) fn handle_delete_project(
     // Decommission calls the cleanup hook while the workspace guard is held.
     // Capture the route owners with that guard before teardown removes routes.
     let model_targets = std::cell::RefCell::new(Vec::new());
-    let result = delete_project_in(
+    let result = delete_project_with_cleanup(
         &slug,
         &body,
         DeleteActor::Owner(authority.actor_name()),
@@ -479,11 +480,20 @@ pub(crate) fn handle_delete_project(
             }
             Ok(store)
         },
-        |key| {
-            state.clear_session_prompt_queue(key);
-            state
-                .model_overrides()
-                .clear_saved(key, &model_targets.borrow());
+        |target, cleanup| match cleanup {
+            TeardownQueueCleanup::Started { vendor, persona } => {
+                state
+                    .model_overrides()
+                    .take_hosted(vendor, persona, &model_targets.borrow());
+            }
+            TeardownQueueCleanup::Key(key) => {
+                state.clear_session_prompt_queue(key);
+                state.model_overrides().take_supervisor_thread(
+                    target,
+                    key,
+                    &model_targets.borrow(),
+                );
+            }
         },
     );
     match result {

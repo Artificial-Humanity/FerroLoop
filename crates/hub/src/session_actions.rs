@@ -2,7 +2,7 @@
 //! not need the HTTP layer: input validation, the in-memory model override, and the interrupt
 //! dispatch. The handlers live in `api.rs`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub use ferrohost_claude_terminal::{effort_command, model_command};
 pub use ferrohost_grok_terminal::context_window_command;
@@ -95,8 +95,9 @@ pub(crate) struct PublishedModel {
     choice: ModelOverride,
     // Public choices can also apply to live sessions without a hosted record.
     from_record: bool,
-    // The last known native alias of a hosted slot, even when its route is absent.
-    native_id: Option<String>,
+    // Keep the other end of a discovered ID/slot binding on either choice.
+    // An exact choice can be the only one in memory after a Hub restart.
+    alias: Option<ModelOverrideKey>,
 }
 
 /// Persisted settings have one slot per vendor and persona, independent of discovery.
@@ -106,19 +107,27 @@ pub(crate) struct PublishedModel {
 pub(crate) struct ModelOverrides {
     order: u64,
     choices: BTreeMap<ModelOverrideKey, PublishedModel>,
+    // The last publication visible to each public clear awaiting discovery.
+    pending_clears: BTreeMap<String, u64>,
 }
 
 impl ModelOverrides {
-    fn publish(&mut self, key: ModelOverrideKey, choice: ModelOverride, native_id: Option<String>) {
+    fn publish(
+        &mut self,
+        key: ModelOverrideKey,
+        choice: ModelOverride,
+        alias: Option<ModelOverrideKey>,
+    ) {
         self.order += 1;
         let from_record = matches!(key, ModelOverrideKey::Hosted(_));
+        let alias = alias.or_else(|| self.choices.get(&key)?.alias.clone());
         self.choices.insert(
             key,
             PublishedModel {
                 order: self.order,
                 choice,
                 from_record,
-                native_id,
+                alias,
             },
         );
     }
@@ -141,16 +150,29 @@ impl ModelOverrides {
         self.choices.is_empty()
     }
 
-    pub(crate) fn has_pending(&self, persona: &str) -> bool {
-        self.choices.contains_key(&ModelOverrideKey::Unqualified(
-            persona.trim().to_ascii_lowercase(),
-        ))
+    pub(crate) fn request_clear(&mut self, key: &str) {
+        if !self.is_empty() {
+            self.pending_clears.insert(key.to_owned(), self.order);
+        }
     }
 
-    fn remove_native(&mut self, id: &str) {
-        self.choices.remove(&ModelOverrideKey::Id(id.to_owned()));
-        self.choices
-            .remove(&ModelOverrideKey::Unqualified(id.to_owned()));
+    pub(crate) fn has_pending_clears(&self) -> bool {
+        !self.pending_clears.is_empty()
+    }
+
+    fn remove_through(&mut self, key: ModelOverrideKey, through: u64) {
+        if self
+            .choices
+            .get(&key)
+            .is_some_and(|entry| entry.order <= through)
+        {
+            self.choices.remove(&key);
+        }
+    }
+
+    fn remove_native(&mut self, id: &str, through: u64) {
+        self.remove_through(ModelOverrideKey::Id(id.to_owned()), through);
+        self.remove_through(ModelOverrideKey::Unqualified(id.to_owned()), through);
     }
 
     pub(crate) fn replace_hosted(
@@ -166,7 +188,7 @@ impl ModelOverrides {
             .map(str::to_owned);
         self.choices.remove(&key);
         if let Some(id) = &native {
-            self.remove_native(id);
+            self.remove_native(id, self.order);
         }
         self.choices
             .remove(&ModelOverrideKey::Unqualified(persona.to_ascii_lowercase()));
@@ -174,7 +196,7 @@ impl ModelOverrides {
             "{vendor}:{persona}"
         )));
         if let Some(choice) = choice {
-            self.publish(key, choice, native);
+            self.publish(key, choice, native.map(ModelOverrideKey::Id));
         }
     }
 
@@ -228,26 +250,32 @@ impl ModelOverrides {
                 self.insert_if_newer(typed, choice);
             }
         }
-        // Remember a missing route, but never keep an ID now seen on another
-        // owner, even when the successor has no hosted choice of its own.
-        let observed: BTreeSet<_> = sessions.iter().map(|s| s.id).collect();
-        for entry in self.choices.values_mut() {
-            if entry
-                .native_id
-                .as_deref()
-                .is_some_and(|id| observed.contains(id))
+        // Preserve a missing route, but invalidate both directions on rebind,
+        // even when the new owner has no choice of its own.
+        let mut observed = BTreeMap::new();
+        for session in &sessions {
+            let id = ModelOverrideKey::Id(session.id.to_owned());
+            let hosted = session
+                .persona
+                .map(|name| ModelOverrideKey::hosted(session.vendor, name));
+            if let Some(slot) = &hosted {
+                observed.insert(slot.clone(), Some(id.clone()));
+            }
+            observed.insert(id, hosted);
+        }
+        for (key, entry) in &mut self.choices {
+            if let Some(alias) = observed.get(key) {
+                entry.alias = alias.clone();
+            } else if entry
+                .alias
+                .as_ref()
+                .is_some_and(|other| observed.contains_key(other))
             {
-                entry.native_id = None;
+                entry.alias = None;
             }
         }
-        for session in sessions {
-            if let Some(name) = session.persona
-                && let Some(entry) = self
-                    .choices
-                    .get_mut(&ModelOverrideKey::hosted(session.vendor, name))
-            {
-                entry.native_id = Some(session.id.to_owned());
-            }
+        for (key, through) in std::mem::take(&mut self.pending_clears) {
+            self.clear_bound(&key, &sessions, through);
         }
     }
 
@@ -260,19 +288,27 @@ impl ModelOverrides {
         matches.next().is_none().then_some(key)
     }
 
-    fn by_native(&self, id: &str) -> Option<&ModelOverrideKey> {
+    fn alias(&self, key: &ModelOverrideKey) -> Option<&ModelOverrideKey> {
         let mut matches = self
             .choices
             .iter()
-            .filter_map(|(key, entry)| (entry.native_id.as_deref() == Some(id)).then_some(key));
-        let key = matches.next()?;
-        matches.next().is_none().then_some(key)
+            .filter_map(|(other, entry)| (entry.alias.as_ref() == Some(key)).then_some(other));
+        let alias = matches
+            .next()
+            .or_else(|| self.choices.get(key)?.alias.as_ref())?;
+        matches.next().is_none().then_some(alias)
+    }
+
+    fn by_native(&self, id: &str) -> Option<&ModelOverrideKey> {
+        self.alias(&ModelOverrideKey::Id(id.to_owned()))
     }
 
     // A remembered ID is usable only if it still points back to this slot alone.
     fn native_alias(&self, key: &ModelOverrideKey) -> Option<&str> {
-        let id = self.choices.get(key)?.native_id.as_deref()?;
-        (self.by_native(id) == Some(key)).then_some(id)
+        let ModelOverrideKey::Id(id) = self.alias(key)? else {
+            return None;
+        };
+        (self.by_native(id) == Some(key)).then_some(id.as_str())
     }
 
     fn route_slot(&self, vendor: &str, persona: &str) -> Option<ModelOverrideKey> {
@@ -288,15 +324,14 @@ impl ModelOverrides {
     // A temporarily missing route can still have an exact choice made since
     // the last hosted write. Only use the alias already bound by discovery.
     fn hosted_choice(&self, key: &ModelOverrideKey) -> Option<&PublishedModel> {
-        let hosted = self.choices.get(key)?;
+        let hosted = self.choices.get(key);
         let native = self
             .native_alias(key)
             .and_then(|id| self.choices.get(&ModelOverrideKey::Id(id.to_owned())));
-        Some(
-            native
-                .filter(|entry| entry.order > hosted.order)
-                .unwrap_or(hosted),
-        )
+        hosted
+            .into_iter()
+            .chain(native)
+            .max_by_key(|entry| entry.order)
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&ModelOverride> {
@@ -366,10 +401,9 @@ impl ModelOverrides {
             .collect()
     }
 
-    pub(crate) fn clear_saved(&mut self, key: &str, targets: &[(String, String, VendorRoute)]) {
-        self.resolve_saved(targets);
-        if let Some((_, name, route)) = targets.iter().find(|(id, _, _)| id == key) {
-            self.clear_route(route.canonical_vendor(), name, key);
+    fn clear_bound(&mut self, key: &str, targets: &[ModelRoute<'_>], through: u64) {
+        if let Some(route) = targets.iter().find(|route| route.id == key) {
+            self.clear_route_through(route.vendor, route.persona, key, through);
             return;
         }
         // An exact native ID wins even when another persona has this spelling.
@@ -377,30 +411,36 @@ impl ModelOverrides {
         let mut owner = self.by_native(key).cloned();
         if owner.is_none() && !self.choices.contains_key(&id) {
             // A webhook persona binds directly to its native ID, without a hosted slot.
-            let mut named = targets
-                .iter()
-                .filter(|(_, name, _)| name.eq_ignore_ascii_case(key));
-            if let (Some((native, name, route)), None) = (named.next(), named.next()) {
-                self.clear_route(route.canonical_vendor(), name, native);
+            let mut named = targets.iter().filter(|route| {
+                route
+                    .persona
+                    .is_some_and(|name| name.eq_ignore_ascii_case(key))
+            });
+            if let (Some(route), None) = (named.next(), named.next()) {
+                self.clear_route_through(route.vendor, route.persona, route.id, through);
                 return;
             }
             owner = ModelOverrideKey::qualified(key)
-                .filter(|key| self.choices.contains_key(key))
+                .filter(|key| self.hosted_choice(key).is_some())
                 .or_else(|| self.by_persona(&key.to_ascii_lowercase()).cloned());
         }
-        self.remove_native(key);
+        self.remove_native(key, through);
         if let Some(hosted) = owner {
             if let Some(native) = self.native_alias(&hosted).map(str::to_owned) {
-                self.remove_native(&native);
+                self.remove_native(&native, through);
             }
-            self.choices.remove(&hosted);
+            self.remove_through(hosted, through);
         }
     }
 
     pub(crate) fn clear_route(&mut self, vendor: &str, persona: &str, id: &str) {
-        self.remove_native(id);
-        if let Some(key) = self.route_slot(vendor, persona) {
-            self.choices.remove(&key);
+        self.clear_route_through(vendor, Some(persona), id, self.order);
+    }
+
+    fn clear_route_through(&mut self, vendor: &str, persona: Option<&str>, id: &str, through: u64) {
+        self.remove_native(id, through);
+        if let Some(key) = persona.and_then(|name| self.route_slot(vendor, name)) {
+            self.remove_through(key, through);
         }
     }
 
