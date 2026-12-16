@@ -5326,28 +5326,41 @@ fn handle_post_session_interrupt(
     HttpResponse::json(200, data)
 }
 
-#[derive(PartialEq, Eq)]
-struct ModelFileStamp {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    changed: (i64, i64),
+fn model_session_digest(mut input: impl Read, muse: bool) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+
+    let mut digest = Sha256::new();
+    if muse {
+        // Pinned Wire checks 20 lines for ID/cwd, 50 for persona, and 200
+        // for a subagent system message. Even a single row can be large.
+        let mut reader = BufReader::new(input);
+        let mut remaining = 200;
+        while remaining > 0 {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            let len = match chunk.iter().position(|&byte| byte == b'\n') {
+                Some(end) => {
+                    remaining -= 1;
+                    end + 1
+                }
+                None => chunk.len(),
+            };
+            digest.update(&chunk[..len]);
+            reader.consume(len);
+        }
+    } else {
+        std::io::copy(&mut input, &mut digest)?;
+    }
+    Ok(digest.finalize().into())
 }
 
 // An offline scan can hide a live Claude registration behind a dead PID,
 // and Wire only consults XDG_DATA_HOME for Muse during host discovery.
-// Compare the individual inputs without reading or storing transcript text.
-fn model_session_files(
-    home: &Path,
-    xdg_data_home: Option<&Path>,
-) -> std::io::Result<BTreeMap<PathBuf, ModelFileStamp>> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-
+// Compare readable registrations by path and content, independent of timestamps.
+fn model_session_files(home: &Path, xdg_data_home: Option<&Path>) -> BTreeMap<PathBuf, [u8; 32]> {
     let mut dirs = vec![(home.join(".claude/sessions"), "json")];
     if let Some(data) = xdg_data_home
         && data != home.join(".local/share")
@@ -5356,41 +5369,28 @@ fn model_session_files(
     }
     let mut files = BTreeMap::new();
     for (dir, extension) in dirs {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
         };
-        for entry in entries {
-            let path = entry?.path();
+        for entry in entries.flatten() {
+            let path = entry.path();
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
             if path.extension().is_none_or(|ext| ext != extension)
                 || (extension == "json" && stem.parse::<u32>().is_err())
+                || !path.is_file()
             {
                 continue;
             }
-            let meta = fs::metadata(&path)?;
-            if !meta.is_file() {
-                return Err(std::io::ErrorKind::InvalidData.into());
+            if let Ok(file) = fs::File::open(&path)
+                && let Ok(digest) = model_session_digest(file, extension == "jsonl")
+            {
+                files.insert(path, digest);
             }
-            files.insert(
-                path,
-                ModelFileStamp {
-                    len: meta.len(),
-                    modified: meta.modified()?,
-                    #[cfg(unix)]
-                    device: meta.dev(),
-                    #[cfg(unix)]
-                    inode: meta.ino(),
-                    #[cfg(unix)]
-                    changed: (meta.ctime(), meta.ctime_nsec()),
-                },
-            );
         }
     }
-    Ok(files)
+    files
 }
 
 // With an explicit home Wire reads files without probing loopback ports.
@@ -5399,34 +5399,29 @@ fn model_session_files(
 struct ModelFileSnapshot<'a> {
     home: &'a Path,
     xdg_data_home: Option<&'a Path>,
-    files: BTreeMap<PathBuf, ModelFileStamp>,
+    files: BTreeMap<PathBuf, [u8; 32]>,
     at: fl_core::At,
     routes: RouteTable,
 }
 
 impl<'a> ModelFileSnapshot<'a> {
-    fn capture(
-        home: &'a Path,
-        xdg_data_home: Option<&'a Path>,
-        mut routes: RouteTable,
-    ) -> std::io::Result<Self> {
-        let files = model_session_files(home, xdg_data_home)?;
+    fn capture(home: &'a Path, xdg_data_home: Option<&'a Path>, mut routes: RouteTable) -> Self {
+        let files = model_session_files(home, xdg_data_home);
         let at = stamp::now();
         routes.discover_routes(Some(home), at.clone());
-        Ok(Self {
+        Self {
             home,
             xdg_data_home,
             files,
             at,
             routes,
-        })
+        }
     }
 
     fn unchanged(&self, mut routes: RouteTable) -> bool {
         routes.discover_routes(Some(self.home), self.at.clone());
         self.routes.entries == routes.entries
-            && model_session_files(self.home, self.xdg_data_home)
-                .is_ok_and(|files| files == self.files)
+            && model_session_files(self.home, self.xdg_data_home) == self.files
     }
 }
 
@@ -5583,12 +5578,8 @@ pub(crate) fn handle_post_session_model_with(
             json!({ "error": format!("unknown session `{trimmed}`") }),
         )
     };
-    let Ok(files) = shared_home
-        .map(|home| ModelFileSnapshot::capture(home, xdg_data_home, saved.clone()))
-        .transpose()
-    else {
-        return unknown();
-    };
+    let files =
+        shared_home.map(|home| ModelFileSnapshot::capture(home, xdg_data_home, saved.clone()));
     let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
         &snap,
         state.config.home_override.as_deref(),
@@ -7143,6 +7134,23 @@ mod tests {
     use super::*;
     use fl_core::at::At;
     use fl_core::ids::{RevisionId, StateId, seq_iri};
+
+    #[test]
+    fn model_session_digest_distinguishes_equal_length_rewrites_without_file_stamps() {
+        // Exercise a long Muse line and a Claude ID past line 200 in memory.
+        for muse in [false, true] {
+            let padding = if muse {
+                " ".repeat(16 * 1024)
+            } else {
+                "\n".repeat(201)
+            };
+            let digest = |id: &str| {
+                let json = format!(r#"{padding}{{"sessionId":"{id}"}}"#);
+                model_session_digest(json.as_bytes(), muse).unwrap()
+            };
+            assert_ne!(digest("one"), digest("two"));
+        }
+    }
 
     fn memory_entry(n: u64, slug: &str, body: &str, sensitive: bool) -> StateEntry {
         StateEntry {

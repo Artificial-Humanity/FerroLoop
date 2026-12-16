@@ -9290,6 +9290,35 @@ mod tests {
     }
 
     #[test]
+    fn model_endpoint_ignores_unrelated_unreadable_session_entries() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", agy_model_route("one", 1));
+        let home = tmp.path().join("host");
+        let data = tmp.path().join("data");
+        for (dir, ext) in [
+            (home.join(".claude/sessions"), "json"),
+            (data.join("muse/sessions"), "jsonl"),
+        ] {
+            fs::create_dir_all(dir.join(format!("42.{ext}"))).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("missing", dir.join(format!("43.{ext}"))).unwrap();
+        }
+        let response = shared_model_change(&state, "one", &home, Some(&data));
+        assert_eq!(response.status, 200);
+        assert_eq!(state.session_model_override("one").unwrap().model, "chosen");
+    }
+
+    fn rewrite_same_size_and_mtime(path: &Path, text: &str) {
+        let before = path.metadata().unwrap();
+        assert_eq!(before.len(), text.len() as u64);
+        fs::write(path, text).unwrap();
+        let stamp = before.modified().unwrap();
+        fs::File::open(path).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), stamp);
+    }
+
+    #[test]
     fn model_endpoint_rechecks_shared_claude_files_in_either_order() {
         for masked in [false, true] {
             let tmp = TempDir::new().unwrap();
@@ -9326,7 +9355,7 @@ mod tests {
             fs::hard_link(&file, visible.join(format!("{live}.json"))).unwrap();
             api::BEFORE_MODEL_UPDATE.with(|slot| {
                 slot.replace(Some(Box::new(move || {
-                    fs::write(file, entry("replacement")).unwrap();
+                    rewrite_same_size_and_mtime(&file, &entry("two"));
                 })));
             });
             let response = shared_model_change(&state, "one", &home, None);
@@ -9338,7 +9367,11 @@ mod tests {
 
     #[test]
     fn model_endpoint_rechecks_shared_muse_files_in_custom_data_home() {
-        for replace in [false, true] {
+        use std::io::Write;
+
+        for change in [
+            "none", "rewrite", "rename", "line 200", "append", "add", "remove",
+        ] {
             let tmp = TempDir::new().unwrap();
             let state = test_hub_state(&tmp);
             let mut body = spin_up_body("ada");
@@ -9349,28 +9382,47 @@ mod tests {
             let sessions = data.join("muse/sessions");
             fs::create_dir_all(&sessions).unwrap();
             let file = sessions.join("session.jsonl");
-            let entry = |id: &str| json!({"agentName":"ada","session_id":id}).to_string();
-            fs::write(&file, entry("one")).unwrap();
-            if replace {
-                api::BEFORE_MODEL_UPDATE.with(|slot| {
-                    slot.replace(Some(Box::new(move || {
+            let entry = |id: &str, system: &str| {
+                let first = json!({"agentName":"ada","session_id":id});
+                let last = json!({"type":"system","content":system});
+                format!("{first}\n{}{last}\n", "{}\n".repeat(198))
+            };
+            fs::write(&file, entry("one", "normal")).unwrap();
+            api::BEFORE_MODEL_UPDATE.with(|slot| {
+                slot.replace(Some(Box::new(move || match change {
+                    "rewrite" => rewrite_same_size_and_mtime(&file, &entry("two", "normal")),
+                    "rename" => {
                         let next = file.with_extension("tmp");
-                        // On Unix, even a replacement with the same length and
-                        // modification time must be detected by file identity.
-                        let id = if cfg!(unix) { "two" } else { "replacement" };
-                        fs::write(&next, entry(id)).unwrap();
+                        fs::write(&next, entry("two", "normal")).unwrap();
                         let stamp = file.metadata().unwrap().modified().unwrap();
                         fs::File::open(&next).unwrap().set_modified(stamp).unwrap();
                         fs::rename(next, file).unwrap();
-                    })));
-                });
-            }
+                    }
+                    "line 200" => {
+                        fs::write(file, entry("one", "You are a Grok Build subagent")).unwrap()
+                    }
+                    "append" => fs::OpenOptions::new()
+                        .append(true)
+                        .open(file)
+                        .unwrap()
+                        .write_all(b"{\"text\":\"later turn\"}\n")
+                        .unwrap(),
+                    "add" => fs::write(sessions.join("new.jsonl"), entry("one", "normal")).unwrap(),
+                    "remove" => fs::remove_file(file).unwrap(),
+                    _ => {}
+                })));
+            });
             // A hosted ID never dispatches a command to the Muse CLI.
             let response = shared_model_change(&state, "muse:ada", &home, Some(&data));
-            assert_eq!(response.status, if replace { 404 } else { 200 });
-            assert_eq!(state.session_model_override("ada").is_some(), !replace);
+            let accepted = matches!(change, "none" | "append");
+            assert_eq!(
+                response.status,
+                if accepted { 200 } else { 404 },
+                "{change}"
+            );
+            assert_eq!(state.session_model_override("ada").is_some(), accepted);
             let records = lifecycle::list_hosted_sessions(&*state.open_store().unwrap()).unwrap();
-            assert_eq!(records[0].model.is_some(), !replace);
+            assert_eq!(records[0].model.is_some(), accepted);
         }
     }
 
