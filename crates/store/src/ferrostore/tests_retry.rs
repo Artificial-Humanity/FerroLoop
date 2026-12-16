@@ -743,6 +743,54 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
             .unwrap();
     }
 
+    {
+        use super::tests_wire::receipt_snapshot_args;
+        use fl_core::At;
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::ferrowire::{DeliveryReceipt, WireAddress};
+        use fl_core::store::{AgentRegistry, MessageStore};
+
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Recipient".into(),
+                email: None,
+                project: "wire-retry".into(),
+                role: AgentRole::Assistant,
+                extra_areas: Vec::new(),
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(20),
+                by: "test".into(),
+            })
+            .unwrap();
+        let mut args = receipt_snapshot_args(21);
+        args.to = WireAddress::All;
+        let (message, offered) = store.send_wire(args).unwrap();
+        let [receipt] = offered.as_slice() else {
+            panic!("expected one group receipt, got {offered:?}");
+        };
+        assert!(receipt.is_unattempted());
+
+        let claim_at = At::from_unix_millis(22);
+        let claimed = store
+            .claim_wire_group_deliveries(&message, &offered, &claim_at)
+            .unwrap();
+        assert_eq!(
+            claimed,
+            [DeliveryReceipt {
+                attempts: 1,
+                updated_at: claim_at.clone(),
+                ..receipt.clone()
+            }]
+        );
+        assert!(
+            store
+                .claim_wire_group_deliveries(&message, &offered, &claim_at)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let redb = crate::RedbStore::open(&dir.path().join("src.redb")).unwrap();
     fl_core::store::Catalog::add_project(&redb, "/migrated").unwrap();
