@@ -6500,6 +6500,22 @@ fn is_exact_codex_queue_request(canonical: &str, legacy: &str, requested: &str) 
     requested == canonical || requested == legacy
 }
 
+// Read the primary outside the queue lock. Passive summaries cannot verify
+// the registration that authorized a terminal prompt.
+fn qualified_claude_binding(
+    state: &HubState,
+    qualified: Option<&(String, String)>,
+    native: &str,
+) -> Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding> {
+    let (_, persona) = qualified.filter(|(vendor, _)| vendor == "claude")?;
+    fl_wire::vendor_adapter::ClaudeRegistrationBinding::acquire(
+        state.route_files().primary(),
+        native,
+        persona,
+    )
+    .ok()
+}
+
 /// Use the same snapshot and alias precedence as prompt submission.
 fn lookup_queue_sessions(
     state: &HubState,
@@ -6546,6 +6562,7 @@ fn lookup_queue_sessions(
                 (id, name, None)
             }
         });
+    let claude_binding = qualified_claude_binding(state, qualified.as_ref(), &canonical);
     (
         sessions,
         canonical,
@@ -6553,6 +6570,7 @@ fn lookup_queue_sessions(
         crate::QueueRoute {
             qualified,
             registration,
+            claude_binding,
         },
     )
 }
@@ -6644,6 +6662,8 @@ thread_local! {
         std::cell::RefCell::new(None);
     static AFTER_QUEUE_FINISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    pub(crate) static AFTER_QUEUE_HEAD_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -7357,6 +7377,8 @@ fn dispatch_queued_operator_prompt_with_intent_for_session(
         && intent != OperatorPromptIntent::OwnerSendNow
         && intended_codex_thread_id.is_none()
         && intended_vendor.is_none()
+        // An unresolved native UUID still needs the late registration checks.
+        && uuid::Uuid::parse_str(session_id).is_err()
         && QUEUED_TEST_DELIVERY.with(|flag| flag.get())
         && matches!(state.prompt_queue_target(session_id), Ok(None))
     {
@@ -7522,18 +7544,16 @@ fn apply_queued_refusal(data: &mut Value, queue: &[crate::QueuedOperatorPrompt],
     }
 }
 
-/// Deferral can pin a newly discovered registration after the claim was made.
-/// Use the completion snapshot even if another request has since removed the row.
-fn completed_queue_persona<'a>(
-    item: &'a crate::QueuedOperatorPrompt,
-    queue: &'a [crate::QueuedOperatorPrompt],
-) -> Option<&'a str> {
-    queue
-        .iter()
-        .find(|row| row.id == item.id)
-        .unwrap_or(item)
-        .persona
-        .as_deref()
+/// Late discovery updates the claim and the physical row, but the row disappears on success.
+fn claimed_queue_persona(
+    claim: &crate::SessionDispatchGuard<'_>,
+    item: &crate::QueuedOperatorPrompt,
+) -> Option<String> {
+    claim
+        .registration
+        .as_ref()
+        .map(|pin| pin.persona().to_owned())
+        .or_else(|| item.persona.clone())
 }
 
 fn admission_refusal_reason(error: &lifecycle::LifecycleError) -> &'static str {
@@ -7825,31 +7845,38 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
     for session_id in keys {
         // Keep the discovered path across the dispatch: if the file disappears before
         // the post-send observation, it is unknown rather than a new empty transcript.
-        let head = state.session_queue(&session_id).into_iter().next();
+        let Some(head) = state.session_queue(&session_id).into_iter().next() else {
+            continue;
+        };
+        // The claim rechecks this ID under the queue lock. A new head needs its own discovery.
+        let prompt_id = head.id.as_str();
+        #[cfg(test)]
+        if let Some(remove) = AFTER_QUEUE_HEAD_READ.take() {
+            remove();
+        }
         if head
-            .as_ref()
-            .and_then(|item| item.intended_codex_thread_id.as_deref())
+            .intended_codex_thread_id
+            .as_deref()
             .is_some_and(|id| fl_wire::identity::load_decommissioned_session_ids(home).contains(id))
         {
             // Keep the original queue and its admission evidence available to the owner.
             continue;
         }
-        if let Some(item) = head.as_ref().filter(|item| {
-            (item.claude_terminal && item.claude_binding.is_none())
-                || legacy_owner_unclassified(item)
-        }) {
+        if (head.claude_terminal && head.claude_binding.is_none())
+            || legacy_owner_unclassified(&head)
+        {
             if let Some((claimed, claim)) =
-                state.claim_queued_for_dispatch(&session_id, &session_id, &item.id, false)
+                state.claim_queued_for_dispatch(&session_id, &session_id, prompt_id, false)
             {
                 let queue = state.hold_refused_queued_prompt(
                     &session_id,
-                    &item.id,
+                    prompt_id,
                     "Queue destination is unverified; re-register and resubmit".into(),
                     Some("target_unverified"),
                     None,
                     None,
                 );
-                operator_prompt_delivery_log(&item.id, "refused", "target_unverified");
+                operator_prompt_delivery_log(prompt_id, "refused", "target_unverified");
                 claim.finish();
                 state.broadcast(
                     "session",
@@ -7862,7 +7889,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             }
             continue;
         }
-        let pinned = head.as_ref().and_then(|item| item.claude_binding.as_ref());
+        let pinned = head.claude_binding.as_ref();
         let routes = if pinned.is_some() {
             RouteTable::default()
         } else {
@@ -7879,8 +7906,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             match state.prompt_queue_target(&session_id) {
                 Ok(Some(target)) => target.session_id,
                 Ok(None) => head
+                    .registration
                     .as_ref()
-                    .and_then(|item| item.registration.as_ref())
                     .map(lifecycle::RouteRegistration::session_id)
                     .unwrap_or_else(|| resolve_session_target_in(&sessions, &session_id).0),
                 Err(()) => {
@@ -7902,15 +7929,9 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         let codex_legacy_key = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
         let codex_legacy = codex_legacy_key.as_deref();
         let mut files = TranscriptReads::default();
-        let next = state
-            .session_queue(&session_id)
-            .first()
-            .map(|item| item.id.clone());
         if let Some(legacy) = codex_legacy
             && (session_id == canonical_id || session_id == legacy)
-            && next
-                .as_deref()
-                .is_none_or(|id| !state.is_oldest_codex_queue_head(&canonical_id, legacy, id))
+            && !state.is_oldest_codex_queue_head(&canonical_id, legacy, prompt_id)
         {
             continue;
         }
@@ -7918,22 +7939,16 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             transcript_observation_from_sessions(&canonical_id, &sessions, &snap, home, &mut files);
         // Old or deserialized Claude items do not carry registration authority.
         // Keep them visible; never auto-bind them from the current route.
-        let old_unbound_claude = state
-            .session_queue(&session_id)
-            .first()
-            .is_some_and(|item| {
-                item.claude_binding.is_none()
-                    && fl_wire::dispatcher::is_owner_sender(&item.by)
-                    && (item.claude_terminal
-                        || session_id.to_ascii_lowercase().starts_with("claude:")
-                        || sessions.iter().any(|session| {
-                            session.id == canonical_id && session.adapter == "claude"
-                        }))
-            });
+        let old_unbound_claude = pinned.is_none()
+            && fl_wire::dispatcher::is_owner_sender(&head.by)
+            && (head.claude_terminal
+                || session_id.to_ascii_lowercase().starts_with("claude:")
+                || sessions
+                    .iter()
+                    .any(|session| session.id == canonical_id && session.adapter == "claude"));
         if old_unbound_claude {
-            if let Some(prompt_id) = next.as_deref()
-                && let Some((item, claim)) =
-                    state.claim_queued_for_dispatch(&canonical_id, &session_id, prompt_id, false)
+            if let Some((item, claim)) =
+                state.claim_queued_for_dispatch(&canonical_id, &session_id, prompt_id, false)
             {
                 let queue = state.hold_refused_queued_prompt(
                     &session_id,
@@ -7959,12 +7974,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         // A composer-occupied hold is retried only when a passive, key-free probe
         // positively observes a clean composer (`Some(true)`) on the backoff
         // schedule in `HubState`.
-        if let Some(prompt_id) = &next
-            && state.is_composer_held_prompt(&session_id, prompt_id)
-        {
-            let Some(held) = head.as_ref().filter(|item| &item.id == prompt_id) else {
-                continue;
-            };
+        if state.is_composer_held_prompt(&session_id, prompt_id) {
+            let held = &head;
             if held.claude_terminal && held.claude_stream.is_none() {
                 // Legacy Claude holds lack a stream pin and cannot auto-retry.
                 continue;
@@ -8050,24 +8061,22 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             turns.as_deref(),
             codex_rollout,
             codex_legacy,
-        ) && let Some(prompt_id) = next
-            && let Some((item, mut claim)) = state.claim_queued_for_dispatch_with_codex_alias(
-                &canonical_id,
-                &session_id,
+        ) && let Some((item, mut claim)) = state.claim_queued_for_dispatch_with_codex_alias(
+            crate::QueueAliases {
+                canonical: &canonical_id,
+                raw: &session_id,
                 codex_legacy,
-                &prompt_id,
-                true,
-                crate::QueueRoute {
-                    qualified: None,
-                    registration: session_route_query(
-                        head.as_ref().and_then(|item| item.persona.as_deref()),
-                        &canonical_id,
-                    )
+            },
+            prompt_id,
+            true,
+            crate::QueueRoute {
+                qualified: None,
+                claude_binding: None,
+                registration: session_route_query(head.persona.as_deref(), &canonical_id)
                     .registration(&routes),
-                }
-                .for_actor(crate::QueueActor::SYSTEM),
-            )
-        {
+            }
+            .for_actor(crate::QueueActor::SYSTEM),
+        ) {
             let accepted_at = stamp::now().to_string();
             let mut codex_evidence = CodexDispatchEvidence::new(&canonical_id, codex_rollout);
             let delivery_res = dispatch_claimed_queue_item(
@@ -8079,6 +8088,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 OperatorPromptIntent::Ordinary,
                 &mut codex_evidence,
             );
+            let event_persona = claimed_queue_persona(&claim, &item);
             let completed_queue = complete_operator_queue_item(state, &item, &delivery_res);
             #[cfg(test)]
             AFTER_QUEUE_FINISH.with(|hook| {
@@ -8154,7 +8164,6 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             let event_session = pair
                 .as_ref()
                 .map_or(item.session_id.as_str(), |(native, _)| native);
-            let event_persona = completed_queue_persona(&item, &completed_queue);
             let mut sent_data = with_operator_delivery(
                 json!({
                     "session_id": event_session,
@@ -8248,6 +8257,11 @@ fn handle_post_queued_prompt_send_now(
             item.persona.clone(),
             None,
             crate::QueueRoute {
+                claude_binding: qualified_claude_binding(
+                    state,
+                    qualified.as_ref(),
+                    &item.session_id,
+                ),
                 qualified,
                 registration: item.registration.clone(),
             },
@@ -8261,6 +8275,7 @@ fn handle_post_queued_prompt_send_now(
                 crate::QueueRoute {
                     qualified,
                     registration: target.registration,
+                    claude_binding: None,
                 },
             ),
             Ok(_) => resolve_queued_prompt_target(state, raw_session_id),
@@ -8293,9 +8308,11 @@ fn handle_post_queued_prompt_send_now(
         })
         .unwrap_or(raw_session_id);
     let claimed = state.claim_queued_for_dispatch_with_codex_alias(
-        &canonical_id,
-        claim_raw,
-        codex_legacy.as_deref(),
+        crate::QueueAliases {
+            canonical: &canonical_id,
+            raw: claim_raw,
+            codex_legacy: codex_legacy.as_deref(),
+        },
         prompt_id,
         false,
         route.for_actor(authority.into()),
@@ -8354,6 +8371,7 @@ fn handle_post_queued_prompt_send_now(
             | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
     ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit"));
+    let event_persona = claimed_queue_persona(&claim, &item).or(target_persona);
     let completed_queue = complete_operator_queue_item(state, &item, &delivery_res);
     // Owner Send Now can renew the bounded retry budget of an exact held target.
     if !refused && state.is_composer_held_prompt(&queue_key, prompt_id) {
@@ -8386,8 +8404,6 @@ fn handle_post_queued_prompt_send_now(
         .as_ref()
         .map_or(canonical_id.as_str(), |(native, _)| native);
 
-    let event_persona =
-        completed_queue_persona(&item, &completed_queue).or(target_persona.as_deref());
     let mut data = with_operator_delivery(
         json!({
             "session_id": event_session,
@@ -9039,7 +9055,19 @@ fn handle_post_session_prompt(
                 .map(|target| (target.session_id.clone(), target.persona.clone()))
         })
         .or_else(|| observed_target.map(|s| (s.id.clone(), s.persona.clone())))
-        .unwrap_or_else(|| resolve_session_target_in(&sessions, lookup_target));
+        .unwrap_or_else(|| {
+            let raw = lookup_target.trim();
+            let native = raw
+                .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                .unwrap_or(raw);
+            if uuid::Uuid::parse_str(native).is_ok() {
+                // Keep the unresolved native address in the session key. Only a
+                // registration can supply its persona, possibly after admission.
+                (raw.to_owned(), None)
+            } else {
+                resolve_session_target_in(&sessions, lookup_target)
+            }
+        });
     let intended_codex_thread_id = match sessions
         .iter()
         .find(|session| session.id == canonical_session_id)
@@ -9108,8 +9136,14 @@ fn handle_post_session_prompt(
         by: crate::PromptSender::authenticated(sender_name.clone(), authority),
         attachments: saved_attachments.clone(),
     };
+    let qualified = fl_wire::identity::parse_hosted_identity(session_id).ok();
     let queue_route = crate::QueueRoute {
-        qualified: fl_wire::identity::parse_hosted_identity(session_id).ok(),
+        // A peer can see the same registration's queue without acquiring
+        // terminal delivery authority on its own input.
+        claude_binding: claude_binding
+            .clone()
+            .or_else(|| qualified_claude_binding(state, qualified.as_ref(), &canonical_session_id)),
+        qualified,
         registration: input.registration.clone(),
     };
     let mut claim = match state.admit_direct_prompt_with_codex_alias(
@@ -18009,6 +18043,52 @@ mod claude_registration_binding_tests {
     }
 
     #[test]
+    fn qualified_claude_queue_actions_require_the_same_live_registration() {
+        let (_tmp, state, native, _stream) = parking_fixture();
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        state.mark_session_in_flight_from_turns(&native, &[]);
+        let _dispatch = stub_claude_dispatch(|_, _| panic!("replacement received the old row"));
+        let admission = owner_post(&state, "original").json_value().unwrap();
+        let id = admission["queued_prompt"]["id"].as_str().unwrap();
+        let path = format!("queue/{id}");
+        let call = |method, suffix: &str| {
+            let request = HttpRequest::new(method, format!("/api/v1/sessions/claude:ada/{suffix}"))
+                .with_json_body(&json!({"prompt":"edited"}));
+            handle_dynamic_api_routes(&state, &owner, &request)
+        };
+        let primary = state.route_files().primary();
+        let mut entry = RouteTable::load(Some(&primary)).get("ada").unwrap().clone();
+        entry.updated_at = stamp::now();
+        write(&primary, &entry);
+        assert_eq!(
+            call("GET", "queue").json_value().unwrap()["queue"][0]["id"],
+            id
+        );
+        assert_eq!(call("PATCH", &path).status, 200);
+        let peer = HubAuthority::Peer {
+            agent: Some("alice".into()),
+        };
+        let request = HttpRequest::new("POST", "/api/v1/sessions/claude:ada/prompt")
+            .with_json_body(&json!({"prompt":"another"}));
+        let admitted = handle_dynamic_api_routes(&state, &peer, &request)
+            .json_value()
+            .unwrap();
+        assert_eq!(admitted["queue"][0]["id"], id, "{admitted}");
+        let original = state.session_queue(&native);
+        write(&primary, &changed(entry));
+        for suffix in ["queue", "transcript"] {
+            let body = call("GET", suffix).json_value().unwrap();
+            assert_eq!(body["queue"], json!([]), "{body}");
+        }
+        assert_eq!(call("PATCH", &path).status, 404);
+        assert_eq!(call("POST", &format!("{path}/send-now")).status, 404);
+        assert_eq!(call("DELETE", &path).status, 404);
+        assert_eq!(state.session_queue(&native), original);
+    }
+
+    #[test]
     fn peer_label_does_not_grant_owner_claude_queue_authority() {
         let (_tmp, state, _native, stream) = parking_fixture();
         let _dispatch = stub_claude_dispatch(move |_, _| Err(busy_hold(&stream)));
@@ -18326,8 +18406,8 @@ mod claude_registration_binding_tests {
 
         let draft = format!("queue/{}", drafts[0]);
         let mut events = state.subscribe();
-        // Shared peers are refused before looking up the archived row.
         assert_eq!(call(&peer, "DELETE", &draft).status, 403);
+        assert!(events.try_recv().is_err());
         let removed = call(&owner, "DELETE", &draft);
         assert_eq!(removed.status, 200, "{:?}", removed.json_value());
         let body = removed.json_value().unwrap();

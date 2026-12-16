@@ -1791,11 +1791,9 @@ mod tests {
             let record = hosted_record("codex", "eve", status, true);
             persist_hosted_session(&*state.open_store().unwrap(), &record, "owner").unwrap();
             let response = stop("codex-thread");
-            assert_eq!(response.status == 200, status == STATUS_RUNNING, "{status}");
-            assert_eq!(
-                state.is_session_busy_from_turns("thread", &[]),
-                status != STATUS_RUNNING
-            );
+            // Even a running record's window name can belong to a new Codex thread.
+            assert_eq!(response.status, 502, "{status}");
+            assert!(state.is_session_busy_from_turns("thread", &[]));
         }
     }
 

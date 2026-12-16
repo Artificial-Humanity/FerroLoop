@@ -2673,6 +2673,113 @@ mod route_lookup {
         assert!(state.session_queue("original").is_empty());
     }
 
+    fn legacy_grok_prompt(state: &crate::HubState, persona: &str) -> crate::QueuedOperatorPrompt {
+        let (mut item, _) = state.enqueue_session_prompt(
+            "same",
+            Some(persona.into()),
+            "draft".into(),
+            "draft".into(),
+            "owner".into(),
+            vec![],
+        );
+        item.intended_vendor = Some("grok".into());
+        let legacy = serde_json::from_value(serde_json::to_value(&item).unwrap()).unwrap();
+        let mut queues = state.prompt_queues.lock().unwrap();
+        *queues.queues.get_mut("same").unwrap().last_mut().unwrap() = legacy;
+        item
+    }
+
+    fn grok_registration(home: &Path, persona: &str, version: &str) {
+        save_route(
+            home,
+            persona,
+            VendorRoute::Grok {
+                session_id: "same".into(),
+                cwd: Some(home.join(version)),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        scanned_just_now(home);
+    }
+
+    #[test]
+    fn exact_route_legacy_edit_pins_only_the_authorized_selection() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        grok_registration(home.path(), "ada", "original");
+        let item = legacy_grok_prompt(&state, "ada");
+        let edit = |token| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(
+                    "PATCH",
+                    format!("/api/v1/sessions/grok:ada/queue/{}", item.id),
+                )
+                .with_header("Authorization", token)
+                .with_json_body(&serde_json::json!({"prompt":"edited"})),
+            )
+        };
+        assert_eq!(edit("Bearer peer-tok-secret").status, 403);
+        assert!(state.session_queue("same")[0].registration.is_none());
+        assert_eq!(edit(super::OWNER).status, 200);
+        let edited = state.session_queue("same");
+        assert_eq!(edited[0].registration, item.registration);
+        grok_registration(home.path(), "ada", "replacement");
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        let drafts = state.session_prompt_queue_view("same", Some("ada"), true);
+        assert!(drafts[0].retained_as_draft);
+        assert_eq!(drafts[0].prompt, "edited");
+    }
+
+    #[test]
+    fn exact_route_drain_head_removal_requires_fresh_discovery_for_the_next_row() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Muse {
+                session_id: "same".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        let (first, _) = state.enqueue_session_prompt(
+            "same",
+            Some("ada".into()),
+            "first".into(),
+            "first".into(),
+            "owner".into(),
+            vec![],
+        );
+        grok_registration(home.path(), "bob", "second");
+        let second = legacy_grok_prompt(&state, "bob");
+        let concurrent = state.clone();
+        crate::api::AFTER_QUEUE_HEAD_READ.replace(Some(Box::new(move || {
+            concurrent.remove_queued_prompt("same", &first.id).unwrap();
+        })));
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        let pending = state.session_queue("same");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, second.id);
+        assert_eq!(
+            pending[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        assert!(pending[0].registration.is_none());
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
+        assert!(state.session_queue("same").is_empty());
+    }
+
     #[test]
     fn exact_route_legacy_contention_cannot_transfer_the_retry_to_a_new_pane() {
         let home = TempDir::new().unwrap();
@@ -2691,23 +2798,7 @@ mod route_lookup {
             scanned_just_now(home.path());
         };
         register("%1");
-        let (mut item, _) = state.enqueue_session_prompt(
-            "same",
-            Some("ada".into()),
-            "draft".into(),
-            "draft".into(),
-            "owner".into(),
-            vec![],
-        );
-        let original = item.registration.take().unwrap();
-        item.admitted_current = false;
-        item.intended_vendor = Some("grok".into());
-        state
-            .prompt_queues
-            .lock()
-            .unwrap()
-            .queues
-            .insert("same".into(), vec![item]);
+        let original = legacy_grok_prompt(&state, "ada").registration.unwrap();
         std::thread::scope(|scope| {
             crate::lifecycle::with_lifecycle_fence(
                 &crate::api::lifecycle_env(&state),
@@ -2715,7 +2806,13 @@ mod route_lookup {
                 "replace",
                 |_| {
                     scope
-                        .spawn(|| crate::drain_ready_session_queues(&state))
+                        .spawn(|| {
+                            let _pane = crate::lifecycle::TestTmuxPane::set("%1");
+                            let _stub = crate::api::stub_queued_delivery_success();
+                            crate::api::reset_queued_delivery_calls();
+                            crate::drain_ready_session_queues(&state);
+                            assert_eq!(crate::api::queued_delivery_calls(), 0);
+                        })
                         .join()
                         .unwrap();
                     register("%2");
@@ -2735,6 +2832,7 @@ mod route_lookup {
                 .as_ref()
                 .is_some_and(|pin| pin.same_registration(&original))
         );
+        let _pane = crate::lifecycle::TestTmuxPane::set("%2");
         let _stub = crate::api::stub_queued_delivery_success();
         crate::api::reset_queued_delivery_calls();
         crate::drain_ready_session_queues(&state);
@@ -2767,6 +2865,8 @@ mod route_lookup {
                 |_| {
                     scope
                         .spawn(|| {
+                            let _stub = crate::api::stub_queued_delivery_success();
+                            crate::api::reset_queued_delivery_calls();
                             let path = home.path().to_owned();
                             crate::api::before_next_prompt_dispatch(move || {
                                 save_route(
@@ -2780,6 +2880,7 @@ mod route_lookup {
                                 scanned_just_now(&path);
                             });
                             crate::drain_ready_session_queues(&state);
+                            assert_eq!(crate::api::queued_delivery_calls(), 0);
                         })
                         .join()
                         .unwrap();

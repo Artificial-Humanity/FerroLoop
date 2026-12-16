@@ -7677,8 +7677,34 @@ pub(crate) fn undeliverable(route: &VendorRoute) -> Option<Undeliverable> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TMUX_PANE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestTmuxPane(Option<&'static str>);
+
+#[cfg(test)]
+impl TestTmuxPane {
+    pub(crate) fn set(pane: &'static str) -> Self {
+        Self(TEST_TMUX_PANE.replace(Some(pane)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTmuxPane {
+    fn drop(&mut self) {
+        TEST_TMUX_PANE.set(self.0);
+    }
+}
+
 /// `true` when `fl-host` or tmux knows `target` (the binary fl-wire uses: `FL_WIRE_TMUX_BIN`, else `tmux`).
 fn tmux_target_exists(target: &str) -> bool {
+    #[cfg(test)]
+    if let Some(pane) = TEST_TMUX_PANE.get() {
+        return target == pane;
+    }
     if std::env::var_os("FL_WIRE_TMUX_BIN").is_none() && HostRuntime.exists(target) {
         return true;
     }
@@ -7750,16 +7776,14 @@ fn dispatch_with_route_scan<T>(
             &entry.persona,
             "operator-dispatch",
             |fenced| {
-                let (live, _) = files
+                let (live, locks) = files
                     .locked_snapshot()
                     .map_err(|e| LifecycleError::Store(e.to_string()))?;
-                Ok(query
-                    .select(&live)
-                    .filter(|current| {
-                        current.persona == entry.persona
-                            && entry.same_registration_identity(current)
-                    })
-                    .map(|current| send(current, fenced).map_err(RouteDispatchError::Push)))
+                let selected = query.select(&live).filter(|current| {
+                    current.persona == entry.persona && entry.same_registration_identity(current)
+                });
+                drop(locks);
+                Ok(selected.map(|current| send(current, fenced).map_err(RouteDispatchError::Push)))
             },
         )
         .unwrap_or_else(|error| Some(Err(RouteDispatchError::Admission(error))))

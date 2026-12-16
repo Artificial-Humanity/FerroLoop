@@ -7401,11 +7401,13 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_endpoint_finds_a_claude_pane_in_the_hosted_record_and_handles_antigravity() {
+    fn interrupt_endpoint_requires_the_registered_claude_pane_despite_a_running_namesake() {
         use fl_wire::identity::VendorRoute;
 
+        let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
+        let tmux = FakeTmux::install(tmp.path());
         assert_eq!(spin_up(&state, &spin_up_body("felicity")).status, 200);
         install_route(
             tmp.path(),
@@ -7428,14 +7430,28 @@ mod tests {
                 agentapi_exe: None,
             },
         );
-        let claude = call(
-            &state,
-            "POST",
-            "/api/v1/sessions/felicity/interrupt",
-            OWNER,
-            &json!({}),
-        );
+        let stop = || {
+            call(
+                &state,
+                "POST",
+                "/api/v1/sessions/felicity/interrupt",
+                OWNER,
+                &json!({}),
+            )
+        };
+        state.mark_session_in_flight_from_turns("cs-felicity", &[]);
+        assert_eq!(stop().status, 502);
+        assert!(state.is_session_busy_from_turns("cs-felicity", &[]));
+        assert!(tmux.log().is_empty());
+        fs::write(
+            tmp.path().join("felicity.key"),
+            json!({ "tmux": "Felicity:@12.%12" }).to_string(),
+        )
+        .unwrap();
+        let claude = stop();
         assert_eq!(claude.status, 200, "{}", error_text(&claude));
+        assert!(tmux.log().contains("display-message -p -t %12"));
+        assert!(!state.is_session_busy_from_turns("cs-felicity", &[]));
         let claude = claude.json_value().unwrap();
         assert_eq!(claude["vendor"], "claude");
         assert_eq!(claude["method"], "noop-test");

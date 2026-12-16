@@ -5196,28 +5196,16 @@ fn handle_post_session_interrupt(
         }
         Err(e) => return HttpResponse::json(404, json!({ "error": e })),
     };
-    // A historical record can still name a pane now occupied by a different session.
+    // A running record names a reusable window, not the registration occupying it.
+    // Only the selected route (including Claude's live key-file pane) can supply a target.
     let vendor = route_vendor(&route);
-    let hosted_id = format!("{vendor}:{persona}");
-    let hosted_tmux = hosted_record_for(state, &[&hosted_id], None)
-        .filter(|record| {
-            record.hosted
-                && record.status == lifecycle::STATUS_RUNNING
-                && record.session_id == hosted_id
-                && record.persona == persona
-                && record.vendor == vendor
-        })
-        .and_then(|record| record.tmux_target)
-        .filter(|target| target.eq_ignore_ascii_case(&format!("{persona}:{vendor}")))
-        .or_else(|| fl_wire::dispatcher::claude_route_live_pane(&route));
-    let method = match session_actions::interrupt_route(
-        &lifecycle_env(state),
-        &route,
-        hosted_tmux.as_deref(),
-    ) {
-        Ok(method) => method,
-        Err(e) => return HttpResponse::json(502, json!({ "error": e })),
-    };
+    let live_pane = fl_wire::dispatcher::claude_route_live_pane(&route);
+    let method =
+        match session_actions::interrupt_route(&lifecycle_env(state), &route, live_pane.as_deref())
+        {
+            Ok(method) => method,
+            Err(e) => return HttpResponse::json(502, json!({ "error": e })),
+        };
     // Whatever prompt was in flight is no longer running, so the session stops reading as busy.
     // Queued prompts stay queued and drain as usual once the session is idle.
     state.clear_interrupted(&target);

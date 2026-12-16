@@ -462,6 +462,11 @@ pub struct ClaudeRegistrationBinding(crate::registration_evidence::RegistrationB
 pub use crate::registration_evidence::RegistrationError as ClaudeRegistrationError;
 
 impl ClaudeRegistrationBinding {
+    /// Compare source-backed registration evidence, ignoring discovery timestamp refreshes.
+    pub fn same_registration(&self, other: &Self) -> bool {
+        self.0.same_registration(&other.0)
+    }
+
     pub fn validate_source(source: &Path) -> Result<(), ClaudeRegistrationError> {
         crate::registration_evidence::RegistrationBinding::validate_source(source)
     }

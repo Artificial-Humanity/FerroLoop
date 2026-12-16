@@ -367,6 +367,7 @@ impl PromptQueueTarget {
 pub(crate) struct QueueRoute {
     pub qualified: Option<(String, String)>,
     pub registration: Option<lifecycle::RouteRegistration>,
+    pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
 }
 
 /// Re-evaluate both checks on the physical row under the queue lock.
@@ -396,11 +397,10 @@ impl QueueRoute {
         }
         if let Some(binding) = &item.claude_binding {
             return item.registered_as(vendor, name)
-                && self.registration.as_ref().is_none_or(|pin| {
-                    pin.vendor() == vendor
-                        && pin.persona() == name
-                        && pin.session_id() == binding.native_session()
-                });
+                && self
+                    .claude_binding
+                    .as_ref()
+                    .is_some_and(|current| binding.same_registration(current));
         }
         self.registration.as_ref().is_some_and(|selected| {
             selected.vendor() == vendor
@@ -474,6 +474,16 @@ impl QueuedOperatorPrompt {
     fn bind_registration(&mut self, pin: &lifecycle::RouteRegistration) {
         self.registration = Some(pin.clone());
         self.persona = Some(pin.persona().to_owned());
+    }
+
+    /// Called under the queue lock only after the mutation has been authorized.
+    fn pin_selection(&mut self, route: &QueueRoute) {
+        if self.registration.is_none()
+            && self.claude_binding.is_none()
+            && let Some(pin) = route.registration.as_ref().filter(|pin| self.can_bind(pin))
+        {
+            self.bind_registration(pin);
+        }
     }
 }
 
@@ -584,6 +594,14 @@ impl Drop for InterruptClaim<'_> {
             queues.active_queue_sends.remove(key);
         }
     }
+}
+
+/// All keys fenced together for one queued dispatch.
+#[derive(Clone, Copy)]
+struct QueueAliases<'a> {
+    canonical: &'a str,
+    raw: &'a str,
+    codex_legacy: Option<&'a str>,
 }
 
 /// A logical dispatch claim, held across I/O without holding the queue mutex.
@@ -1848,9 +1866,11 @@ impl HubState {
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
         self.claim_queued_prompt_aliases_inner(
-            canonical,
-            raw,
-            None,
+            QueueAliases {
+                canonical,
+                raw,
+                codex_legacy: None,
+            },
             prompt_id,
             false,
             QueueRoute::default().for_actor(QueueActor::SYSTEM),
@@ -1859,13 +1879,16 @@ impl HubState {
 
     fn claim_queued_prompt_aliases_inner(
         &self,
-        canonical: &str,
-        raw: &str,
-        codex_legacy: Option<&str>,
+        aliases: QueueAliases<'_>,
         prompt_id: &str,
         require_idle: bool,
         access: QueueAccess<'_>,
     ) -> Option<QueuedOperatorPrompt> {
+        let QueueAliases {
+            canonical,
+            raw,
+            codex_legacy,
+        } = aliases;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
         if keys
@@ -1910,16 +1933,7 @@ impl HubState {
             }
             // Save the selection on the physical row before lifecycle admission
             // can defer it. A later drain must use this same registration.
-            if item.registration.is_none()
-                && item.claude_binding.is_none()
-                && let Some(pin) = access
-                    .route
-                    .registration
-                    .as_ref()
-                    .filter(|pin| item.can_bind(pin))
-            {
-                item.bind_registration(pin);
-            }
+            item.pin_selection(access.route);
             item.delivery_state = QueuedDeliveryState::Sending;
             item.delivery_error = None;
             item.hold_reason = None;
@@ -1953,9 +1967,11 @@ impl HubState {
         require_idle: bool,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
         self.claim_queued_for_dispatch_with_codex_alias(
-            canonical,
-            raw,
-            None,
+            QueueAliases {
+                canonical,
+                raw,
+                codex_legacy: None,
+            },
             prompt_id,
             require_idle,
             QueueRoute::default().for_actor(QueueActor::SYSTEM),
@@ -1964,30 +1980,22 @@ impl HubState {
 
     fn claim_queued_for_dispatch_with_codex_alias<'a>(
         &'a self,
-        canonical: &str,
-        raw: &str,
-        codex_legacy: Option<&str>,
+        aliases: QueueAliases<'_>,
         prompt_id: &str,
         require_idle: bool,
         access: QueueAccess<'_>,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
-        let item = self.claim_queued_prompt_aliases_inner(
-            canonical,
-            raw,
-            codex_legacy,
-            prompt_id,
-            require_idle,
-            access,
-        )?;
+        let item =
+            self.claim_queued_prompt_aliases_inner(aliases, prompt_id, require_idle, access)?;
         let registration = item.registration.clone();
         Some((
             item,
             SessionDispatchGuard {
                 registration,
                 state: self,
-                canonical: canonical.into(),
-                raw: raw.into(),
-                codex_peer: codex_legacy.map(str::to_owned),
+                canonical: aliases.canonical.into(),
+                raw: aliases.raw.into(),
+                codex_peer: aliases.codex_legacy.map(str::to_owned),
                 prompt_id: Some(prompt_id.to_owned()),
                 require_idle,
                 direct_admission_seq: None,
@@ -2716,6 +2724,7 @@ impl HubState {
         if effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return Err(QueuedPromptTooLarge);
         }
+        item.pin_selection(access.route);
         item.prompt = new_prompt;
         item.effective_body = effective_body;
         let updated = item.clone();
@@ -5816,10 +5825,17 @@ mod tests {
         let selected = QueueRoute {
             qualified: Some(("muse".into(), "ada".into())),
             registration: item.registration.clone(),
+            claude_binding: None,
         };
         let wrong = QueueRoute {
             qualified: Some(("muse".into(), "bea".into())),
             registration: item.registration.clone(),
+            claude_binding: None,
+        };
+        let aliases = QueueAliases {
+            canonical: "shared",
+            raw: "ada",
+            codex_legacy: None,
         };
         for access in [selected.for_actor(other), wrong.for_actor(actor)] {
             assert!(
@@ -5835,9 +5851,7 @@ mod tests {
             );
             assert!(
                 state
-                    .claim_queued_prompt_aliases_inner(
-                        "shared", "ada", None, &item.id, false, access
-                    )
+                    .claim_queued_prompt_aliases_inner(aliases, &item.id, false, access)
                     .is_none()
             );
             assert_eq!(state.session_queue("shared"), vec![item.clone()]);
@@ -5850,7 +5864,7 @@ mod tests {
         assert_eq!(changed.prompt, "changed");
         assert!(
             state
-                .claim_queued_prompt_aliases_inner("shared", "ada", None, &item.id, false, access)
+                .claim_queued_prompt_aliases_inner(aliases, &item.id, false, access)
                 .is_some()
         );
     }
@@ -13058,8 +13072,72 @@ mod tests {
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0].prompt, "first native");
         assert_eq!(queued[1].prompt, "concurrent");
+        assert_eq!(queued[1].session_id, thread);
+        assert!(queued[1].persona.is_none());
         assert!(previous.admission_seq < queued[0].admission_seq);
         assert!(queued[0].admission_seq < queued[1].admission_seq);
+
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let mut events = state.subscribe();
+        for expected in [&previous, &queued[0], &queued[1]] {
+            drain_ready_session_queues(&state);
+            let sent = events.try_recv().unwrap();
+            assert_eq!(sent.event, "prompt_sent", "{:?}", sent.data);
+            assert_eq!(sent.data["prompt_id"], expected.id);
+            assert_eq!(sent.data["persona"], "seat");
+            assert_eq!(sent.data["delivered"], true);
+            assert_eq!(events.try_recv().unwrap().event, "queue_updated");
+            state.clear_session_in_flight(thread);
+        }
+        assert_eq!(crate::api::queued_delivery_calls(), 3);
+        assert!(state.codex_queue_view(thread, &legacy).queue.is_empty());
+    }
+
+    #[test]
+    fn codex_late_binding_keeps_the_persona_in_successful_queue_receipts() {
+        for send_now in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let thread = "73000000-0000-4000-8000-000000000011";
+            let legacy = format!("codex-{thread}");
+            let (item, _) = state.enqueue_session_prompt(
+                &legacy,
+                None,
+                "late".into(),
+                "late".into(),
+                "owner".into(),
+                vec![],
+            );
+            assert!(item.registration.is_none());
+            reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+            let _stub = crate::api::stub_queued_delivery_success();
+            crate::api::reset_queued_delivery_calls();
+            let mut events = state.subscribe();
+            if send_now {
+                let response = call(
+                    &state,
+                    "POST",
+                    &format!("/api/v1/sessions/{legacy}/queue/{}/send-now", item.id),
+                    OWNER,
+                    &Value::Null,
+                )
+                .json_value()
+                .unwrap();
+                assert_eq!(response["delivered"], true, "{response}");
+                assert_eq!(response["persona"], "seat", "{response}");
+            } else {
+                drain_ready_session_queues(&state);
+            }
+            assert!(state.session_queue(&legacy).is_empty());
+            assert_eq!(crate::api::queued_delivery_calls(), 1);
+            for name in ["prompt_sent", "queue_updated"] {
+                let event = events.try_recv().unwrap();
+                assert_eq!(event.event, name);
+                assert_eq!(event.data["session_id"], thread);
+                assert_eq!(event.data["persona"], "seat", "{}", event.data);
+            }
+        }
     }
 
     #[test]
