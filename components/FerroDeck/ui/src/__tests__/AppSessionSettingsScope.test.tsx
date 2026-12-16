@@ -306,7 +306,10 @@ describe.each([
     const pending = deferred<Response>();
     const { actions } = await arm(pending.promise);
     fireEvent.click(screen.getByTestId(confirm));
-    expect(actions).toHaveBeenCalledExactlyOnceWith(`/api/v1/sessions/${sibling.id}/${endpoint}`, JSON.stringify(body));
+    expect(actions).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/sessions/${sibling.id}/${endpoint}`,
+      JSON.stringify(endpoint === "interrupt" ? { require_exact_native_id: true } : body),
+    );
     fireEvent.change(screen.getByTestId("session-selector"), { target: { value: "exact-thread" } });
     await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy"));
     expect(screen.getByTestId("interrupt-session-btn")).toBeEnabled();
