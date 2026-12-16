@@ -6845,14 +6845,16 @@ impl<'a> CodexDispatchEvidence<'a> {
     /// success identifies a turn that Stop may clear without transcript evidence.
     fn mark_released(
         self,
-        state: &HubState,
+        claim: &crate::SessionDispatchGuard<'_>,
         session: &str,
         body: &str,
         result: &Result<OperatorPromptOutcome, OperatorPromptError>,
     ) {
-        if self.mark_accepted(state, session, body, result) {
+        if self.mark_accepted(claim, session, body, result) {
             return;
         }
+        let state = claim.state;
+        let registration = claim.registration.as_ref();
         match result {
             Err(
                 OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
@@ -6861,10 +6863,10 @@ impl<'a> CodexDispatchEvidence<'a> {
                 state.mark_codex_dispatch_unconfirmed(session);
             }
             Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                state.mark_generic_dispatch(session, None, false);
+                state.mark_generic_dispatch(session, None, false, registration);
             }
             Ok(_) | Err(OperatorPromptError::Push(PushError::Failed(_))) => {
-                state.mark_generic_dispatch_released(session, result.is_ok());
+                state.mark_generic_dispatch_released(session, result.is_ok(), registration);
             }
             _ => {}
         }
@@ -6872,12 +6874,13 @@ impl<'a> CodexDispatchEvidence<'a> {
 
     fn mark_accepted(
         self,
-        state: &HubState,
+        claim: &crate::SessionDispatchGuard<'_>,
         session: &str,
         body: &str,
         result: &Result<OperatorPromptOutcome, OperatorPromptError>,
     ) -> bool {
         use crate::prompt_completion::Completion;
+        let state = claim.state;
         let session = self.rediscovered_thread.as_deref().unwrap_or(session);
         if self.submission.is_none()
             && matches!(
@@ -6898,7 +6901,7 @@ impl<'a> CodexDispatchEvidence<'a> {
             }
             _ => return false,
         };
-        state.mark_codex_prompt_in_flight(session, completion);
+        state.mark_codex_dispatch(session, completion, claim.registration.as_ref());
         true
     }
 }
@@ -7696,7 +7699,7 @@ fn dispatch_bridge_prompt(
         #[cfg(test)]
         false,
     );
-    evidence.mark_released(state, id, body, &result);
+    evidence.mark_released(&claim, id, body, &result);
     claim.finish();
     (id.clone(), result)
 }
@@ -8020,7 +8023,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     | OperatorPromptError::CodexClaimDeferred { .. })
             ) || state.is_composer_held_prompt(&session_id, &item.id);
             if !codex_evidence.mark_accepted(
-                state,
+                &claim,
                 &canonical_id,
                 &item.effective_body,
                 &delivery_res,
@@ -8039,7 +8042,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         state.mark_codex_dispatch_unconfirmed(&canonical_id);
                     }
                     Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                        state.mark_generic_dispatch(&canonical_id, None, false);
+                        state.mark_generic_dispatch(
+                            &canonical_id,
+                            None,
+                            false,
+                            claim.registration.as_ref(),
+                        );
                     }
                     _ => {
                         let after = transcript_observation_from_sessions(
@@ -8053,6 +8061,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                             &canonical_id,
                             after.as_deref(),
                             delivery_res.is_ok(),
+                            claim.registration.as_ref(),
                         );
                     }
                 }
@@ -8290,7 +8299,7 @@ fn handle_post_queued_prompt_send_now(
                 | OperatorPromptError::Push(PushError::NotConnected(_)))
         )
     {
-        codex_evidence.mark_released(state, &canonical_id, &item.effective_body, &delivery_res);
+        codex_evidence.mark_released(&claim, &canonical_id, &item.effective_body, &delivery_res);
         if delivery_res.is_err() {
             state.associate_unconfirmed_queue(&canonical_id, &queue_key, prompt_id);
         }
@@ -9139,8 +9148,12 @@ fn handle_post_session_prompt(
         claim.finish();
         return operator_prompt_queued(state, &item, &queue, None, &queue_route);
     }
-    let codex_tracked =
-        codex_evidence.mark_accepted(state, &canonical_session_id, &effective_body, &delivery_res);
+    let codex_tracked = codex_evidence.mark_accepted(
+        &claim,
+        &canonical_session_id,
+        &effective_body,
+        &delivery_res,
+    );
     match &delivery_res {
         Err(
             OperatorPromptError::Held { .. }
@@ -9172,7 +9185,12 @@ fn handle_post_session_prompt(
         }
         Err(OperatorPromptError::ClaudeUnconfirmed) => {
             // A post-dispatch transcript cannot establish completion of an uncertain write.
-            state.mark_generic_dispatch(&canonical_session_id, None, false);
+            state.mark_generic_dispatch(
+                &canonical_session_id,
+                None,
+                false,
+                claim.registration.as_ref(),
+            );
         }
         _ if !codex_tracked => {
             let after = transcript_observation_from_sessions(
@@ -9186,6 +9204,7 @@ fn handle_post_session_prompt(
                 &canonical_session_id,
                 after.as_deref(),
                 delivery_res.is_ok(),
+                claim.registration.as_ref(),
             );
         }
         _ => {}
@@ -9703,7 +9722,15 @@ fn handle_post_session_interrupt(
     } else {
         requested
     };
-    let Some(claim) = state.claim_interrupt(&canonical_id, key, legacy.as_deref()) else {
+    // Discovery deduplicates native IDs. An older, unpinned flight can only be
+    // attributed to this registration if no other route shares its ID.
+    let unique = !routes.entries.iter().any(|(name, entry)| {
+        name != registration.persona()
+            && crate::discovery::route_session_id(name, &entry.route) == canonical_id
+    });
+    let Some(claim) = state.claim_interrupt(&canonical_id, key, legacy.as_deref(), |pin| {
+        pin.map_or(unique, |pin| pin.same_registration(&registration))
+    }) else {
         return HttpResponse::json(
             409,
             json!({ "error": "session dispatch already in progress" }),

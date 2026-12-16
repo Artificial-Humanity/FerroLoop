@@ -285,6 +285,8 @@ pub enum QueuedPromptFailureStage {
 struct InFlightPrompt {
     /// Identity for Stop receipts, independent of timestamps and transcript observations.
     admission_seq: u64,
+    /// The admitted registration, when known. Native IDs can span registrations.
+    registration: Option<lifecycle::RouteRegistration>,
     baseline_turn_count: Option<usize>,
     baseline_busy: bool,
     codex_completion: Option<Arc<prompt_completion::Completion>>,
@@ -756,6 +758,7 @@ impl Drop for SessionDispatchGuard<'_> {
                 self.canonical.clone(),
                 InFlightPrompt {
                     admission_seq,
+                    registration: self.registration.clone(),
                     baseline_turn_count: None,
                     baseline_busy: false,
                     codex_completion: None,
@@ -1474,6 +1477,7 @@ impl HubState {
         canonical: &'a str,
         requested: &'a str,
         codex_legacy: Option<&'a str>,
+        owns_flight: impl Fn(Option<&lifecycle::RouteRegistration>) -> bool,
     ) -> Option<InterruptClaim<'a>> {
         let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(requested), codex_legacy];
@@ -1500,7 +1504,8 @@ impl HubState {
                     flight.dispatch == ObservedPromptDispatch::GenericAccepted,
                     |completion| !completion.is_queued(),
                 );
-                (active && !flight.unknown_overridden).then_some(flight.admission_seq)
+                (active && !flight.unknown_overridden && owns_flight(flight.registration.as_ref()))
+                    .then_some(flight.admission_seq)
             }),
             accepted: false,
         })
@@ -2920,7 +2925,7 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
     ) {
-        self.mark_generic_dispatch(session_key, observation, true);
+        self.mark_generic_dispatch(session_key, observation, true, None);
     }
 
     /// The transport result determines what Stop can clear. A transcript
@@ -2930,13 +2935,14 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
         accepted: bool,
+        registration: Option<&lifecycle::RouteRegistration>,
     ) {
         let dispatch = if accepted {
             ObservedPromptDispatch::GenericAccepted
         } else {
             ObservedPromptDispatch::GenericUnconfirmed
         };
-        self.mark_observed_prompt_dispatch(session_key, observation, dispatch);
+        self.mark_observed_prompt_dispatch(session_key, observation, dispatch, registration);
     }
 
     pub(crate) fn mark_codex_accepted_without_submission(&self, session_key: &str) {
@@ -2945,6 +2951,7 @@ impl HubState {
             session_key,
             None,
             ObservedPromptDispatch::CodexAccepted,
+            None,
         );
     }
 
@@ -2953,6 +2960,7 @@ impl HubState {
             session_key,
             None,
             ObservedPromptDispatch::CodexUnconfirmed,
+            None,
         );
     }
 
@@ -2961,6 +2969,7 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
         dispatch: ObservedPromptDispatch,
+        registration: Option<&lifecycle::RouteRegistration>,
     ) {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -2990,6 +2999,7 @@ impl HubState {
             session_key.to_string(),
             InFlightPrompt {
                 admission_seq,
+                registration: registration.cloned(),
                 baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
                 baseline_busy: observation.is_some_and(is_transcript_busy),
                 codex_completion: None,
@@ -3003,10 +3013,20 @@ impl HubState {
         );
     }
 
-    pub(crate) fn mark_codex_prompt_in_flight(
+    #[cfg(test)]
+    fn mark_codex_prompt_in_flight(
+        &self,
+        session_key: &str,
+        completion: prompt_completion::Completion,
+    ) {
+        self.mark_codex_dispatch(session_key, completion, None);
+    }
+
+    pub(crate) fn mark_codex_dispatch(
         &self,
         session_key: &str,
         mut completion: prompt_completion::Completion,
+        registration: Option<&lifecycle::RouteRegistration>,
     ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let admission_seq = guard.next_admission_seq();
@@ -3034,6 +3054,7 @@ impl HubState {
             session_key.to_owned(),
             InFlightPrompt {
                 admission_seq,
+                registration: registration.cloned(),
                 baseline_turn_count: None,
                 baseline_busy: false,
                 codex_completion: Some(Arc::new(completion)),
@@ -3070,10 +3091,15 @@ impl HubState {
     /// Open the store, snapshot, drop the guard, then read the transcript and mark in-flight.
     /// A failed open still reads vendor files and records in-flight.
     pub fn mark_session_in_flight_released(&self, session_key: &str) {
-        self.mark_generic_dispatch_released(session_key, true);
+        self.mark_generic_dispatch_released(session_key, true, None);
     }
 
-    pub(crate) fn mark_generic_dispatch_released(&self, session_key: &str, accepted: bool) {
+    pub(crate) fn mark_generic_dispatch_released(
+        &self,
+        session_key: &str,
+        accepted: bool,
+        registration: Option<&lifecycle::RouteRegistration>,
+    ) {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
@@ -3083,7 +3109,7 @@ impl HubState {
             &snap,
             self.route_files(),
         );
-        self.mark_generic_dispatch(session_key, turns.as_deref(), accepted);
+        self.mark_generic_dispatch(session_key, turns.as_deref(), accepted, registration);
     }
 
     /// Open the workspace `AnyStore` for the duration of a single operation, retrying
@@ -9957,13 +9983,39 @@ mod tests {
             )
         };
         assert_eq!(stop("muse:zoe").status, 404);
+        let (item, _) = state.enqueue_session_prompt(
+            "shared",
+            Some("ada".into()),
+            "first".into(),
+            "first".into(),
+            "owner".into(),
+            vec![],
+        );
+        let _delivery = api::stub_queued_delivery_success();
+        let sent = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/muse:ada/queue/{}/send-now", item.id),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(sent.json_value().unwrap()["delivered"], true);
+        assert!(state.is_session_busy_from_turns("shared", &[]));
         let exact = stop("codex:zoe").json_value().unwrap();
         assert_eq!(exact["session_id"], "shared", "{exact}");
         assert_eq!(exact["method"], "codex-app-server");
         assert_eq!(exact["interrupted"], true);
+        assert!(
+            state.is_session_busy_from_turns("shared", &[]),
+            "Stop for Zoe cleared Ada's accepted flight"
+        );
+        assert_eq!(stop("muse:ada").status, 200);
+        assert!(!state.is_session_busy_from_turns("shared", &[]));
 
         // The same qualification must pin the prompt before summary deduplication.
         state.mark_session_in_flight_from_turns("shared", &[]);
+        assert_eq!(stop("codex:zoe").status, 200);
+        assert!(state.is_session_busy_from_turns("shared", &[]));
         let prompt = call(
             &state,
             "POST",
@@ -12322,7 +12374,7 @@ mod tests {
         state.mark_codex_prompt_in_flight(session, Completion::queued(None, "queued", None));
         state.mark_codex_prompt_in_flight(session, Completion::steered(None, "turn".into()));
         state
-            .claim_interrupt(session, session, None)
+            .claim_interrupt(session, session, None, |_| true)
             .unwrap()
             .accept();
         let guard = state.prompt_queues.lock().unwrap();
@@ -15105,7 +15157,7 @@ default_target = "wire:felicity"
             api::after_next_prompt_dispatch(move || {
                 assert!(
                     during_dispatch
-                        .claim_interrupt(THREAD, THREAD, None)
+                        .claim_interrupt(THREAD, THREAD, None, |_| true)
                         .is_none()
                 );
             });
