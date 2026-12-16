@@ -2368,16 +2368,30 @@ mod tests {
         group_agent(&rig.source, "recipient");
         group_agent(rig.inner.store.as_ref(), "recipient");
         let listener = group_webhook(&rig, "recipient");
-        let (synthesized, _) = group_mail(&rig, "synthesized mailbox row");
-        receive(&rig, group_publish(&synthesized, &[], true));
-        let [synthesized_receipt]: [DeliveryReceipt; 1] = rig
-            .inner
-            .store
-            .list_wire_receipts(&synthesized.id)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        assert!(synthesized_receipt.is_unattempted());
+        let (message, sender_rows) = group_mail(&rig, "delayed group receipt");
+        receive(&rig, group_publish(&message, &[], true));
+
+        // Only the sender's journal establishes membership, even with a local route.
+        let store = &rig.inner.store;
+        assert_eq!(
+            store.get_wire_message(&message.id).unwrap().as_ref(),
+            Some(&message)
+        );
+        assert!(store.list_wire_receipts(&message.id).unwrap().is_empty());
+        assert_group_history(rig.observed.try_recv().unwrap(), &message, 0);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        assert!(sender_rows[0].is_unattempted());
+        receive(
+            &rig,
+            PeerFrame::ReceiptUpdate {
+                receipt: sender_rows[0].clone(),
+            },
+        );
+        assert_eq!(store.list_wire_receipts(&message.id).unwrap(), sender_rows);
 
         let (ambiguous, mut receipts) = group_mail(&rig, "ambiguous route");
         let mut alias = receipts[0].clone();
@@ -2385,7 +2399,7 @@ mod tests {
         alias.recipient_name = " Recipient ".into();
         receipts.push(alias);
         receive(&rig, group_publish(&ambiguous, &receipts, true));
-        let retained = rig.inner.store.list_wire_receipts(&ambiguous.id).unwrap();
+        let retained = store.list_wire_receipts(&ambiguous.id).unwrap();
         assert_eq!(retained.len(), 2);
         assert!(retained.iter().all(DeliveryReceipt::is_unattempted));
 
@@ -2395,10 +2409,7 @@ mod tests {
             .unwrap();
         let direct_listener = group_webhook(&rig, "test-recipient");
         receive(&rig, group_publish(&direct, &direct_rows, true));
-        assert_eq!(
-            rig.inner.store.list_wire_receipts(&direct.id).unwrap(),
-            direct_rows
-        );
+        assert_eq!(store.list_wire_receipts(&direct.id).unwrap(), direct_rows);
         assert_eq!(
             direct_listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -2409,10 +2420,11 @@ mod tests {
         );
         assert!(!rig.observed.try_iter().any(|frame| matches!(
             frame,
-            PeerFrame::Publish {
-                group_offer: true,
-                ..
-            }
+            PeerFrame::GroupOffer { .. }
+                | PeerFrame::Publish {
+                    group_offer: true,
+                    ..
+                }
         )));
     }
 
