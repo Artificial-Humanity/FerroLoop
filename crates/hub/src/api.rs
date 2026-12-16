@@ -108,7 +108,8 @@ use crate::nodes::{
 use crate::operators;
 use crate::records;
 use crate::session_actions::{
-    self, METHOD_OPERATOR_PROMPT, METHOD_OVERRIDE_ONLY, METHOD_STORED, ModelOverride, route_vendor,
+    self, METHOD_OPERATOR_PROMPT, METHOD_OVERRIDE_ONLY, METHOD_STORED, ModelOverride,
+    ModelOverrideKey, route_vendor,
 };
 use crate::settings;
 pub use crate::{HubState, QueuedOperatorPrompt, SavedPromptAttachment};
@@ -10082,6 +10083,26 @@ fn settings_session_target<'a>(
     })
 }
 
+/// A native session ID may also be another persona's name. Once we have a
+/// vendor and persona, only their qualified key can identify the hosted record.
+fn settings_hosted_key(vendor: &str, persona: &str) -> String {
+    format!("{vendor}:{}", persona.to_ascii_lowercase())
+}
+
+fn settings_model_key(
+    matched: Option<&DiscoveredSessionSummary>,
+    hosted: Option<&lifecycle::HostedSessionRecord>,
+    requested: &str,
+) -> ModelOverrideKey {
+    match matched {
+        Some(s) => ModelOverrideKey::Id(s.id.clone()),
+        None => {
+            let name = hosted.map_or(requested, |record| record.persona.as_str());
+            ModelOverrideKey::Persona(name.to_ascii_lowercase())
+        }
+    }
+}
+
 pub(crate) fn handle_post_session_model_with(
     state: &HubState,
     authority: &HubAuthority,
@@ -10168,11 +10189,9 @@ pub(crate) fn handle_post_session_model_with(
             _ => route_vendor(route),
         })
         .or_else(|| matched.map(|session| session.adapter.as_str()));
-    let qualified_key = route_vendor_hint.and_then(|vendor| {
-        persona
-            .as_ref()
-            .map(|name| format!("{}:{}", vendor, name.to_ascii_lowercase()))
-    });
+    let qualified_key = route_vendor_hint
+        .zip(persona.as_deref())
+        .map(|(vendor, name)| settings_hosted_key(vendor, name));
     let keys = if let Some(ref qualified) = qualified_key {
         vec![qualified.as_str()]
     } else {
@@ -10267,15 +10286,6 @@ pub(crate) fn handle_post_session_model_with(
         None
     };
     drop(store);
-    let override_key = match matched {
-        Some(s) => s.id.clone(),
-        None => hosted
-            .as_ref()
-            .map(|record| record.persona.as_str())
-            .or(persona.as_deref())
-            .unwrap_or(&canonical_id)
-            .to_ascii_lowercase(),
-    };
     let busy = matches!(route, Some(fl_wire::identity::VendorRoute::Claude { .. }))
         && state.is_session_busy_released(&canonical_id);
     let (live_status, mechanism, model_applied) = model_delivery_outcome(
@@ -10300,8 +10310,8 @@ pub(crate) fn handle_post_session_model_with(
         } else {
             None
         };
-        state.set_session_model_override(
-            &override_key,
+        state.set_model_override(
+            settings_model_key(matched, hosted.as_ref(), trimmed),
             ModelOverride::new(model.clone(), override_effort),
         );
     }
@@ -10410,19 +10420,27 @@ fn handle_post_session_context_window(
         None => (trimmed.to_string(), Some(trimmed.to_ascii_lowercase())),
     };
     let route = vendor_route_for_session(state, persona.as_deref(), &canonical_id).ok();
-    let any_record = hosted_record_for(state, &[trimmed, &canonical_id], persona.as_deref());
+    let vendor_hint = route
+        .as_ref()
+        .map(route_vendor)
+        .or_else(|| matched.map(|s| s.adapter.as_str()));
+    let any_record = match (vendor_hint, persona.as_deref()) {
+        (Some(vendor), Some(name)) => {
+            hosted_record_for(state, &[&settings_hosted_key(vendor, name)], None)
+        }
+        (Some(_), None) => None,
+        (None, _) => hosted_record_for(state, &[trimmed], None),
+    };
     if matched.is_none() && route.is_none() && any_record.is_none() {
         return HttpResponse::json(
             404,
             json!({ "error": format!("unknown session `{trimmed}`") }),
         );
     }
-    let vendor = match (&route, matched, &any_record) {
-        (Some(route), _, _) => route_vendor(route).to_string(),
-        (None, Some(s), _) => s.adapter.clone(),
-        (None, None, Some(record)) => record.vendor.clone(),
-        (None, None, None) => "unknown".to_string(),
-    };
+    let vendor = vendor_hint
+        .or_else(|| any_record.as_ref().map(|r| r.vendor.as_str()))
+        .unwrap_or("unknown")
+        .to_string();
     // Only a live record of the session's own vendor takes (or informs) a window: a persona can
     // hold records of other vendors, and a decommissioned record is history.
     let hosted = any_record.filter(|record| {
@@ -10434,10 +10452,7 @@ fn handle_post_session_context_window(
         // (Grok only, the only vendor whose sizes are checked; a config default does not count),
         // the operator's latest choice, then the hosted record's. The override and the record can
         // be older than an in-CLI `/model`, so they only fill in when the session reports none.
-        let override_key = match matched {
-            Some(s) => s.id.clone(),
-            None => persona.clone().unwrap_or_else(|| canonical_id.clone()),
-        };
+        let override_key = settings_model_key(matched, hosted.as_ref(), trimmed);
         let live_model = (vendor == "grok")
             .then(|| {
                 crate::discovery::grok_live_model(
@@ -10447,7 +10462,7 @@ fn handle_post_session_context_window(
             })
             .flatten();
         let model = live_model
-            .or_else(|| state.session_model_override(&override_key).map(|o| o.model))
+            .or_else(|| state.model_override(&override_key).map(|o| o.model))
             .or_else(|| hosted.as_ref().and_then(|r| r.model.clone()));
         if let Err(why) = crate::context_window::validate_context_window(
             &vendor,
@@ -10698,9 +10713,9 @@ fn handle_post_session_spin_up(
             // Show the chosen model and level before the first transcript turn reports them.
             // The override needs a model: a level alone has nothing to overlay.
             if let Some(model) = &out.model {
-                for key in [out.persona.to_ascii_lowercase(), out.session_id.clone()] {
-                    state.set_session_model_override(
-                        &key,
+                for key in ModelOverrideKey::hosted(&out.session_id, &out.persona) {
+                    state.set_model_override(
+                        key,
                         session_actions::ModelOverride::new(
                             model.clone(),
                             out.thinking_level.clone(),
@@ -11109,7 +11124,7 @@ pub(crate) fn run_remodel(
     observations: &lifecycle::LaunchAuthObservations,
 ) -> RemodelRun {
     // The overrides the teardown clears, as they were, so a restore can put them back.
-    let mut cleared_overrides: Vec<(String, ModelOverride)> = Vec::new();
+    let mut cleared_overrides = Vec::new();
     let queue_watermark = state.queued_prompt_admission_watermark();
     let result = lifecycle::remodel_session_with_auth(
         store,
@@ -11126,15 +11141,8 @@ pub(crate) fn run_remodel(
                 }
             }
             lifecycle::TeardownQueueCleanup::Key(key) => {
-                for k in [key.to_string(), key.to_ascii_lowercase()] {
-                    if let Some(o) = state.session_model_override(&k)
-                        && !cleared_overrides.iter().any(|(seen, _)| *seen == k)
-                    {
-                        cleared_overrides.push((k, o));
-                    }
-                }
+                cleared_overrides.extend(state.take_model_overrides(key));
                 state.clear_legacy_session_prompt_queue(key);
-                state.clear_session_model_override(key);
             }
         },
     );
@@ -11149,7 +11157,7 @@ pub(crate) fn run_remodel(
         }) => {
             if restored_session_id.is_some() {
                 for (key, o) in cleared_overrides {
-                    state.set_session_model_override(&key, o);
+                    state.set_model_override(key, o);
                 }
             }
             let data = json!({
@@ -11205,9 +11213,9 @@ pub(crate) fn run_remodel(
             if let Some(model) = &out.model {
                 // Keyed by the persona (and the hosted id): discovery does not know the new
                 // vendor session's id yet, and `apply_model_overrides` matches the persona.
-                for key in [out.persona.to_ascii_lowercase(), out.session_id.clone()] {
-                    state.set_session_model_override(
-                        &key,
+                for key in ModelOverrideKey::hosted(&out.session_id, &out.persona) {
+                    state.set_model_override(
+                        key,
                         ModelOverride::new(model.clone(), out.thinking_level.clone()),
                     );
                 }

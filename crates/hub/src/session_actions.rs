@@ -35,6 +35,23 @@ pub const METHOD_STORED: &str = "stored";
 /// A live (model, thinking level) pair as discovery reported it for a session.
 type LivePair = (Option<String>, Option<String>);
 
+/// A discovered ID and a persona with the same spelling can own different choices.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ModelOverrideKey {
+    Id(String),
+    Persona(String),
+}
+
+impl ModelOverrideKey {
+    /// Before a native ID is known, discovery can match the hosted ID or the persona.
+    pub(crate) fn hosted(session_id: &str, persona: &str) -> [Self; 2] {
+        [
+            Self::Persona(persona.to_ascii_lowercase()),
+            Self::Id(session_id.to_owned()),
+        ]
+    }
+}
+
 /// A model the operator chose for a session through `POST /api/v1/sessions/:id/model`.
 /// It lives in memory (see `HubState::set_session_model_override`) and is lost on hub restart.
 ///
@@ -113,8 +130,8 @@ pub fn validate_thinking_level(raw: &str) -> Result<String, String> {
 }
 
 /// Put each session's override over what discovery found, and drop an override the vendor has
-/// superseded. An override is keyed by a session id or by a lowercased persona (see
-/// `HubState::set_session_model_override`): a session matches on its id first and its persona
+/// superseded. An override is keyed by a session id or by a lowercased persona:
+/// a session matches on its id first and its persona
 /// second. A session with no override is untouched. An override without a thinking level keeps
 /// the discovered one.
 ///
@@ -142,46 +159,53 @@ pub fn apply_model_overrides(
     sessions: &mut [DiscoveredSessionSummary],
     overrides: &mut BTreeMap<String, ModelOverride>,
 ) {
+    apply_model_overrides_by(sessions, overrides, |id| id, |name| name);
+}
+
+/// Share the overlay and supersession rules with callers of the string-keyed API.
+pub(crate) fn apply_model_overrides_by<K: Ord + Clone>(
+    sessions: &mut [DiscoveredSessionSummary],
+    overrides: &mut BTreeMap<K, ModelOverride>,
+    id_key: fn(String) -> K,
+    persona_key: fn(String) -> K,
+) {
     if overrides.is_empty() {
         return;
     }
     // Match every session before any override is removed, so a removed id key does not make its
     // session fall through to a persona key.
-    let keys: Vec<Option<String>> = sessions
+    let keys: Vec<_> = sessions
         .iter()
         .map(|session| {
-            if overrides.contains_key(&session.id) {
-                Some(session.id.clone())
-            } else {
-                session
-                    .persona
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
-                    .filter(|persona| overrides.contains_key(persona))
-            }
+            let id = id_key(session.id.clone());
+            let persona = session
+                .persona
+                .as_ref()
+                .map(|s| persona_key(s.to_ascii_lowercase()));
+            (
+                overrides.contains_key(&id).then_some(id),
+                persona.filter(|key| overrides.contains_key(key)),
+            )
         })
         .collect();
     // A persona key is shadowed by the id key of every session that has both. When that id key
     // is dropped the persona key goes with it, unless another session in this call has no id
     // key of its own and so relies on the persona key. Decided before any removal, so the order
     // of the sessions does not matter.
-    let shadowed: Vec<Option<String>> = sessions
+    let shadowed: Vec<_> = keys
         .iter()
-        .zip(&keys)
-        .map(|(session, key)| {
-            let persona = session.persona.as_deref()?.to_ascii_lowercase();
-            let id_matched = key.as_deref() == Some(session.id.as_str());
-            let relied_on = keys.iter().zip(sessions.iter()).any(|(other_key, other)| {
-                other.id != session.id
-                    && other_key.as_deref() == Some(persona.as_str())
-                    && other_key.as_deref() != Some(other.id.as_str())
+        .map(|(id, persona)| {
+            let id = id.as_ref()?;
+            let persona = persona.as_ref()?;
+            let relied_on = keys.iter().any(|(other_id, other_persona)| {
+                other_id.is_none() && other_persona.as_ref() == Some(persona)
             });
-            (id_matched && persona != session.id && overrides.contains_key(&persona) && !relied_on)
-                .then_some(persona)
+            (id != persona && !relied_on).then(|| persona.clone())
         })
         .collect();
+    let keys = keys.into_iter().map(|(id, persona)| id.or(persona));
     // `Some(choice)` is an override still to overlay; `None` is one that was just removed.
-    let mut decided: BTreeMap<String, Option<(String, Option<String>)>> = BTreeMap::new();
+    let mut decided: BTreeMap<K, Option<(String, Option<String>)>> = BTreeMap::new();
     for ((session, key), shadowed) in sessions.iter_mut().zip(keys).zip(shadowed) {
         let Some(key) = key else { continue };
         // A default-model guess is no report from the vendor: treat it as no live model.

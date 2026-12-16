@@ -633,6 +633,73 @@ fn a_grok_window_is_validated_stored_sent_live_and_cleared_with_null() {
     assert_eq!(tmux.pasted().len(), 2);
 }
 
+fn grok_sessions_with_colliding_names(tmp: &TempDir, zoe_model: &str) -> HubState {
+    write_grok_cache(tmp);
+    let state = hub(tmp);
+    for (persona, model) in [("ada", "grok-y"), ("zoe", zoe_model)] {
+        let spun = spin_up(
+            &state,
+            OWNER,
+            &spin_up_body(persona, "grok", Some(model), None),
+        );
+        assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    }
+    install_grok_route(tmp, "ada", "gk-ada");
+    install_grok_route(tmp, "zoe", "ada");
+    state
+}
+
+#[test]
+fn colliding_native_id_keeps_the_window_on_the_selected_personas_record() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let tmux = FakeTmux::install(tmp.path());
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+
+    let response = set_window(&state, OWNER, "ZOE", &json!({"context_window": 256_000}));
+    assert_eq!(response.status, 200, "{}", error_of(&response));
+    assert_eq!(json_of(&response)["session_id"], "ada");
+    assert_eq!(json_of(&response)["persisted"], true);
+    assert_eq!(tmux.pasted(), ["/context-window 256000"]);
+    assert_eq!(record(&state, "grok:zoe")["context_window"], 256_000);
+    assert!(record(&state, "grok:ada").get("context_window").is_none());
+
+    // Only Zoe's model offers this size. Her native ID also wins over Ada's persona.
+    let larger = set_window(&state, OWNER, "ada", &json!({"context_window": 500_000}));
+    assert_eq!(larger.status, 200, "{}", error_of(&larger));
+    assert_eq!(record(&state, "grok:zoe")["context_window"], 500_000);
+    assert!(record(&state, "grok:ada").get("context_window").is_none());
+}
+
+#[test]
+fn colliding_native_id_keeps_the_model_on_the_selected_summary() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    let response = send(
+        &state,
+        "POST",
+        "/api/v1/sessions/ZOE/model",
+        OWNER,
+        Some(&json!({"model": "grok-x", "thinking_level": "high"})),
+    );
+    assert_eq!(response.status, 200, "{}", error_of(&response));
+    assert_eq!(json_of(&response)["record_id"], "grok:zoe");
+    assert_eq!(record(&state, "grok:zoe")["model"], "grok-x");
+    assert_eq!(record(&state, "grok:ada")["model"], "grok-y");
+
+    let listed = send(&state, "GET", "/api/v1/sessions", OWNER, None);
+    assert_eq!(listed.status, 200);
+    let data = json_of(&listed);
+    let sessions = data["sessions"].as_array().unwrap();
+    let summary = |id: &str| sessions.iter().find(|s| s["id"] == id).unwrap();
+    assert_eq!(summary("ada")["model"], "grok-x");
+    assert_eq!(summary("ada")["thinking_level"], "high");
+    assert_eq!(summary("gk-ada")["model"], "grok-y");
+    assert!(summary("gk-ada")["thinking_level"].is_null());
+}
+
 #[test]
 fn the_model_comes_from_the_operators_choice_before_the_record() {
     let _lock = crate::TMUX_ENV_LOCK

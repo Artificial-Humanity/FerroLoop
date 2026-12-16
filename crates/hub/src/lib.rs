@@ -78,6 +78,7 @@ use fl_exec::stamp;
 use fl_store::AnyStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use session_actions::{ModelOverride, ModelOverrideKey};
 use tokio::sync::broadcast;
 
 pub use api::{
@@ -1137,7 +1138,7 @@ pub struct HubState {
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
     pub(crate) queue_epoch: uuid::Uuid,
-    model_overrides: Arc<Mutex<BTreeMap<String, session_actions::ModelOverride>>>,
+    model_overrides: Arc<Mutex<BTreeMap<ModelOverrideKey, ModelOverride>>>,
     /// Login throttling and passkey challenges, in memory only.
     login_guard: Arc<operators::LoginGuard>,
     /// One runtime probe at a time, and the last result (see [`runtime_matrix::ProbeGate`]).
@@ -1398,9 +1399,7 @@ impl HubState {
             })
     }
 
-    /// Remember the model an operator chose. `key` is the discovered session id when discovery
-    /// lists the session, else the lowercased persona: [`session_actions::apply_model_overrides`]
-    /// matches a summary on its id first and its persona second, so either key applies. The map
+    /// Remember the model an operator chose for a discovered session ID. The map
     /// is in memory only: it is lost when the hub restarts, after which discovery reports what
     /// the vendor session itself says, and an override is dropped by
     /// [`HubState::clear_session_model_override`] when its session is cleared, reforged,
@@ -1410,23 +1409,37 @@ impl HubState {
         session_id: &str,
         model_override: session_actions::ModelOverride,
     ) {
+        self.set_model_override(ModelOverrideKey::Id(session_id.to_owned()), model_override);
+    }
+
+    fn set_model_override(&self, key: ModelOverrideKey, model_override: ModelOverride) {
         let mut guard = self
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.insert(session_id.to_string(), model_override);
+        guard.insert(key, model_override);
     }
 
     /// Drop the override recorded under `key`, or under its lowercased form (the persona key).
     /// A session that is cleared, reforged, spun up or torn down no longer runs the model the
     /// operator chose for its previous run, so the override must not mask what it reports now.
     pub fn clear_session_model_override(&self, key: &str) {
+        self.take_model_overrides(key);
+    }
+
+    // Preserve both key kinds if a failed remodel must restore the previous run.
+    fn take_model_overrides(&self, key: &str) -> Vec<(ModelOverrideKey, ModelOverride)> {
         let mut guard = self
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.remove(key);
-        guard.remove(&key.to_ascii_lowercase());
+        [
+            ModelOverrideKey::Id(key.to_owned()),
+            ModelOverrideKey::Persona(key.to_ascii_lowercase()),
+        ]
+        .into_iter()
+        .filter_map(|k| guard.remove_entry(&k))
+        .collect()
     }
 
     pub fn session_model_override(
@@ -1437,7 +1450,18 @@ impl HubState {
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.get(session_id).cloned()
+        guard
+            .get(&ModelOverrideKey::Id(session_id.to_owned()))
+            .or_else(|| guard.get(&ModelOverrideKey::Persona(session_id.to_owned())))
+            .cloned()
+    }
+
+    fn model_override(&self, key: &ModelOverrideKey) -> Option<ModelOverride> {
+        self.model_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
     }
 
     /// Session summaries with the in-memory model overrides applied. An override the vendor has
@@ -1450,7 +1474,12 @@ impl HubState {
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        session_actions::apply_model_overrides(&mut sessions, &mut guard);
+        session_actions::apply_model_overrides_by(
+            &mut sessions,
+            &mut guard,
+            ModelOverrideKey::Id,
+            ModelOverrideKey::Persona,
+        );
         sessions
     }
 
