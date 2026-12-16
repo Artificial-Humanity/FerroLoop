@@ -356,7 +356,8 @@ impl WirePushError {
 
     fn may_have_submitted(&self) -> bool {
         match self {
-            Self::Push(PushError::NotConnected(_)) | Self::CodexQueueNotSpawned { .. } => false,
+            Self::Push(PushError::NotConnected(_) | PushError::PlanRefused(_))
+            | Self::CodexQueueNotSpawned { .. } => false,
             Self::Push(PushError::Failed(error)) => !is_composer_occupied_zero_keys_error(error),
             Self::ClaudeInput {
                 may_have_written, ..
@@ -394,6 +395,8 @@ pub enum PushError {
     /// The receiver was never reached: the webhook socket does not exist or refuses
     /// connections. Nothing was delivered, so the push can go to another route.
     NotConnected(String),
+    /// Terminal planning refused the prompt before input. Do not retry another route.
+    PlanRefused(String),
     /// Any other failure. Part of the delivery may have landed.
     Failed(String),
 }
@@ -401,23 +404,21 @@ pub enum PushError {
 impl PushError {
     pub fn as_str(&self) -> &str {
         match self {
-            Self::NotConnected(e) | Self::Failed(e) => e.as_str(),
+            Self::NotConnected(e) | Self::PlanRefused(e) | Self::Failed(e) => e.as_str(),
         }
     }
 }
 
 impl std::fmt::Display for PushError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotConnected(e) | Self::Failed(e) => f.write_str(e),
-        }
+        f.write_str(self.as_str())
     }
 }
 
 impl From<PushError> for String {
     fn from(e: PushError) -> Self {
         match e {
-            PushError::NotConnected(e) | PushError::Failed(e) => e,
+            PushError::NotConnected(e) | PushError::PlanRefused(e) | PushError::Failed(e) => e,
         }
     }
 }
@@ -528,19 +529,13 @@ where
     )
 }
 
-/// [`dispatch_operator_prompt_to_route`], with a typed error: [`PushError::NotConnected`] when a
-/// webhook receiver could not be reached at all.
-pub fn push_operator_prompt_to_route(
+/// Compatibility wrapper for callers that only need a diagnostic.
+pub fn dispatch_operator_prompt_to_route(
     route: &VendorRoute,
     sender_name: &str,
     body: &str,
-) -> Result<(), PushError> {
-    match route {
-        VendorRoute::Webhook { socket_path } => {
-            push_webhook_operator_prompt(socket_path, sender_name, body)
-        }
-        _ => dispatch_operator_prompt_to_route(route, sender_name, body).map_err(PushError::Failed),
-    }
+) -> Result<(), String> {
+    push_operator_prompt_to_route(route, sender_name, body).map_err(String::from)
 }
 
 /// Caller-authorized operator intent. Sender labels never grant Send now authority.
@@ -1783,7 +1778,7 @@ fn deliver_legacy_terminal_prompt(
 fn select_legacy_terminal_prompt(
     route: &VendorRoute,
     mode: TerminalPromptMode,
-) -> Result<TerminalPromptSelection<'_>, String> {
+) -> Result<TerminalPromptSelection<'_>, PushError> {
     let vendor_id = route.canonical_vendor();
     let planner = HostVendorAdapterRegistry::global().terminal_prompt_route(vendor_id);
     let mode = if let VendorRoute::HostCli {
@@ -1797,7 +1792,9 @@ fn select_legacy_terminal_prompt(
         if planner.is_none() {
             let target =
                 live_host_cli_target(session_id, tmux_target.as_deref(), tmux_pane.as_deref())
-                    .ok_or_else(|| "the host_cli route's session is not live".to_owned())?;
+                    .ok_or_else(|| {
+                        PushError::Failed("the host_cli route's session is not live".into())
+                    })?;
             let mut opts = TmuxPasteOptions::verified(false);
             opts.composer_style = ComposerStyle::for_vendor(vendor_id);
             return Ok(TerminalPromptSelection::Live(target, opts));
@@ -1807,17 +1804,21 @@ fn select_legacy_terminal_prompt(
     } else {
         mode
     };
-    let planner =
-        planner.ok_or_else(|| format!("{vendor_id} terminal prompt route is not configured"))?;
+    let planner = planner.ok_or_else(|| {
+        PushError::PlanRefused(format!(
+            "{vendor_id} terminal prompt route is not configured"
+        ))
+    })?;
     let (binding, cwd) = route
         .terminal_prompt_binding()
-        .ok_or_else(|| "route has no terminal prompt binding".to_owned())?;
+        .ok_or_else(|| PushError::PlanRefused("route has no terminal prompt binding".into()))?;
     // Only a typed Muse route admits native transcript verification.
     let muse_session = match route {
         VendorRoute::Muse { session_id, .. } => Some(session_id.as_str()),
         _ => None,
     };
     select_terminal_prompt(planner, binding, cwd, muse_session, mode)
+        .map_err(PushError::PlanRefused)
 }
 
 /// Select a live endpoint and enforce the transport limit without submitting anything.
@@ -7678,18 +7679,19 @@ fn dispatch_bound_claude_prompt(
     })
 }
 
-pub fn dispatch_operator_prompt_to_route(
+/// Only a missing webhook connection permits rediscovery. Planning refusals are final.
+pub fn push_operator_prompt_to_route(
     route: &VendorRoute,
     sender_name: &str,
     body: &str,
-) -> Result<(), String> {
+) -> Result<(), PushError> {
     match route {
         VendorRoute::Claude {
             pid,
             session_id,
             socket_path,
             key_path,
-        } => {
+        } => (|| {
             if *pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
                 return Err(format!("claude pid {pid} is no longer running"));
             }
@@ -7755,7 +7757,8 @@ pub fn dispatch_operator_prompt_to_route(
 
             send_claude_socket_prompt(socket_path, peer_token, sender_name, body)
                 .map_err(String::from)
-        }
+        })()
+        .map_err(PushError::Failed),
         VendorRoute::Agy {
             conversation_id,
             ls_address,
@@ -7783,23 +7786,26 @@ pub fn dispatch_operator_prompt_to_route(
                 title,
                 &delivered_body,
             )
+            .map_err(PushError::Failed)
         }
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
             deliver_to_codex_route(binding, body, false)
                 .map(|_| ())
-                .map_err(|error| error.to_string())
+                .map_err(|error| PushError::Failed(error.to_string()))
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
-            deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
+            select_legacy_terminal_prompt(route, TerminalPromptMode::Prompt)?
+                .deliver(body)
+                .map_err(PushError::Failed)
         }
-        VendorRoute::HostCli { .. } => deliver_legacy_terminal_prompt(
-            route,
-            TerminalPromptMode::LiveOnly,
-            &prefixed_operator_body(sender_name, body),
-        ),
+        VendorRoute::HostCli { .. } => {
+            select_legacy_terminal_prompt(route, TerminalPromptMode::LiveOnly)?
+                .deliver(&prefixed_operator_body(sender_name, body))
+                .map_err(PushError::Failed)
+        }
         VendorRoute::Webhook { socket_path } => {
-            push_webhook_operator_prompt(socket_path, sender_name, body).map_err(String::from)
+            push_webhook_operator_prompt(socket_path, sender_name, body)
         }
     }
 }

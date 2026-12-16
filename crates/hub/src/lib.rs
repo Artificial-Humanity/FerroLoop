@@ -527,6 +527,7 @@ const MAX_SESSION_QUEUED_PROMPTS: usize = 16;
 const MAX_HUB_QUEUED_PROMPTS: usize = 128;
 const MAX_QUEUED_PROMPT_BYTES: usize = 256 * 1024;
 const REFUSED_PROMPT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const PLAN_REFUSED: &str = "plan_refused";
 #[derive(Debug)]
 pub(crate) struct QueuedPromptTooLarge;
 pub(crate) const PARKED_PROMPT_REPLACED: &str =
@@ -873,6 +874,7 @@ impl QueuedOperatorPrompt {
         self.failure_stage = None;
         self.codex_thread_unavailable = None;
         self.retained_as_draft = self.claude_binding.is_some()
+            || reason == Some(PLAN_REFUSED)
             || (self.registration.is_some() && reason == Some("session_replaced"));
         self.delivery_error = Some(error);
         self.retries_exhausted = false;
@@ -2180,6 +2182,16 @@ impl HubState {
     ) -> Vec<QueuedOperatorPrompt> {
         let completion = match result {
             Ok(()) => QueuedPromptCompletion::Delivered,
+            Err(fl_wire::dispatcher::PushError::PlanRefused(error)) => {
+                return self.hold_refused_queued_prompt(
+                    session_key,
+                    prompt_id,
+                    error,
+                    Some(PLAN_REFUSED),
+                    None,
+                    None,
+                );
+            }
             Err(fl_wire::dispatcher::PushError::NotConnected(error)) => {
                 QueuedPromptCompletion::NotConnected(error)
             }
@@ -12579,6 +12591,77 @@ mod tests {
         let resp = handle_http_request(state, &req);
         assert_eq!(resp.status, 200, "{}", error_text(&resp));
         resp.json_value().unwrap()
+    }
+
+    #[test]
+    fn terminal_plan_refusal_keeps_direct_and_queued_prompts_unsent() {
+        for action in ["direct", "send-now", "drain"] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            // No live targets or native id. The registered planner refuses any fallback.
+            install_route(tmp.path(), "ada", muse_route("", None));
+            let session = "muse-ada";
+            let mut events = state.subscribe();
+            if action != "direct" {
+                state.mark_session_in_flight_from_turns(session, &[]);
+            }
+            let posted = post_prompt(
+                &state,
+                "ada",
+                OWNER,
+                None,
+                &json!({
+                    "prompt": "keep me",
+                    "attachments": [{"name": "note.txt", "data_base64": "aGVsbG8="}]
+                }),
+            );
+            let check_refusal = |receipt: &Value| {
+                assert_eq!(receipt["delivery_stage"], "refused", "{action}: {receipt}");
+                assert_eq!(receipt["refusal_reason"], "plan_refused");
+                assert_eq!(receipt["status"], "delivery_failed");
+                assert_eq!(receipt["delivered"], false);
+                assert_eq!(receipt["is_busy"], false);
+            };
+            if action == "direct" {
+                check_refusal(&posted);
+                assert!(
+                    !std::path::Path::new(posted["attachments"][0]["path"].as_str().unwrap())
+                        .exists()
+                );
+            } else {
+                assert_eq!(posted["queued"], true, "{posted}");
+                let id = posted["prompt_id"].as_str().unwrap();
+                state.clear_session_in_flight(session);
+                let queue = format!("/api/v1/sessions/{session}/queue");
+                if action == "send-now" {
+                    let path = format!("{queue}/{id}/send-now");
+                    let response = call(&state, "POST", &path, OWNER, &Value::Null);
+                    assert_eq!(response.status, 200);
+                    check_refusal(&response.json_value().unwrap());
+                } else {
+                    crate::api::drain_ready_session_queues(&state);
+                }
+                let view = call(&state, "GET", &queue, OWNER, &Value::Null)
+                    .json_value()
+                    .unwrap();
+                let draft = &view["queue"][0];
+                assert_eq!(draft["id"], id, "{view}");
+                assert_eq!(draft["delivery_state"], "refused");
+                assert_eq!(draft["refusal_reason"], "plan_refused");
+                assert_eq!(draft["retained_as_draft"], true);
+                assert_eq!(draft["prompt"], "keep me");
+                assert_eq!(
+                    fs::read(draft["attachments"][0]["path"].as_str().unwrap()).unwrap(),
+                    b"hello"
+                );
+                assert!(state.session_queue(session).is_empty());
+            }
+            assert!(!state.session_in_flight_unconfirmed(session));
+            assert!(!state.is_session_busy_released(session));
+            while let Ok(frame) = events.try_recv() {
+                assert_ne!(frame.event, "prompt_sent", "{action}");
+            }
+        }
     }
 
     #[test]

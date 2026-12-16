@@ -147,7 +147,9 @@ fn host_cli_prompt_fixture() {
         TerminalPromptRoute, TerminalPromptSubmission,
     };
     use fl_wire::dispatcher::{
-        dispatch_operator_prompt_to_route, format_push_message, probe_route_composer_ready,
+        OperatorPromptError, OperatorPromptIntent, PushError, dispatch_operator_prompt_to_route,
+        format_push_message, probe_route_composer_ready, push_operator_prompt_to_route,
+        push_operator_prompt_with_intent, push_operator_prompt_with_receipt,
     };
     use fl_wire::vendor_adapter::HostVendorAdapterRegistry;
 
@@ -240,6 +242,24 @@ fn host_cli_prompt_fixture() {
         assert_eq!(receipts[0].status, expected);
         assert_eq!(store.list_wire_receipts(&msg.id).unwrap(), receipts);
         if let Some(reason) = refusal {
+            let error = push_operator_prompt_to_route(&admitted, "owner", "hello").unwrap_err();
+            assert_eq!(error, PushError::PlanRefused(reason.into()));
+            let expected = OperatorPromptError::Push(error);
+            for intent in [
+                OperatorPromptIntent::Ordinary,
+                OperatorPromptIntent::OwnerSendNow,
+            ] {
+                assert_eq!(
+                    push_operator_prompt_with_intent(&admitted, "owner", "hello", intent)
+                        .unwrap_err(),
+                    expected
+                );
+                assert_eq!(
+                    push_operator_prompt_with_receipt(&admitted, "owner", "hello", intent)
+                        .unwrap_err(),
+                    expected
+                );
+            }
             assert_eq!(
                 dispatch_operator_prompt_to_route(&admitted, "owner", "hello").unwrap_err(),
                 reason

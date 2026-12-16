@@ -7463,6 +7463,18 @@ fn dispatch_queued_operator_prompt_with_intent_for_session(
     result
 }
 
+// A plan refusal starts no turn. Send Now may still have bypassed an existing busy turn.
+fn busy_after_operator_prompt(
+    state: &HubState,
+    session: &str,
+    result: &Result<OperatorPromptOutcome, OperatorPromptError>,
+) -> bool {
+    !matches!(
+        result,
+        Err(OperatorPromptError::Push(PushError::PlanRefused(_)))
+    ) || state.is_session_busy_released(session)
+}
+
 /// `delivered` remains transport compatibility only. The explicit stage identifies what
 /// accepted input; even an app-server acknowledgment does not prove model consumption.
 fn with_operator_delivery(
@@ -7479,6 +7491,7 @@ fn with_operator_delivery(
         Err(error) => {
             let stage = match error {
                 OperatorPromptError::AdmissionRefused(_)
+                | OperatorPromptError::Push(PushError::PlanRefused(_))
                 | OperatorPromptError::Steer(CodexSteerError::Refused { .. })
                 | OperatorPromptError::CodexSteerNotLoaded { .. }
                 | OperatorPromptError::CodexQueueNotSpawned { .. }
@@ -7507,6 +7520,8 @@ fn with_operator_delivery(
                 fields["hold_reason"] = json!(reason);
             } else if let OperatorPromptError::AdmissionRefused(error) = error {
                 fields["refusal_reason"] = json!(admission_refusal_reason(error));
+            } else if let OperatorPromptError::Push(PushError::PlanRefused(_)) = error {
+                fields["refusal_reason"] = json!(crate::PLAN_REFUSED);
             } else if stage == "refused"
                 && matches!(
                     error,
@@ -8152,6 +8167,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 && !matches!(
                     delivery_res,
                     Err(OperatorPromptError::AdmissionRefused(_)
+                        | OperatorPromptError::Push(PushError::PlanRefused(_))
                         | OperatorPromptError::ClaudeRefused(_)
                         | OperatorPromptError::CodexSteerNotLoaded { .. }
                         | OperatorPromptError::CodexQueueNotSpawned { .. }
@@ -8206,13 +8222,14 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             let event_session = pair
                 .as_ref()
                 .map_or(item.session_id.as_str(), |(native, _)| native);
+            let is_busy = busy_after_operator_prompt(state, &canonical_id, &delivery_res);
             let mut sent_data = with_operator_delivery(
                 json!({
                     "session_id": event_session,
                     "persona": event_persona,
                     "status": if delivery_res.is_ok() { "sent" } else { "delivery_failed" },
                     "queued": delivery_res.is_err(),
-                    "is_busy": true,
+                    "is_busy": is_busy,
                     "accepted_at": accepted_at,
                     "queued_at": item.created_at,
                     "prompt_id": item.id,
@@ -8233,7 +8250,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             let mut event = json!({
                 "session_id": event_session,
                 "persona": event_persona,
-                "is_busy": true,
+                "is_busy": is_busy,
                 "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
             });
             record_paired_queue_uncertainty(&mut event, paired.as_ref());
@@ -8406,6 +8423,7 @@ fn handle_post_queued_prompt_send_now(
     let refused = matches!(
         delivery_res,
         Err(OperatorPromptError::AdmissionRefused(_)
+            | OperatorPromptError::Push(PushError::PlanRefused(_))
             | OperatorPromptError::ClaudeRefused(_)
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::CodexQueueNotSpawned { .. }
@@ -8444,13 +8462,14 @@ fn handle_post_queued_prompt_send_now(
         .as_ref()
         .map_or(canonical_id.as_str(), |(native, _)| native);
 
+    let is_busy = busy_after_operator_prompt(state, &canonical_id, &delivery_res);
     let mut data = with_operator_delivery(
         json!({
             "session_id": event_session,
             "persona": event_persona,
             "status": if delivery_res.is_ok() { "sent" } else { "delivery_failed" },
             "queued": delivery_res.is_err(),
-            "is_busy": true,
+            "is_busy": is_busy,
             "accepted_at": accepted_at,
             "queued_at": item.created_at,
             "prompt_id": prompt_id,
@@ -8471,7 +8490,7 @@ fn handle_post_queued_prompt_send_now(
     let mut event = json!({
         "session_id": event_session,
         "persona": event_persona,
-        "is_busy": true,
+        "is_busy": is_busy,
         "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
     });
     record_paired_queue_uncertainty(&mut event, paired.as_ref());
@@ -9312,6 +9331,7 @@ fn handle_post_session_prompt(
     match &delivery_res {
         Err(
             OperatorPromptError::Held { .. }
+            | OperatorPromptError::Push(PushError::PlanRefused(_))
             | OperatorPromptError::ClaudeRefused(_)
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::CodexQueueNotSpawned { .. }
@@ -9393,7 +9413,7 @@ fn handle_post_session_prompt(
             "persona": target_persona,
             "status": "sent",
             "queued": false,
-            "is_busy": true,
+            "is_busy": busy_after_operator_prompt(state, &canonical_session_id, &delivery_res),
             "accepted_at": accepted_at,
             "prompt_id": uuid::Uuid::now_v7().to_string(),
             "in_flight_unconfirmed": in_flight_unconfirmed,
