@@ -126,17 +126,21 @@ impl ModelOverrides {
         !self.pending.is_empty()
     }
 
-    fn webhook_choice(
+    pub(crate) fn webhook_choice(
         &self,
         persona: &str,
         hosted: &[HostedSessionRecord],
-    ) -> Option<&ModelOverride> {
+    ) -> Option<(&str, &ModelOverride)> {
         let (vendor, choice) = self.unique_pending(persona)?;
         // A sibling vendor can be live without having a pending choice of its own.
         let mut owners = hosted.iter().filter(|record| {
             lifecycle::is_live_hosted(record) && record.persona.eq_ignore_ascii_case(persona)
         });
-        (owners.next()?.vendor == vendor && owners.next().is_none()).then_some(choice)
+        (owners.next()?.vendor == vendor && owners.next().is_none()).then_some((vendor, choice))
+    }
+
+    pub(crate) fn retire_pending(&mut self, vendor: String, persona: &str) {
+        self.pending.remove(&(vendor, persona.to_ascii_lowercase()));
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&ModelOverride> {
@@ -173,6 +177,7 @@ impl ModelOverrides {
                 let persona = name.to_ascii_lowercase();
                 let pending = if session.adapter == "webhook" {
                     self.webhook_choice(&persona, hosted)
+                        .map(|(_, choice)| choice)
                 } else {
                     self.pending.get(&(session.adapter.clone(), persona))
                 };

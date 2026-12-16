@@ -23,7 +23,7 @@ pub mod ws;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use fl_core::pr_policy::{DEFAULT_OWNER_LOGIN, DEFAULT_REVIEWER_APP_LOGINS};
@@ -1310,6 +1310,28 @@ impl HubState {
     /// lifetime, serializing concurrent in-process opens.
     pub fn open_store(&self) -> Result<HubStoreGuard<'_>, StoreError> {
         self.open_store_at(&self.config.store_path)
+    }
+
+    /// Admit a model change only if neither Store nor publication has to wait.
+    fn try_model_update(
+        &self,
+    ) -> Option<(
+        HubStoreGuard<'_>,
+        MutexGuard<'_, session_actions::ModelOverrides>,
+    )> {
+        fn try_lock<T>(lock: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+            match lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+        let guard = try_lock(&self.store_lock)?;
+        let store = HubStoreGuard {
+            store: Some(RedbStore::open_with_retries(&self.config.store_path, 0).ok()?),
+            _guard: Some(guard),
+        };
+        Some((store, try_lock(&self.model_overrides)?))
     }
 
     /// [`HubState::open_store`] for another `.redb` file (a per-project store): the same retry
@@ -9092,6 +9114,61 @@ mod tests {
     }
 
     #[test]
+    fn model_endpoint_rechecks_saved_and_discovered_routes_after_store_contention() {
+        use std::sync::mpsc::sync_channel;
+
+        for change in ["saved", "discovered", "unchanged"] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut body = spin_up_body("ada");
+            body["vendor"] = json!("antigravity");
+            assert_eq!(spin_up(&state, &body).status, 200);
+            install_route(tmp.path(), "ada", agy_model_route("one", 1));
+
+            // Take the Store after selection. Replace the route only once the POST
+            // has completed its route scan and found the Store occupied.
+            let hub = state.clone();
+            let home = tmp.path().to_owned();
+            let (locked, ready) = sync_channel(0);
+            let (waiting, contended) = sync_channel(0);
+            api::BEFORE_MODEL_UPDATE.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    let holder = std::thread::spawn(move || {
+                        let _store = hub.open_store().unwrap();
+                        locked.send(()).unwrap();
+                        contended.recv_timeout(Duration::from_secs(5)).unwrap();
+                        if change == "saved" {
+                            install_route(&home, "ada", agy_model_route("one", 2));
+                        } else if change == "discovered" {
+                            let sessions = home.join(".claude/sessions");
+                            fs::create_dir_all(&sessions).unwrap();
+                            let entry = json!({
+                                "name": "ada", "sessionId": "two",
+                                "messagingSocketPath": home.join("new.sock"),
+                            });
+                            fs::write(sessions.join("42.json"), entry.to_string()).unwrap();
+                        }
+                    });
+                    ready.recv().unwrap();
+                    api::ON_MODEL_STORE_CONTENTION.with(|slot| {
+                        slot.replace(Some(Box::new(move || {
+                            waiting.send(()).unwrap();
+                            holder.join().unwrap();
+                        })));
+                    });
+                })));
+            });
+            if change == "unchanged" {
+                set_model(&state, "one", "accepted");
+                assert_eq!(listed_model(&state, "one"), "accepted");
+            } else {
+                refused_model_change(&state, "one");
+                assert!(state.session_model_override("one").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn model_endpoint_rejects_a_saved_replacement_masked_by_claude_discovery() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -9201,6 +9278,39 @@ mod tests {
         assert_eq!(records["sessions"][1]["model"], "specific");
         install_webhook_route(tmp.path(), "ada", &tmp.path().join("ada.sock"));
         assert_eq!(listed_model(&state, "webhook-ada"), Value::Null);
+    }
+
+    #[test]
+    fn model_endpoint_webhook_retires_only_its_unambiguous_pending_choice() {
+        for sibling in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut body = spin_up_body("ada");
+            assert_eq!(spin_up(&state, &body).status, 200);
+            if sibling {
+                body["vendor"] = json!("codex");
+                assert_eq!(spin_up(&state, &body).status, 200);
+            }
+            assert_eq!(spin_up(&state, &spin_up_body("bob")).status, 200);
+            set_model(&state, "claude:bob", "independent");
+            set_model(&state, "claude:ada", "pending");
+            install_webhook_route(tmp.path(), "ada", &tmp.path().join("first.sock"));
+            let prior = if sibling {
+                Value::Null
+            } else {
+                json!("pending")
+            };
+            assert_eq!(listed_model(&state, "webhook-ada"), prior);
+            set_model(&state, "webhook-ada", "explicit");
+            assert_eq!(listed_model(&state, "webhook-ada"), "explicit");
+            install_webhook_route(tmp.path(), "ada", &tmp.path().join("second.sock"));
+            assert_eq!(listed_model(&state, "webhook-ada"), Value::Null);
+            assert_eq!(state.session_model_override("ada").is_some(), sibling);
+            assert_eq!(
+                state.session_model_override("bob").unwrap().model,
+                "independent"
+            );
+        }
     }
 
     #[test]

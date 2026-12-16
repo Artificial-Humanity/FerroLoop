@@ -4402,6 +4402,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_TRANSCRIPT_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static ON_MODEL_STORE_CONTENTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -5330,17 +5332,14 @@ fn model_registration_is_current(
     state: &HubState,
     view: &PromptDiscovery,
     original: &RouteTable,
+    routes: &RouteTable,
     name: &str,
     native: Option<&str>,
 ) -> bool {
     // A Claude session file can mask a new saved route even when its ID has changed.
     let saved = original.get(name);
-    let mut routes = state.saved_model_routes();
-    if routes.get(name) != saved {
-        return false;
-    }
-    routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
-    if state.saved_model_routes().get(name) != saved {
+    let current = state.saved_model_routes();
+    if current.get(name) != saved {
         return false;
     }
     match (view.routes.get(name), routes.get(name)) {
@@ -5365,6 +5364,11 @@ fn model_registration_is_current(
         view.unique_native_id(name, id)
             && routes.entries.iter().all(|(key, other)| {
                 key == name || crate::discovery::route_session_id(key, &other.route) != id
+            })
+            && current.entries.iter().all(|(key, other)| {
+                key == name
+                    || original.get(key) == Some(other)
+                    || crate::discovery::route_session_id(key, &other.route) != id
             })
     })
 }
@@ -5495,20 +5499,49 @@ fn handle_post_session_model(
     if let Some(replace) = BEFORE_MODEL_UPDATE.with(|slot| slot.take()) {
         replace();
     }
-    // Finish all route file reads before taking the Store guard for the run check,
-    // durable write and publication. Dispatch uses only the pinned route.
-    if let Some(name) = persona
-        && (matched.is_some() && route.is_none()
-            || !model_registration_is_current(state, &view, &saved, name, native))
-    {
-        return unknown();
-    }
-    let Ok(store) = open_store_response(state) else {
-        return store_open_failure();
+    // Discovery may probe vendors. Never carry its result across a wait for
+    // either Hub lock or the database file. Wait outside the scan, then retry.
+    let mut waited = false;
+    let (store, mut overrides, routes) = loop {
+        let mut routes = state.saved_model_routes();
+        if let Some(name) = persona {
+            if matched.is_some() && route.is_none() || routes.get(name) != saved.get(name) {
+                return unknown();
+            }
+            routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
+        }
+        if let Some((store, overrides)) = state.try_model_update() {
+            break (store, overrides, routes);
+        }
+        if waited {
+            return HttpResponse::json(
+                409,
+                json!({"error": "Session busy. Retry the model change."}),
+            );
+        }
+        #[cfg(test)]
+        if let Some(waiting) = ON_MODEL_STORE_CONTENTION.with(|slot| slot.take()) {
+            waiting();
+        }
+        let Ok(_store) = open_store_response(state) else {
+            return store_open_failure();
+        };
+        let _overrides = state
+            .model_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        waited = true;
     };
-    let current = match lifecycle::list_hosted_sessions(&*store)
-        .and_then(|records| lifecycle::model_record(records, trimmed, matched))
-    {
+    let records = match lifecycle::list_hosted_sessions(&*store) {
+        Ok(records) => records,
+        Err(e) => return lifecycle_error_response(&e),
+    };
+    let superseded = persona.filter(|_| vendor == "webhook").and_then(|name| {
+        overrides
+            .webhook_choice(name, &records)
+            .map(|(vendor, _)| (vendor.to_owned(), name))
+    });
+    let current = match lifecycle::model_record(records, trimmed, matched) {
         Ok(record) => record,
         Err(e) => return lifecycle_error_response(&e),
     };
@@ -5518,6 +5551,11 @@ fn handle_post_session_model(
         _ => return HttpResponse::json(409, json!({"error": "Hosted session changed."})),
     }
 
+    if let Some(name) = persona
+        && !model_registration_is_current(state, &view, &saved, &routes, name, native)
+    {
+        return unknown();
+    }
     if let Some(record) = current
         && let Err(e) =
             lifecycle::write_model_record(&*store, record, &model, authority.actor_name())
@@ -5528,23 +5566,21 @@ fn handle_post_session_model(
         model: model.clone(),
         thinking_level: thinking_level.clone(),
     };
-    {
-        let mut overrides = state
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = native {
-            overrides.set_native(
-                id,
-                &override_key,
-                persona.map(|name| (vendor.as_str(), name)),
-                route,
-                choice,
-            );
-        } else if let Some(name) = persona {
-            overrides.set_pending(vendor, name, choice);
+    if let Some(id) = native {
+        if let Some((vendor, name)) = superseded {
+            overrides.retire_pending(vendor, name);
         }
+        overrides.set_native(
+            id,
+            &override_key,
+            persona.map(|name| (vendor.as_str(), name)),
+            route,
+            choice,
+        );
+    } else if let Some(name) = persona {
+        overrides.set_pending(vendor, name, choice);
     }
+    drop(overrides);
     drop(store);
 
     // A hosted-only request never dispatches to a route.
