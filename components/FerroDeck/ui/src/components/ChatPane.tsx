@@ -1098,6 +1098,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [submitError, setSubmitError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
+    setInterrupting(false);
+    setDecommissioning(false);
     setCompacting(false);
     setCompactFeedback(null);
     setSubmitError(null);
@@ -1319,7 +1321,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   React.useEffect(() => {
     disarmInterrupt();
-  }, [targetSessionOrAgent, disarmInterrupt]);
+  }, [operation, disarmInterrupt]);
 
   const handleArmInterrupt = () => {
     if (!canInterrupt) return;
@@ -1334,7 +1336,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleConfirmInterrupt = async () => {
-    if (!targetSessionOrAgent || interrupting) {
+    if (!targetSessionOrAgent || interrupting || !isCurrentOperation()) {
       return;
     }
     const submittedTarget = targetSessionOrAgent;
@@ -1347,26 +1349,23 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         await onInterruptSession();
       } else if (apiClient) {
         await apiClient.interruptSession(submittedTarget);
-        if (currentTargetRef.current === submittedTarget) {
-          setInternalIsBusy(false);
-        }
-        if (onRefresh) {
-          onRefresh();
-        }
+        if (!isCurrentOperation()) return;
+        setInternalIsBusy(false);
+        onRefresh?.();
       } else {
         throw new Error("No session route is configured for interrupt.");
       }
-      if (currentTargetRef.current === submittedTarget) {
+      if (isCurrentOperation()) {
         setCompactFeedback("Stopped session");
       }
     } catch (err) {
-      if (currentTargetRef.current === submittedTarget) {
+      if (isCurrentOperation()) {
         setSubmitError(
           err instanceof Error ? err.message : "Failed to interrupt session",
         );
       }
     } finally {
-      setInterrupting(false);
+      if (isCurrentOperation()) setInterrupting(false);
     }
   };
 
@@ -1519,7 +1518,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   React.useEffect(() => {
     handleCloseDecommissionModal();
-  }, [targetSessionOrAgent, handleCloseDecommissionModal]);
+  }, [operation, handleCloseDecommissionModal]);
 
   React.useEffect(() => {
     if (!decommissionModalOpen) return;
@@ -1544,7 +1543,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleDecommission = async (mode: DecommissionMode) => {
-    if (!targetSessionOrAgent || decommissioning) {
+    if (!targetSessionOrAgent || decommissioning || !isCurrentOperation()) {
       return;
     }
     const submittedTarget = targetSessionOrAgent;
@@ -1556,36 +1555,34 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         await onDecommissionSession(mode);
       } else if (apiClient) {
         await apiClient.decommissionSession(submittedTarget, mode);
-        if (currentTargetRef.current === submittedTarget) {
-          if (mode === "teardown") {
-            setInternalTurns([]);
-            setInternalQueue([]);
-            setInternalIsBusy(false);
-          } else if (turns === undefined) {
-            void fetchTranscript();
-          }
+        if (!isCurrentOperation()) return;
+        if (mode === "teardown") {
+          setInternalTurns([]);
+          setInternalQueue([]);
+          setInternalIsBusy(false);
+        } else if (turns === undefined) {
+          void fetchTranscript();
         }
-        if (onRefresh) {
-          onRefresh();
-        }
+        onRefresh?.();
       } else {
         throw new Error("No session route is configured for decommissioning.");
       }
-      handleCloseDecommissionModal();
-      if (currentTargetRef.current === submittedTarget) {
+      if (isCurrentOperation()) {
         setCompactFeedback(
           mode === "prepare" ? "Prepared decommission" : "Tore down session",
         );
       }
     } catch (err) {
-      if (currentTargetRef.current === submittedTarget) {
+      if (isCurrentOperation()) {
         setSubmitError(
           err instanceof Error ? err.message : `Failed to ${mode} session`,
         );
       }
-      handleCloseDecommissionModal();
     } finally {
-      setDecommissioning(false);
+      if (isCurrentOperation()) {
+        handleCloseDecommissionModal();
+        setDecommissioning(false);
+      }
     }
   };
 

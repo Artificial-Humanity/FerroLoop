@@ -1061,11 +1061,7 @@ export const App: React.FC<AppProps> = ({
         // A session list can outlive a roster selection within the same authenticated Hub.
         if (!isCurrent()) return;
         const rawList = sessRes?.sessions ?? [];
-        const list = rawList.filter(
-          (s) =>
-            !tornDownTargetsRef.current.has(s.id.toLowerCase()) &&
-            !tornDownTargetsRef.current.has((s.persona ?? "").toLowerCase()),
-        );
+        const list = rawList.filter((s) => !tornDownTargetsRef.current.has(s.id.toLowerCase()));
         if (sessRes) {
           setSessions(list);
         }
@@ -1077,8 +1073,7 @@ export const App: React.FC<AppProps> = ({
             : (sessionOverride ?? requestedSessionId ?? requestedAgentName);
         const targetId =
           rawTargetId &&
-          !tornDownTargetsRef.current.has(rawTargetId.trim().toLowerCase()) &&
-          !tornDownTargetsRef.current.has(requestedAgentKey)
+          !tornDownTargetsRef.current.has(rawTargetId.trim().toLowerCase())
             ? rawTargetId
             : null;
         if (targetId) {
@@ -1266,13 +1261,11 @@ export const App: React.FC<AppProps> = ({
         sessionsRes?.sessions?.find((session) => session.persona?.toLowerCase() === agentKey)?.id ??
         agentsRes?.routes?.find((route) => route.persona?.toLowerCase() === agentKey)?.id ??
         agentKey;
-      if (!matchedSessionId || tornDownTargetsRef.current.has(matchedSessionId.toLowerCase()) ||
-        tornDownTargetsRef.current.has(agentKey)) return;
+      if (!matchedSessionId || tornDownTargetsRef.current.has(matchedSessionId.toLowerCase())) return;
       const transcript = await apiClient.getSessionTranscript(matchedSessionId).catch(() => null);
       if (!transcript || !canApply() || !ownsSelection(selection) ||
         (sessionId && transcript.session_id && transcript.session_id !== sessionId) ||
-        tornDownTargetsRef.current.has(matchedSessionId.toLowerCase()) ||
-        tornDownTargetsRef.current.has(agentKey)) return;
+        tornDownTargetsRef.current.has(matchedSessionId.toLowerCase())) return;
 
       recordTranscript(agentKey, transcript.turns ?? []);
       if (transcript.context_usage !== undefined) {
@@ -1620,8 +1613,7 @@ export const App: React.FC<AppProps> = ({
     if (
       loggedOutRef.current ||
       !targetId ||
-      tornDownTargetsRef.current.has(targetId.trim().toLowerCase()) ||
-      (nextAgentKey && tornDownTargetsRef.current.has(nextAgentKey))
+      tornDownTargetsRef.current.has(targetId.trim().toLowerCase())
     ) {
       prevLoadedAgentKeyRef.current = nextAgentKey;
       setTranscriptTurns([]);
@@ -1981,26 +1973,28 @@ export const App: React.FC<AppProps> = ({
     return res;
   };
 
+  const actionSelection = selectionRef.current;
+  const sessionActionTarget = () => {
+    // A newly registered session can have an exact ID before discovery lists it.
+    const target = exactSessionId ?? selectedAgent?.name_key;
+    if (!target || !ownsSelection(actionSelection) ||
+      (selectedSessionId && !activeSession && activeSpunUp?.sessionId !== selectedSessionId)) {
+      throw new Error("The selected session is no longer available. Select a session and try again.");
+    }
+    return target;
+  };
+
   const handleDecommissionSession = async (mode: DecommissionMode) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) {
-      throw new Error("No active session selected to decommission.");
-    }
-    if (mode === "teardown") {
-      tornDownTargetsRef.current.add(targetId.trim().toLowerCase());
-      if (activeSession?.id) {
-        tornDownTargetsRef.current.add(activeSession.id.trim().toLowerCase());
-      }
-      if (selectedAgent?.name_key) {
-        tornDownTargetsRef.current.add(
-          selectedAgent.name_key.trim().toLowerCase(),
-        );
-      }
-    }
+    const targetId = sessionActionTarget();
     const res = await apiClient.decommissionSession(targetId, mode);
+    if (!ownsSelection(actionSelection)) return res;
     if (mode === "teardown") {
-      const agentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
+      // Suppress the old ID and bare-persona fallback, never another session for this agent.
+      tornDownTargetsRef.current.add(targetId.trim().toLowerCase());
+      if (!exactSessionId && res.session_id) tornDownTargetsRef.current.add(res.session_id.trim().toLowerCase());
+      const agentKey = activeAgentKey;
       if (agentKey) {
+        tornDownTargetsRef.current.add(agentKey);
         delete backgroundTranscriptsRef.current[agentKey];
         setBackgroundTranscripts((prev) => {
           const next = { ...prev };
@@ -2034,14 +2028,12 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleInterruptSession = async () => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) {
-      throw new Error("No active session selected to interrupt.");
-    }
+    const targetId = sessionActionTarget();
     const res = await apiClient.interruptSession(targetId);
+    if (!ownsSelection(actionSelection)) return res;
     setIsSessionBusy(false);
-    recordAgentBusy(selectedAgent?.name_key, false);
-    await refreshSessionsAndTranscript(targetId);
+    recordAgentBusy(activeAgentKey, false);
+    await refreshSessionsAndTranscript(targetId, () => ownsSelection(actionSelection));
     return res;
   };
 

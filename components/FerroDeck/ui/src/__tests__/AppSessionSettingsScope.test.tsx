@@ -17,12 +17,14 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, write }: {
+function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, write, action }: {
   unknown?: boolean;
   model?: string;
   launched?: boolean;
   write?: Promise<Response>;
+  action?: Promise<Response>;
 } = {}) {
+  const actions = vi.fn((path: string, body: string) => action ?? Response.json({}));
   const modelWrites = vi.fn((path: string, body: string) => write ?? Promise.resolve(Response.json({
     session_id: "launched-thread", vendor: "codex", model: JSON.parse(body).model,
     persisted: true, restart_applies: true, live: { status: "applied" },
@@ -56,12 +58,18 @@ function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, w
     if (path.endsWith("/model")) {
       return modelWrites(path, String(options?.body));
     }
+    if (path.endsWith("/interrupt") || path.endsWith("/decommission")) {
+      return actions(path, String(options?.body));
+    }
+    if (path.endsWith("/transcript")) {
+      return Response.json({ session_id: path.split("/").at(-2), is_busy: true, turns: [] });
+    }
     return Response.json({});
   });
   const apiClient = new HubApiClient({ fetchImpl, baseUrl: "https://settings-app-fixture.invalid" });
   const catalog = vi.spyOn(apiClient, "getVendorCatalog").mockImplementation(async (vendor) => operatorCatalog(vendor));
   vi.spyOn(apiClient, "getVendors").mockResolvedValue([{ id: "codex", label: "Codex", capabilities: ["launch"] }]);
-  return { apiClient, catalog, modelWrites };
+  return { apiClient, catalog, modelWrites, actions };
 }
 
 function socket() {
@@ -81,6 +89,67 @@ async function openSettings(discoveredId?: string) {
 
 beforeEach(() => window.localStorage.clear());
 afterEach(cleanup);
+
+describe.each([
+  ["interrupt", "interrupt-session-btn", "interrupt-confirm-btn", {}],
+  ["decommission", "open-decommission-modal-btn", "decommission-teardown-btn", { mode: "teardown" }],
+] as const)("App %s confirmation", (endpoint, open, confirm, body) => {
+  async function arm(action?: Promise<Response>) {
+    const hub = dashboard({ action });
+    render(<App apiClient={hub.apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);
+    fireEvent.change(await screen.findByTestId("session-selector"), { target: { value: sibling.id } });
+    if (endpoint === "decommission") fireEvent.click(screen.getByTestId("agent-settings-btn-ferris"));
+    fireEvent.click(screen.getByTestId(open));
+    expect(screen.getByTestId(confirm)).toBeEnabled();
+    return hub;
+  }
+
+  async function replaceSession(apiClient: HubApiClient) {
+    vi.spyOn(apiClient, "getSessions").mockResolvedValue({ sessions: [{ ...sibling, id: "replacement-thread" }] });
+    fireEvent.focus(window);
+    await waitFor(() => expect(screen.queryByTestId("session-selector")).toBeNull());
+  }
+
+  it("refuses confirmation when another session replaces the selection for the same persona", async () => {
+    const { apiClient, actions } = await arm();
+    await replaceSession(apiClient);
+    await act(async () => { fireEvent.click(screen.getByTestId(confirm)); });
+    expect(actions).not.toHaveBeenCalled();
+    expect(screen.getByText(/selected session is no longer available/i)).toBeInTheDocument();
+  });
+
+  if (endpoint === "decommission") {
+    it("keeps the replacement visible when teardown finishes after discovery changes", async () => {
+      const pending = deferred<Response>();
+      const { apiClient } = await arm(pending.promise);
+      fireEvent.click(screen.getByTestId(confirm));
+      await replaceSession(apiClient);
+      const transcripts = vi.spyOn(apiClient, "getSessionTranscript");
+      await act(async () => pending.resolve(Response.json({ session_id: sibling.id, unregistered: false, ...body })));
+      expect(transcripts).toHaveBeenCalledWith("replacement-thread");
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+    });
+  }
+
+  it("dispatches the exact selection and ignores a late reply after a switch", async () => {
+    const pending = deferred<Response>();
+    const { actions } = await arm(pending.promise);
+    fireEvent.click(screen.getByTestId(confirm));
+    expect(actions).toHaveBeenCalledExactlyOnceWith(`/api/v1/sessions/${sibling.id}/${endpoint}`, JSON.stringify(body));
+    fireEvent.change(screen.getByTestId("session-selector"), { target: { value: "exact-thread" } });
+    await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy"));
+    expect(screen.getByTestId("interrupt-session-btn")).toBeEnabled();
+    if (endpoint === "decommission") {
+      fireEvent.click(screen.getByTestId("agent-settings-btn-ferris"));
+      fireEvent.click(screen.getByTestId(open));
+    }
+    await act(async () => pending.resolve(Response.json({ session_id: sibling.id, ...body })));
+    if (endpoint === "decommission") expect(screen.getByTestId(confirm)).toBeEnabled();
+    expect(screen.getByTestId("session-selector")).toHaveValue("exact-thread");
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+    expect(screen.queryByTestId("compact-feedback")).toBeNull();
+  });
+});
 
 describe("App session settings selection", () => {
   it("keeps the catalog unavailable for an exact session with an unknown adapter and a known same-persona route", async () => {
