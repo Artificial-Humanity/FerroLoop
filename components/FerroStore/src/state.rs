@@ -1,4 +1,4 @@
-//! `RedbStore` persistence for [`StateStore`] and [`AgentRegistry`] (Format 6).
+//! `RedbStore` persistence for [`StateStore`] and [`AgentRegistry`].
 
 use std::collections::BTreeMap;
 
@@ -23,8 +23,9 @@ use fl_core::store::{
 use redb::{ReadableTable, TableDefinition};
 
 use crate::{
-    ALIASES, FORMAT_WITH_STATE, HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend,
-    decode, index_new, json_at, locate_in, mint, raise_format,
+    ALIASES, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, HANDLE_OF,
+    HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, json_at, locate_in, mint,
+    raise_format,
 };
 
 pub(crate) const STATE_ENTRIES: TableDefinition<&str, &str> = TableDefinition::new("state_entries");
@@ -52,6 +53,41 @@ const NEXT_AGENT_EVENT: &str = "next_agent_event";
 pub(crate) enum RegistryImportMode {
     Trusted,
     Ordinary,
+}
+
+/// The log retains the event even when a later write removes the live row.
+pub(crate) fn registry_event_format(event: &RegistryEvent) -> u64 {
+    match &event.kind {
+        RegistryEventKind::AreaDelete { .. } => FORMAT_WITH_AREA_DELETE,
+        RegistryEventKind::AreaUpsert(area) if area.parent.is_some() => FORMAT_WITH_AREA_PARENT,
+        _ => FORMAT_WITH_STATE,
+    }
+}
+
+/// An old key may name an alias, but only its live primary with the exact
+/// immutable key can be updated or removed. A dangling key is not a vacancy.
+pub(crate) fn checked_state_entry(
+    indexed: Iri,
+    (primary, kind): (Iri, Kind),
+    key: (&StateScope, StateConcern, &str),
+    load: impl FnOnce(&Iri) -> Result<Option<StateEntry>, StoreError>,
+) -> Result<StateEntry, StoreError> {
+    if kind != Kind::State {
+        return Err(StoreError::WrongKind {
+            id: indexed,
+            expected: Kind::State,
+            found: kind,
+        });
+    }
+    load(&primary)?
+        .filter(|entry| {
+            entry.id.iri() == &primary && (&entry.scope, entry.concern, entry.slug.as_str()) == key
+        })
+        .ok_or_else(|| StoreError::Tampered {
+            id: indexed,
+            detail: "state key index does not name a live entry with this (scope, concern, slug)"
+                .into(),
+        })
 }
 
 impl RedbStore {
@@ -590,13 +626,13 @@ impl AgentRegistry for RedbStore {
             .normalized()
             .map_err(|e| StoreError::InvalidState(e.to_string()))?;
         let tx = self.db.begin_write().map_err(backend)?;
-        raise_format(&tx, FORMAT_WITH_STATE)?;
         let ev = RegistryEvent {
             event_id: mint()?,
             at: normalized.updated_at.clone(),
             by: normalized.by.clone(),
             kind: RegistryEventKind::AreaUpsert(normalized.clone()),
         };
+        raise_format(&tx, registry_event_format(&ev))?;
         let json = serde_json::to_string(&normalized).map_err(backend)?;
         tx.open_table(AREAS)
             .map_err(backend)?
@@ -649,7 +685,7 @@ impl AgentRegistry for RedbStore {
         if !removed {
             return Ok(false);
         }
-        raise_format(&tx, FORMAT_WITH_STATE)?;
+        raise_format(&tx, FORMAT_WITH_AREA_DELETE)?;
         let ev = RegistryEvent {
             event_id: mint()?,
             at,
@@ -1048,6 +1084,7 @@ impl RedbStore {
         let tx = self.db.begin_write().map_err(backend)?;
         let mut deferrals = RegistryImportDeferrals::default();
         let mut accepted = false;
+        let mut required = 0;
         for ev in events {
             let existing_seq = {
                 let by_id = tx.open_table(AGENT_EVENT_IDS).map_err(backend)?;
@@ -1069,6 +1106,8 @@ impl RedbStore {
                         detail: "registry event payload differs from stored copy".into(),
                     });
                 }
+                // Exact replay may repair a legacy marker without reapplying the event.
+                required = required.max(registry_event_format(ev));
                 continue;
             }
 
@@ -1215,13 +1254,12 @@ impl RedbStore {
                     }
                 }
             }
-            if !accepted {
-                raise_format(&tx, FORMAT_WITH_STATE)?;
-                accepted = true;
-            }
             self.append_registry_event_in(&tx, ev)?;
+            required = required.max(registry_event_format(ev));
+            accepted = true;
         }
-        if accepted {
+        let repaired = required != 0 && raise_format(&tx, required)?;
+        if accepted || repaired {
             tx.commit().map_err(backend)?;
         }
         Ok(deferrals.into_report())
@@ -1229,6 +1267,28 @@ impl RedbStore {
 }
 
 impl RedbStore {
+    fn state_for_write(
+        &self,
+        tx: &redb::WriteTransaction,
+        scope: &StateScope,
+        concern: StateConcern,
+        slug: &str,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let keys = tx.open_table(STATE_KEYS).map_err(backend)?;
+        let Some(raw) = keys
+            .get((scope.as_wire().as_str(), concern.as_wire(), slug))
+            .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        let id = Iri::parse(raw.value()).map_err(decode)?;
+        let target = self.locate_for_write(tx, &id)?;
+        checked_state_entry(id, target, (scope, concern, slug), |primary| {
+            json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, primary)
+        })
+        .map(Some)
+    }
+
     /// Delete a state key, when `expected` is set only while its head revision agrees.
     /// The check and the delete run in one write transaction.
     fn delete_state_when(
@@ -1239,37 +1299,26 @@ impl RedbStore {
         expected: Option<&RevisionId>,
     ) -> Result<bool, StoreError> {
         let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
-        let scope_wire = scope.as_wire();
-        let key = (scope_wire.as_str(), concern.as_wire(), slug.as_str());
         let tx = self.db.begin_write().map_err(backend)?;
-        {
-            let mut keys = tx.open_table(STATE_KEYS).map_err(backend)?;
-            let id = {
-                let Some(raw) = keys.get(key).map_err(backend)? else {
-                    return Ok(false);
-                };
-                Iri::parse(raw.value()).map_err(decode)?
-            };
-            let target = self.resolve_typed_id(&tx, &id, Kind::State)?;
-            let mut entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-            if let Some(expected) = expected
-                && json_at::<StateEntry>(&entries, &target)?
-                    .as_ref()
-                    .map(|entry| &entry.head_revision)
-                    != Some(expected)
-            {
-                return Ok(false);
-            }
-            raise_format(&tx, FORMAT_WITH_STATE)?;
-            keys.remove(key).map_err(backend)?;
-            let mut conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
-            entries.remove(id.as_str()).map_err(backend)?;
-            conflicts.remove(id.as_str()).map_err(backend)?;
-            if id != target {
-                entries.remove(target.as_str()).map_err(backend)?;
-                conflicts.remove(target.as_str()).map_err(backend)?;
-            }
+        let Some(entry) = self.state_for_write(&tx, scope, concern, &slug)? else {
+            return Ok(false);
+        };
+        if expected.is_some_and(|head| head != &entry.head_revision) {
+            return Ok(false);
         }
+        raise_format(&tx, FORMAT_WITH_STATE)?;
+        tx.open_table(STATE_KEYS)
+            .map_err(backend)?
+            .remove((scope.as_wire().as_str(), concern.as_wire(), slug.as_str()))
+            .map_err(backend)?;
+        tx.open_table(STATE_ENTRIES)
+            .map_err(backend)?
+            .remove(entry.id.as_str())
+            .map_err(backend)?;
+        tx.open_table(STATE_CONFLICTS)
+            .map_err(backend)?
+            .remove(entry.id.as_str())
+            .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(true)
     }
@@ -1286,35 +1335,14 @@ impl RedbStore {
         let concern_wire = concern.as_wire();
 
         let tx = self.db.begin_write().map_err(backend)?;
-        raise_format(&tx, FORMAT_WITH_STATE)?;
-
-        let existing: Option<StateEntry> = {
-            let by_key = tx.open_table(STATE_KEYS).map_err(backend)?;
-            let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-            let id_opt = by_key
-                .get((scope_wire.as_str(), concern_wire, slug.as_str()))
-                .map_err(backend)?
-                .map(|g| g.value().to_owned());
-            match id_opt {
-                Some(id_str) => {
-                    let raw = entries
-                        .get(id_str.as_str())
-                        .map_err(backend)?
-                        .map(|g| g.value().to_owned());
-                    match raw {
-                        Some(json) => Some(serde_json::from_str(&json).map_err(decode)?),
-                        None => None,
-                    }
-                }
-                None => None,
-            }
-        };
+        let existing = self.state_for_write(&tx, &args.scope, concern, &slug)?;
 
         if let Some(expected) = expected
             && existing.as_ref().map(|entry| &entry.head_revision) != expected
         {
             return Ok(None);
         }
+        raise_format(&tx, FORMAT_WITH_STATE)?;
         if let Some(ref ex) = existing {
             let conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
             if let Some(raw_c) = conflicts.get(ex.id.as_str()).map_err(backend)? {
@@ -1804,8 +1832,65 @@ impl StateStore for RedbStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn check_registry_repair(
+        store: &impl AgentRegistry,
+        lower_format: impl Fn(),
+        format: impl Fn() -> Option<u64>,
+    ) {
+        let at = At::from_unix_millis(1);
+        let mut area = AreaRecord::new("child", None, "purpose", at.clone(), "owner").unwrap();
+        store.upsert_area(area.clone()).unwrap();
+        store.delete_area("child", at, "owner").unwrap();
+        store.upsert_area(area.clone()).unwrap();
+        let log = store.registry_events_after(0).unwrap();
+        // Simulate a legacy log whose format marker was left at the flat-area version.
+        lower_format();
+        let mut changed = log[0].1.clone();
+        changed.by = "changed".into();
+        assert!(matches!(
+            store.import_registry_events(&[log[1].1.clone(), changed]),
+            Err(StoreError::Tampered { .. })
+        ));
+        assert_eq!(format(), Some(6));
+        store
+            .import_ordinary_registry_events(std::slice::from_ref(&log[1].1))
+            .unwrap();
+        assert_eq!(format(), Some(9));
+        assert_eq!(store.get_area("child").unwrap(), Some(area.clone()));
+        assert_eq!(store.registry_events_after(0).unwrap(), log);
+
+        area.parent = Some("root".into());
+        store.upsert_area(area.clone()).unwrap();
+        let log = store.registry_events_after(0).unwrap();
+        lower_format();
+        store
+            .import_registry_events(&[log[1].1.clone(), log[3].1.clone()])
+            .unwrap();
+        assert_eq!(format(), Some(10));
+        assert_eq!(store.get_area("child").unwrap(), Some(area));
+        assert_eq!(store.registry_events_after(0).unwrap(), log);
+    }
+
+    #[test]
+    fn exact_registry_replay_repairs_only_the_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&dir.path().join("store.redb")).unwrap();
+        check_registry_repair(
+            &store,
+            || {
+                let tx = store.db.begin_write().unwrap();
+                tx.open_table(META)
+                    .unwrap()
+                    .insert(crate::FORMAT_KEY, FORMAT_WITH_STATE)
+                    .unwrap();
+                tx.commit().unwrap();
+            },
+            || store.format_version().unwrap(),
+        );
+    }
 
     #[test]
     fn failed_event_append_rolls_back_area_deletion() {
@@ -1814,6 +1899,7 @@ mod tests {
         let at = At::from_unix_millis(1);
         let area = AreaRecord::new("kept", None, "purpose", at.clone(), "owner").unwrap();
         store.upsert_area(area.clone()).unwrap();
+        let format = store.format_version().unwrap();
         let log = store.registry_events_after(0).unwrap();
         let tx = store.db.begin_write().unwrap();
         tx.open_table(META)
@@ -1826,27 +1912,119 @@ mod tests {
             store.delete_area("kept", at, "owner"),
             Err(StoreError::Backend(_))
         ));
+        let mut child = area.clone();
+        child.parent = Some("root".into());
+        assert!(matches!(
+            store.upsert_area(child),
+            Err(StoreError::Backend(_))
+        ));
+        assert_eq!(store.format_version().unwrap(), format);
         assert_eq!(store.get_area("kept").unwrap(), Some(area));
         assert_eq!(store.registry_events_after(0).unwrap(), log);
     }
 
-    #[test]
-    fn state_revision_import_rejects_stale_collision_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = RedbStore::open(&dir.path().join("state.redb")).unwrap();
+    pub(crate) fn check_state_key_writes(
+        store: &(impl StateStore + fl_core::store::Catalog + fl_core::store::Handles),
+        point_key_to: impl Fn(&StateScope, StateConcern, &str, &StateId),
+    ) {
         fl_core::conformance::state_revision_import_rejects_stale_collision_source(
-            &store,
+            store,
             |scope, concern, slug, id| {
-                let tx = store.db.begin_write().unwrap();
-                tx.open_table(STATE_KEYS)
-                    .unwrap()
-                    .insert(
-                        (scope.as_wire().as_str(), concern.as_wire(), slug),
-                        id.as_str(),
-                    )
-                    .unwrap();
-                tx.commit().unwrap();
+                point_key_to(scope, concern, slug, id);
+                let live = store.get_state(id).unwrap().unwrap();
+                let args = || UpsertStateArgs {
+                    scope: scope.clone(),
+                    slug: slug.into(),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: live.payload.clone(),
+                    at: At::from_unix_millis(11),
+                    by: "owner".into(),
+                };
+                let head = &live.head_revision;
+                for err in [
+                    store
+                        .upsert_state_if_current(args(), Some(head))
+                        .unwrap_err(),
+                    store.upsert_state_if_current(args(), None).unwrap_err(),
+                    store.upsert_state(args()).unwrap_err(),
+                    store
+                        .delete_state_if_current(scope, concern, slug, head)
+                        .unwrap_err(),
+                    store.delete_state_by_key(scope, concern, slug).unwrap_err(),
+                ] {
+                    assert!(
+                        matches!(err, StoreError::Tampered { id: ref found, .. } if found == id.iri()),
+                        "{err}"
+                    );
+                }
             },
         );
+
+        // A key can still point to the old ID after a same-key offline collision.
+        let args = || UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: "shared".into(),
+            sensitivity: SensitivityPatch::Inherit,
+            payload: StatePayload::Runtime(RuntimeEntry {
+                value: 1.into(),
+                merge_mode: MergeMode::LastWriter,
+            }),
+            at: At::from_unix_millis(20),
+            by: "owner".into(),
+        };
+        let old = store.upsert_state(args()).unwrap();
+        let mut revision = store.state_revisions(&old.id).unwrap().remove(0);
+        revision.entry_id = StateId(mint().unwrap());
+        revision.parent_revisions = vec![old.head_revision.clone()];
+        revision.revision_id = RevisionId(mint().unwrap());
+        store
+            .import_state_revisions(&[revision], At::from_unix_millis(21))
+            .unwrap();
+        let primary = store.get_state(&old.id).unwrap().unwrap();
+        assert_ne!(primary.id, old.id);
+        let use_alias = || point_key_to(&old.scope, old.concern, &old.slug, &old.id);
+        use_alias();
+        assert!(
+            store
+                .upsert_state_if_current(args(), None)
+                .unwrap()
+                .is_none()
+        );
+        let updated = store
+            .upsert_state_if_current(args(), Some(&primary.head_revision))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.id, primary.id);
+        assert_eq!(store.get_state(&old.id).unwrap().as_ref(), Some(&updated));
+        use_alias();
+        assert!(
+            store
+                .delete_state_if_current(&old.scope, old.concern, &old.slug, &updated.head_revision)
+                .unwrap()
+        );
+        assert!(store.get_state(&primary.id).unwrap().is_none());
+        // A dangling index left after a deletion must not pass a create-only check.
+        use_alias();
+        assert!(matches!(
+            store.upsert_state_if_current(args(), None),
+            Err(StoreError::Tampered { .. })
+        ));
+    }
+
+    #[test]
+    fn state_writes_validate_stale_keys_and_resolve_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&dir.path().join("state.redb")).unwrap();
+        check_state_key_writes(&store, |scope, concern, slug, id| {
+            let tx = store.db.begin_write().unwrap();
+            tx.open_table(STATE_KEYS)
+                .unwrap()
+                .insert(
+                    (scope.as_wire().as_str(), concern.as_wire(), slug),
+                    id.as_str(),
+                )
+                .unwrap();
+            tx.commit().unwrap();
+        });
     }
 }

@@ -217,6 +217,8 @@ For a manual copy, `migrate_redb_to_ferrostore` copies a `RedbStore` into an emp
 
 Build from a full platform checkout. The standalone crate has its own `Cargo.lock` and uses [`../../crates/core`](../../crates/core) for its store traits and errors. Core also uses local crates in [FerroHost](../FerroHost). Keep these directories at the same revision. An application that imports Core traits directly should use the same path dependency, for example `fl-core = { path = "../FerroLoop-Platform/crates/core" }` alongside the [quick start](#quick-start) dependency. Cargo treats a separate Git source as a different crate even at the same version.
 
+Both engines accept schema versions 2 through 10. New redb stores start at 2 and new FerroStore files at 8. An area deletion requires at least 9 and an area with a parent requires 10. Local writes and imports raise the schema in the same transaction as the registry event. Replaying an identical event can repair a low schema version without changing the registry. Older builds refuse stores above their supported version, even after the area is removed.
+
 Core's optional durable Wire queue guards and receipt retention require the integrated store. The standalone engines return errors for those operations, which `AnyStore` passes through to the caller.
 
 ## Installation

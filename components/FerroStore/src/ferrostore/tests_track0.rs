@@ -3,7 +3,7 @@
 
 use super::layout::{self, FORMAT_V1, FORMAT_V2, SLOT_LEN, SlotRead, Superblock};
 use super::{FerroStore, FerroStoreServer, latest_superblock};
-use crate::{FORMAT_VERSION, FORMAT_WITH_ROUTING, FORMAT_WITH_WORKFLOW};
+use crate::{FORMAT_VERSION, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_ROUTING, FORMAT_WITH_WORKFLOW};
 use fl_core::StoreError;
 use serde_json::json;
 use std::fs::{File, OpenOptions};
@@ -345,7 +345,7 @@ fn two_valid_slots_with_one_epoch_are_corrupt_across_formats() {
 // ---- §3.2 schema version ----------------------------------------------------
 
 #[test]
-fn a_new_store_starts_at_the_newest_schema_and_keeps_it() {
+fn a_new_store_starts_at_the_workflow_schema_and_keeps_it() {
     assert_eq!(
         FerroStore::in_memory().format_version().unwrap(),
         Some(FORMAT_WITH_WORKFLOW)
@@ -381,7 +381,7 @@ fn a_schema_newer_than_this_build_is_refused() {
             .put_doc_unchecked(
                 "__meta",
                 "schema_version",
-                &json!(FORMAT_WITH_WORKFLOW + 1),
+                &json!(FORMAT_WITH_AREA_PARENT + 1),
                 false,
             )
             .unwrap();
@@ -393,8 +393,8 @@ fn a_schema_newer_than_this_build_is_refused() {
     assert!(
         matches!(
             err,
-            StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_WORKFLOW }
-                if v == FORMAT_WITH_WORKFLOW + 1
+            StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_AREA_PARENT }
+                if v == FORMAT_WITH_AREA_PARENT + 1
         ),
         "{err:?}"
     );
@@ -588,7 +588,10 @@ fn ensure_superblock_says_when_it_initialized_the_file() {
 
 mod reserved {
     use super::super::{DocState, FerroStore, Inner, Op, SyncAdapter, SyncBatch, SyncMode, SyncOp};
-    use crate::{FORMAT_VERSION, FORMAT_WITH_ROUTING, FORMAT_WITH_STATE, FORMAT_WITH_WORKFLOW};
+    use crate::{
+        FORMAT_VERSION, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_ROUTING, FORMAT_WITH_STATE,
+        FORMAT_WITH_WORKFLOW,
+    };
     use fl_core::StoreError;
     use fl_core::routing::RoutingMap;
     use fl_core::store::Catalog;
@@ -854,7 +857,7 @@ mod reserved {
     #[test]
     fn an_inbound_schema_newer_than_this_build_is_refused() {
         let (store, recorder) = attached(FerroStore::in_memory(), SyncMode::WriteBehind);
-        let newer = FORMAT_WITH_WORKFLOW + 1;
+        let newer = FORMAT_WITH_AREA_PARENT + 1;
         pulled(
             &recorder,
             vec![
@@ -869,7 +872,7 @@ mod reserved {
             assert!(
                 matches!(
                     err,
-                    StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_WORKFLOW }
+                    StoreError::FormatVersion { found: Some(v), oldest: FORMAT_VERSION, newest: FORMAT_WITH_AREA_PARENT }
                         if v == newer
                 ),
                 "{err:?}"

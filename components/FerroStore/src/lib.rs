@@ -148,13 +148,21 @@ pub const FORMAT_WITH_WIRE: u64 = 7;
 /// ⚠ The format of a store that holds workflow definitions or workflow runs.
 /// The first workflow write raises the store to 8 in the same transaction, so
 /// an older fl refuses the store with `FormatVersion` rather than ignoring its
-/// workflow tables. This build opens 2 to 8.
+/// workflow tables.
 pub const FORMAT_WITH_WORKFLOW: u64 = 8;
+
+/// The first area deletion raises the format in the transaction that logs
+/// it. Older builds cannot decode the registry event, even after a later upsert.
+pub const FORMAT_WITH_AREA_DELETE: u64 = 9;
+
+/// The first local or imported area with a parent raises the format so an
+/// older writer cannot silently discard the parent.
+pub const FORMAT_WITH_AREA_PARENT: u64 = 10;
 
 /// Every schema version this build opens, oldest first. Both `RedbStore` and
 /// `FerroStore` use this one ladder, so `format_version()` means the same on
 /// both; a new schema step adds a constant here and an upgrade for both.
-pub(crate) const FORMAT_LADDER: [u64; 7] = [
+pub(crate) const FORMAT_LADDER: [u64; 9] = [
     FORMAT_VERSION,
     FORMAT_WITH_IMPORTS,
     FORMAT_WITH_LEDGER_ROOT,
@@ -162,6 +170,8 @@ pub(crate) const FORMAT_LADDER: [u64; 7] = [
     FORMAT_WITH_STATE,
     FORMAT_WITH_WIRE,
     FORMAT_WITH_WORKFLOW,
+    FORMAT_WITH_AREA_DELETE,
+    FORMAT_WITH_AREA_PARENT,
 ];
 
 /// `FormatVersion` unless `found` is on [`FORMAT_LADDER`].
@@ -171,7 +181,7 @@ pub(crate) fn check_format(found: Option<u64>) -> Result<(), StoreError> {
         _ => Err(StoreError::FormatVersion {
             found,
             oldest: FORMAT_VERSION,
-            newest: FORMAT_WITH_WORKFLOW,
+            newest: FORMAT_WITH_AREA_PARENT,
         }),
     }
 }
@@ -452,9 +462,8 @@ pub(crate) fn index_new(
     Ok(())
 }
 
-/// Raise the store's format to at least `to`, inside `tx`. Never lowers it:
-/// an import into a store that records a ledger root must leave it at 4.
-pub(crate) fn raise_format(tx: &redb::WriteTransaction, to: u64) -> Result<(), StoreError> {
+/// Raise the store's format to at least `to` inside `tx`, returning whether it changed.
+pub(crate) fn raise_format(tx: &redb::WriteTransaction, to: u64) -> Result<bool, StoreError> {
     let mut meta = tx.open_table(META).map_err(backend)?;
     let now = meta
         .get(FORMAT_KEY)
@@ -464,7 +473,7 @@ pub(crate) fn raise_format(tx: &redb::WriteTransaction, to: u64) -> Result<(), S
     if now < to {
         meta.insert(FORMAT_KEY, to).map_err(backend)?;
     }
-    Ok(())
+    Ok(now < to)
 }
 
 /// ⚠ An anchor never changes (spec §3.5): a different root for a
@@ -497,7 +506,8 @@ fn record_ledger_root(
         .map_err(backend)?
         .insert(node_id, commit)
         .map_err(backend)?;
-    raise_format(tx, FORMAT_WITH_LEDGER_ROOT)
+    raise_format(tx, FORMAT_WITH_LEDGER_ROOT)?;
+    Ok(())
 }
 
 /// The entries `index` lists with an id after `after` that `repo` has not
@@ -2293,7 +2303,7 @@ mod tests {
                 StoreError::FormatVersion {
                     found: Some(1),
                     oldest: 2,
-                    newest: FORMAT_WITH_WORKFLOW
+                    newest: FORMAT_WITH_AREA_PARENT
                 }
             ),
             "{err:?}"
@@ -3024,6 +3034,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn supported_schema_versions_survive_migration_and_upgrade_on_area_writes() {
+        use fl_core::agent::AreaRecord;
+        use fl_core::store::AgentRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        for version in FORMAT_VERSION..=FORMAT_WITH_AREA_PARENT {
+            let path = dir.path().join(format!("v{version}.redb"));
+            {
+                let store = RedbStore::open(&path).unwrap();
+                let tx = store.db.begin_write().unwrap();
+                tx.open_table(META)
+                    .unwrap()
+                    .insert(FORMAT_KEY, version)
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+            let source = RedbStore::open_read_only(&path, 0).unwrap();
+            assert_eq!(source.format_version().unwrap(), Some(version));
+            let dest = path.with_extension("fls");
+            let target = FerroStore::open(&dest).unwrap();
+            migrate_redb_to_ferrostore(&source, &target).unwrap();
+            drop(target);
+            drop(source);
+            let ferro = FerroStore::open(&dest).unwrap();
+            let redb = RedbStore::open(&path).unwrap();
+            let check_versions = |expected| {
+                assert_eq!(ferro.format_version().unwrap(), Some(expected));
+                assert_eq!(redb.format_version().unwrap(), Some(expected));
+            };
+            check_versions(version);
+            let at = fl_core::At::from_unix_millis(1);
+            let mut area = AreaRecord::new("child", None, "purpose", at.clone(), "owner").unwrap();
+            redb.upsert_area(area.clone()).unwrap();
+            ferro.upsert_area(area.clone()).unwrap();
+            check_versions(version.max(FORMAT_WITH_STATE));
+            assert!(redb.delete_area("child", at.clone(), "owner").unwrap());
+            assert!(ferro.delete_area("child", at, "owner").unwrap());
+            check_versions(version.max(FORMAT_WITH_AREA_DELETE));
+            area.parent = Some("root".into());
+            redb.upsert_area(area.clone()).unwrap();
+            ferro.upsert_area(area).unwrap();
+            check_versions(FORMAT_WITH_AREA_PARENT);
+        }
+    }
+
     // Ruling 12: a store a newer fl wrote says to upgrade, not to start over.
     #[test]
     fn a_store_from_a_newer_fl_says_to_upgrade_not_to_start_a_new_store() {
@@ -3034,11 +3090,27 @@ mod tests {
             let tx = db.begin_write().unwrap();
             tx.open_table(META)
                 .unwrap()
-                .insert(FORMAT_KEY, FORMAT_WITH_WORKFLOW + 1)
+                .insert(FORMAT_KEY, FORMAT_WITH_AREA_PARENT + 1)
                 .unwrap();
             tx.commit().unwrap();
         }
-        let msg = RedbStore::open(&path).err().unwrap().to_string();
+        let err = RedbStore::open(&path).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::FormatVersion {
+                found: Some(v),
+                oldest: FORMAT_VERSION,
+                newest: FORMAT_WITH_AREA_PARENT
+            } if v == FORMAT_WITH_AREA_PARENT + 1
+        ));
+        assert!(matches!(
+            RedbStore::open_read_only(&path, 0),
+            Err(StoreError::FormatVersion {
+                found: Some(v),
+                ..
+            }) if v == FORMAT_WITH_AREA_PARENT + 1
+        ));
+        let msg = err.to_string();
         assert!(msg.contains("Upgrade fl"), "{msg}");
         assert!(!msg.contains("start a new store"), "{msg}");
     }

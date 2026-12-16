@@ -8,8 +8,8 @@ use super::doc::{
     NEXT_STATE_REV, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
-use crate::state::RegistryImportMode;
-use crate::{FORMAT_WITH_STATE, decode, mint};
+use crate::state::{RegistryImportMode, checked_state_entry, registry_event_format};
+use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
     RegistryEvent, RegistryEventKind, validate_agent_identity,
@@ -318,13 +318,13 @@ impl AgentRegistry for FerroStore {
             .normalized()
             .map_err(|err| StoreError::InvalidState(err.to_string()))?;
         self.with_write(|txn| {
-            doc::raise_format(txn, FORMAT_WITH_STATE)?;
             let ev = RegistryEvent {
                 event_id: mint()?,
                 at: normalized.updated_at.clone(),
                 by: normalized.by.clone(),
                 kind: RegistryEventKind::AreaUpsert(normalized.clone()),
             };
+            doc::raise_format(txn, registry_event_format(&ev))?;
             doc::put_json(txn, AREAS, &normalized.area_key, &normalized)?;
             append_registry_event(txn, &ev)?;
             Ok(normalized.clone())
@@ -352,7 +352,7 @@ impl AgentRegistry for FerroStore {
             if doc::get_json::<AreaRecord>(txn, AREAS, &key)?.is_none() {
                 return Ok(false);
             }
-            doc::raise_format(txn, FORMAT_WITH_STATE)?;
+            doc::raise_format(txn, FORMAT_WITH_AREA_DELETE)?;
             txn.delete(AREAS, &key);
             let ev = RegistryEvent {
                 event_id: mint()?,
@@ -669,7 +669,7 @@ impl FerroStore {
         let ordinary = matches!(mode, RegistryImportMode::Ordinary);
         self.with_write(|txn| {
             let mut deferrals = RegistryImportDeferrals::default();
-            let mut accepted = false;
+            let mut required = 0;
             for ev in events {
                 if let Some(seq) = doc::get_json::<u64>(txn, AGENT_EVENT_IDS, ev.event_id.as_str())?
                 {
@@ -682,6 +682,8 @@ impl FerroStore {
                             detail: "registry event payload differs from stored copy".into(),
                         });
                     }
+                    // Exact replay may repair a legacy marker without reapplying the event.
+                    required = required.max(registry_event_format(ev));
                     continue;
                 }
                 if ordinary && deferrals.is_pending_replay(ev)? {
@@ -803,11 +805,11 @@ impl FerroStore {
                         }
                     }
                 }
-                if !accepted {
-                    doc::raise_format(txn, FORMAT_WITH_STATE)?;
-                    accepted = true;
-                }
                 append_registry_event(txn, ev)?;
+                required = required.max(registry_event_format(ev));
+            }
+            if required != 0 {
+                doc::raise_format(txn, required)?;
             }
             Ok(deferrals.into_report())
         })
@@ -815,6 +817,25 @@ impl FerroStore {
 }
 
 impl FerroStore {
+    fn state_for_write(
+        &self,
+        txn: &super::Txn,
+        key: &str,
+        scope: &StateScope,
+        concern: StateConcern,
+        slug: &str,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let Some(raw) = doc::get_json::<String>(txn, STATE_KEYS, key)? else {
+            return Ok(None);
+        };
+        let id = Iri::parse(&raw).map_err(decode)?;
+        let target = doc::locate(txn, &self.label, &id)?;
+        checked_state_entry(id, target, (scope, concern, slug), |primary| {
+            doc::get_json(txn, STATE_ENTRIES, primary.as_str())
+        })
+        .map(Some)
+    }
+
     /// Delete a state key, when `expected` is set only while its head revision agrees.
     /// The check and the delete run in one write transaction.
     fn delete_state_when(
@@ -824,29 +845,19 @@ impl FerroStore {
         slug: &str,
         expected: Option<&RevisionId>,
     ) -> Result<bool, StoreError> {
-        let key = state_key(scope, concern, slug)?;
+        let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
+        let key = doc::triple(&scope.as_wire(), concern.as_wire(), &slug);
         self.with_write(|txn| {
-            let Some(id_str) = doc::get_json::<String>(txn, STATE_KEYS, &key)? else {
+            let Some(entry) = self.state_for_write(txn, &key, scope, concern, &slug)? else {
                 return Ok(false);
             };
-            let id = Iri::parse(&id_str).map_err(decode)?;
-            let target = doc::resolve_if_kind(txn, &self.label, &id, Kind::State)?;
-            if let Some(expected) = expected
-                && doc::get_json::<StateEntry>(txn, STATE_ENTRIES, target.as_str())?
-                    .as_ref()
-                    .map(|entry| &entry.head_revision)
-                    != Some(expected)
-            {
+            if expected.is_some_and(|head| head != &entry.head_revision) {
                 return Ok(false);
             }
             doc::raise_format(txn, FORMAT_WITH_STATE)?;
             txn.delete(STATE_KEYS, &key);
-            txn.delete(STATE_ENTRIES, &id_str);
-            txn.delete(STATE_CONFLICTS, &id_str);
-            if id != target {
-                txn.delete(STATE_ENTRIES, target.as_str());
-                txn.delete(STATE_CONFLICTS, target.as_str());
-            }
+            txn.delete(STATE_ENTRIES, entry.id.as_str());
+            txn.delete(STATE_CONFLICTS, entry.id.as_str());
             Ok(true)
         })
     }
@@ -863,10 +874,7 @@ impl FerroStore {
         let concern_wire = concern.as_wire();
         self.with_write(|txn| {
             let key = doc::triple(&scope_wire, concern_wire, &slug);
-            let existing = match doc::get_json::<String>(txn, STATE_KEYS, &key)? {
-                Some(id_str) => doc::get_json::<StateEntry>(txn, STATE_ENTRIES, &id_str)?,
-                None => None,
-            };
+            let existing = self.state_for_write(txn, &key, &args.scope, concern, &slug)?;
             if let Some(expected) = expected
                 && existing.as_ref().map(|entry| &entry.head_revision) != expected
             {
@@ -1238,11 +1246,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_registry_replay_repairs_only_the_format() {
+        let store = FerroStore::in_memory();
+        crate::state::tests::check_registry_repair(
+            &store,
+            || {
+                store
+                    .put_doc_unchecked(
+                        doc::SCHEMA_COLLECTION,
+                        doc::SCHEMA_KEY,
+                        &serde_json::json!(FORMAT_WITH_STATE),
+                        false,
+                    )
+                    .unwrap()
+            },
+            || store.format_version().unwrap(),
+        );
+        let seq = store.last_seq().unwrap();
+        let events = store.registry_events_after(0).unwrap();
+        store
+            .import_registry_events(&[events[1].1.clone(), events[3].1.clone()])
+            .unwrap();
+        assert_eq!(store.last_seq().unwrap(), seq);
+    }
+
+    #[test]
     fn failed_event_append_rolls_back_area_deletion() {
         let store = FerroStore::in_memory();
         let at = At::from_unix_millis(1);
         let area = AreaRecord::new("kept", None, "purpose", at.clone(), "owner").unwrap();
         store.upsert_area(area.clone()).unwrap();
+        let format = store.format_version().unwrap();
         let log = store.registry_events_after(0).unwrap();
         store
             .put_doc_unchecked(
@@ -1257,26 +1291,30 @@ mod tests {
             store.delete_area("kept", at, "owner"),
             Err(StoreError::Backend(_))
         ));
+        let mut child = area.clone();
+        child.parent = Some("root".into());
+        assert!(matches!(
+            store.upsert_area(child),
+            Err(StoreError::Backend(_))
+        ));
+        assert_eq!(store.format_version().unwrap(), format);
         assert_eq!(store.get_area("kept").unwrap(), Some(area));
         assert_eq!(store.registry_events_after(0).unwrap(), log);
     }
 
     #[test]
-    fn state_revision_import_rejects_stale_collision_source() {
+    fn state_writes_validate_stale_keys_and_resolve_aliases() {
         let store = FerroStore::in_memory();
-        fl_core::conformance::state_revision_import_rejects_stale_collision_source(
-            &store,
-            |scope, concern, slug, id| {
-                store
-                    .put_doc_unchecked(
-                        STATE_KEYS,
-                        &doc::triple(&scope.as_wire(), concern.as_wire(), slug),
-                        &serde_json::json!(id.as_str()),
-                        false,
-                    )
-                    .unwrap();
-            },
-        );
+        crate::state::tests::check_state_key_writes(&store, |scope, concern, slug, id| {
+            store
+                .put_doc_unchecked(
+                    STATE_KEYS,
+                    &doc::triple(&scope.as_wire(), concern.as_wire(), slug),
+                    &serde_json::json!(id.as_str()),
+                    false,
+                )
+                .unwrap();
+        });
     }
 
     #[test]
