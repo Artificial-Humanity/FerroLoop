@@ -2058,34 +2058,41 @@ where
                 *denial = None;
             }
         }
-        // Only the worker holding this claim can return it. A crash,
-        // ambiguous paste, failed receipt write or concurrent ACK stays closed.
+        // Only the claiming worker can return this exact receipt. The dispatcher
+        // accounts for every route, including a proven no-submit before rediscovery.
         if msg.to.is_legacy_group()
             && *direct.authorization.borrow() == DirectDispatch::Claimed
-            && report.composer_held_without_keys
-            && report.route_dispatch_calls == 1
             && report.omitted_failure_stages == 0
-            && report.failure_stages == [FailureStage::ComposerOccupiedByNonWireInput]
+            && report
+                .failure_stages
+                .iter()
+                .copied()
+                .all(is_transport_failure)
             && let Some(receipt) = receipt.as_ref()
+            && report.zero_key_composer_receipt.as_ref() == Some(receipt)
             && report.required_receipt_id.as_ref() == Some(&receipt.recipient_id)
             && receipt.is_unattempted()
             && updated.contains(receipt)
         {
             let _order = lock(&self.enqueue_gate);
-            direct.authorization.replace(DirectDispatch::Existing);
-            if let Err(error) = self
+            match self
                 .store
                 .change_wire_group_admission(&msg.id, WireGroupChange::RestoreZero(receipt))
             {
-                warn(&format!("cannot restore group composer admission: {error}"));
+                Ok(true) => {
+                    direct.authorization.replace(DirectDispatch::Existing);
+                    report.group_composer_restored = true;
+                }
+                Ok(false) => (),
+                Err(error) => warn(&format!("cannot restore group composer admission: {error}")),
             }
         }
         if direct.legacy_claimed.get()
-            && report.composer_held_without_keys
             && report.route_dispatch_calls == 1
             && report.omitted_failure_stages == 0
             && report.failure_stages == [FailureStage::ComposerOccupiedByNonWireInput]
             && let Some(receipt) = receipt.as_ref()
+            && report.zero_key_composer_receipt.as_ref() == Some(receipt)
             && receipt.is_unattempted()
             && updated.contains(receipt)
             && let DirectDispatch::LegacyPeerExternal(legacy) = &*direct.authorization.borrow()
@@ -3429,8 +3436,8 @@ where
             let mut prefix_overflowed = false;
             let mut held_jobs = VecDeque::new();
             let mut in_flight_ack = None;
-            let is_composer_occupied_hold =
-                evidence.first_reason == FenceReason::ComposerOccupiedByNonWireInput;
+            let is_composer_occupied_hold = report.group_composer_restored
+                || evidence.first_reason == FenceReason::ComposerOccupiedByNonWireInput;
             let recognised_payload = evidence
                 .recognised_composer_payload
                 .as_deref()
@@ -13803,6 +13810,130 @@ mod tests {
         );
     }
 
+    fn queue_group_composer(inner: &Arc<DaemonInner<RedbStore>>) -> WireMessage {
+        inner.store.register_agent(group_member("held")).unwrap();
+        lock(&inner.dispatch_queues).insert(
+            "held".into(),
+            RecipientDispatchQueue {
+                worker_active: true,
+                ..Default::default()
+            },
+        );
+        let mut args = mail("held", "group composer");
+        args.to = WireAddress::All;
+        args.at = now_at();
+        let LocalResponse::Sent { message, .. } =
+            inner.handle_local_request(LocalRequest::Send { args }).0
+        else {
+            panic!()
+        };
+        message
+    }
+
+    fn write_group_claude_session(home: &Path, socket: &Path) {
+        let sessions = ferrohost_claude_route_evidence::sessions_root(home);
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("0.fixture.key"), r#"{"peerToken":"fixture"}"#).unwrap();
+        fs::write(
+            sessions.join("0.json"),
+            serde_json::json!({
+                "name": "held", "nameSource": "user", "sessionId": "group-session",
+                "messagingSocketPath": socket, "status": "idle", "tmux": "Held:@6.%12",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn group_claude_write_failure_cannot_fall_back_to_an_occupied_composer() {
+        let _lock = crate::dispatcher::TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let node = rig();
+        let inner = &node.inner;
+        let home = node._tmp.path();
+        let _tmux = crate::dispatcher::occupied_claude_terminal(home, true);
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        write_group_claude_session(home, &socket);
+        lock(&inner.routes).discover_routes(Some(home), now_at());
+        let message = queue_group_composer(inner);
+        Arc::clone(inner).run_recipient_queue("held".into());
+
+        peer.accept().expect("the socket write was attempted");
+        let store = &inner.store;
+        let receipt = &store.list_wire_receipts(&message.id).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 1);
+        let commands = fs::read_to_string(home.join("tmux.out")).unwrap_or_default();
+        assert!(!commands.contains("capture-pane"), "{commands}");
+        assert!(!commands.contains("paste-buffer") && !commands.contains("send-keys"));
+        assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+        assert!(!lock(&inner.composer_occupied_reprobes).contains_key("held"));
+        assert!(peer.accept().is_err());
+    }
+
+    #[test]
+    fn group_claude_rediscovered_zero_key_hold_retries_after_proven_no_submit() {
+        let _lock = crate::dispatcher::TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let node = rig();
+        let inner = &node.inner;
+        let home = node._tmp.path();
+        let _tmux = crate::dispatcher::occupied_claude_terminal(home, false);
+        // A bound socket with no listener proves that the first route received nothing.
+        let stale = home.join("stale.sock");
+        let socket =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&socket2::SockAddr::unix(&stale).unwrap())
+            .unwrap();
+        let _fixture = crate::test_isolation::register_unix_socket(&stale).unwrap();
+        lock(&inner.routes).upsert(
+            "held",
+            VendorRoute::Webhook { socket_path: stale },
+            now_at(),
+        );
+        let message = queue_group_composer(inner);
+        let peer_path = home.join("peer.sock");
+        let home = home.to_path_buf();
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&home, &home.join("peer.sock"));
+        }));
+        Arc::clone(inner).run_recipient_queue("held".into());
+
+        let row = &inner.diagnostics_snapshot().records[0];
+        assert_eq!(row.route_dispatch_calls, 2);
+        assert!(row.failure_stages.starts_with(&[
+            FailureStage::TransportError,
+            FailureStage::ComposerOccupiedByNonWireInput,
+        ]));
+        let commands = fs::read_to_string(node._tmp.path().join("tmux.out")).unwrap();
+        assert!(commands.contains("capture-pane"), "{commands}");
+        assert!(!commands.contains("paste-buffer") && !commands.contains("send-keys"));
+        let store = &inner.store;
+        let receipt = || store.list_wire_receipts(&message.id).unwrap().remove(0);
+        let held = receipt();
+        assert!(held.is_unattempted());
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0].message_id, message.id);
+        assert!(admissions[0].group.as_ref().unwrap().matches(&held));
+        let peer = crate::test_isolation::bind_unix_fixture(&peer_path).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        *lock(&inner.composer_probe_hook) = Some(Box::new(|_, _| Some(true)));
+        inner.poll_composer_occupied_holds(At::from_unix_millis(now_at().unix_millis() + 60_000));
+        wait_on_recovery(|| Arc::strong_count(inner) == 1);
+        peer.accept().expect("the clear composer allowed one retry");
+        assert!(peer.accept().is_err());
+        let delivered = receipt();
+        assert_eq!(delivered.status, DeliveryStatus::Acked);
+        assert_eq!(delivered.attempts, 1);
+    }
+
     #[test]
     fn group_composer_retry_requires_proven_zero_keys() {
         for (hold, retry) in [
@@ -13817,7 +13948,6 @@ mod tests {
         ] {
             let node = group_rig();
             let inner = &node.inner;
-            inner.store.register_agent(group_member("held")).unwrap();
             let socket = node._tmp.path().join("composer.sock");
             let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -13828,21 +13958,7 @@ mod tests {
                 },
                 now_at(),
             );
-            lock(&inner.dispatch_queues).insert(
-                "held".into(),
-                RecipientDispatchQueue {
-                    worker_active: true,
-                    ..Default::default()
-                },
-            );
-            let mut args = mail("held", "group composer");
-            args.to = WireAddress::All;
-            args.at = now_at();
-            let LocalResponse::Sent { message, .. } =
-                inner.handle_local_request(LocalRequest::Send { args }).0
-            else {
-                panic!()
-            };
+            let message = queue_group_composer(inner);
             with_transport(Err(hold.into()), || {
                 Arc::clone(inner).run_recipient_queue("held".into());
                 assert_eq!(TRANSPORT_CALLS.with(Cell::get), 1);

@@ -316,8 +316,8 @@ fn dispatch_codex_wire_message(
 #[derive(Debug)]
 enum WirePushError {
     Push(PushError),
-    /// Direct Claude input evidence, retained even if a later operation refuses input.
-    ClaudeDirectInput {
+    /// Claude input evidence, retained even if a later operation refuses input.
+    ClaudeInput {
         detail: String,
         may_have_written: bool,
     },
@@ -340,7 +340,7 @@ impl WirePushError {
     fn as_str(&self) -> &str {
         match self {
             Self::Push(error) => error.as_str(),
-            Self::ClaudeDirectInput { detail, .. } => detail,
+            Self::ClaudeInput { detail, .. } => detail,
             Self::CodexQueueNotSpawned { message, .. } | Self::CodexQueueUnconfirmed(message) => {
                 message
             }
@@ -358,7 +358,7 @@ impl WirePushError {
         match self {
             Self::Push(PushError::NotConnected(_)) | Self::CodexQueueNotSpawned { .. } => false,
             Self::Push(PushError::Failed(error)) => !is_composer_occupied_zero_keys_error(error),
-            Self::ClaudeDirectInput {
+            Self::ClaudeInput {
                 may_have_written, ..
             } => *may_have_written,
             Self::CodexQueueUnconfirmed(_) => true,
@@ -483,7 +483,7 @@ where
         Err(
             WirePushError::Push(PushError::NotConnected(_))
             | WirePushError::CodexQueueNotSpawned { .. }
-            | WirePushError::ClaudeDirectInput {
+            | WirePushError::ClaudeInput {
                 may_have_written: false,
                 ..
             },
@@ -722,8 +722,8 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 /// Push `msg` to a live Claude Code session.
 ///
 /// Try the session's messaging socket first and fall back to its tmux pane while idle.
-/// Once the peer socket or first terminal may have received direct input, preserve its
-/// failure for reconciliation. Group messages retain their existing fallback.
+/// Direct and legacy group mail must stop once the peer socket or first terminal
+/// may have received input. A later composer refusal cannot rule out that write.
 ///
 /// Known limits: a successful socket write counts as delivered without reading any reply from the
 /// session, and a tmux paste into an idle prompt may merge with a half-typed draft the operator
@@ -737,9 +737,9 @@ fn dispatch_to_claude(
     let socket_path = binding.socket_path();
     let key_path = binding.key_path();
     let progress = TerminalInputProgress::default();
-    let tracked_input = msg.to.is_direct().then_some(&progress);
+    let tracked_input = (msg.to.is_direct() || msg.to.is_legacy_group()).then_some(&progress);
     let terminal_error = |detail| match tracked_input {
-        Some(progress) => WirePushError::ClaudeDirectInput {
+        Some(progress) => WirePushError::ClaudeInput {
             detail,
             may_have_written: progress.possibly_written(),
         },
@@ -752,8 +752,8 @@ fn dispatch_to_claude(
     }
     let socket_err = match push_claude_socket(pid, socket_path, key_path, msg) {
         Ok(()) => return Ok(()),
-        Err(PushError::Failed(detail)) if msg.to.is_direct() => {
-            return Err(WirePushError::ClaudeDirectInput {
+        Err(PushError::Failed(detail)) if tracked_input.is_some() => {
+            return Err(WirePushError::ClaudeInput {
                 detail,
                 may_have_written: true,
             });
@@ -8534,24 +8534,19 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 } else {
                     FailureStage::TransportError
                 });
-                // Keep discovery and the admission recheck even when an uncertain direct Codex
-                // submission or possible direct Claude input rules out another push.
-                let uncertain_direct_submission = msg.to.is_direct()
-                    && ((may_have_sent_keys && matches!(&entry.route, VendorRoute::Codex { .. }))
-                        || matches!(
-                            err,
-                            WirePushError::ClaudeDirectInput {
-                                may_have_written: true,
-                                ..
-                            }
-                        ));
+                // Keep discovery and the admission recheck even when a possible
+                // submission rules out another push.
+                let uncertain_submission = may_have_sent_keys
+                    && (matches!(err, WirePushError::ClaudeInput { .. })
+                        || (msg.to.is_direct()
+                            && matches!(&entry.route, VendorRoute::Codex { .. })));
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
                     && admit_direct.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
                     })
-                    && !uncertain_direct_submission
+                    && !uncertain_submission
                 {
                     let slot = report.record_call_started(&fresh);
                     fresh_entry = fresh;
@@ -8612,18 +8607,18 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             }
         }
         attempted = true;
-        let (target_status, increment_attempts) = match pushed {
-            Ok(status) => (status, true),
+        let (target_status, zero_key_composer_hold) = match pushed {
+            Ok(status) => (status, false),
             Err(ref err) => (
                 DeliveryStatus::Pending,
-                may_have_sent_keys || !is_composer_occupied_zero_keys_error(err.as_str()),
+                !may_have_sent_keys && is_composer_occupied_zero_keys_error(err.as_str()),
             ),
         };
         let receipt_update = write_receipt(
             &rcpt,
             guard.armed.get() || report.required_receipt_id.is_some(),
             target_status,
-            increment_attempts,
+            !zero_key_composer_hold,
             now.clone(),
         );
         let exact_pending = exact_direct_receipt
@@ -8659,7 +8654,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         }
         match receipt_update {
             Ok(Some(new_rcpt)) => {
-                report.composer_held_without_keys |= !increment_attempts;
+                if zero_key_composer_hold {
+                    report.zero_key_composer_receipt = Some(new_rcpt.clone());
+                }
                 updated.push(new_rcpt);
             }
             Ok(None) => report.record_failure(FailureStage::ReceiptWriteMissing),
@@ -8682,6 +8679,9 @@ thread_local! {
 /// treats a set tmux bin as permission to use tmux.
 #[cfg(test)]
 pub(crate) static TMUX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) use tests::occupied_claude_terminal;
 
 #[cfg(test)]
 mod tests {
@@ -10976,6 +10976,23 @@ mod tests {
         static FAIL_CLAUDE_PEER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    pub(crate) fn occupied_claude_terminal(dir: &Path, fail_peer_write: bool) -> impl Drop {
+        let tmux = write_script(
+            dir,
+            "occupied-tmux",
+            &format!(
+                r#"echo "$*" >> '{}/tmux.out'
+case "$1" in
+    display-message|list-panes) echo '%12' ;;
+    capture-pane) printf '────────────────────────\n❯ operator draft\n────────────────────────\n' ;;
+esac"#,
+                dir.display()
+            ),
+        );
+        FAIL_CLAUDE_PEER_WRITE.with(|fail| fail.set(fail_peer_write));
+        EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux)
+    }
+
     pub(super) fn claude_peer_write_failure(
         socket: &Path,
     ) -> Option<Result<(), claude_route::PeerSocketError>> {
@@ -11335,7 +11352,7 @@ mod tests {
                         guard,
                         native_refusal,
                     );
-                    if let Err(WirePushError::ClaudeDirectInput {
+                    if let Err(WirePushError::ClaudeInput {
                         may_have_written, ..
                     }) = &result
                     {
@@ -26376,7 +26393,7 @@ exit 1"#,
             updated[0].attempts, 1,
             "a subsequent zero-key hold must preserve the first attempt"
         );
-        assert!(!report.composer_held_without_keys);
+        assert!(report.zero_key_composer_receipt.is_none());
     }
 
     #[test]

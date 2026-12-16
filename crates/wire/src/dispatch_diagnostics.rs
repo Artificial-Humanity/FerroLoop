@@ -501,8 +501,10 @@ pub(crate) struct DispatchReport {
     pub(crate) recognised_composer_payload: Option<&'static str>,
     /// A dispatch reported known session activity and sent no keys in that call.
     pub(crate) composer_busy: bool,
-    /// The receipt write succeeded after a composer hold with no possible key submission.
-    pub(crate) composer_held_without_keys: bool,
+    /// The exact receipt written after a composer hold with no possible submission on any route.
+    pub(crate) zero_key_composer_receipt: Option<DeliveryReceipt>,
+    /// The daemon returned this worker's group claim for a later composer probe.
+    pub(crate) group_composer_restored: bool,
 }
 
 impl DispatchReport {
