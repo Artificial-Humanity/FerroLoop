@@ -9284,6 +9284,11 @@ mod tests {
             Some(home),
             data_home,
             |routes| {
+                assert!(state.store_lock.try_lock().is_ok(), "host scan holds store");
+                assert!(
+                    state.model_overrides.try_lock().is_ok(),
+                    "host scan holds overrides"
+                );
                 routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
             },
         )
@@ -9370,7 +9375,14 @@ mod tests {
         use std::io::Write;
 
         for change in [
-            "none", "rewrite", "rename", "line 200", "append", "add", "remove",
+            "none",
+            "rewrite",
+            "rename",
+            "line 200",
+            "append",
+            "append inactive",
+            "add",
+            "remove",
         ] {
             let tmp = TempDir::new().unwrap();
             let state = test_hub_state(&tmp);
@@ -9388,6 +9400,17 @@ mod tests {
                 format!("{first}\n{}{last}\n", "{}\n".repeat(198))
             };
             fs::write(&file, entry("one", "normal")).unwrap();
+            let inactive = sessions.join("inactive.jsonl");
+            if matches!(change, "append" | "append inactive") {
+                fs::write(&inactive, entry("two", "normal")).unwrap();
+                // Wire picks "one" until a later write promotes "two".
+                for (path, secs) in [(&inactive, 1), (&file, 2)] {
+                    fs::File::open(path)
+                        .unwrap()
+                        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                        .unwrap();
+                }
+            }
             api::BEFORE_MODEL_UPDATE.with(|slot| {
                 slot.replace(Some(Box::new(move || match change {
                     "rewrite" => rewrite_same_size_and_mtime(&file, &entry("two", "normal")),
@@ -9401,9 +9424,9 @@ mod tests {
                     "line 200" => {
                         fs::write(file, entry("one", "You are a Grok Build subagent")).unwrap()
                     }
-                    "append" => fs::OpenOptions::new()
+                    "append" | "append inactive" => fs::OpenOptions::new()
                         .append(true)
-                        .open(file)
+                        .open(if change == "append" { file } else { inactive })
                         .unwrap()
                         .write_all(b"{\"text\":\"later turn\"}\n")
                         .unwrap(),
@@ -9413,6 +9436,7 @@ mod tests {
                 })));
             });
             // A hosted ID never dispatches a command to the Muse CLI.
+            let mut frames = state.subscribe();
             let response = shared_model_change(&state, "muse:ada", &home, Some(&data));
             let accepted = matches!(change, "none" | "append");
             assert_eq!(
@@ -9421,6 +9445,13 @@ mod tests {
                 "{change}"
             );
             assert_eq!(state.session_model_override("ada").is_some(), accepted);
+            assert_eq!(
+                frames
+                    .try_recv()
+                    .is_ok_and(|f| f.event == "session.model_changed"),
+                accepted,
+                "{change}"
+            );
             let records = lifecycle::list_hosted_sessions(&*state.open_store().unwrap()).unwrap();
             assert_eq!(records[0].model.is_some(), accepted);
         }

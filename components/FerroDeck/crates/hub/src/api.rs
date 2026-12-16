@@ -5423,6 +5423,23 @@ impl<'a> ModelFileSnapshot<'a> {
         self.routes.entries == routes.entries
             && model_session_files(self.home, self.xdg_data_home) == self.files
     }
+
+    // Wire ranks custom Muse registrations by millisecond mtime, even for
+    // appends past line 200. Use the original map's stable path order.
+    fn muse_mtimes(&self) -> Vec<u64> {
+        self.files
+            .keys()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .map(|path| {
+                path.metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
 }
 
 // A hosted-only choice depends on the absence of a route, just as a live choice
@@ -5642,11 +5659,14 @@ pub(crate) fn handle_post_session_model_with(
     {
         return unknown();
     }
-    // Discard live evidence on contention. Wait for each lock separately
-    // before repeating host discovery with neither guard held.
-    let mut waited = false;
-    let (store, mut overrides, host) = loop {
-        let host = if let (Some(files), Some(name)) = (&files, persona) {
+    // Contention and Muse timestamp changes share one retry. Only the
+    // live scan and its mtime baseline refresh, never selection or digests.
+    let shared = files.as_ref().zip(persona);
+    let muse_mtimes = || shared.map(|(files, _)| files.muse_mtimes());
+    let mut retried = false;
+    let (store, mut overrides, current, superseded) = loop {
+        let baseline = muse_mtimes();
+        let host = if let Some((files, name)) = shared {
             let mut routes = state.saved_model_routes();
             if routes.get(name) != saved.get(name) {
                 return unknown();
@@ -5656,53 +5676,61 @@ pub(crate) fn handle_post_session_model_with(
         } else {
             None
         };
-        if let Some((store, overrides)) = state.try_model_update() {
-            break (store, overrides, host);
-        }
-        if waited {
-            return HttpResponse::json(
-                409,
-                json!({"error": "Session busy. Retry the model change."}),
-            );
-        }
-        #[cfg(test)]
-        if let Some(waiting) = ON_MODEL_STORE_CONTENTION.with(|slot| slot.take()) {
-            waiting();
-        }
-        let Ok(store) = open_store_response(state) else {
-            return store_open_failure();
+        let Some((store, overrides)) = state.try_model_update() else {
+            if retried {
+                return HttpResponse::json(
+                    409,
+                    json!({"error": "Session busy. Retry the model change."}),
+                );
+            }
+            #[cfg(test)]
+            if let Some(waiting) = ON_MODEL_STORE_CONTENTION.with(|slot| slot.take()) {
+                waiting();
+            }
+            let Ok(store) = open_store_response(state) else {
+                return store_open_failure();
+            };
+            drop(store);
+            let _overrides = state
+                .model_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            retried = true;
+            continue;
         };
-        drop(store);
-        let _overrides = state
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        waited = true;
-    };
-    let records = match lifecycle::list_hosted_sessions(&*store) {
-        Ok(records) => records,
-        Err(e) => return lifecycle_error_response(&e),
-    };
-    let superseded = persona.filter(|_| vendor == "webhook").and_then(|name| {
-        overrides
-            .webhook_choice(name, &records)
-            .map(|(vendor, _)| (vendor.to_owned(), name))
-    });
-    let current = match lifecycle::model_record(records, trimmed, matched) {
-        Ok(record) => record,
-        Err(e) => return lifecycle_error_response(&e),
-    };
-    match (&hosted, &current) {
-        (None, None) => {}
-        (Some(old), Some(now)) if old.same_model_run(now, route) => {}
-        _ => return HttpResponse::json(409, json!({"error": "Hosted session changed."})),
-    }
+        let records = match lifecycle::list_hosted_sessions(&*store) {
+            Ok(records) => records,
+            Err(e) => return lifecycle_error_response(&e),
+        };
+        let superseded = persona.filter(|_| vendor == "webhook").and_then(|name| {
+            overrides
+                .webhook_choice(name, &records)
+                .map(|(vendor, _)| (vendor.to_owned(), name))
+        });
+        let current = match lifecycle::model_record(records, trimmed, matched) {
+            Ok(record) => record,
+            Err(e) => return lifecycle_error_response(&e),
+        };
+        match (&hosted, &current) {
+            (None, None) => {}
+            (Some(old), Some(now)) if old.same_model_run(now, route) => {}
+            _ => return HttpResponse::json(409, json!({"error": "Hosted session changed."})),
+        }
 
-    if let Some(name) = persona
-        && !model_registration_is_current(state, &view, &saved, host, name, native)
-    {
-        return unknown();
-    }
+        if let Some(name) = persona
+            && !model_registration_is_current(state, &view, &saved, host, name, native)
+        {
+            return unknown();
+        }
+        if muse_mtimes() == baseline {
+            break (store, overrides, current, superseded);
+        }
+        if retried {
+            return unknown();
+        }
+        // Drop both guards before asking Wire which registration now wins.
+        retried = true;
+    };
     if let Some(record) = current
         && let Err(e) =
             lifecycle::write_model_record(&*store, record, &model, authority.actor_name())
