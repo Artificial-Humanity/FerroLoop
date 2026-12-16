@@ -69,7 +69,7 @@ pub(crate) fn registry_event_format(event: &RegistryEvent) -> u64 {
 pub(crate) fn checked_state_entry(
     indexed: Iri,
     (primary, kind): (Iri, Kind),
-    key: (&StateScope, StateConcern, &str),
+    (scope, concern, slug): (&StateScope, StateConcern, &str),
     load: impl FnOnce(&Iri) -> Result<Option<StateEntry>, StoreError>,
 ) -> Result<StateEntry, StoreError> {
     if kind != Kind::State {
@@ -81,7 +81,13 @@ pub(crate) fn checked_state_entry(
     }
     load(&primary)?
         .filter(|entry| {
-            entry.id.iri() == &primary && (&entry.scope, entry.concern, entry.slug.as_str()) == key
+            entry.id.iri() == &primary
+                && entry.concern == concern
+                && entry.slug == slug
+                // The index keeps the caller's spelling, but Core normalizes the scope on read.
+                && (&entry.scope == scope
+                    || StateScope::from_wire(&scope.as_wire())
+                        .is_ok_and(|canonical| entry.scope == canonical))
         })
         .ok_or_else(|| StoreError::Tampered {
             id: indexed,
@@ -1982,6 +1988,17 @@ pub(crate) mod tests {
             .unwrap();
         let primary = store.get_state(&old.id).unwrap().unwrap();
         assert_ne!(primary.id, old.id);
+        let other_scope = StateScope::Project("Demo".into());
+        point_key_to(&other_scope, old.concern, &old.slug, &old.id);
+        assert!(matches!(
+            store.delete_state_if_current(
+                &other_scope,
+                old.concern,
+                &old.slug,
+                &primary.head_revision
+            ),
+            Err(StoreError::Tampered { .. })
+        ));
         let use_alias = || point_key_to(&old.scope, old.concern, &old.slug, &old.id);
         use_alias();
         assert!(

@@ -222,6 +222,58 @@ fn runtime(value: u64) -> UpsertStateArgs {
     }
 }
 
+fn check_mixed_case_project_key(backend: BackendKind) {
+    let (_dir, open) = fixture(backend);
+    let scope = StateScope::Project("Demo".into());
+    let args = |value| UpsertStateArgs {
+        scope: scope.clone(),
+        ..runtime(value)
+    };
+    let initial = open().upsert_state(args(1)).unwrap();
+
+    let store = open();
+    let saved = store
+        .get_state_by_key(&scope, StateConcern::Runtime, "key")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.scope, StateScope::Project("demo".into()));
+    let updated = store
+        .upsert_state_if_current(args(2), Some(&initial.head_revision))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.id, initial.id);
+    assert_ne!(updated.head_revision, initial.head_revision);
+    drop(store);
+
+    let store = open();
+    assert!(
+        !store
+            .delete_state_if_current(&scope, StateConcern::Runtime, "key", &initial.head_revision)
+            .unwrap()
+    );
+    assert!(
+        store
+            .delete_state_if_current(&scope, StateConcern::Runtime, "key", &updated.head_revision)
+            .unwrap()
+    );
+    assert!(store.get_state(&initial.id).unwrap().is_none());
+    assert!(
+        !store
+            .delete_state_by_key(&scope, StateConcern::Runtime, "key")
+            .unwrap()
+    );
+}
+
+#[test]
+fn redb_mixed_case_project_key_survives_reopen() {
+    check_mixed_case_project_key(BackendKind::Redb);
+}
+
+#[test]
+fn ferro_mixed_case_project_key_survives_reopen() {
+    check_mixed_case_project_key(BackendKind::Ferro);
+}
+
 #[test]
 fn only_one_concurrent_writer_can_replace_the_same_revision() {
     for backend in ENGINES {
