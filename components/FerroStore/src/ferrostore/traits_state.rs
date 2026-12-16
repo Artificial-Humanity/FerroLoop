@@ -10,8 +10,8 @@ use super::doc::{
 };
 use crate::state::{
     RegistryImportMode, StateAccess, canonical_entry, canonical_scope, check_live_key,
-    check_state_revision_replay, checked_state_entry, find_state_key, registry_event_format,
-    revision_key,
+    check_state_revision_replay, checked_state_entry, export_revision, find_state_key,
+    registry_event_format, revision_key,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -675,7 +675,7 @@ impl FerroStore {
             &StateScope::Workspace,
             StateConcern::Runtime,
             slug,
-            StateAccess::Read(&StateScope::Workspace, slug),
+            StateAccess::Write,
         )
         .map(|found| found.map(|(_, entry)| entry))
     }
@@ -1252,10 +1252,14 @@ impl StateStore for FerroStore {
 
     fn state_revisions_after(&self, seq: u64) -> Result<Vec<(u64, StateRevision)>, StoreError> {
         self.with_read(|txn| {
-            Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
+            doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
                 .into_iter()
                 .filter(|(row, _)| *row > seq)
-                .collect())
+                .map(|(row, rev)| {
+                    let rev = export_revision(rev, |id| doc::locate(txn, &self.label, id))?;
+                    Ok((row, rev))
+                })
+                .collect()
         })
     }
 

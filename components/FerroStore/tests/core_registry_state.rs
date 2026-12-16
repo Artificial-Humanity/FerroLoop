@@ -2,6 +2,7 @@
 
 use fl_core::agent::{AreaRecord, RegistryEvent, RegistryEventKind};
 use fl_core::at::At;
+use fl_core::authority::{DIRECTOR_SETTING_SLUG, authority_runtime_args};
 use fl_core::ids::{RevisionId, StateId, seq_iri};
 use fl_core::state::{
     MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateRevision,
@@ -518,21 +519,20 @@ fn replay_rejects_a_change_only_in_slug_case() -> Result<(), StoreError> {
 // independently of the current import path, then reopen through AnyStore.
 fn legacy_slug(
     backend: BackendKind,
-    scope: StateScope,
+    args: UpsertStateArgs,
     keep_canonical_key: bool,
 ) -> Result<(tempfile::TempDir, impl Fn() -> AnyStore, StateRevision), StoreError> {
     let (dir, open) = fixture(backend);
-    let mut entry = open().upsert_state(UpsertStateArgs {
-        scope: scope.clone(),
-        ..runtime(1)
-    })?;
+    let wire = args.scope.as_wire();
+    let mut entry = open().upsert_state(args)?;
+    let slug = entry.slug.clone();
+    let upper = slug.to_ascii_uppercase();
     let mut rev = open().state_revisions(&entry.id)?.remove(0);
     if !keep_canonical_key {
-        entry.slug = "KEY".into();
+        entry.slug = upper.clone();
         rev.slug = entry.slug.clone();
     }
     let canonical = entry.scope.as_wire();
-    let wire = scope.as_wire();
     let id = entry.id.as_str();
     let path = physical_path(&dir.path().join("store.redb"), backend);
     match backend {
@@ -546,11 +546,12 @@ fn legacy_slug(
                     ))
                     .unwrap();
                 if !keep_canonical_key {
-                    keys.remove((canonical.as_str(), "runtime", "key"))
+                    keys.remove((canonical.as_str(), "runtime", slug.as_str()))
                         .unwrap()
                         .unwrap();
                 }
-                keys.insert((wire.as_str(), "runtime", "KEY"), id).unwrap();
+                keys.insert((wire.as_str(), "runtime", upper.as_str()), id)
+                    .unwrap();
                 tx.open_table(redb::TableDefinition::<&str, &str>::new("state_entries"))
                     .unwrap()
                     .insert(id, serde_json::to_string(&entry).unwrap().as_str())
@@ -565,11 +566,11 @@ fn legacy_slug(
         BackendKind::Ferro => {
             let store = FerroStore::open(path)?;
             if !keep_canonical_key {
-                store.delete_doc("state_keys", &format!("{canonical}\x1fruntime\x1fkey"))?;
+                store.delete_doc("state_keys", &format!("{canonical}\x1fruntime\x1f{slug}"))?;
             }
             store.put_doc(
                 "state_keys",
-                &format!("{wire}\x1fruntime\x1fKEY"),
+                &format!("{wire}\x1fruntime\x1f{upper}"),
                 &serde_json::json!(id),
             )?;
             store.put_doc("state_entries", id, &serde_json::json!(entry))?;
@@ -582,7 +583,7 @@ fn legacy_slug(
 #[test]
 fn local_write_migrates_legacy_slug_once() -> Result<(), StoreError> {
     for backend in ENGINES {
-        let (_dir, open, original) = legacy_slug(backend, StateScope::Workspace, false)?;
+        let (_dir, open, original) = legacy_slug(backend, runtime(1), false)?;
         let store = open();
         for slug in ["key", "KeY", "KEY"] {
             let entry = store
@@ -614,7 +615,7 @@ fn local_write_migrates_legacy_slug_once() -> Result<(), StoreError> {
 }
 
 fn check_legacy_slug_import(backend: BackendKind, relocate: bool) -> Result<(), StoreError> {
-    let (_dir, open, original) = legacy_slug(backend, StateScope::Project("Demo".into()), false)?;
+    let (_dir, open, original) = legacy_slug(backend, project("Demo", 1), false)?;
     let mut next = original.clone();
     next.revision_id = RevisionId(seq_iri(19));
     next.payload = runtime(2).payload;
@@ -652,9 +653,11 @@ fn check_legacy_slug_import(backend: BackendKind, relocate: bool) -> Result<(), 
     let history = [original.clone(), next.clone()];
     store.import_state_revisions(&history, at(4))?;
     assert_eq!(store.state_revisions(&original.entry_id)?, history);
+    let mut exported = original.clone();
+    exported.entry_id = next.entry_id.clone();
     assert_eq!(
         store.state_revisions_after(0)?,
-        [(1, original.clone()), (2, next.clone())]
+        [(1, exported), (2, next.clone())]
     );
     assert!(matches!(
         store.import_state_revisions(&[changed], at(4)),
@@ -694,9 +697,75 @@ fn legacy_slug_collision_keeps_alias_and_original_log() -> Result<(), StoreError
 }
 
 #[test]
+fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), StoreError> {
+    let sync = |source: &AnyStore, peer: &AnyStore| {
+        let revisions: Vec<_> = source
+            .state_revisions_after(0)?
+            .into_iter()
+            .map(|(_, rev)| rev)
+            .collect();
+        peer.import_state_revisions(&revisions, at(3))
+    };
+    for (local, remote) in [
+        (BackendKind::Redb, BackendKind::Ferro),
+        (BackendKind::Ferro, BackendKind::Redb),
+    ] {
+        let (_dir, open) = fixture(local);
+        let (_peer_dir, open_peer) = fixture(remote);
+        let store = open();
+        let peer = open_peer();
+        let old = store.upsert_state(runtime(1))?;
+        let primary = peer.upsert_state(runtime(2))?;
+        sync(&peer, &store)?;
+        assert_eq!(store.get_state(&old.id)?.unwrap().id, primary.id);
+        sync(&store, &peer)?;
+        assert_eq!(
+            peer.get_state(&primary.id)?.unwrap().id,
+            primary.id,
+            "{local:?} export"
+        );
+        sync(&peer, &store)?;
+        assert_eq!(store.get_state(&old.id)?.unwrap().id, primary.id);
+        let history = store.state_revisions(&primary.id)?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].entry_id, old.id);
+        assert_eq!(peer.state_revisions(&primary.id)?.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_director_setting_keys_reject_ordinary_area_import() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let setting = authority_runtime_args(
+            DIRECTOR_SETTING_SLUG.into(),
+            serde_json::json!({}),
+            at(1),
+            "owner",
+        );
+        let (_dir, open, original) = legacy_slug(backend, setting, true)?;
+        let event = RegistryEvent {
+            event_id: seq_iri(23),
+            at: at(2),
+            by: "peer".into(),
+            kind: RegistryEventKind::AreaUpsert(area("ordinary", None)),
+        };
+        let result = open().import_ordinary_registry_events(&[event]);
+        assert!(
+            matches!(&result, Err(StoreError::Tampered { id, .. }) if id == original.entry_id.iri()),
+            "{backend:?}: {result:?}"
+        );
+        assert!(open().list_areas()?.is_empty());
+        assert!(open().registry_events_after(0)?.is_empty());
+        assert_eq!(open().state_revisions_after(0)?, [(1, original)]);
+    }
+    Ok(())
+}
+
+#[test]
 fn duplicate_slug_spellings_refuse_writes_without_mutation() -> Result<(), StoreError> {
     for backend in ENGINES {
-        let (_dir, open, original) = legacy_slug(backend, StateScope::Workspace, true)?;
+        let (_dir, open, original) = legacy_slug(backend, runtime(1), true)?;
         let store = open();
         let before = store.list_state(None, None)?;
         let mut next = original.clone();

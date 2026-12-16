@@ -69,6 +69,24 @@ pub(crate) fn canonical_scope(scope: &StateScope) -> Result<StateScope, StoreErr
     StateScope::from_wire(&scope.as_wire()).map_err(|e| StoreError::InvalidState(e.to_string()))
 }
 
+/// Publish the live primary so a peer cannot reverse a relocation. Only the
+/// exported copy changes; the log keeps the original ID and slug spelling.
+pub(crate) fn export_revision(
+    mut rev: StateRevision,
+    locate: impl FnOnce(&Iri) -> Result<(Iri, Kind), StoreError>,
+) -> Result<StateRevision, StoreError> {
+    let (primary, found) = locate(rev.entry_id.iri())?;
+    if found != Kind::State {
+        return Err(StoreError::WrongKind {
+            id: rev.entry_id.0,
+            expected: Kind::State,
+            found,
+        });
+    }
+    rev.entry_id = StateId(primary);
+    Ok(rev)
+}
+
 pub(crate) fn check_state_revision_replay(
     mut existing: StateRevision,
     mut rev: StateRevision,
@@ -1950,13 +1968,19 @@ impl StateStore for RedbStore {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
             Err(e) => return Err(backend(e)),
         };
+        let ids = tx.open_table(IDS).map_err(backend)?;
         let mut out = Vec::new();
         for row in revs
             .range((std::ops::Bound::Excluded(seq), std::ops::Bound::Unbounded))
             .map_err(backend)?
         {
             let (k, v) = row.map_err(backend)?;
-            let rev: StateRevision = serde_json::from_str(v.value()).map_err(decode)?;
+            let rev = serde_json::from_str(v.value()).map_err(decode)?;
+            let rev = export_revision(rev, |id| {
+                locate_in(&self.label, id, &ids, || {
+                    tx.open_table(ALIASES).map_err(backend)
+                })
+            })?;
             out.push((k.value(), rev));
         }
         Ok(out)
