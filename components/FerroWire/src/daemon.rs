@@ -41,6 +41,16 @@ pub const MAX_LOCAL_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 /// How many inbound peer connections may be open (handshaking or synced) at once.
 pub const MAX_INBOUND_PEER_CONNECTIONS: usize = 64;
 
+const MAX_GROUP_ROUTES: usize = 256;
+const GROUP_ROUTE_REFRESH: Duration = Duration::from_secs(2);
+
+fn valid_group_routes(names: &BTreeSet<String>) -> bool {
+    names.len() <= MAX_GROUP_ROUTES
+        && names
+            .iter()
+            .all(|name| normalize_persona(name).as_ref() == Some(name))
+}
+
 /// Lock `m`, recovering the data if a panicking thread poisoned it. The daemon's state stays
 /// consistent across a panic (every update is one statement), and a poisoned lock must not turn
 /// one failed connection thread into a daemon that panics on every later request.
@@ -330,10 +340,16 @@ struct Subscriber {
     tx: Sender<LocalEvent>,
 }
 
+struct PeerGroupRoutes {
+    remote: BTreeSet<String>,
+    advertised: BTreeSet<String>,
+}
+
 struct ConnectedPeer {
     label: String,
     tx: Sender<PeerFrame>,
     sync: Option<PeerSyncProgress>,
+    group_routes: Option<PeerGroupRoutes>,
 }
 
 struct DaemonInner<S> {
@@ -341,7 +357,7 @@ struct DaemonInner<S> {
     config: DaemonConfig,
     routes: Mutex<RouteTable>,
     dispatch_gate: Mutex<()>,
-    /// Orders recipient snapshots, peer imports, and group message announcements.
+    /// Orders peer route updates, group recipient snapshots, imports, and announcements.
     group_mail_gate: Mutex<()>,
     peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
     journal_incarnation: PeerJournalIncarnation,
@@ -361,14 +377,24 @@ where
         label: String,
         tx: Sender<PeerFrame>,
         sync: Option<PeerSyncProgress>,
+        group_routes: Option<PeerGroupRoutes>,
     ) -> u64 {
+        let _group_mail = lock(&self.group_mail_gate);
         let mut id_guard = lock(&self.next_peer_id);
         *id_guard = id_guard.wrapping_add(1);
         let id = *id_guard;
         if let Some(progress) = &sync {
             lock(&self.peer_sync_cursors).track(progress);
         }
-        lock(&self.peers).insert(id, ConnectedPeer { label, tx, sync });
+        lock(&self.peers).insert(
+            id,
+            ConnectedPeer {
+                label,
+                tx,
+                sync,
+                group_routes,
+            },
+        );
         id
     }
 
@@ -465,35 +491,93 @@ where
         }
     }
 
+    fn discover_group_routes(&self) -> RouteTable {
+        let base = lock(&self.routes).clone();
+        let mut working = base.clone();
+        working.discover_routes(self.config.home_override.as_deref(), now_at());
+        let mut routes = lock(&self.routes);
+        routes.merge_dispatch_result(&base, working);
+        routes.clone()
+    }
+
+    fn advertised_group_routes(&self) -> BTreeSet<String> {
+        self.discover_group_routes()
+            .entries
+            .into_keys()
+            .filter(|name| normalize_persona(name).as_ref() == Some(name))
+            .take(MAX_GROUP_ROUTES)
+            .collect()
+    }
+
+    // A saturated snapshot or a peer that cannot advertise makes ownership
+    // unknown. Distinct snapshots for the same authenticated daemon can occur
+    // while its parallel links receive updates. Wait for them to agree.
+    fn group_peer_owners<'a>(
+        &self,
+        peers: &'a BTreeMap<u64, ConnectedPeer>,
+    ) -> Option<BTreeMap<&'a str, Option<u64>>> {
+        let mut identities = BTreeMap::new();
+        for (&link, peer) in peers {
+            let sync = peer.sync.as_ref()?;
+            let names = &peer.group_routes.as_ref()?.remote;
+            if names.len() >= MAX_GROUP_ROUTES
+                || sync.node_id.is_empty()
+                || sync.node_id == self.config.node_id
+            {
+                return None;
+            }
+            let identity = (sync.node_id.as_str(), sync.incarnation.0);
+            let (_, snapshot) = identities.entry(identity).or_insert((link, names));
+            if *snapshot != names {
+                return None;
+            }
+        }
+        // A present name without a link has multiple owners.
+        let mut owners = BTreeMap::new();
+        for (link, names) in identities.into_values() {
+            for name in names {
+                owners
+                    .entry(name.as_str())
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(Some(link));
+            }
+        }
+        Some(owners)
+    }
+
     fn publish_live_group(
         &self,
-        from_peer_id: Option<u64>,
         message: &WireMessage,
         receipts: &[DeliveryReceipt],
-        offered: &[DeliveryReceipt],
         group_mail: MutexGuard<'_, ()>,
     ) {
-        let now = now_at();
-        let eligible = group_offer_receipts(message, receipts, offered, &now);
+        let routes = self.discover_group_routes();
         let mut local_routes = BTreeMap::new();
         let mut local_offers = Vec::new();
-        let mut peer_offers = Vec::new();
-        if !eligible.is_empty() {
-            let base = lock(&self.routes).clone();
-            let mut working = base.clone();
-            working.discover_routes(self.config.home_override.as_deref(), now);
-            for offer in eligible {
-                if let Some(entry) = working.get(&offer.recipient_name) {
-                    local_routes.insert(offer.recipient_id.clone(), entry.route.clone());
-                    local_offers.push(offer.clone());
-                } else {
-                    peer_offers.push(offer.clone());
+        let mut remote_offers = BTreeMap::<u64, BTreeSet<Iri>>::new();
+        let peers = lock(&self.peers);
+        if let Some(owners) = self.group_peer_owners(&peers) {
+            for row in group_offer_receipts(message, receipts, receipts, &now_at()) {
+                let Some(name) = normalize_persona(&row.recipient_name) else {
+                    continue;
+                };
+                match (routes.get(&name), owners.get(name.as_str())) {
+                    (Some(entry), None) => {
+                        local_routes.insert(row.recipient_id.clone(), entry.route.clone());
+                        local_offers.push(row.clone());
+                    }
+                    (None, Some(Some(link))) => {
+                        remote_offers
+                            .entry(*link)
+                            .or_default()
+                            .insert(row.recipient_id.clone());
+                    }
+                    _ => {}
                 }
             }
-            lock(&self.routes).merge_dispatch_result(&base, working);
         }
-        // Neither a live relay nor catch-up should offer recipients already
-        // routed here. Commit their attempts before announcing any other offer.
+        drop(peers);
+
         let claimed = if local_offers.is_empty() {
             Vec::new()
         } else {
@@ -514,7 +598,7 @@ where
         let current = match self.store.list_wire_receipts(&message.id) {
             Ok(current) => current,
             Err(_) => {
-                peer_offers.clear();
+                remote_offers.clear();
                 let claimed: BTreeMap<_, _> =
                     claimed.iter().map(|row| (&row.recipient_id, row)).collect();
                 receipts
@@ -529,29 +613,49 @@ where
                     .collect()
             }
         };
-        let relay = group_offer_receipts(message, &current, &peer_offers, &now_at());
         self.notify_subscribers_message(message, &current);
-        if relay.is_empty() {
-            self.broadcast_to_peers(from_peer_id, &self.publish_frame(message, &current));
-        } else {
-            self.broadcast_to_peers(
-                from_peer_id,
-                &PeerFrame::Publish {
-                    message: message.clone(),
-                    receipts: relay.iter().map(|row| (*row).clone()).collect(),
-                    direct_delivery_proof: None,
-                    group_offer: true,
-                },
-            );
-            let offered_ids: BTreeSet<_> = relay.iter().map(|row| &row.recipient_id).collect();
-            for receipt in current
+        let live: BTreeSet<_> = group_offer_receipts(message, &current, receipts, &now_at())
+            .into_iter()
+            .map(|row| &row.recipient_id)
+            .collect();
+        let mut peers = lock(&self.peers);
+        let history = self.publish_frame(message, &current);
+        peers.retain(|link, peer| {
+            let recipients: BTreeSet<_> = remote_offers
+                .remove(link)
                 .into_iter()
-                .filter(|row| !offered_ids.contains(&row.recipient_id))
-            {
-                self.broadcast_to_peers(from_peer_id, &PeerFrame::ReceiptUpdate { receipt });
+                .flatten()
+                .filter(|id| live.contains(id))
+                .collect();
+            if recipients.is_empty() {
+                return peer.tx.send(history.clone()).is_ok();
             }
-        }
+            peer.tx
+                .send(PeerFrame::GroupOffer {
+                    message: message.clone(),
+                    receipts: receipts.to_vec(),
+                    recipients,
+                })
+                .is_ok()
+                && claimed.iter().all(|receipt| {
+                    peer.tx
+                        .send(PeerFrame::ReceiptUpdate {
+                            receipt: receipt.clone(),
+                        })
+                        .is_ok()
+                })
+        });
+        drop(peers);
         drop(group_mail);
+        self.dispatch_claimed_group(message, claimed, &local_routes);
+    }
+
+    fn dispatch_claimed_group(
+        &self,
+        message: &WireMessage,
+        claimed: Vec<DeliveryReceipt>,
+        local_routes: &BTreeMap<Iri, VendorRoute>,
+    ) {
         if claimed.is_empty() {
             return;
         }
@@ -651,7 +755,7 @@ where
                 match accepted {
                     Ok((msg, receipts)) => {
                         if let Some(group_mail) = group_mail {
-                            self.publish_live_group(None, &msg, &receipts, &receipts, group_mail);
+                            self.publish_live_group(&msg, &receipts, group_mail);
                         } else {
                             self.notify_subscribers_message(&msg, &receipts);
                             self.broadcast_to_peers(None, &self.publish_frame(&msg, &receipts));
@@ -793,6 +897,7 @@ where
         &self,
         hs: crate::peer::PeerHandshakeOutcome,
         sync: Option<PeerSyncProgress>,
+        group_routes: Option<PeerGroupRoutes>,
     ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
         let positioned = sync.is_some();
         let after = if positioned {
@@ -810,7 +915,7 @@ where
         let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
         // Subscribe the live queue before snapshotting. Rows committed during
         // capture can appear twice, so catch-up drains first and imports deduplicate.
-        let peer_id = self.register_peer(peer_label, tx, sync);
+        let peer_id = self.register_peer(peer_label, tx, sync, group_routes);
         let journal = match PeerSyncJournal::capture(self.store.as_ref(), after) {
             Ok(journal) => journal,
             Err(error) => {
@@ -827,7 +932,7 @@ where
     }
 
     fn handle_peer_connection(&self, mut ws: WsStream) -> Result<(), WsError> {
-        let (hs, sync) = negotiate_peer_sync(
+        let (hs, sync, group_handoff) = negotiate_peer_sync(
             &mut ws,
             &self.config.node_id,
             &self.config.host,
@@ -840,9 +945,29 @@ where
                     .into_cursors()
             },
         )?;
+        let mut advertised = group_handoff.then(|| self.advertised_group_routes());
+        let group_routes = if let Some(names) = &advertised {
+            ws.set_read_timeout(Some(crate::peer::HANDSHAKE_TIMEOUT))?;
+            ws.send_json(&PeerFrame::GroupRoutes {
+                names: names.clone(),
+            })?;
+            let PeerFrame::GroupRoutes { names: remote } = ws.recv_json()? else {
+                return Err(WsError::Protocol("expected initial group routes".into()));
+            };
+            if !valid_group_routes(&remote) {
+                return Err(WsError::Protocol("invalid initial group routes".into()));
+            }
+            Some(PeerGroupRoutes {
+                remote,
+                advertised: names.clone(),
+            })
+        } else {
+            None
+        };
         ws.enter_peer_mode()?;
-        let (peer_id, catchup, rx) =
-            self.register_peer_with_catchup(hs, sync).map_err(|error| {
+        let (peer_id, catchup, rx) = self
+            .register_peer_with_catchup(hs, sync, group_routes)
+            .map_err(|error| {
                 warn(&format!(
                     "peer catch-up snapshot failed: {}",
                     sanitize_for_warning(&error.to_string())
@@ -851,6 +976,7 @@ where
             })?;
         let mut catchup = catchup.into_iter();
         let mut last_ping = Instant::now();
+        let mut last_group_refresh = Instant::now();
         let mut pending = None;
         let mut pending_pong: Option<Vec<u8>> = None;
         let mut closing = None;
@@ -887,6 +1013,25 @@ where
                     // Catch-up frames always go first, even when live updates are queued.
                     catchup
                         .next()
+                        .or_else(|| {
+                            let previous = advertised.as_mut()?;
+                            if last_group_refresh.elapsed() < GROUP_ROUTE_REFRESH {
+                                return None;
+                            }
+                            last_group_refresh = Instant::now();
+                            let names = self.advertised_group_routes();
+                            if *previous == names {
+                                return None;
+                            }
+                            previous.clone_from(&names);
+                            if let Some(routes) = lock(&self.peers)
+                                .get_mut(&peer_id)
+                                .and_then(|peer| peer.group_routes.as_mut())
+                            {
+                                routes.advertised.clone_from(&names);
+                            }
+                            Some(PeerFrame::GroupRoutes { names })
+                        })
                         .or_else(|| rx.try_recv().ok())
                         .map(|frame| ws.prepare_peer_json(&frame))
                         .transpose()
@@ -913,7 +1058,7 @@ where
                                 if self.process_incoming_peer_frame(peer_id, incoming).is_err() {
                                     // Later batches cannot advance the cursor past a failed import.
                                     break Err(WsError::Io(io::Error::other(
-                                        "could not import the peer catch-up batch",
+                                        "could not process the peer frame",
                                     )));
                                 }
                             }
@@ -1219,6 +1364,104 @@ where
         Ok(())
     }
 
+    fn accept_group_offer(
+        &self,
+        from_peer_id: u64,
+        message: WireMessage,
+        receipts: Vec<DeliveryReceipt>,
+        recipients: BTreeSet<Iri>,
+        now: At,
+    ) -> Result<(), StoreError> {
+        let group_mail = lock(&self.group_mail_gate);
+        let advertised = lock(&self.peers)
+            .get(&from_peer_id)
+            .and_then(|peer| peer.group_routes.as_ref())
+            .map(|routes| routes.advertised.clone())
+            .ok_or_else(|| StoreError::InvalidState("group handoff was not negotiated".into()))?;
+        let evidence: BTreeSet<_> = receipts.iter().map(|row| &row.recipient_id).collect();
+        if !message.to.is_group()
+            || recipients.is_empty()
+            || receipts.iter().any(|row| row.message_id != message.id)
+            || evidence.len() != receipts.len()
+            || recipients.iter().any(|id| !evidence.contains(id))
+        {
+            return Err(StoreError::InvalidState(
+                "invalid group offer envelope".into(),
+            ));
+        }
+
+        let previous = match self.store.list_wire_receipts(&message.id) {
+            Ok(receipts) => receipts,
+            Err(StoreError::MessageNotFound(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let saved: BTreeMap<_, _> = previous
+            .iter()
+            .map(|row| (&row.recipient_id, row))
+            .collect();
+        let conflicts_with_history = |row: &DeliveryReceipt| {
+            saved
+                .get(&row.recipient_id)
+                .is_some_and(|saved| *saved != row)
+        };
+        // An offer may accompany identical history or supply missing rows.
+        // Preserve any conflicting selected snapshot so a replay cannot turn
+        // an inexact match into delivery authorization via receipt merging.
+        let history: Vec<_> = receipts
+            .iter()
+            .filter(|row| !recipients.contains(&row.recipient_id) || !conflicts_with_history(row))
+            .cloned()
+            .collect();
+        let messages = std::slice::from_ref(&message);
+        let imported = self
+            .store
+            .import_peer_wire_batch(messages, &history, &[], now);
+        self.warn_on_import(from_peer_id, "GroupOffer", &imported);
+        let report = imported?;
+        let current = self.store.list_wire_receipts(&message.id)?;
+        let mut local_routes = BTreeMap::new();
+        let mut local_offers = Vec::new();
+        if report.is_clean() && advertised.len() < MAX_GROUP_ROUTES {
+            let routes = self.discover_group_routes();
+            for row in group_offer_receipts(&message, &current, &receipts, &now_at()) {
+                if recipients.contains(&row.recipient_id)
+                    && !conflicts_with_history(row)
+                    && let Some(name) = normalize_persona(&row.recipient_name)
+                    && advertised.contains(&name)
+                    && let Some(entry) = routes.get(&name)
+                {
+                    local_routes.insert(row.recipient_id.clone(), entry.route.clone());
+                    local_offers.push(row.clone());
+                }
+            }
+        }
+        let claimed = if local_offers.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .claim_wire_group_deliveries(&message, &local_offers, &now_at())?
+        };
+
+        self.announce_imported_messages(from_peer_id, messages, &report);
+        if !report.new_legacy.contains(&message.id) && !report.rejects_message(&message.id) {
+            self.announce_new_group_recipients(&message, &previous, &report);
+            for receipt in report.legacy_receipt_changes.into_values() {
+                self.notify_subscribers_receipt(&receipt);
+                self.broadcast_to_peers(Some(from_peer_id), &PeerFrame::ReceiptUpdate { receipt });
+            }
+        }
+        // Acknowledgment closes this offer even if it was stale or unroutable.
+        // It authorizes neither a retry nor forwarding to a different owner.
+        if let Some(peer) = lock(&self.peers).get(&from_peer_id) {
+            let _ = peer.tx.send(PeerFrame::GroupAccepted {
+                message_id: message.id.clone(),
+            });
+        }
+        drop(group_mail);
+        self.dispatch_claimed_group(&message, claimed, &local_routes);
+        Ok(())
+    }
+
     fn process_incoming_peer_frame(
         &self,
         from_peer_id: u64,
@@ -1226,6 +1469,37 @@ where
     ) -> Result<(), fl_core::store::StoreError> {
         let now = now_at();
         match frame {
+            PeerFrame::GroupRoutes { names } => {
+                let _group_mail = lock(&self.group_mail_gate);
+                if !valid_group_routes(&names) {
+                    return Err(StoreError::InvalidState("invalid group routes".into()));
+                }
+                let mut peers = lock(&self.peers);
+                let routes = peers
+                    .get_mut(&from_peer_id)
+                    .and_then(|peer| peer.group_routes.as_mut())
+                    .ok_or_else(|| {
+                        StoreError::InvalidState("group handoff was not negotiated".into())
+                    })?;
+                routes.remote = names;
+            }
+            PeerFrame::GroupOffer {
+                message,
+                receipts,
+                recipients,
+            } => {
+                self.accept_group_offer(from_peer_id, message, receipts, recipients, now)?;
+            }
+            PeerFrame::GroupAccepted { .. } => {
+                if !lock(&self.peers)
+                    .get(&from_peer_id)
+                    .is_some_and(|peer| peer.group_routes.is_some())
+                {
+                    return Err(StoreError::InvalidState(
+                        "group handoff was not negotiated".into(),
+                    ));
+                }
+            }
             PeerFrame::SyncBatch {
                 registry_events,
                 messages,
@@ -1246,12 +1520,12 @@ where
                 self.import_peer_sync_batch(from_peer_id, batch, Some(position), now)?;
             }
             PeerFrame::Publish {
-                group_offer,
+                group_offer: _,
                 message,
                 receipts,
                 direct_delivery_proof,
             } => {
-                let mut group_mail = message.to.is_group().then(|| lock(&self.group_mail_gate));
+                let group_mail = message.to.is_group().then(|| lock(&self.group_mail_gate));
                 let previous_group = group_mail
                     .as_ref()
                     .and_then(|_| self.store.list_wire_receipts(&message.id).ok());
@@ -1267,24 +1541,6 @@ where
                         .import_peer_wire_batch(messages, &receipts, proof, now.clone());
                 self.warn_on_import(from_peer_id, "Publish", &imported);
                 if let Ok(report) = imported {
-                    if group_offer
-                        && report.new_legacy.contains(&message.id)
-                        && !report.rejects_message(&message.id)
-                        && let Some(group_mail) = group_mail.take()
-                    {
-                        let current = self
-                            .store
-                            .list_wire_receipts(&message.id)
-                            .unwrap_or_default();
-                        self.publish_live_group(
-                            Some(from_peer_id),
-                            &message,
-                            &current,
-                            &receipts,
-                            group_mail,
-                        );
-                        return Ok(());
-                    }
                     let dispatches =
                         self.announce_imported_messages(from_peer_id, messages, &report);
                     if let Some(previous) = previous_group
@@ -1674,9 +1930,9 @@ mod tests {
             shutdown: AtomicBool::new(false),
         };
         let (tx, _unused) = mpsc::channel();
-        let sender = inner.register_peer("peer-a".into(), tx, None);
+        let sender = inner.register_peer("peer-a".into(), tx, None, None);
         let (tx, observed) = mpsc::channel();
-        inner.register_peer("observer".into(), tx, None);
+        inner.register_peer("observer".into(), tx, None, None);
         take_warnings();
         Rig {
             _tmp: tmp,
@@ -1702,8 +1958,12 @@ mod tests {
         confirmed: PeerJournalPositions,
     ) -> (u64, Receiver<PeerFrame>) {
         let (tx, incoming) = mpsc::channel();
-        let link =
-            inner.register_peer("peer-a".into(), tx, Some(fixture_sync("peer-a", confirmed)));
+        let link = inner.register_peer(
+            "peer-a".into(),
+            tx,
+            Some(fixture_sync("peer-a", confirmed)),
+            None,
+        );
         (link, incoming)
     }
 
@@ -1821,7 +2081,8 @@ mod tests {
         let (history, history_rows) = group_mail(&rig, "legacy catch-up");
         let (positioned, positioned_rows) = group_mail(&rig, "positioned catch-up");
         let (bare, bare_rows) = group_mail(&rig, "unmarked publish");
-        let (late, late_rows) = group_mail(&rig, "live offer without route");
+        let (late, late_rows) = group_mail(&rig, "legacy marked publish without route");
+        let (marked, marked_rows) = group_mail(&rig, "legacy marked publish with route");
         receive(
             &rig,
             PeerFrame::SyncBatch {
@@ -1855,6 +2116,7 @@ mod tests {
         // legacy Publish with a live local route all leave the mailbox intact.
         receive(&rig, group_publish(&history, &history_rows, true));
         receive(&rig, group_publish(&late, &late_rows, true));
+        receive(&rig, group_publish(&marked, &marked_rows, true));
         receive(&rig, group_publish(&bare, &bare_rows, false));
         let attempted = bare_rows[0].with_status_update(
             DeliveryStatus::Pending,
@@ -1881,7 +2143,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(marked_ids, [&late.id]);
+        assert!(marked_ids.is_empty());
+        assert_eq!(
+            rig.inner.store.list_wire_receipts(&marked.id).unwrap(),
+            marked_rows
+        );
         let forwarded_attempts = relayed.iter().filter(|frame| matches!(frame, PeerFrame::ReceiptUpdate { receipt } if receipt == &attempted)).count();
         assert_eq!(forwarded_attempts, 1);
         assert_eq!(
@@ -2087,73 +2353,150 @@ mod tests {
         }
     }
 
+    fn group_peer(
+        rig: &Rig,
+        node: &str,
+        incarnation: u8,
+        remote: &[&str],
+        advertised: &[&str],
+    ) -> (u64, Receiver<PeerFrame>) {
+        let (tx, rx) = mpsc::channel();
+        let id = rig.inner.register_peer(
+            node.into(),
+            tx,
+            Some(PeerSyncProgress {
+                incarnation: PeerJournalIncarnation([incarnation; 16]),
+                ..fixture_sync(node, PeerJournalPositions::default())
+            }),
+            Some(PeerGroupRoutes {
+                remote: remote.iter().map(|name| (*name).to_owned()).collect(),
+                advertised: advertised.iter().map(|name| (*name).to_owned()).collect(),
+            }),
+        );
+        (id, rx)
+    }
+
+    fn assert_group_history(frame: PeerFrame, expected: &WireMessage, count: usize) {
+        assert!(matches!(frame, PeerFrame::Publish {
+            message, receipts, direct_delivery_proof: None, group_offer: false,
+        } if message == *expected && receipts.len() == count));
+    }
+
+    fn group_handoff(
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        recipients: &[&str],
+    ) -> PeerFrame {
+        PeerFrame::GroupOffer {
+            message: message.clone(),
+            receipts: receipts.to_vec(),
+            recipients: receipts
+                .iter()
+                .filter(|row| recipients.contains(&row.recipient_name.as_str()))
+                .map(|row| row.recipient_id.clone())
+                .collect(),
+        }
+    }
+
     #[test]
-    fn live_group_reserves_local_overlap_and_offers_remote_only_recipient() {
-        for reserve_on_relay in [false, true] {
+    fn group_handoff_uses_one_parallel_link_and_dispatches_once_in_either_arrival_order() {
+        for history_first in [true, false] {
             let origin = rig();
-            let relay = rig();
-            let downstream = rig();
-            let owner = if reserve_on_relay { &relay } else { &origin };
-            for rig in [&origin, &relay, &downstream] {
-                group_agent(rig.inner.store.as_ref(), "local");
-                group_agent(rig.inner.store.as_ref(), "remote");
-            }
-            let local = group_webhook(owner, "local");
-            let overlapping = group_webhook(&downstream, "local");
-            let remote = group_webhook(&downstream, "remote");
-            let mut args = send_args("overlapping group routes", "peer delivery fixture", 10);
+            let receiver = rig();
+            lock(&origin.inner.peers).clear();
+            group_agent(origin.inner.store.as_ref(), "local");
+            group_agent(origin.inner.store.as_ref(), "remote");
+            let local = group_webhook(&origin, "local");
+            let remote = group_webhook(&receiver, "remote");
+            let (_, outbound) = group_peer(&origin, "owner", 1, &["remote"], &["local"]);
+            let (_, alternate) = group_peer(&origin, "owner", 1, &["remote"], &["local"]);
+            let (live_link, live_ack) = group_peer(&receiver, "origin", 1, &["local"], &["remote"]);
+            let (history_link, history_ack) =
+                group_peer(&receiver, "origin", 1, &["local"], &["remote"]);
+
+            let mut args = send_args("directed group", "private fixture", 10);
             args.to = WireAddress::All;
             args.id = Some(MessageId(
-                Iri::parse("urn:fl:message:group-overlap").unwrap(),
+                Iri::parse("urn:fl:message:parallel-group").unwrap(),
             ));
-            let LocalResponse::Sent { message, .. } = origin
+            let LocalResponse::Sent { message, receipts } = origin
                 .inner
                 .handle_local_request(LocalRequest::Send { args: args.clone() })
                 .0
             else {
-                panic!("group send failed");
+                panic!("group send failed")
             };
-            if reserve_on_relay {
-                let source: Vec<_> = origin.observed.try_iter().collect();
-                assert!(
-                    matches!(source.as_slice(), [PeerFrame::Publish { receipts, group_offer: true, .. }] if receipts.len() == 2)
-                );
-                for frame in source {
-                    receive(&relay, frame);
-                }
-            }
             let (stream, _) = local.accept().unwrap();
             assert_eq!(
                 serde_json::from_reader::<_, WireMessage>(stream).unwrap(),
                 message
             );
-            let frames: Vec<_> = owner.observed.try_iter().collect();
-            let [
-                PeerFrame::Publish {
-                    receipts: offered,
-                    group_offer: true,
-                    ..
-                },
-                PeerFrame::ReceiptUpdate { receipt: reserved },
-                PeerFrame::ReceiptUpdate { receipt: finished },
-            ] = frames.as_slice()
+            let offer = outbound.try_recv().unwrap();
+            let PeerFrame::GroupOffer {
+                receipts: evidence,
+                recipients,
+                ..
+            } = &offer
             else {
-                panic!("expected marked remaining offers, reservation, and outcome: {frames:?}");
+                panic!("first link must carry the offer");
             };
-            assert_eq!(offered.len(), 1);
-            assert_eq!(offered[0].recipient_name, "remote");
-            assert!(offered[0].is_unattempted());
-            assert_eq!(reserved.recipient_name, "local");
-            assert_eq!(reserved.status, DeliveryStatus::Pending);
-            assert_eq!(reserved.attempts, 1);
-            assert_eq!(finished.recipient_id, reserved.recipient_id);
-            assert_eq!(finished.status, DeliveryStatus::Acked);
-            assert_eq!(finished.attempts, 1);
+            assert_eq!(evidence.len(), 2);
+            assert!(evidence.iter().all(DeliveryReceipt::is_unattempted));
+            let remote_row = evidence
+                .iter()
+                .find(|row| row.recipient_name == "remote")
+                .unwrap();
+            assert_eq!(
+                *recipients,
+                BTreeSet::from([remote_row.recipient_id.clone()])
+            );
+            let local_row = receipts
+                .iter()
+                .find(|row| row.recipient_name == "local")
+                .unwrap();
+            assert_eq!(
+                (local_row.status, local_row.attempts),
+                (DeliveryStatus::Acked, 1)
+            );
+            let history = alternate.try_recv().unwrap();
+            assert_group_history(history.clone(), &message, 2);
+            assert!(
+                !alternate
+                    .try_iter()
+                    .any(|frame| matches!(frame, PeerFrame::GroupOffer { .. }))
+            );
+            assert!(
+                !outbound
+                    .try_iter()
+                    .any(|frame| matches!(frame, PeerFrame::GroupOffer { .. }))
+            );
 
-            for frame in &frames {
-                receive(&downstream, frame.clone());
+            if history_first {
+                receiver
+                    .inner
+                    .process_incoming_peer_frame(history_link, history.clone())
+                    .unwrap();
+                assert_eq!(
+                    remote.accept().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
             }
-            receive(&downstream, frames[0].clone());
+            receiver
+                .inner
+                .process_incoming_peer_frame(live_link, offer.clone())
+                .unwrap();
+            if !history_first {
+                receiver
+                    .inner
+                    .process_incoming_peer_frame(history_link, history)
+                    .unwrap();
+            }
+            for link in [live_link, history_link] {
+                receiver
+                    .inner
+                    .process_incoming_peer_frame(link, offer.clone())
+                    .unwrap();
+            }
             let (stream, _) = remote.accept().unwrap();
             assert_eq!(
                 serde_json::from_reader::<_, WireMessage>(stream).unwrap(),
@@ -2163,38 +2506,303 @@ mod tests {
                 remote.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
+            let ack = PeerFrame::GroupAccepted {
+                message_id: message.id.clone(),
+            };
+            assert_eq!(live_ack.try_iter().filter(|frame| frame == &ack).count(), 2);
             assert_eq!(
-                overlapping.accept().unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
+                history_ack.try_iter().filter(|frame| frame == &ack).count(),
+                1
             );
-            let rows = downstream
+            let rows = receiver
                 .inner
                 .store
                 .list_wire_receipts(&message.id)
                 .unwrap();
-            let delivered = rows
-                .iter()
-                .find(|row| row.recipient_id == offered[0].recipient_id)
-                .unwrap();
-            assert_eq!(delivered.attempts, 1);
-            assert_eq!(delivered.status, DeliveryStatus::Acked);
-
-            let (retry, _) = origin
-                .inner
-                .handle_local_request(LocalRequest::Send { args });
-            assert!(matches!(retry, LocalResponse::Error { .. }));
-            assert!(origin.observed.try_recv().is_err());
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|row| row.recipient_id == remote_row.recipient_id
+                        && row.status == DeliveryStatus::Acked
+                        && row.attempts == 1)
+            );
+            assert!(!receiver.observed.try_iter().any(|frame| matches!(
+                frame,
+                PeerFrame::GroupOffer { .. }
+                    | PeerFrame::Publish {
+                        group_offer: true,
+                        ..
+                    }
+            )));
+            assert!(matches!(
+                origin
+                    .inner
+                    .handle_local_request(LocalRequest::Send { args })
+                    .0,
+                LocalResponse::Error { .. }
+            ));
             assert_eq!(
                 local.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
+            assert!(outbound.try_recv().is_err());
+
+            // If the chosen queue failed after selection, the alternate can hold
+            // history but does not acquire the right to make a native attempt.
+            drop(outbound);
+            let mut args = send_args("stale selected link", "private fixture", 12);
+            args.to = WireAddress::All;
+            let LocalResponse::Sent { message, .. } = origin
+                .inner
+                .handle_local_request(LocalRequest::Send { args })
+                .0
+            else {
+                panic!("group send failed");
+            };
+            assert_group_history(alternate.try_recv().unwrap(), &message, 2);
+            assert!(
+                !alternate
+                    .try_iter()
+                    .any(|frame| matches!(frame, PeerFrame::GroupOffer { .. }))
+            );
         }
+    }
+
+    #[test]
+    fn overlapping_or_unknown_group_owners_leave_mailbox_history() {
+        for case in [
+            "distinct",
+            "local",
+            "unnegotiated",
+            "saturated",
+            "divergent",
+        ] {
+            let rig = rig();
+            lock(&rig.inner.peers).clear();
+            group_agent(rig.inner.store.as_ref(), "recipient");
+            let listener = matches!(case, "local" | "unnegotiated" | "saturated")
+                .then(|| group_webhook(&rig, "recipient"));
+            let advertised = if listener.is_some() {
+                &[][..]
+            } else {
+                &["recipient"][..]
+            };
+            let (_, first) = group_peer(&rig, "peer", 1, advertised, &[]);
+            let other = match case {
+                "distinct" => group_peer(&rig, "peer", 2, &["recipient"], &[]).1,
+                "local" => group_peer(&rig, "second", 1, &["recipient"], &[]).1,
+                "unnegotiated" => {
+                    let (tx, rx) = mpsc::channel();
+                    rig.inner.register_peer(
+                        "legacy".into(),
+                        tx,
+                        Some(fixture_sync("legacy", PeerJournalPositions::default())),
+                        None,
+                    );
+                    rx
+                }
+                "saturated" => {
+                    let (link, rx) = group_peer(&rig, "second", 1, &[], &[]);
+                    let names: BTreeSet<_> = (0..MAX_GROUP_ROUTES)
+                        .map(|i| format!("route-{i}"))
+                        .collect();
+                    rig.inner
+                        .process_incoming_peer_frame(
+                            link,
+                            PeerFrame::GroupRoutes {
+                                names: names.clone(),
+                            },
+                        )
+                        .unwrap();
+                    let mut invalid = names;
+                    invalid.insert("excess".into());
+                    assert!(
+                        rig.inner
+                            .process_incoming_peer_frame(
+                                link,
+                                PeerFrame::GroupRoutes { names: invalid }
+                            )
+                            .is_err()
+                    );
+                    rx
+                }
+                "divergent" => group_peer(&rig, "peer", 1, &[], &[]).1,
+                _ => unreachable!(),
+            };
+            let mut args = send_args(case, "private fixture", 10);
+            args.to = WireAddress::All;
+            let LocalResponse::Sent { message, receipts } = rig
+                .inner
+                .handle_local_request(LocalRequest::Send { args })
+                .0
+            else {
+                panic!("group send failed")
+            };
+            assert_eq!(receipts.len(), 1, "{case}");
+            assert!(receipts[0].is_unattempted(), "{case}");
+            for frames in [first, other] {
+                assert_group_history(frames.try_recv().unwrap(), &message, 1);
+                assert!(frames.try_recv().is_err(), "{case}");
+            }
+            if let Some(listener) = listener {
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn directed_group_handoff_requires_current_unambiguous_local_evidence() {
+        let rig = rig();
+        for name in ["recipient", "other"] {
+            group_agent(&rig.source, name);
+        }
+        let listener = group_webhook(&rig, "recipient");
+        let unadvertised = group_webhook(&rig, "other");
+        let assert_preserved = |id, expected: &[DeliveryReceipt]| {
+            let mut actual = rig.inner.store.list_wire_receipts(id).unwrap();
+            let mut expected = expected.to_vec();
+            actual.sort_by(|a, b| a.recipient_id.cmp(&b.recipient_id));
+            expected.sort_by(|a, b| a.recipient_id.cmp(&b.recipient_id));
+            assert_eq!(actual, expected);
+        };
+        let (link, accepted) = group_peer(&rig, "owner", 1, &[], &["recipient"]);
+        let process = |frame| rig.inner.process_incoming_peer_frame(link, frame);
+
+        let (message, rows) = group_mail(&rig, "invalid selected evidence");
+        let offer = group_handoff(&message, &rows, &["recipient"]);
+        assert!(
+            rig.inner
+                .process_incoming_peer_frame(rig.sender, offer.clone())
+                .is_err()
+        );
+        let PeerFrame::GroupOffer { recipients, .. } = offer else {
+            unreachable!()
+        };
+        for malformed in [
+            Vec::new(),
+            vec![rows[0].clone(), rows[1].clone(), rows[0].clone()],
+            {
+                let mut wrong_envelope = rows.clone();
+                wrong_envelope[0].message_id =
+                    MessageId(Iri::parse("urn:fl:message:unrelated").unwrap());
+                wrong_envelope
+            },
+        ] {
+            assert!(
+                process(PeerFrame::GroupOffer {
+                    message: message.clone(),
+                    receipts: malformed,
+                    recipients: recipients.clone(),
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            rig.inner
+                .store
+                .get_wire_message(&message.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(accepted.try_recv().is_err());
+
+        let (message, rows) = group_mail(&rig, "recipient has no advertised local route");
+        process(group_handoff(&message, &rows, &["other"])).unwrap();
+        assert_preserved(&message.id, &rows);
+        assert_eq!(
+            unadvertised.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let (message, mut rows) = group_mail(&rig, "recipient has conflicting mailbox names");
+        let mut alias = rows
+            .iter()
+            .find(|row| row.recipient_name == "recipient")
+            .unwrap()
+            .clone();
+        alias.recipient_id = Iri::parse("urn:fl:agent:other-identity").unwrap();
+        alias.recipient_name = " Recipient ".into();
+        rows.push(alias);
+        process(group_handoff(&message, &rows, &["recipient"])).unwrap();
+        assert!(
+            rig.inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .iter()
+                .all(DeliveryReceipt::is_unattempted)
+        );
+
+        let (message, rows) = group_mail(&rig, "stale offer after attempted history");
+        let attempted: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                row.with_status_update(DeliveryStatus::Pending, true, At::from_unix_millis(11))
+            })
+            .collect();
+        receive(&rig, group_publish(&message, &attempted, false));
+        process(group_handoff(&message, &rows, &["recipient"])).unwrap();
+        assert_preserved(&message.id, &attempted);
+
+        let (message, rows) = group_mail(&rig, "newer timestamp alone cannot authorize a handoff");
+        receive(&rig, group_publish(&message, &rows, false));
+        let later: Vec<_> = rows
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                row.updated_at = At::from_unix_millis(11);
+                row
+            })
+            .collect();
+        for _ in 0..2 {
+            process(group_handoff(&message, &later, &["recipient"])).unwrap();
+        }
+        let selected = rows
+            .iter()
+            .find(|row| row.recipient_name == "recipient")
+            .unwrap();
+        assert!(
+            rig.inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .contains(selected)
+        );
+
+        let (mut message, rows) = group_mail(&rig, "deadline already elapsed");
+        message.deadline_at = Some(At::from_unix_millis(20));
+        process(group_handoff(&message, &rows, &["recipient"])).unwrap();
+        assert!(
+            rig.inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .iter()
+                .all(|row| row.attempts == 0)
+        );
+        assert_eq!(
+            accepted
+                .try_iter()
+                .filter(|frame| matches!(frame, PeerFrame::GroupAccepted { .. }))
+                .count(),
+            6
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
     fn reserved_group_offer_expires_while_waiting_for_dispatch() {
         let rig = rig();
         let inner = &rig.inner;
+        lock(&inner.peers).clear();
+        let (_, observed) = group_peer(&rig, "observer", 1, &[], &["recipient"]);
         group_agent(inner.store.as_ref(), "recipient");
         let listener = group_webhook(&rig, "recipient");
         let id = MessageId(Iri::parse("urn:fl:message:group-expired-at-dispatch").unwrap());
@@ -2209,7 +2817,7 @@ mod tests {
             let send = scope.spawn(move || inner.handle_local_request(LocalRequest::Send { args }));
 
             let PeerFrame::Publish { receipts, .. } =
-                rig.observed.recv_timeout(Duration::from_secs(2)).unwrap()
+                observed.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected the publication to carry the group reservation");
             };
@@ -2235,7 +2843,7 @@ mod tests {
             assert!(matches!(response, LocalResponse::Sent { .. }));
 
             let PeerFrame::ReceiptUpdate { receipt: expired } =
-                rig.observed.recv_timeout(Duration::from_secs(2)).unwrap()
+                observed.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected the group expiration receipt update");
             };
@@ -2457,6 +3065,7 @@ mod tests {
                     incarnation: left.journal_incarnation,
                     confirmed: (1, 1, 1).into(),
                 }),
+                None,
             )
         };
         for frame in [
@@ -2528,7 +3137,7 @@ mod tests {
             let send = |mut ws: WsStream| {
                 let node = &origin.config.node_id;
                 let incarnation = origin.journal_incarnation;
-                let (peer, sync) = negotiate_peer_sync(
+                let (peer, sync, group_handoff) = negotiate_peer_sync(
                     &mut ws,
                     node,
                     &origin.config.host,
@@ -2545,12 +3154,22 @@ mod tests {
                     ),
                     expected_after,
                 );
+                assert!(group_handoff);
                 ws.set_read_timeout(Some(timeout)).unwrap();
+                ws.send_json(&PeerFrame::GroupRoutes {
+                    names: BTreeSet::new(),
+                })
+                .unwrap();
+                assert!(matches!(
+                    ws.recv_json::<PeerFrame>().unwrap(),
+                    PeerFrame::GroupRoutes { .. }
+                ));
                 assert!(matches!(
                     ws.recv_json::<PeerFrame>().unwrap(),
                     PeerFrame::PositionedSyncBatch { .. }
                 ));
-                let (id, frames, _live) = origin.register_peer_with_catchup(peer, sync).unwrap();
+                let (id, frames, _live) =
+                    origin.register_peer_with_catchup(peer, sync, None).unwrap();
                 for frame in frames {
                     ws.send_json(&frame).unwrap();
                 }
@@ -2645,6 +3264,7 @@ mod tests {
                     remote_last_rcpt_seq: u64::MAX,
                     remote_last_agent_seq: u64::MAX,
                 },
+                None,
                 None,
             )
             .unwrap();
