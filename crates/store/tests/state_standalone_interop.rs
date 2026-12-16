@@ -81,6 +81,16 @@ fn integrated_readers_accept_overlapping_standalone_memory_relocation()
             reader.import_state_revisions(&overlap, At::from_unix_millis(7))?;
             assert_eq!(reader.state_revisions_after(0)?, logged);
 
+            // A reader seeded with the other root sees the old ID as the
+            // unseen collision. The later replay keeps the installed alias.
+            let other_root = open_reader("other-root")?;
+            other_root.import_state_revisions(&overlap[3..], At::from_unix_millis(5))?;
+            other_root.import_state_revisions(&overlap, At::from_unix_millis(6))?;
+            assert_eq!(other_root.get_state(primary)?.unwrap().id, *old);
+            let other_log = other_root.state_revisions_after(0)?;
+            other_root.import_state_revisions(&overlap, At::from_unix_millis(7))?;
+            assert_eq!(other_root.state_revisions_after(0)?, other_log);
+
             let mut projected = overlap.clone();
             let StatePayload::Memory(memory) = &mut projected[2].payload else {
                 panic!("expected the dependent memory");

@@ -714,7 +714,7 @@ fn export(store: &AnyStore, after: u64) -> Result<Vec<StateRevision>, StoreError
 }
 
 #[test]
-fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), StoreError> {
+fn full_replay_leaves_installed_aliases_in_place() -> Result<(), StoreError> {
     let sync = |source: &AnyStore, peer: &AnyStore| {
         peer.import_state_revisions(&export(source, 0)?, at(3))
     };
@@ -728,14 +728,17 @@ fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), St
         sync(&peer, &store)?;
         assert_eq!(store.get_state(&old.id)?.unwrap().id, primary.id);
         sync(&store, &peer)?;
+        // The old root is unseen here. The subsequent replay cannot move it.
         assert_eq!(
             peer.get_state(&primary.id)?.unwrap().id,
-            primary.id,
+            old.id,
             "{local:?} export"
         );
-        assert_eq!(peer.get_state(&old.id)?.unwrap().id, primary.id);
+        assert_eq!(peer.get_state(&old.id)?.unwrap().id, old.id);
         sync(&peer, &store)?;
+        sync(&store, &peer)?;
         assert_eq!(store.get_state(&old.id)?.unwrap().id, primary.id);
+        assert_eq!(peer.get_state(&primary.id)?.unwrap().id, old.id);
         let history = store.state_revisions(&primary.id)?;
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].entry_id, old.id);
@@ -745,66 +748,56 @@ fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), St
 }
 
 #[test]
-fn relay_replay_preserves_the_primary_whenever_the_export_repeats_it() -> Result<(), StoreError> {
+fn relay_import_keeps_legacy_collision_order_with_or_without_replays() -> Result<(), StoreError> {
     for (relay_backend, peer_backend) in PEERS {
-        for cursor_revisions in 0..=2 {
-            let (_origin_dir, open_origin) = fixture(peer_backend);
-            let (_relay_dir, open_relay) = fixture(relay_backend);
-            let (_peer_dir, open_peer) = fixture(peer_backend);
-            let origin = open_origin();
-            let relay = open_relay();
-            let peer = open_peer();
+        let (_origin_dir, open_origin) = fixture(peer_backend);
+        let (_relay_dir, open_relay) = fixture(relay_backend);
+        let origin = open_origin();
+        let relay = open_relay();
 
-            let old = origin.upsert_state(runtime(1))?;
-            let original = export(&origin, 0)?;
-            let primary = peer.upsert_state(runtime(2))?;
-            let primary_revision = peer.state_revisions(&primary.id)?.remove(0);
-            relay.upsert_state(UpsertStateArgs {
-                slug: "unrelated".into(),
-                ..runtime(3)
-            })?;
-            relay.import_state_revisions(std::slice::from_ref(&primary_revision), at(4))?;
-            let prefix = relay.state_revisions_after(0)?;
-            let consumed = &prefix[..cursor_revisions];
-            let cursor = consumed.last().map_or(0, |(seq, _)| *seq);
-            peer.import_state_revisions(
-                &consumed
-                    .iter()
-                    .map(|(_, rev)| rev.clone())
-                    .collect::<Vec<_>>(),
-                at(4),
-            )?;
+        let first = origin.upsert_state(runtime(1))?;
+        let first_revision = export(&origin, 0)?.remove(0);
+        relay.upsert_state(UpsertStateArgs {
+            slug: "unrelated".into(),
+            ..runtime(3)
+        })?;
+        let second = relay.upsert_state(runtime(2))?;
+        let prefix = relay.state_revisions_after(0)?;
+        let second_revision = &prefix[1].1;
 
-            origin.import_state_revisions(std::slice::from_ref(&primary_revision), at(4))?;
-            relay.import_state_revisions(&export(&origin, 0)?, at(5))?;
-            assert_eq!(relay.get_state(&old.id)?.unwrap().id, primary.id);
-            assert_eq!(&relay.state_revisions_after(0)?[..prefix.len()], prefix);
+        origin.import_state_revisions(std::slice::from_ref(second_revision), at(4))?;
+        assert_eq!(origin.get_state(&first.id)?.unwrap().id, second.id);
+        relay.import_state_revisions(&export(&origin, 0)?, at(5))?;
+        assert_eq!(relay.get_state(&second.id)?.unwrap().id, first.id);
+        assert_eq!(&relay.state_revisions_after(0)?[..prefix.len()], prefix);
 
-            let batch = export(&relay, cursor)?;
-            let expected = if cursor_revisions == prefix.len() {
-                // Once the cursor has consumed the replay, the relay's suffix
-                // is identical to the original independent root. It carries
-                // no replay or parent evidence, so the incoming ID wins.
-                assert_eq!(batch, original);
-                assert!(batch[0].parent_revisions.is_empty());
-                old.id.clone()
-            } else {
-                assert_eq!(
-                    &batch[prefix.len() - cursor_revisions - 1],
-                    &primary_revision
-                );
-                primary.id.clone()
-            };
-            peer.import_state_revisions(&batch, at(6))?;
-            let logged = peer.state_revisions_after(0)?;
-            peer.import_state_revisions(&batch, at(7))?;
-            assert_eq!(peer.state_revisions_after(0)?, logged);
-            for id in [&old.id, &primary.id] {
-                assert_eq!(
-                    peer.get_state(id)?.unwrap().id,
-                    expected,
-                    "{peer_backend:?}, relay cursor {cursor}"
-                );
+        let full = [&prefix[0].1, second_revision, &first_revision];
+        assert!(first_revision.parent_revisions.is_empty());
+        for (seed, expected) in [(&first_revision, &second.id), (second_revision, &first.id)] {
+            for consumed in 0..=prefix.len() {
+                let (_peer_dir, open_peer) = fixture(peer_backend);
+                let peer = open_peer();
+                peer.import_state_revisions(std::slice::from_ref(seed), at(4))?;
+                let received: Vec<_> = full[..consumed].iter().copied().cloned().collect();
+                peer.import_state_revisions(&received, at(5))?;
+                let cursor = prefix[..consumed].last().map_or(0, |(seq, _)| *seq);
+                let batch = export(&relay, cursor)?;
+                assert!(batch.iter().eq(full[consumed..].iter().copied()));
+                peer.import_state_revisions(&batch, at(6))?;
+                let logged = peer.state_revisions_after(0)?;
+                // Once both roots are known, replaying the full export leaves
+                // the alias installed by the first unseen collision in place.
+                peer.import_state_revisions(&batch, at(7))?;
+                peer.import_state_revisions(&export(&relay, 0)?, at(8))?;
+                assert_eq!(peer.state_revisions_after(0)?, logged);
+                for id in [&first.id, &second.id] {
+                    assert_eq!(
+                        &peer.get_state(id)?.unwrap().id,
+                        expected,
+                        "{peer_backend:?}, seed {}, relay cursor {cursor}",
+                        seed.entry_id,
+                    );
+                }
             }
         }
     }
@@ -845,10 +838,9 @@ fn overlapping_export_rejects_unverified_replays() -> Result<(), StoreError> {
         open_peer().import_state_revisions(&overlap, at(6))?;
         let peer = open_peer();
         peer.import_state_revisions(&overlap, at(7))?;
-        // The exact replay anchors the receiver's retained primary. The same
-        // independent roots can come from senders that chose either ID.
-        assert_eq!(peer.get_state(&old.id)?.unwrap().id, old.id);
-        assert_eq!(peer.get_state(&primary.id)?.unwrap().id, old.id);
+        // The replay leaves relocation to the unseen, same-key revision.
+        assert_eq!(peer.get_state(&old.id)?.unwrap().id, primary.id);
+        assert_eq!(peer.get_state(&primary.id)?.unwrap().id, primary.id);
         assert_eq!(peer.state_revisions(&primary.id)?[0], original[0]);
         assert_eq!(export(&peer, 0)?, overlap);
         assert_eq!(peer.list_conflicts()?.len(), 1);
@@ -934,30 +926,36 @@ fn memory_links_resolve_through_a_chain_of_relocations() -> Result<(), StoreErro
         }
 
         drop(peer);
-        for batch in [
-            [
-                links.clone(),
-                vec![
-                    old_revision.clone(),
-                    middle_revision.clone(),
-                    primary_revision.clone(),
-                ],
-            ]
-            .concat(),
-            export(&origin, 0)?,
-            [
-                vec![primary_revision.clone()],
-                links.clone(),
-                vec![middle_revision, old_revision],
-            ]
-            .concat(),
+        for (batch, expected) in [
+            (
+                [
+                    links.clone(),
+                    vec![
+                        old_revision.clone(),
+                        middle_revision.clone(),
+                        primary_revision.clone(),
+                    ],
+                ]
+                .concat(),
+                &middle.id,
+            ),
+            (export(&origin, 0)?, &middle.id),
+            (
+                [
+                    vec![primary_revision.clone()],
+                    links.clone(),
+                    vec![middle_revision, old_revision],
+                ]
+                .concat(),
+                &old.id,
+            ),
         ] {
             let (_reader_dir, open_reader) = fixture(local);
             let peer = open_reader();
             peer.import_state_revisions(std::slice::from_ref(&primary_revision), at(4))?;
             peer.import_state_revisions(&batch, at(5))?;
             for id in [&old.id, &middle.id, &primary.id] {
-                assert_eq!(peer.get_state(id)?.unwrap().id, primary.id);
+                assert_eq!(&peer.get_state(id)?.unwrap().id, expected);
             }
             for link in links.as_chunks::<2>().0 {
                 assert_eq!(
@@ -1001,7 +999,7 @@ fn memory_self_links_through_incoming_aliases_roll_back() -> Result<(), StoreErr
             assert!(matches!(
                 peer.import_state_revisions(&batch, at(4)),
                 Err(StoreError::InvalidState(detail))
-                    if detail == StateError::SelfSupersede(primary.id.clone()).to_string()
+                    if detail == StateError::SelfSupersede(old.id.clone()).to_string()
             ));
             assert!(matches!(
                 peer.get_state(&old.id),
@@ -1248,9 +1246,8 @@ fn overlapping_memory_export_resolves_new_and_replayed_targets() -> Result<(), S
             // Exercise both a cursor suffix and an overlapping full export.
             let after = if known == 2 { 2 } else { 0 };
             peer.import_state_revisions(&export(&store, after)?, at(6))?;
-            let expected = if known == 2 { &primary.id } else { &old };
-            assert_eq!(&peer.get_state(&old)?.unwrap().id, expected);
-            assert_eq!(&peer.get_state(&primary.id)?.unwrap().id, expected);
+            assert_eq!(peer.get_state(&old)?.unwrap().id, primary.id);
+            assert_eq!(peer.get_state(&primary.id)?.unwrap().id, primary.id);
             assert_eq!(export(&peer, 2)?, suffix);
             let mut logged = peer.state_revisions(&dependent)?.pop().unwrap();
             assert_eq!(
