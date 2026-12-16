@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 
 use fl_wire::dispatcher::{InterruptPlan, plan_interrupt, run_interrupt};
-use fl_wire::identity::VendorRoute;
+use fl_wire::identity::{RouteTable, VendorRoute};
 
+use crate::PromptRoute;
 use crate::discovery::DiscoveredSessionSummary;
-use crate::lifecycle::LifecycleEnv;
+use crate::lifecycle::{self, HostedSessionRecord, LifecycleEnv};
 
 /// Longest model id the model endpoint accepts.
 pub const MAX_MODEL_CHARS: usize = 128;
@@ -42,7 +43,28 @@ impl ModelOverride {
 struct BoundModel {
     key: String,
     owner: Option<(String, String)>,
+    registration: Option<PromptRoute>,
     choice: ModelOverride,
+}
+
+impl BoundModel {
+    fn matches(&self, session: &DiscoveredSessionSummary, routes: &RouteTable) -> bool {
+        let Some((vendor, name)) = &self.owner else {
+            return true;
+        };
+        session.adapter == *vendor
+            && session
+                .persona
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(name))
+            && self
+                .registration
+                .as_deref()
+                .zip(routes.get(name))
+                .is_some_and(|(expected, current)| {
+                    lifecycle::same_registration(expected, &current.route)
+                })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -58,18 +80,27 @@ impl ModelOverrides {
         id: &str,
         key: &str,
         owner: Option<(&str, &str)>,
+        route: Option<&VendorRoute>,
         choice: ModelOverride,
     ) {
         let owner =
             owner.map(|(vendor, persona)| (vendor.to_owned(), persona.to_ascii_lowercase()));
         if let Some(owner) = &owner {
             self.pending.remove(owner);
+            // A rotated ID takes over its persona's alias. A namesake's exact ID
+            // can have the same spelling but belongs to a different persona.
+            if key == owner.1 {
+                self.native.retain(|_, entry| {
+                    entry.key != key || entry.owner.as_ref().is_none_or(|(_, name)| name != key)
+                });
+            }
         }
         self.native.insert(
             id.to_owned(),
             BoundModel {
                 key: key.to_owned(),
                 owner,
+                registration: route.map(|r| PromptRoute(std::sync::Arc::new(r.clone()))),
                 choice,
             },
         );
@@ -82,10 +113,27 @@ impl ModelOverrides {
         self.pending.insert(owner, choice);
     }
 
-    fn unique_pending(&self, persona: &str) -> Option<&ModelOverride> {
+    fn unique_pending(&self, persona: &str) -> Option<(&str, &ModelOverride)> {
         let mut matches = self.pending.iter().filter(|((_, name), _)| name == persona);
-        let (_, choice) = matches.next()?;
-        matches.next().is_none().then_some(choice)
+        let ((vendor, _), choice) = matches.next()?;
+        matches.next().is_none().then_some((vendor, choice))
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn webhook_choice(
+        &self,
+        persona: &str,
+        hosted: &[HostedSessionRecord],
+    ) -> Option<&ModelOverride> {
+        let (vendor, choice) = self.unique_pending(persona)?;
+        // A sibling vendor can be live without having a pending choice of its own.
+        let mut owners = hosted.iter().filter(|record| {
+            lifecycle::is_live_hosted(record) && record.persona.eq_ignore_ascii_case(persona)
+        });
+        (owners.next()?.vendor == vendor && owners.next().is_none()).then_some(choice)
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&ModelOverride> {
@@ -94,7 +142,7 @@ impl ModelOverrides {
             .filter(|entry| entry.key == key)
             .or_else(|| self.native.values().find(|entry| entry.key == key))
             .map(|entry| &entry.choice)
-            .or_else(|| self.unique_pending(key))
+            .or_else(|| self.unique_pending(key).map(|(_, choice)| choice))
     }
 
     pub(crate) fn clear(&mut self, key: &str) {
@@ -104,25 +152,26 @@ impl ModelOverrides {
             .retain(|(_, name), _| !name.eq_ignore_ascii_case(key));
     }
 
-    pub(crate) fn apply(&self, sessions: &mut [DiscoveredSessionSummary]) {
+    pub(crate) fn apply(
+        &self,
+        sessions: &mut [DiscoveredSessionSummary],
+        routes: &RouteTable,
+        hosted: &[HostedSessionRecord],
+    ) {
         if self.native.is_empty() && self.pending.is_empty() {
             return;
         }
         for session in sessions {
-            let owner = session
-                .persona
-                .as_ref()
-                .map(|name| (session.adapter.clone(), name.to_ascii_lowercase()));
             if let Some(entry) = self.native.get(&session.id)
-                && (entry.owner.is_none() || entry.owner == owner)
+                && entry.matches(session, routes)
             {
                 entry.choice.apply(session);
-            } else if let Some(owner) = owner {
-                // Webhooks have no vendor evidence. Only a unique pending choice can apply.
+            } else if let Some(name) = &session.persona {
+                let persona = name.to_ascii_lowercase();
                 let pending = if session.adapter == "webhook" {
-                    self.unique_pending(&owner.1)
+                    self.webhook_choice(&persona, hosted)
                 } else {
-                    self.pending.get(&owner)
+                    self.pending.get(&(session.adapter.clone(), persona))
                 };
                 if let Some(choice) = pending {
                     choice.apply(session);

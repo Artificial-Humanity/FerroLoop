@@ -1819,7 +1819,7 @@ fn is_decommissioned(record: &HostedSessionRecord) -> bool {
 
 /// A hosted record that still manages its session. A decommissioned record is history: it is kept
 /// after teardown, and the persona may since have been registered again outside the lifecycle.
-fn is_live_hosted(record: &HostedSessionRecord) -> bool {
+pub(crate) fn is_live_hosted(record: &HostedSessionRecord) -> bool {
     !is_decommissioned(record)
 }
 

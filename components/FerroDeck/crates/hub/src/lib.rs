@@ -30,7 +30,7 @@ use fl_core::pr_policy::{DEFAULT_OWNER_LOGIN, DEFAULT_REVIEWER_APP_LOGINS};
 use fl_core::store::StoreError;
 use fl_exec::stamp;
 use fl_store::RedbStore;
-use fl_wire::identity::VendorRoute;
+use fl_wire::identity::{RouteTable, VendorRoute};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -768,7 +768,7 @@ impl HubState {
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.set_native(session_id, session_id, None, model_override);
+        guard.set_native(session_id, session_id, None, None, model_override);
     }
 
     /// Drop the override recorded under an exact ID or persona key.
@@ -793,16 +793,48 @@ impl HubState {
         guard.get(session_id).cloned()
     }
 
-    /// Session summaries with the in-memory model overrides applied.
+    fn saved_model_routes(&self) -> RouteTable {
+        let path = self
+            .config
+            .home_override
+            .as_ref()
+            .map(|home| home.join(".cache/agent-bus/routes.json"));
+        RouteTable::load(path.as_deref())
+    }
+
+    /// Apply overrides to caller-provided summaries using current registration evidence.
     pub fn with_model_overrides(
         &self,
-        mut sessions: Vec<DiscoveredSessionSummary>,
+        sessions: Vec<DiscoveredSessionSummary>,
     ) -> Vec<DiscoveredSessionSummary> {
+        let mut routes = self.saved_model_routes();
+        routes.discover_routes(self.config.home_override.as_deref(), stamp::now());
+        self.with_route_model_overrides(sessions, &routes)
+    }
+
+    fn with_route_model_overrides(
+        &self,
+        mut sessions: Vec<DiscoveredSessionSummary>,
+        routes: &RouteTable,
+    ) -> Vec<DiscoveredSessionSummary> {
+        let needs_owners = sessions.iter().any(|s| s.adapter == "webhook")
+            && self
+                .model_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_pending();
+        // When a webhook needs ownership evidence, keep the Store snapshot
+        // current through application, in the same lock order as publication.
+        let store = needs_owners.then(|| self.open_store().ok()).flatten();
+        let hosted = store
+            .as_deref()
+            .and_then(|store| lifecycle::list_hosted_sessions(store).ok())
+            .unwrap_or_default();
         let guard = self
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.apply(&mut sessions);
+        guard.apply(&mut sessions, routes, &hosted);
         sessions
     }
 
@@ -8869,6 +8901,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn model_endpoint_reassigns_a_mixed_case_alias_after_native_rotation() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", agy_model_route("one", 1));
+        set_model(&state, "Ada", "first");
+        install_route(tmp.path(), "ada", agy_model_route("two", 2));
+        set_model(&state, "aDa", "last");
+        assert_eq!(state.session_model_override("ada").unwrap().model, "last");
+        assert_eq!(listed_model(&state, "two"), "last");
+    }
+
+    #[test]
+    fn model_endpoint_does_not_overlay_a_replacement_process_or_socket() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", agy_model_route("one", 1));
+        install_webhook_route(tmp.path(), "bob", &tmp.path().join("first.sock"));
+        for id in ["one", "webhook-bob"] {
+            set_model(&state, id, "original");
+            assert_eq!(listed_model(&state, id), "original");
+        }
+        install_route(tmp.path(), "ada", agy_model_route("one", 2));
+        install_webhook_route(tmp.path(), "bob", &tmp.path().join("second.sock"));
+        for id in ["one", "webhook-bob"] {
+            assert_eq!(listed_model(&state, id), Value::Null, "{id}");
+        }
+    }
+
     fn refused_model_change(state: &HubState, target: &str) {
         let mut frames = state.subscribe();
         let resp = call(
@@ -8920,6 +8981,52 @@ mod tests {
             refused_model_change(&state, "aDa");
             assert!(state.session_model_override("one").is_none());
         }
+    }
+
+    #[test]
+    fn model_endpoint_rejects_a_saved_replacement_masked_by_claude_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        let home = tmp.path().to_owned();
+        let sessions = home.join(".claude/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let socket = home.join("original.sock");
+        fs::write(
+            sessions.join(format!("{}.json", u32::MAX)),
+            json!({"name":"ada", "sessionId":"one", "messagingSocketPath":socket}).to_string(),
+        )
+        .unwrap();
+        install_route(
+            &home,
+            "ada",
+            VendorRoute::Claude {
+                pid: u32::MAX,
+                session_id: "one".into(),
+                socket_path: socket,
+                key_path: None,
+            },
+        );
+        api::BEFORE_MODEL_UPDATE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                install_route(
+                    &home,
+                    "ada",
+                    VendorRoute::Claude {
+                        pid: u32::MAX - 1,
+                        session_id: "two".into(),
+                        socket_path: home.join("replacement.sock"),
+                        key_path: None,
+                    },
+                );
+            })));
+        });
+        refused_model_change(&state, "one");
+        assert!(state.session_model_override("one").is_none());
+
+        // A fresh lookup can still select a stable, passively discovered session.
+        assert_eq!(set_model(&state, "one", "fresh")["session_id"], "one");
+        assert_eq!(listed_model(&state, "one"), "fresh");
     }
 
     #[test]
@@ -8984,6 +9091,8 @@ mod tests {
         let records = hosted.json_value().unwrap();
         assert!(records["sessions"][0]["model"].is_null());
         assert_eq!(records["sessions"][1]["model"], "specific");
+        install_webhook_route(tmp.path(), "ada", &tmp.path().join("ada.sock"));
+        assert_eq!(listed_model(&state, "webhook-ada"), Value::Null);
     }
 
     #[test]

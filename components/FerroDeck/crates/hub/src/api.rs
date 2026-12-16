@@ -76,8 +76,8 @@ use crate::auth::{
 use crate::cloud_adapters;
 use crate::discovery::{
     DiscoveryStoreSnapshot, discover_route_sessions_without_model_info,
-    discover_sessions_from_snapshot, discover_sessions_with_routes, list_git_worktrees,
-    read_native_context_usage, read_native_transcript, read_session_quota_usage_with_home,
+    discover_sessions_with_routes, list_git_worktrees, read_native_context_usage,
+    read_native_transcript, read_session_quota_usage_with_home,
     read_session_transcript_from_snapshot, read_worktree_diff, scan_cargo_architecture_conformance,
     snapshot_discovery_store,
 };
@@ -1257,16 +1257,22 @@ fn load_discovery_snapshot(state: &HubState) -> DiscoveryStoreSnapshot {
     }
 }
 
+fn sessions_with_model_overrides(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+) -> Vec<crate::DiscoveredSessionSummary> {
+    let (sessions, routes) =
+        discover_sessions_with_routes(snap, state.config.home_override.as_deref(), true);
+    state.with_route_model_overrides(sessions, &routes)
+}
+
 fn handle_get_sessions(state: &HubState) -> HttpResponse {
     drain_ready_session_queues(state);
     let snap = match state.open_store() {
         Ok(store) => snapshot_discovery_store(&store),
         Err(_) => return store_open_failure(),
     };
-    let sessions = state.with_model_overrides(discover_sessions_from_snapshot(
-        &snap,
-        state.config.home_override.as_deref(),
-    ));
+    let sessions = sessions_with_model_overrides(state, &snap);
     HttpResponse::json(200, json!({ "sessions": sessions }))
 }
 
@@ -1407,10 +1413,7 @@ fn handle_get_agents(state: &HubState, req: &HttpRequest) -> HttpResponse {
     };
     let snap = snapshot_discovery_store(&store);
     drop(store);
-    let routes = state.with_model_overrides(discover_sessions_from_snapshot(
-        &snap,
-        state.config.home_override.as_deref(),
-    ));
+    let routes = sessions_with_model_overrides(state, &snap);
     HttpResponse::json(
         200,
         json!({
@@ -5320,16 +5323,18 @@ fn handle_post_session_interrupt(
 fn model_registration_is_current(
     state: &HubState,
     view: &PromptDiscovery,
+    original: &RouteTable,
     name: &str,
     native: Option<&str>,
 ) -> bool {
-    let home = state.config.home_override.as_deref();
-    let path = home.map(|h| h.join(".cache/agent-bus/routes.json"));
-    let load = || RouteTable::load(path.as_deref());
-    let mut routes = load();
-    let saved = routes.get(name).cloned();
-    routes.discover_routes(home, stamp::now());
-    if saved.as_ref() != load().get(name) {
+    // A Claude session file can mask a new saved route even when its ID has changed.
+    let saved = original.get(name);
+    let mut routes = state.saved_model_routes();
+    if routes.get(name) != saved {
+        return false;
+    }
+    routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
+    if state.saved_model_routes().get(name) != saved {
         return false;
     }
     match (view.routes.get(name), routes.get(name)) {
@@ -5412,7 +5417,14 @@ fn handle_post_session_model(
         };
         (snapshot_discovery_store(&store), records)
     };
-    let view = PromptDiscovery::load(state, &snap);
+    let saved = state.saved_model_routes();
+    let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
+        &snap,
+        state.config.home_override.as_deref(),
+        false,
+        saved.clone(),
+    );
+    let view = PromptDiscovery { sessions, routes };
     let trimmed = session_id.trim();
     let unknown = || {
         HttpResponse::json(
@@ -5477,8 +5489,14 @@ fn handle_post_session_model(
     if let Some(replace) = BEFORE_MODEL_UPDATE.with(|slot| slot.take()) {
         replace();
     }
-    // Recheck both the selection and the run under the guard that orders the durable
-    // write and publication. No second persona lookup can redirect the write.
+    // Finish all route file reads before taking the Store guard for the run check,
+    // durable write and publication. Dispatch uses only the pinned route.
+    if let Some(name) = persona
+        && (matched.is_some() && route.is_none()
+            || !model_registration_is_current(state, &view, &saved, name, native))
+    {
+        return unknown();
+    }
     let Ok(store) = open_store_response(state) else {
         return store_open_failure();
     };
@@ -5494,12 +5512,6 @@ fn handle_post_session_model(
         _ => return HttpResponse::json(409, json!({"error": "Hosted session changed."})),
     }
 
-    if let Some(name) = persona
-        && (matched.is_some() && route.is_none()
-            || !model_registration_is_current(state, &view, name, native))
-    {
-        return unknown();
-    }
     if let Some(record) = current
         && let Err(e) =
             lifecycle::write_model_record(&*store, record, &model, authority.actor_name())
@@ -5520,6 +5532,7 @@ fn handle_post_session_model(
                 id,
                 &override_key,
                 persona.map(|name| (vendor.as_str(), name)),
+                route,
                 choice,
             );
         } else if let Some(name) = persona {
