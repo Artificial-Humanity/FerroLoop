@@ -6529,10 +6529,15 @@ fn queue_route(
                 .flatten()
                 .and_then(|routes| {
                     let entry = routes.get(persona)?;
-                    (entry.hosted_id.is_none()
-                        && entry.hydration_generation.is_none()
-                        && entry.route.matches_session_id(native))
-                    .then(|| lifecycle::RouteRegistration::from_entry(entry))
+                    if entry.persona != *persona
+                        || !matches!(entry.route, fl_wire::identity::VendorRoute::Claude { .. })
+                        || entry.hosted_id.is_some()
+                        || entry.hydration_generation.is_some()
+                    {
+                        return None;
+                    }
+                    // Use lifecycle's exact discovery ID while the socket has no native ID.
+                    session_route_query(Some(persona), native).registration(&routes)
                 })
         } else {
             None
@@ -6543,6 +6548,14 @@ fn queue_route(
         registration,
         claude_binding,
     }
+}
+
+fn discover_prompt_routes(state: &HubState) -> RouteTable {
+    #[cfg(test)]
+    if let Some(routes) = NEXT_PROMPT_ROUTES.take() {
+        return routes;
+    }
+    crate::discovery::discovered_route_table(state.route_files())
 }
 
 /// Use the same snapshot and alias precedence as prompt submission.
@@ -6556,7 +6569,7 @@ fn lookup_queue_sessions(
     Option<String>,
     crate::QueueRoute,
 ) {
-    let routes = crate::discovery::discovered_route_table(state.route_files());
+    let routes = discover_prompt_routes(state);
     let qualified = fl_wire::identity::parse_hosted_identity(requested).ok();
     // Select the requested registration before native-ID deduplication.
     let sessions = crate::discovery::discover_sessions_from_routes(
@@ -6674,6 +6687,7 @@ fn dispatch_to_session_route<T>(
 
 #[cfg(test)]
 thread_local! {
+    static NEXT_PROMPT_ROUTES: Cell<Option<RouteTable>> = const { Cell::new(None) };
     static BEFORE_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static AFTER_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -8972,7 +8986,7 @@ fn handle_post_session_prompt(
     // A qualified address selects its registration before native-ID deduplication.
     // Owner Claude terminal delivery already has its own verified binding.
     let routes = if claude_binding.is_none() {
-        crate::discovery::discovered_route_table(state.route_files())
+        discover_prompt_routes(state)
     } else {
         RouteTable::default()
     };
@@ -18088,35 +18102,7 @@ mod claude_registration_binding_tests {
 
     #[test]
     fn qualified_claude_queue_actions_require_the_same_live_registration() {
-        // A home override bypasses the discovery cache. Exercise the normal cache with
-        // a private HOME and no host scan, isolated from other tests' invalidations.
-        const CHILD: &str = "FL_TEST_CLAUDE_QUEUE_CACHE";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "api::claude_registration_binding_tests::qualified_claude_queue_actions_require_the_same_live_registration",
-                    "--nocapture",
-                ])
-                .env_clear()
-                .env(CHILD, "1")
-                .env("HOME", home.path())
-                .env("FL_WIRE_DISABLE_HOST_DISCOVERY", "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let (_tmp, mut state, native, _stream) = parking_fixture();
-        state.wire_routes_path = Some(state.route_files().primary());
-        state.config.home_override = None;
+        let (_tmp, state, native, _stream) = parking_fixture();
         let owner = HubAuthority::Owner {
             login: "owner".into(),
         };
@@ -18156,8 +18142,9 @@ mod claude_registration_binding_tests {
         let visible = call("GET", "queue").json_value().unwrap();
         assert_eq!(visible["queue"][1]["id"], peer_id, "{visible}");
         let original = state.session_queue(&native);
-        write(&primary, &changed(entry));
+        // Replay the same discovery snapshot after replacement, independent of cache expiry.
         let stale = crate::discovery::discovered_route_table(state.route_files());
+        write(&primary, &changed(entry));
         assert_eq!(
             stale.get("ada").unwrap().hydration_generation.as_deref(),
             Some("one")
@@ -18168,6 +18155,7 @@ mod claude_registration_binding_tests {
                 "prompt": "stale",
                 "attachments": [{"name": "evidence.txt", "data_base64": "aGVsbG8="}]
             }));
+        NEXT_PROMPT_ROUTES.set(Some(stale.clone()));
         let refused = handle_dynamic_api_routes(&state, &peer, &request);
         let body = refused.json_value().unwrap();
         assert_eq!(refused.status, 409, "{body}");
@@ -18175,6 +18163,10 @@ mod claude_registration_binding_tests {
         assert_eq!(fs::read_dir(attachments_dir(&state)).unwrap().count(), 0);
         assert_eq!(state.session_queue(&native), original);
         assert!(events.try_recv().is_err());
+        let call = |method, suffix: &str| {
+            NEXT_PROMPT_ROUTES.set(Some(stale.clone()));
+            call(method, suffix)
+        };
         for suffix in ["queue", "transcript"] {
             let body = call("GET", suffix).json_value().unwrap();
             assert_eq!(body["queue"], json!([]), "{body}");
@@ -18854,6 +18846,15 @@ mod claude_registration_binding_tests {
     #[cfg(unix)]
     #[test]
     fn peer_route_does_not_require_terminal_binding_and_owner_does_not_fallback() {
+        check_socket_peer_prompts(false);
+    }
+
+    #[test]
+    fn provisional_claude_peer_accepts_direct_and_queued_prompts() {
+        check_socket_peer_prompts(true);
+    }
+
+    fn check_socket_peer_prompts(provisional: bool) {
         use std::io::Read;
         use std::os::unix::net::UnixListener;
         use std::time::Instant;
@@ -18864,12 +18865,19 @@ mod claude_registration_binding_tests {
         entry.hydration_generation = None;
         entry.pid_start_time = None;
         let VendorRoute::Claude {
+            pid,
+            session_id,
             socket_path,
             key_path,
-            ..
-        } = &entry.route
+        } = &mut entry.route
         else {
             unreachable!()
+        };
+        let expected = if provisional {
+            session_id.clear();
+            format!("claude-ada-{pid}")
+        } else {
+            session_id.clone()
         };
         std::fs::write(
             key_path.as_ref().unwrap(),
@@ -18883,20 +18891,21 @@ mod claude_registration_binding_tests {
             RouteFiles::for_home(Some(tmp.path())),
             Instant::now(),
         );
-        let request = HttpRequest::new("POST", "/unused")
+        let request = HttpRequest::new("POST", "/api/v1/sessions/claude:ada/prompt")
             .with_json_body(&json!({"prompt":"hello", "send_now":true}));
         let owner = HubAuthority::Owner {
             login: "owner".into(),
         };
-        let refused = handle_post_session_prompt(&state, &owner, "claude:ada", &request);
+        let refused = handle_dynamic_api_routes(&state, &owner, &request);
         assert_eq!(refused.status, 409);
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
         let peer = HubAuthority::Peer {
             agent: Some("fiona".into()),
         };
-        let response = handle_post_session_prompt(&state, &peer, "claude:ada", &request);
-        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(response.status, 200);
+        let response = handle_dynamic_api_routes(&state, &peer, &request);
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        assert_eq!(body["session_id"], expected);
         assert_eq!(body["delivered"], true, "{body}");
         let (mut socket, _) = listener.accept().unwrap();
         let mut frames = String::new();
@@ -18908,10 +18917,13 @@ mod claude_registration_binding_tests {
         // A socket-only peer can still see its current queued prompt by qualified name.
         let request = HttpRequest::new("POST", "/api/v1/sessions/claude:ada/prompt")
             .with_json_body(&json!({"prompt":"follow up"}));
-        let queued = handle_dynamic_api_routes(&state, &peer, &request)
-            .json_value()
-            .unwrap();
+        let response = handle_dynamic_api_routes(&state, &peer, &request);
+        let queued = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{queued}");
         assert_eq!(queued["queued"], true, "{queued}");
+        assert_eq!(queued["session_id"], expected);
+        assert_eq!(queued["queued_prompt"]["session_id"], expected);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
         let id = queued["queued_prompt"]["id"].as_str().unwrap();
         assert_eq!(queued["queue"][0]["id"], id, "{queued}");
         let read = HttpRequest::new("GET", "/api/v1/sessions/claude:ada/queue");
@@ -18919,6 +18931,24 @@ mod claude_registration_binding_tests {
             .json_value()
             .unwrap();
         assert_eq!(body["queue"][0]["id"], id, "{body}");
+
+        // The same persona, PID and session ID on another socket is a different registration.
+        let stale = crate::discovery::discovered_route_table(state.route_files());
+        let VendorRoute::Claude { socket_path, .. } = &mut entry.route else {
+            unreachable!()
+        };
+        *socket_path = tmp.path().join("replacement.sock");
+        write(&primary, &entry);
+        NEXT_PROMPT_ROUTES.set(Some(stale));
+        let refused = handle_dynamic_api_routes(&state, &peer, &request);
+        assert_eq!(refused.status, 409);
+        assert_eq!(
+            refused.json_value().unwrap()["refusal_reason"],
+            "registration_unverified"
+        );
+        let queue = state.session_queue(&expected);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, id);
     }
 
     #[test]
