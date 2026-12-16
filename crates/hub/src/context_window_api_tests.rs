@@ -674,6 +674,72 @@ fn colliding_native_id_keeps_the_window_on_the_selected_personas_record() {
 }
 
 #[test]
+fn qualified_and_native_windows_use_the_same_latest_model() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let tmux = FakeTmux::install(tmp.path());
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    let choose = |target: &str, model: &str| {
+        let response = send(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{target}/model"),
+            OWNER,
+            Some(&json!({"model": model})),
+        );
+        assert_eq!(response.status, 200, "{}", error_of(&response));
+        assert_eq!(json_of(&response)["record_id"], "grok:zoe");
+        assert_eq!(record(&state, "grok:zoe")["model"], model);
+    };
+    let large = |target| set_window(&state, OWNER, target, &json!({"context_window": 500_000}));
+
+    // Zoe's native ID is Ada's persona. Neither alias may use Zoe's old spin-up model.
+    choose("ada", "grok-y");
+    for target in ["ada", "grok:zoe"] {
+        let refused = large(target);
+        assert_eq!(refused.status, 400, "{target}: {}", json_of(&refused));
+        assert!(error_of(&refused).contains("grok-y"));
+    }
+    assert!(tmux.pasted().is_empty());
+    assert!(record(&state, "grok:zoe").get("context_window").is_none());
+
+    // The saved choice still applies when discovery loses Zoe's route.
+    let path = tmp.path().join(".cache/agent-bus/routes.json");
+    let mut routes = fl_wire::identity::RouteTable::load(Some(&path));
+    routes.entries.remove("zoe");
+    routes.save(Some(&path)).unwrap();
+    let refused = large("grok:zoe");
+    assert_eq!(refused.status, 400);
+    assert!(error_of(&refused).contains("grok-y"));
+    install_grok_route(&tmp, "zoe", "ada");
+
+    // Resolving the current model does not add live delivery to a record-only request.
+    let stored = set_window(
+        &state,
+        OWNER,
+        "grok:zoe",
+        &json!({"context_window": 256_000}),
+    );
+    assert_eq!(stored.status, 200, "{}", error_of(&stored));
+    assert_eq!(json_of(&stored)["method"], "stored");
+    assert!(tmux.pasted().is_empty());
+
+    // A later choice through the qualified alias also reaches the native session.
+    choose("grok:zoe", "grok-x");
+    let accepted = large("ada");
+    assert_eq!(accepted.status, 200, "{}", error_of(&accepted));
+    assert_eq!(record(&state, "grok:zoe")["context_window"], 500_000);
+    assert!(record(&state, "grok:ada").get("context_window").is_none());
+
+    write_grok_session(&tmp, "ada", Some("grok-y"));
+    let refused = large("grok:zoe");
+    assert_eq!(refused.status, 400);
+    assert!(error_of(&refused).contains("grok-y"));
+}
+
+#[test]
 fn colliding_native_id_keeps_the_model_on_the_selected_summary() {
     let tmp = TempDir::new().unwrap();
     let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
@@ -689,15 +755,26 @@ fn colliding_native_id_keeps_the_model_on_the_selected_summary() {
     assert_eq!(record(&state, "grok:zoe")["model"], "grok-x");
     assert_eq!(record(&state, "grok:ada")["model"], "grok-y");
 
-    let listed = send(&state, "GET", "/api/v1/sessions", OWNER, None);
-    assert_eq!(listed.status, 200);
-    let data = json_of(&listed);
-    let sessions = data["sessions"].as_array().unwrap();
-    let summary = |id: &str| sessions.iter().find(|s| s["id"] == id).unwrap();
-    assert_eq!(summary("ada")["model"], "grok-x");
-    assert_eq!(summary("ada")["thinking_level"], "high");
-    assert_eq!(summary("gk-ada")["model"], "grok-y");
-    assert!(summary("gk-ada")["thinking_level"].is_null());
+    let check_summaries = || {
+        let listed = send(&state, "GET", "/api/v1/sessions", OWNER, None);
+        assert_eq!(listed.status, 200);
+        let data = json_of(&listed);
+        let sessions = data["sessions"].as_array().unwrap();
+        let summary = |id: &str| sessions.iter().find(|s| s["id"] == id).unwrap();
+        assert_eq!(summary("ada")["model"], "grok-x");
+        assert_eq!(summary("ada")["thinking_level"], "high");
+        assert_eq!(summary("gk-ada")["model"], "grok-y");
+        assert!(summary("gk-ada")["thinking_level"].is_null());
+    };
+    check_summaries();
+    // Replacing Ada's persona override must leave Zoe's exact ID choice alone.
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    check_summaries();
 }
 
 #[test]

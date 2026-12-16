@@ -1399,7 +1399,8 @@ impl HubState {
             })
     }
 
-    /// Remember the model an operator chose for a discovered session ID. The map
+    /// Remember the model for an exact session ID or, if no ID matches, a
+    /// lowercased persona that identifies a single discovered session. The map
     /// is in memory only: it is lost when the hub restarts, after which discovery reports what
     /// the vendor session itself says, and an override is dropped by
     /// [`HubState::clear_session_model_override`] when its session is cleared, reforged,
@@ -1409,15 +1410,40 @@ impl HubState {
         session_id: &str,
         model_override: session_actions::ModelOverride,
     ) {
-        self.set_model_override(ModelOverrideKey::Id(session_id.to_owned()), model_override);
+        let mut overrides = self.model_overrides();
+        let id = ModelOverrideKey::Id(session_id.to_owned());
+        let key = if overrides.contains_key(&id) {
+            id
+        } else {
+            ModelOverrideKey::Unqualified(session_id.to_owned())
+        };
+        overrides.insert(key, model_override);
     }
 
-    fn set_model_override(&self, key: ModelOverrideKey, model_override: ModelOverride) {
-        let mut guard = self
-            .model_overrides
+    fn model_overrides(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<ModelOverrideKey, ModelOverride>> {
+        self.model_overrides
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.insert(key, model_override);
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replace only this hosted run's keys. Its persona can spell another session's ID.
+    fn replace_hosted_model_override(
+        &self,
+        session_id: &str,
+        persona: &str,
+        choice: Option<ModelOverride>,
+    ) {
+        let mut guard = self.model_overrides();
+        guard.remove(&ModelOverrideKey::Unqualified(session_id.to_owned()));
+        for key in ModelOverrideKey::hosted(session_id, persona) {
+            if let Some(model) = &choice {
+                guard.insert(key, model.clone());
+            } else {
+                guard.remove(&key);
+            }
+        }
     }
 
     /// Drop the override recorded under `key`, or under its lowercased form (the persona key).
@@ -1427,15 +1453,13 @@ impl HubState {
         self.take_model_overrides(key);
     }
 
-    // Preserve both key kinds if a failed remodel must restore the previous run.
+    // Preserve the key kind if a failed remodel must restore the previous run.
     fn take_model_overrides(&self, key: &str) -> Vec<(ModelOverrideKey, ModelOverride)> {
-        let mut guard = self
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.model_overrides();
         [
             ModelOverrideKey::Id(key.to_owned()),
             ModelOverrideKey::Persona(key.to_ascii_lowercase()),
+            ModelOverrideKey::Unqualified(key.to_owned()),
         ]
         .into_iter()
         .filter_map(|k| guard.remove_entry(&k))
@@ -1446,22 +1470,29 @@ impl HubState {
         &self,
         session_id: &str,
     ) -> Option<session_actions::ModelOverride> {
-        let guard = self
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.model_overrides();
         guard
             .get(&ModelOverrideKey::Id(session_id.to_owned()))
+            .or_else(|| guard.get(&ModelOverrideKey::Unqualified(session_id.to_owned())))
             .or_else(|| guard.get(&ModelOverrideKey::Persona(session_id.to_owned())))
             .cloned()
     }
 
-    fn model_override(&self, key: &ModelOverrideKey) -> Option<ModelOverride> {
-        self.model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
+    fn model_overrides_for(
+        &self,
+        sessions: &[DiscoveredSessionSummary],
+    ) -> std::sync::MutexGuard<'_, BTreeMap<ModelOverrideKey, ModelOverride>> {
+        let mut guard = self.model_overrides();
+        let resolved: Vec<_> = guard
+            .keys()
+            .filter_map(|key| key.resolve(sessions).map(|typed| (key.clone(), typed)))
+            .collect();
+        for (key, typed) in resolved {
+            if let Some(choice) = guard.remove(&key) {
+                guard.insert(typed, choice);
+            }
+        }
+        guard
     }
 
     /// Session summaries with the in-memory model overrides applied. An override the vendor has
@@ -1470,10 +1501,7 @@ impl HubState {
         &self,
         mut sessions: Vec<DiscoveredSessionSummary>,
     ) -> Vec<DiscoveredSessionSummary> {
-        let mut guard = self
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.model_overrides_for(&sessions);
         session_actions::apply_model_overrides_by(
             &mut sessions,
             &mut guard,
@@ -11426,6 +11454,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn public_model_override_accepts_a_persona_when_no_exact_id_matches() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        state.set_session_model_override(
+            "ada",
+            session_actions::ModelOverride::new("by-persona".into(), None),
+        );
+        install_route(
+            tmp.path(),
+            "ada",
+            webhook_route(&tmp.path().join("ada.sock")),
+        );
+        assert_eq!(listed_model(&state, "webhook-ada"), "by-persona");
+
+        install_route(tmp.path(), "zoe", muse_route("ada", None));
+        state.set_session_model_override(
+            "ada",
+            session_actions::ModelOverride::new("by-id".into(), None),
+        );
+        assert_eq!(listed_model(&state, "ada"), "by-id");
+        assert_eq!(listed_model(&state, "webhook-ada"), "by-persona");
     }
 
     #[test]

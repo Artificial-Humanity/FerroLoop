@@ -40,6 +40,8 @@ type LivePair = (Option<String>, Option<String>);
 pub(crate) enum ModelOverrideKey {
     Id(String),
     Persona(String),
+    /// The public string setter can run before discovery knows which kind of key it got.
+    Unqualified(String),
 }
 
 impl ModelOverrideKey {
@@ -49,6 +51,24 @@ impl ModelOverrideKey {
             Self::Persona(persona.to_ascii_lowercase()),
             Self::Id(session_id.to_owned()),
         ]
+    }
+
+    /// Bind a string key once. An exact ID must never become a persona fallback
+    /// when the session later disappears from discovery.
+    pub(crate) fn resolve(&self, sessions: &[DiscoveredSessionSummary]) -> Option<Self> {
+        let Self::Unqualified(key) = self else {
+            return None;
+        };
+        if sessions.iter().any(|s| s.id == *key) {
+            return Some(Self::Id(key.clone()));
+        }
+        let mut matches = sessions.iter().filter(|s| {
+            s.persona
+                .as_ref()
+                .is_some_and(|name| name.to_ascii_lowercase() == *key)
+        });
+        matches.next()?;
+        matches.next().is_none().then(|| Self::Persona(key.clone()))
     }
 }
 
