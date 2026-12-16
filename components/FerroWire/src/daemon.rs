@@ -8,7 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fl_core::at::At;
@@ -352,10 +352,88 @@ struct ConnectedPeer {
     group_routes: Option<PeerGroupRoutes>,
 }
 
+#[derive(Default)]
+struct GroupRouteDiscovery {
+    state: Mutex<GroupRouteDiscoveryState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GroupRouteDiscoveryState {
+    completed_at: Option<Instant>,
+    requested: bool,
+    stopped: bool,
+}
+
+impl GroupRouteDiscoveryState {
+    fn is_fresh(&self) -> bool {
+        self.completed_at
+            .is_some_and(|at| at.elapsed() < GROUP_ROUTE_REFRESH)
+    }
+}
+
+impl GroupRouteDiscovery {
+    fn request_if_stale(&self, state: &mut GroupRouteDiscoveryState) {
+        if !state.stopped && !state.requested && !state.is_fresh() {
+            state.requested = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn request_refresh(&self) {
+        self.request_if_stale(&mut lock(&self.state));
+    }
+
+    fn wait_for_fresh(&self, timeout: Duration) -> bool {
+        let mut state = lock(&self.state);
+        self.request_if_stale(&mut state);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| !state.stopped && !state.is_fresh())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.stopped && state.is_fresh()
+    }
+
+    fn run(&self, routes: &Mutex<RouteTable>, home_override: Option<&Path>) {
+        loop {
+            let state = self
+                .changed
+                .wait_while(lock(&self.state), |state| {
+                    !state.stopped && !state.requested
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stopped {
+                return;
+            }
+            drop(state);
+
+            discover_group_routes(routes, home_override);
+
+            let mut state = lock(&self.state);
+            state.completed_at = Some(Instant::now());
+            state.requested = false;
+            self.changed.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        lock(&self.state).stopped = true;
+        self.changed.notify_all();
+    }
+}
+
+fn discover_group_routes(routes: &Mutex<RouteTable>, home_override: Option<&Path>) {
+    let base = lock(routes).clone();
+    let mut working = base.clone();
+    working.discover_routes(home_override, now_at());
+    lock(routes).merge_dispatch_result(&base, working);
+}
+
 struct DaemonInner<S> {
     store: Arc<S>,
     config: DaemonConfig,
-    routes: Mutex<RouteTable>,
+    routes: Arc<Mutex<RouteTable>>,
+    group_route_discovery: Arc<GroupRouteDiscovery>,
     dispatch_gate: Mutex<()>,
     /// Orders peer route updates, group recipient snapshots, imports, and announcements.
     group_mail_gate: Mutex<()>,
@@ -492,10 +570,16 @@ where
     }
 
     fn discover_group_routes(&self) {
-        let base = lock(&self.routes).clone();
-        let mut working = base.clone();
-        working.discover_routes(self.config.home_override.as_deref(), now_at());
-        lock(&self.routes).merge_dispatch_result(&base, working);
+        discover_group_routes(&self.routes, self.config.home_override.as_deref());
+    }
+
+    fn start_group_route_discovery(&self) {
+        // Discovery may scan vendor histories. The worker holds no store or sockets, so
+        // stopping the daemon can signal it without waiting for an in-progress scan.
+        let discovery = Arc::clone(&self.group_route_discovery);
+        let routes = Arc::clone(&self.routes);
+        let home_override = self.config.home_override.clone();
+        std::thread::spawn(move || discovery.run(&routes, home_override.as_deref()));
     }
 
     fn advertised_group_routes(&self) -> BTreeSet<String> {
@@ -508,25 +592,14 @@ where
             .collect()
     }
 
-    fn run_group_route_discovery(&self) {
-        // Discover once at startup, then maintain the shared view while negotiated peers use it.
-        // Route discovery can scan vendor histories. Keep those scans off the peer I/O workers.
-        self.discover_group_routes();
-        let mut next_refresh = Instant::now() + GROUP_ROUTE_REFRESH;
-        while !self.shutdown.load(Ordering::SeqCst) {
-            let until_refresh = next_refresh.saturating_duration_since(Instant::now());
-            if !until_refresh.is_zero() {
-                std::thread::park_timeout(until_refresh);
-                continue;
-            }
-            let has_group_peers = lock(&self.peers)
-                .values()
-                .any(|peer| peer.group_routes.is_some());
-            if has_group_peers {
-                self.discover_group_routes();
-            }
-            next_refresh = Instant::now() + GROUP_ROUTE_REFRESH;
+    fn initial_group_routes(&self, timeout: Duration) -> Result<BTreeSet<String>, WsError> {
+        // An empty view is evidence only after discovery has had a chance to find routes.
+        if !self.group_route_discovery.wait_for_fresh(timeout) {
+            return Err(WsError::Handshake(
+                "initial group route discovery unavailable".into(),
+            ));
         }
+        Ok(self.advertised_group_routes())
     }
 
     // A saturated snapshot or a peer that cannot advertise makes ownership
@@ -966,7 +1039,9 @@ where
                     .into_cursors()
             },
         )?;
-        let mut advertised = group_handoff.then(|| self.advertised_group_routes());
+        let mut advertised = group_handoff
+            .then(|| self.initial_group_routes(crate::peer::HANDSHAKE_TIMEOUT))
+            .transpose()?;
         let group_routes = if let Some(names) = &advertised {
             ws.set_read_timeout(Some(crate::peer::HANDSHAKE_TIMEOUT))?;
             ws.send_json(&PeerFrame::GroupRoutes {
@@ -1040,6 +1115,7 @@ where
                                 return None;
                             }
                             last_group_refresh = Instant::now();
+                            self.group_route_discovery.request_refresh();
                             let names = self.advertised_group_routes();
                             if *previous == names {
                                 return None;
@@ -1650,7 +1726,7 @@ pub struct DaemonHandle {
     listen_addr: Option<String>,
     shutdown: Arc<AtomicBool>,
     join_handle: Option<std::thread::JoinHandle<()>>,
-    group_route_worker: Option<std::thread::JoinHandle<()>>,
+    group_route_discovery: Arc<GroupRouteDiscovery>,
 }
 
 impl DaemonHandle {
@@ -1664,16 +1740,13 @@ impl DaemonHandle {
 
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.group_route_discovery.stop();
         let _ = UnixStream::connect(&self.socket_path);
         if let Some(ref addr) = self.listen_addr {
             let _ = TcpStream::connect(addr);
         }
         if let Some(h) = self.join_handle.take() {
             let _ = h.join();
-        }
-        if let Some(worker) = self.group_route_worker.take() {
-            worker.thread().unpark();
-            let _ = worker.join();
         }
         let _ = fs::remove_file(&self.socket_path);
     }
@@ -1743,10 +1816,12 @@ where
     };
 
     let initial_routes = RouteTable::load(config.routes_path.as_deref());
+    let group_route_discovery = Arc::new(GroupRouteDiscovery::default());
     let inner = Arc::new(DaemonInner {
         store,
         config: config.clone(),
-        routes: Mutex::new(initial_routes),
+        routes: Arc::new(Mutex::new(initial_routes)),
+        group_route_discovery: Arc::clone(&group_route_discovery),
         dispatch_gate: Mutex::new(()),
         group_mail_gate: Mutex::new(()),
         peers: Mutex::new(BTreeMap::new()),
@@ -1758,11 +1833,9 @@ where
         shutdown: AtomicBool::new(false),
     });
 
-    let group_route_worker =
-        (config.listen_addr.is_some() || !config.peers.is_empty()).then(|| {
-            let inner = Arc::clone(&inner);
-            std::thread::spawn(move || inner.run_group_route_discovery())
-        });
+    if config.listen_addr.is_some() || !config.peers.is_empty() {
+        inner.start_group_route_discovery();
+    }
 
     // Spawn outbound peer loops
     for peer_url in config.peers.clone() {
@@ -1878,6 +1951,7 @@ where
             }
         }
         inner_main.shutdown.store(true, Ordering::SeqCst);
+        inner_main.group_route_discovery.stop();
     });
 
     Ok(DaemonHandle {
@@ -1885,7 +1959,7 @@ where
         listen_addr: config.listen_addr,
         shutdown: shutdown_flag,
         join_handle: Some(join_handle),
-        group_route_worker,
+        group_route_discovery,
     })
 }
 
@@ -1936,6 +2010,12 @@ mod tests {
         source: RedbStore,
     }
 
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.inner.group_route_discovery.stop();
+        }
+    }
+
     fn rig() -> Rig {
         let tmp = TempDir::new().unwrap();
         let store = Arc::new(RedbStore::open(&tmp.path().join("dest.redb")).unwrap());
@@ -1952,7 +2032,10 @@ mod tests {
                 peers: vec![],
                 psk: b"top-secret-psk".to_vec(),
             },
-            routes: Mutex::new(RouteTable::load(Some(&tmp.path().join("routes-b.json")))),
+            routes: Arc::new(Mutex::new(RouteTable::load(Some(
+                &tmp.path().join("routes-b.json"),
+            )))),
+            group_route_discovery: Arc::new(GroupRouteDiscovery::default()),
             dispatch_gate: Mutex::new(()),
             group_mail_gate: Mutex::new(()),
             peers: Mutex::new(BTreeMap::new()),
@@ -2403,6 +2486,42 @@ mod tests {
         assert_eq!(
             rig.inner.advertised_group_routes(),
             BTreeSet::from(["group-fixture".to_owned()])
+        );
+    }
+
+    #[test]
+    fn initial_group_advertisement_waits_for_fresh_vendor_discovery() {
+        let rig = rig();
+        let codex = rig._tmp.path().join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        let index = codex.join("session_index.jsonl");
+        fs::write(
+            &index,
+            r#"{"id":"group-first-thread","agentName":"Group-First"}"#,
+        )
+        .unwrap();
+        let inner = &rig.inner;
+        assert!(inner.initial_group_routes(Duration::ZERO).is_err());
+        inner.start_group_route_discovery();
+        assert_eq!(
+            inner.initial_group_routes(Duration::from_secs(5)).unwrap(),
+            BTreeSet::from(["group-first".to_owned()])
+        );
+
+        fs::write(
+            index,
+            concat!(
+                r#"{"id":"group-first-thread","agentName":"Group-First"}"#,
+                "\n",
+                r#"{"id":"group-second-thread","agentName":"Group-Second"}"#,
+            ),
+        )
+        .unwrap();
+        lock(&inner.group_route_discovery.state).completed_at =
+            Some(Instant::now() - GROUP_ROUTE_REFRESH);
+        assert_eq!(
+            inner.initial_group_routes(Duration::from_secs(5)).unwrap(),
+            BTreeSet::from(["group-first".to_owned(), "group-second".to_owned()])
         );
     }
 
@@ -3013,6 +3132,8 @@ mod tests {
         let mut right = rig();
         left.inner.config.node_id = "left@site".into();
         right.inner.config.node_id = "right".into();
+        left.inner.start_group_route_discovery();
+        right.inner.start_group_route_discovery();
         let source = &left.source;
         let left = &left.inner;
         let right = &right.inner;
@@ -3156,6 +3277,7 @@ mod tests {
         let replacement = rig();
         let mut receiver = rig();
         receiver.inner.config.node_id = "receiving-node".into();
+        receiver.inner.start_group_route_discovery();
         assert_eq!(
             sender.inner.config.node_id,
             replacement.inner.config.node_id
