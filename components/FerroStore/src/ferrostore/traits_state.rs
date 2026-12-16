@@ -830,9 +830,16 @@ impl FerroStore {
         };
         let id = Iri::parse(&raw).map_err(decode)?;
         let target = doc::locate(txn, &self.label, &id)?;
-        checked_state_entry(id, target, (scope, concern, slug), |primary| {
-            doc::get_json(txn, STATE_ENTRIES, primary.as_str())
-        })
+        checked_state_entry(
+            id,
+            target,
+            (scope, concern, slug),
+            |primary| doc::get_json(txn, STATE_ENTRIES, primary.as_str()),
+            |canonical| {
+                let key = doc::triple(canonical, concern.as_wire(), slug);
+                Ok(txn.get(STATE_KEYS, &key).is_some())
+            },
+        )
         .map(Some)
     }
 

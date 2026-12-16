@@ -71,6 +71,7 @@ pub(crate) fn checked_state_entry(
     (primary, kind): (Iri, Kind),
     (scope, concern, slug): (&StateScope, StateConcern, &str),
     load: impl FnOnce(&Iri) -> Result<Option<StateEntry>, StoreError>,
+    has_canonical_key: impl FnOnce(&str) -> Result<bool, StoreError>,
 ) -> Result<StateEntry, StoreError> {
     if kind != Kind::State {
         return Err(StoreError::WrongKind {
@@ -79,21 +80,29 @@ pub(crate) fn checked_state_entry(
             found: kind,
         });
     }
-    load(&primary)?
-        .filter(|entry| {
-            entry.id.iri() == &primary
-                && entry.concern == concern
-                && entry.slug == slug
-                // The index keeps the caller's spelling, but Core normalizes the scope on read.
-                && (&entry.scope == scope
-                    || StateScope::from_wire(&scope.as_wire())
-                        .is_ok_and(|canonical| entry.scope == canonical))
-        })
-        .ok_or_else(|| StoreError::Tampered {
+    let Some(entry) = load(&primary)?.filter(|entry| {
+        entry.id.iri() == &primary
+            && entry.concern == concern
+            && entry.slug == slug
+            && (&entry.scope == scope
+                || StateScope::from_wire(&scope.as_wire())
+                    .is_ok_and(|canonical| entry.scope == canonical))
+    }) else {
+        return Err(StoreError::Tampered {
             id: indexed,
             detail: "state key index does not name a live entry with this (scope, concern, slug)"
                 .into(),
-        })
+        });
+    };
+    // Core normalizes scopes on read. Accept the original spelling only when
+    // the canonical key is absent, or a delete could leave a dangling index.
+    if &entry.scope != scope && has_canonical_key(&entry.scope.as_wire())? {
+        return Err(StoreError::Tampered {
+            id: indexed,
+            detail: "state key index conflicts with the canonical scope key".into(),
+        });
+    }
+    Ok(entry)
 }
 
 impl RedbStore {
@@ -1289,9 +1298,18 @@ impl RedbStore {
         };
         let id = Iri::parse(raw.value()).map_err(decode)?;
         let target = self.locate_for_write(tx, &id)?;
-        checked_state_entry(id, target, (scope, concern, slug), |primary| {
-            json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, primary)
-        })
+        checked_state_entry(
+            id,
+            target,
+            (scope, concern, slug),
+            |primary| json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, primary),
+            |canonical| {
+                Ok(keys
+                    .get((canonical, concern.as_wire(), slug))
+                    .map_err(backend)?
+                    .is_some())
+            },
+        )
         .map(Some)
     }
 
@@ -1933,40 +1951,40 @@ pub(crate) mod tests {
         store: &(impl StateStore + fl_core::store::Catalog + fl_core::store::Handles),
         point_key_to: impl Fn(&StateScope, StateConcern, &str, &StateId),
     ) {
+        let check_stale_key = |scope: &StateScope, concern, slug: &str, id: &StateId| {
+            point_key_to(scope, concern, slug, id);
+            let live = store.get_state(id).unwrap().unwrap();
+            let args = || UpsertStateArgs {
+                scope: scope.clone(),
+                slug: slug.into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: live.payload.clone(),
+                at: At::from_unix_millis(11),
+                by: "owner".into(),
+            };
+            let head = &live.head_revision;
+            for err in [
+                store
+                    .upsert_state_if_current(args(), Some(head))
+                    .unwrap_err(),
+                store.upsert_state_if_current(args(), None).unwrap_err(),
+                store.upsert_state(args()).unwrap_err(),
+                store
+                    .delete_state_if_current(scope, concern, slug, head)
+                    .unwrap_err(),
+                store.delete_state_by_key(scope, concern, slug).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(err, StoreError::Tampered { id: ref found, .. } if found == id.iri()),
+                    "{err}"
+                );
+            }
+        };
         fl_core::conformance::state_revision_import_rejects_stale_collision_source(
             store,
-            |scope, concern, slug, id| {
-                point_key_to(scope, concern, slug, id);
-                let live = store.get_state(id).unwrap().unwrap();
-                let args = || UpsertStateArgs {
-                    scope: scope.clone(),
-                    slug: slug.into(),
-                    sensitivity: SensitivityPatch::Inherit,
-                    payload: live.payload.clone(),
-                    at: At::from_unix_millis(11),
-                    by: "owner".into(),
-                };
-                let head = &live.head_revision;
-                for err in [
-                    store
-                        .upsert_state_if_current(args(), Some(head))
-                        .unwrap_err(),
-                    store.upsert_state_if_current(args(), None).unwrap_err(),
-                    store.upsert_state(args()).unwrap_err(),
-                    store
-                        .delete_state_if_current(scope, concern, slug, head)
-                        .unwrap_err(),
-                    store.delete_state_by_key(scope, concern, slug).unwrap_err(),
-                ] {
-                    assert!(
-                        matches!(err, StoreError::Tampered { id: ref found, .. } if found == id.iri()),
-                        "{err}"
-                    );
-                }
-            },
+            check_stale_key,
         );
 
-        // A key can still point to the old ID after a same-key offline collision.
         let args = || UpsertStateArgs {
             scope: StateScope::Workspace,
             slug: "shared".into(),
@@ -1978,6 +1996,27 @@ pub(crate) mod tests {
             at: At::from_unix_millis(20),
             by: "owner".into(),
         };
+
+        // A stale mixed-case key can name the same primary as its canonical key.
+        let canonical = store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Project("demo".into()),
+                slug: "duplicate".into(),
+                ..args()
+            })
+            .unwrap();
+        let stale = StateScope::Project("Demo".into());
+        let concern = canonical.concern;
+        let slug = &canonical.slug;
+        let log = store.state_revisions_after(0).unwrap();
+        check_stale_key(&stale, concern, slug, &canonical.id);
+        for scope in [&canonical.scope, &stale] {
+            let saved = store.get_state_by_key(scope, concern, slug).unwrap();
+            assert_eq!(saved.as_ref(), Some(&canonical));
+        }
+        assert_eq!(store.state_revisions_after(0).unwrap(), log);
+
+        // A key can still point to the old ID after a same-key offline collision.
         let old = store.upsert_state(args()).unwrap();
         let mut revision = store.state_revisions(&old.id).unwrap().remove(0);
         revision.entry_id = StateId(mint().unwrap());
