@@ -250,6 +250,44 @@ fn ferro_concurrent_send_once_and_claim_each_have_one_winner() {
     concurrent_send_and_claim(&FerroStore::open(dir.path().join("wire.fls")).unwrap());
 }
 
+#[test]
+fn concurrent_exact_receipt_updates_journal_both_attempts() -> Result<(), StoreError> {
+    let dir = tempfile::tempdir().unwrap();
+    for store in [
+        AnyStore::from(RedbStore::open(&dir.path().join("wire.redb"))?),
+        AnyStore::from(FerroStore::open(dir.path().join("wire.fls"))?),
+    ] {
+        let (message, receipts) = store.send_wire_awaiting_daemon(args(1, "bea"))?;
+        let sent = &receipts[0];
+        assert!(store.claim_wire_delivery(sent)?);
+
+        let mut updates = compete(|| {
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &message.id,
+                    &sent.recipient_id,
+                    DeliveryStatus::Delivered,
+                    true,
+                    At::from_unix_millis(11),
+                )
+                .unwrap()
+                .unwrap()
+        });
+        updates.sort_unstable_by_key(|receipt| receipt.attempts);
+        let [first, second] = updates;
+        assert_eq!([first.attempts, second.attempts], [1, 2]);
+        assert_eq!(
+            store.list_wire_receipts(&message.id)?,
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(
+            store.wire_receipts_after(0)?,
+            [(1, sent.clone()), (2, first), (3, second)]
+        );
+    }
+    Ok(())
+}
+
 fn exact_receipt_after_claim(store: AnyStore) -> Result<(), StoreError> {
     let mut agent = store.register_agent(RegisterAgentArgs {
         display_name: "Bea".into(),
