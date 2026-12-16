@@ -20,6 +20,25 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
   });
 
   describe("Record 47 — Session Interrupt / Stop Execution Control with Accidental-Click Guard", () => {
+    it("disables Stop for a persona alone and submits only the selected native ID", async () => {
+      const apiClient = new HubApiClient({ fetchImpl: async () => Response.json({
+        session_id: "Native", interrupted: true, vendor: "grok", method: "tmux",
+      }) });
+      const interrupt = vi.spyOn(apiClient, "interruptSession");
+      const { rerender } = render(<ChatPane agentName="ferris" turns={[]} apiClient={apiClient} />);
+      const stop = screen.getByTestId("interrupt-session-btn");
+      expect(stop).toBeDisabled();
+      fireEvent.click(stop);
+      expect(screen.queryByTestId("interrupt-confirm-btn")).toBeNull();
+      expect(interrupt).not.toHaveBeenCalled();
+
+      rerender(<ChatPane agentName="ferris" sessionId="Native" turns={[]} apiClient={apiClient} />);
+      fireEvent.click(screen.getByTestId("interrupt-session-btn"));
+      await act(async () => { fireEvent.click(screen.getByTestId("interrupt-confirm-btn")); });
+      expect(interrupt).toHaveBeenCalledExactlyOnceWith("Native");
+      expect(screen.getByText("Stopped session")).toBeInTheDocument();
+    });
+
     it("rejects an unrelated direct-client receipt without clearing busy or refreshing", async () => {
       const apiClient = new HubApiClient({ fetchImpl: async (input) => Response.json(
         String(input).endsWith("/interrupt")

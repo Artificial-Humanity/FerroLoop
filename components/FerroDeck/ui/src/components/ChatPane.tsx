@@ -1178,7 +1178,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const canDecommission =
     Boolean(targetSessionOrAgent) && !decommissioning && !clearing && !compacting && !submitting;
   const canInterrupt =
-    Boolean(targetSessionOrAgent) && !interrupting && !decommissioning && !clearing;
+    Boolean(sessionId?.trim()) && !interrupting && !decommissioning && !clearing;
 
   const effectiveAgentSettingsOpen = agentSettingsOpen ?? internalAgentSettingsOpen;
   const handleOpenAgentSettings = React.useCallback(() => {
@@ -1344,10 +1344,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleConfirmInterrupt = async () => {
-    if (!targetSessionOrAgent || interrupting || !isCurrentOperation()) {
+    if (!sessionId || !canInterrupt || !isCurrentOperation()) {
       return;
     }
-    const submittedTarget = targetSessionOrAgent;
+    const submittedTarget = sessionId;
     disarmInterrupt();
     setInterrupting(true);
     setCompactFeedback(null);
@@ -3294,7 +3294,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     type="button"
                     className="fd-btn fd-btn-danger"
                     data-testid="interrupt-confirm-btn"
-                    disabled={interrupting}
+                    disabled={!canInterrupt}
                     onClick={() => void handleConfirmInterrupt()}
                     style={{ height: "34px", padding: "0 12px", whiteSpace: "nowrap" }}
                   >

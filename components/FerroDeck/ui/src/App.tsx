@@ -2071,6 +2071,9 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleInterruptSession = async () => {
+    if (!exactSessionId?.trim()) {
+      throw new Error("Select a session to stop.");
+    }
     const targetId = sessionActionTarget();
     const res = await apiClient.interruptSession(targetId);
     if (!ownsSelection(actionSelection)) return res;
