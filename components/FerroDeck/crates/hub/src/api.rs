@@ -4303,6 +4303,13 @@ fn prompt_session<'a>(
 }
 
 impl PromptTarget {
+    pub(crate) fn unique_registration(&self) -> bool {
+        self.discovery
+            .as_ref()
+            .zip(self.persona.as_deref())
+            .is_some_and(|(view, persona)| view.unique_native_id(persona, &self.canonical))
+    }
+
     fn session(&self) -> Option<&crate::DiscoveredSessionSummary> {
         self.discovery
             .as_ref()?
@@ -4401,6 +4408,7 @@ fn dispatch_operator_prompt_for_session(
     fallback_session_id: &str,
     sender_name: &str,
     effective_body: &str,
+    decommission: Option<&lifecycle::DecommissionPin>,
 ) -> PromptDelivery {
     #[cfg(test)]
     if let Some(f) = BEFORE_PROMPT_LOOKUP.with(|next| next.borrow_mut().take()) {
@@ -4417,6 +4425,17 @@ fn dispatch_operator_prompt_for_session(
     if saved != &route {
         return Err(PromptDeliveryError::Refused(
             "Session registration changed since admission.".into(),
+        ));
+    }
+    // A reprepare or re-spin can keep the same route. Check the generation
+    // at dispatch, after the lookup, and release the store before transport.
+    if let Some(pin) = decommission
+        && !state
+            .open_store()
+            .is_ok_and(|store| pin.current(&*store).unwrap_or(false))
+    {
+        return Err(PromptDeliveryError::Refused(
+            "Decommission preparation is no longer current.".into(),
         ));
     }
     let dispatch = || match &route {
@@ -4615,18 +4634,21 @@ fn dispatch_claimed_prompt(
     let item = claim.item.as_ref().expect("queued dispatch");
     let persona = target.persona.as_deref().or(item.persona.as_deref());
     let accepted_at = stamp::now().to_string();
+    let pane = target.live_pane();
     let result = dispatch_operator_prompt_for_session(
         state,
         item.route
             .as_deref()
+            .filter(|_| item.decommission.is_none() || item.persona == target.persona)
             .filter(|saved| target.route.as_deref() == Some(*saved)),
         persona,
         &target.canonical,
         &item.by,
         &item.effective_body,
+        item.decommission.as_ref(),
     );
     let busy = if result.is_ok() {
-        state.record_prompt_dispatch(target, turns, false);
+        state.record_dispatch_with_pane(target, turns, false, pane);
         true
     } else {
         state.prompt_busy(target, turns)
@@ -4964,6 +4986,7 @@ fn handle_post_session_prompt(
             effective_body,
             crate::PromptSender::authenticated(sender_name, authority),
             saved_attachments.clone(),
+            None,
         );
         state.broadcast(
             "session",
@@ -5002,6 +5025,7 @@ fn handle_post_session_prompt(
             canonical_session_id,
             &sender_name,
             &effective_body,
+            None,
         )
     });
     let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
@@ -5246,13 +5270,21 @@ fn handle_post_session_interrupt(
     // Only the selected route (including Claude's live key-file pane) can supply a target.
     let vendor = route_vendor(&route);
     let live_pane = fl_wire::dispatcher::claude_route_live_pane(&route);
+    if let Some(pane) = &live_pane
+        && !state.interrupt_pane_matches(&target, pane)
+    {
+        return HttpResponse::json(
+            409,
+            json!({"error":"Claude pane changed since prompt delivery"}),
+        );
+    }
     let method =
         match session_actions::interrupt_route(&lifecycle_env(state), &route, live_pane.as_deref())
         {
             Ok(method) => method,
             Err(e) => return HttpResponse::json(502, json!({ "error": e })),
         };
-    state.clear_interrupted(&target, unique);
+    state.clear_interrupted(&target, unique, live_pane.as_deref());
     let data = json!({
         "session_id": canonical_id,
         "interrupted": true,
@@ -5447,13 +5479,11 @@ fn handle_post_session_bulk_action(
     let mut results = Vec::new();
     for session in discovery.sessions.iter().filter(|s| s.source == "route") {
         let id = &session.id;
-        let persona = session.persona.as_deref();
         let outcome: Result<(), String> = match action.as_str() {
             "compact" => {
-                let admitted = persona
-                    .and_then(|name| discovery.routes.get(name))
-                    .map(|entry| &entry.route);
-                compact_session(state, actor, id, persona, admitted)
+                dispatch_immediate_prompt(state, &snap, &discovery.target(id), actor, "/compact")
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
             }
             mode => reset_session(state, actor, &discovery.target(id), mode)
                 .map(|_| ())
@@ -5475,18 +5505,32 @@ fn handle_post_session_bulk_action(
     HttpResponse::json(200, data)
 }
 
-/// Send `/compact` to one session through the operator-prompt path.
-fn compact_session(
+/// Compact and bridge calls select once and use the same reservation and
+/// receipt handling as a direct Send Now, even if discovery changes during I/O.
+fn dispatch_immediate_prompt(
     state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    target: &PromptTarget,
     actor: &str,
-    session_id: &str,
-    persona: Option<&str>,
-    admitted: Option<&VendorRoute>,
-) -> Result<(), String> {
-    dispatch_operator_prompt_for_session(state, admitted, persona, session_id, actor, "/compact")
-        .map_err(|error| error.to_string())?;
-    state.mark_session_in_flight_released(session_id);
-    Ok(())
+    body: &str,
+) -> PromptDelivery {
+    let Some(mut claim) = state.claim_direct_prompt(target, true).ok().flatten() else {
+        return Err(PromptDeliveryError::Refused(
+            "Session dispatch already in progress.".into(),
+        ));
+    };
+    let turns = target.turns(snap, state.config.home_override.as_deref());
+    claim.dispatch_direct(&turns, || {
+        dispatch_operator_prompt_for_session(
+            state,
+            target.route.as_deref(),
+            target.persona.as_deref(),
+            &target.canonical,
+            actor,
+            body,
+            None,
+        )
+    })
 }
 
 /// `GET /api/v1/commands` (Record 30): built-in slash commands plus the workspace's skills
@@ -5606,6 +5650,7 @@ fn handle_post_session_decommission(
         Err(e) => return lifecycle_error_response(&e),
     };
     let caller = caller_of(authority);
+    let mut fallback = None;
     let result = match mode {
         DecommissionMode::Prepare => {
             let prepared = match lifecycle::prepare_decommission_pinned(
@@ -5620,6 +5665,9 @@ fn handle_post_session_decommission(
             };
             drop(store);
             let dispatched = prepared.dispatch(&env, by);
+            if !dispatched {
+                fallback = Some(prepared.pin.clone());
+            }
             store = match open_store_response(state) {
                 Ok(store) => store,
                 Err(_) => return store_open_failure(),
@@ -5644,11 +5692,17 @@ fn handle_post_session_decommission(
                     if key == target.session_id {
                         state.clear_legacy_prompt_queue(key);
                     }
+                    if discovery.routes.get(&target.persona).is_none() {
+                        state.clear_unregistered_prompts(&target, key);
+                    }
                     if let Some((owner_key, prompt_target)) = &native
                         && key == *owner_key
                     {
                         if prompt_target.discovery.is_some() {
                             state.clear_teardown_prompt_queue(prompt_target);
+                            if key == target.persona {
+                                state.clear_legacy_prompt_queue(key);
+                            }
                         } else {
                             state.clear_legacy_prompt_queue(key);
                         }
@@ -5662,9 +5716,7 @@ fn handle_post_session_decommission(
         Ok(out) => out,
         Err(e) => return lifecycle_error_response(&e),
     };
-    if let (DecommissionMode::Prepare, false, Some(prompt)) =
-        (mode, out.handshake_dispatched, out.prompt.as_ref())
-    {
+    if let (Some(pin), Some(prompt)) = (fallback, out.prompt.as_ref()) {
         let mut pending = if selected
             .route
             .as_deref()
@@ -5684,6 +5736,7 @@ fn handle_post_session_decommission(
                 verified_submitter: None,
             },
             Vec::new(),
+            Some(pin),
         );
         state.broadcast(
             "session",
@@ -6686,25 +6739,18 @@ fn handle_post_gate_bridge_webhook(
 
     match &plan.target {
         BridgeTarget::WireAgent { persona } => {
-            let target = resolve_prompt_target(state, &load_discovery_snapshot(state), persona);
-            let canonical_id = target.canonical;
+            let snap = load_discovery_snapshot(state);
+            let target = resolve_prompt_target(state, &snap, persona);
             let sender_label =
                 bridge_prompt_sender(event.sender_name.as_deref().unwrap_or(&event.sender_id));
-            let delivery_res = dispatch_operator_prompt_for_session(
-                state,
-                target.route.as_deref(),
-                target.persona.as_deref(),
-                &canonical_id,
-                &sender_label,
-                &plan.prompt_body,
-            );
-            state.mark_session_in_flight_released(&canonical_id);
+            let delivery_res =
+                dispatch_immediate_prompt(state, &snap, &target, &sender_label, &plan.prompt_body);
             HttpResponse::json(
                 200,
                 json!({
                     "status": "dispatched",
                     "delivered": delivery_res.is_ok(),
-                    "session_id": canonical_id,
+                    "session_id": target.canonical,
                     "plan": plan,
                 }),
             )
