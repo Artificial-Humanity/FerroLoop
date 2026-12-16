@@ -8505,7 +8505,7 @@ mod tests {
         assert_eq!(bodies, vec!["/model claude-opus-5-5", "/model gpt-6-sol"]);
     }
 
-    fn set_model(state: &HubState, target: &str, model: &str) {
+    fn set_model(state: &HubState, target: &str, model: &str) -> Value {
         let resp = call(
             state,
             "POST",
@@ -8514,6 +8514,7 @@ mod tests {
             &json!({ "model": model }),
         );
         assert_eq!(resp.status, 200, "{target}: {}", error_text(&resp));
+        resp.json_value().unwrap()
     }
 
     fn listed_model(state: &HubState, id: &str) -> Value {
@@ -8526,6 +8527,62 @@ mod tests {
     }
 
     #[test]
+    fn model_endpoint_keeps_an_exact_id_separate_from_a_namesake_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        // The namesake sorts first and has its own hosted record.
+        assert_eq!(spin_up(&state, &spin_up_body("webhook-zoe")).status, 200);
+        install_webhook_route(tmp.path(), "webhook-zoe", &tmp.path().join("other.sock"));
+        let socket = tmp.path().join("zoe.sock");
+        install_webhook_route(tmp.path(), "zoe", &socket);
+        let lines = collect_webhook_lines(socket, 1);
+        let body = set_model(&state, "webhook-zoe", "by-id");
+        assert_eq!(body["session_id"], "webhook-zoe");
+        assert_eq!(body["method"], "operator-prompt");
+        let lines = lines.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[0]).unwrap()["body"],
+            "/model by-id"
+        );
+
+        // The lowercased fallback key would overwrite the other session's native choice.
+        let resp = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/Webhook-Zoe/model",
+            OWNER,
+            &json!({ "model": "by-persona" }),
+        );
+        assert_eq!(resp.status, 404);
+        assert_eq!(listed_model(&state, "webhook-zoe"), "by-id");
+        assert_eq!(listed_model(&state, "webhook-webhook-zoe"), Value::Null);
+        let hosted = call(&state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
+        assert!(hosted.json_value().unwrap()["sessions"][0]["model"].is_null());
+    }
+
+    #[test]
+    fn model_endpoint_dispatches_a_mixed_case_persona_to_its_discovered_id() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let socket = tmp.path().join("ada.sock");
+        install_webhook_route(tmp.path(), "ada", &socket);
+        let lines = collect_webhook_lines(socket, 1);
+        let body = set_model(&state, "aDa", "by-persona");
+        assert_eq!(body["session_id"], "webhook-ada");
+        assert_eq!(body["method"], "operator-prompt");
+        let lines = lines.join().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[0]).unwrap()["body"],
+            "/model by-persona"
+        );
+        assert_eq!(
+            state.session_model_override("ada").unwrap().model,
+            "by-persona"
+        );
+        assert!(state.session_model_override("webhook-ada").is_none());
+    }
+
+    #[test]
     fn model_override_applies_when_the_session_matches_by_persona_only() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -8535,8 +8592,8 @@ mod tests {
             webhook_route(&tmp.path().join("felicia.sock")),
         );
 
-        // `Felicia` is not the discovered persona, so the request matches no summary, but it
-        // does find the route. The override is keyed by the lowercased persona and still shows.
+        // A case-insensitive persona match keeps the override under the lowercased name
+        // even when the webhook is unavailable.
         set_model(&state, "Felicia", "model-a");
         assert_eq!(
             state.session_model_override("felicia").unwrap().model,

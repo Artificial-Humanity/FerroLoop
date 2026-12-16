@@ -5299,18 +5299,11 @@ fn handle_post_session_interrupt(
     HttpResponse::json(200, data)
 }
 
-/// The hosted-session record for one of `keys` (or the persona), if the store has one.
-fn hosted_record_for(
-    state: &HubState,
-    keys: &[&str],
-    persona: Option<&str>,
-) -> Option<lifecycle::HostedSessionRecord> {
-    let mut all: Vec<&str> = keys.to_vec();
-    if let Some(persona) = persona {
-        all.push(persona);
-    }
+fn hosted_record_for(state: &HubState, key: &str) -> Option<lifecycle::HostedSessionRecord> {
     let store = state.open_store().ok()?;
-    lifecycle::find_hosted_session(&*store, &all).ok().flatten()
+    lifecycle::find_hosted_session(&*store, &[key])
+        .ok()
+        .flatten()
 }
 
 /// `POST /api/v1/sessions/:id/model` (Records 48 and 57): switch the model of a session.
@@ -5356,45 +5349,66 @@ fn handle_post_session_model(
         }
     };
 
-    let snap = load_discovery_snapshot(state);
-    // Only `id`, `persona` and `adapter` are read, so skip model discovery.
-    let sessions =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref());
+    let view = PromptDiscovery::load(state, &load_discovery_snapshot(state));
     let trimmed = session_id.trim();
-    let matched = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed));
-    let (canonical_id, persona) = match matched {
-        Some(s) => (s.id.clone(), s.persona.clone()),
-        None => (trimmed.to_string(), Some(trimmed.to_ascii_lowercase())),
-    };
-    let route = vendor_route_for_session(state, persona.as_deref(), &canonical_id).ok();
-    let hosted = hosted_record_for(state, &[trimmed, &canonical_id], persona.as_deref());
-    if matched.is_none() && route.is_none() && hosted.is_none() {
-        return HttpResponse::json(
+    let unknown = || {
+        HttpResponse::json(
             404,
             json!({ "error": format!("unknown session `{trimmed}`") }),
-        );
-    }
-    let vendor = match (&route, matched, &hosted) {
-        (Some(route), _, _) => route_vendor(route).to_string(),
-        (None, Some(s), _) => s.adapter.clone(),
-        (None, None, Some(record)) => record.vendor.clone(),
-        (None, None, None) => "unknown".to_string(),
+        )
+    };
+    // An exact ID wins even if a namesake persona sorts first. Only fold persona names.
+    let matched = if let Some(exact) = view.sessions.iter().find(|s| s.id == trimmed) {
+        Some(exact)
+    } else {
+        let mut aliases = view.sessions.iter().filter(|s| {
+            s.persona
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(trimmed))
+        });
+        let first = aliases.next();
+        if aliases.next().is_some() {
+            return unknown();
+        }
+        first
     };
 
-    // Key the override by the discovered session id. A session discovery does not list (a
-    // route or hosted record only) has no id a summary could match, so it is keyed by its
-    // lowercased persona, which `apply_model_overrides` also matches.
-    let override_key = match matched {
-        Some(s) => s.id.clone(),
-        None => hosted
-            .as_ref()
-            .map(|record| record.persona.as_str())
-            .or(persona.as_deref())
-            .unwrap_or(&canonical_id)
-            .to_ascii_lowercase(),
+    let persona = matched.and_then(|s| s.persona.as_deref());
+    let (route, hosted) = match (matched, persona) {
+        (Some(s), Some(name)) => {
+            // Summaries deduplicate IDs. Never use that ordering to select a registration.
+            if !view.unique_native_id(name, &s.id) {
+                return unknown();
+            }
+            let Some(entry) = view.routes.entries.get(name) else {
+                return unknown();
+            };
+            let route = vendor_route_for_session(state, Some(name), &s.id)
+                .ok()
+                .filter(|route| lifecycle::same_registration(&entry.route, route));
+            // A native ID can name a different hosted persona.
+            let key = format!("{}:{name}", s.adapter);
+            (route, hosted_record_for(state, &key))
+        }
+        (Some(_), None) => (None, None),
+        (None, _) => (None, hosted_record_for(state, trimmed)),
     };
+    // A case-only fallback keeps its legacy persona key, unless another ID owns it.
+    let (canonical_id, vendor, override_key) = match (matched, &hosted) {
+        (Some(s), _) => {
+            let key = if s.id == trimmed || persona == Some(trimmed) {
+                s.id.clone()
+            } else {
+                trimmed.to_ascii_lowercase()
+            };
+            (s.id.as_str(), &s.adapter, key)
+        }
+        (None, Some(record)) => (trimmed, &record.vendor, record.persona.to_ascii_lowercase()),
+        (None, None) => return unknown(),
+    };
+    if override_key != canonical_id && view.sessions.iter().any(|s| s.id == override_key) {
+        return unknown();
+    }
     state.set_session_model_override(
         &override_key,
         ModelOverride {
@@ -5402,13 +5416,13 @@ fn handle_post_session_model(
             thinking_level: thinking_level.clone(),
         },
     );
-    if hosted.is_some() {
+    if let Some(record) = &hosted {
         match open_store_response(state) {
             Ok(store) => {
                 // Best effort: the override above already answers `GET /api/v1/sessions`.
                 let _ = lifecycle::set_hosted_session_model(
                     &*store,
-                    &[trimmed, &canonical_id],
+                    &[&record.session_id],
                     &model,
                     authority.actor_name(),
                 );

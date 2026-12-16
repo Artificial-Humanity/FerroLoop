@@ -66,12 +66,17 @@ pub fn apply_model_overrides(
     if overrides.is_empty() {
         return;
     }
+    // A native ID can also be another session's persona. Its choice belongs only to the ID.
+    let mut by_persona: BTreeMap<_, _> = overrides.iter().collect();
+    for session in sessions.iter() {
+        by_persona.remove(&session.id);
+    }
     for session in sessions {
         let found = overrides.get(&session.id).or_else(|| {
             session
                 .persona
                 .as_deref()
-                .and_then(|persona| overrides.get(&persona.to_ascii_lowercase()))
+                .and_then(|persona| by_persona.get(&persona.to_ascii_lowercase()).copied())
         });
         if let Some(over) = found {
             session.model = Some(over.model.clone());
