@@ -1,5 +1,6 @@
 //! The standalone pin predates the Catalog and CLI launch registries. Use its adapter
-//! ids and discovery's model sources. Legacy spin-up only opens a tmux shell.
+//! ids and discovery's model sources. Spin-up can register a non-hosted session.
+//! Opening a tmux shell does not launch a vendor adapter.
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
@@ -86,7 +87,11 @@ fn vendor_list() -> Value {
                 AdapterKind::Grok => ("xAI Grok", "amber"),
                 AdapterKind::Muse => ("Muse Code", "cyan"),
             };
-            json!({"id": id, "label": label, "colour": colour, "capabilities": ["catalog"]})
+            let mut capabilities = vec!["catalog"];
+            if crate::lifecycle::SPIN_UP_VENDORS.contains(&id) {
+                capabilities.push("register");
+            }
+            json!({"id": id, "label": label, "colour": colour, "capabilities": capabilities})
         })
         .collect();
     json!({"vendors": vendors})
@@ -185,20 +190,22 @@ mod tests {
         )
     }
 
-    fn spin_up(state: &HubState, vendor: &str, model: &Value) -> HttpResponse {
+    fn spin_up(state: &HubState, vendor: &str, model: &Value, hosted: bool) -> HttpResponse {
         handle_http_request(
             state,
             &HttpRequest::new("POST", "/api/v1/sessions/spin-up")
                 .with_header("Authorization", "Bearer test-owner")
                 .with_json_body(&json!({
                     "persona": format!("fixture-{vendor}"), "project": "fixture",
-                    "role": "assistant", "vendor": vendor, "model": model
+                    "role": "assistant", "vendor": vendor, "model": model, "hosted": hosted
                 })),
         )
     }
 
     #[test]
-    fn standalone_vendors_offer_catalogs_without_launch_controls() {
+    fn standalone_vendors_offer_catalogs_and_registration_without_launch() {
+        use fl_core::store::AgentRegistry;
+
         let home = TempDir::new().unwrap();
         let state = hub(&home);
         let response = get(&state, "/api/v1/vendors");
@@ -212,7 +219,7 @@ mod tests {
             assert_eq!(vendor["id"], id);
             assert!(vendor["label"].is_string());
             assert!(vendor["colour"].is_string());
-            assert_eq!(vendor["capabilities"], json!(["catalog"]));
+            assert_eq!(vendor["capabilities"], json!(["catalog", "register"]));
             let catalog = get(&state, &format!("/api/v1/vendors/{id}/catalog"));
             assert_eq!(catalog.status, 200);
             let catalog = catalog.json_value().unwrap();
@@ -228,6 +235,22 @@ mod tests {
                 assert_eq!(model["effort_required"], false);
                 assert_eq!(model["selectable_windows"], json!([]));
             }
+            let persona = format!("fixture-{id}");
+            let response = spin_up(&state, id, &models[0]["id"], false);
+            assert_eq!(response.status, 200, "{id}");
+            let session = response.json_value().unwrap();
+            assert_eq!(session["hosted"], false);
+            let store = state.open_store().unwrap();
+            assert!(store.agent_by_name(&persona).unwrap().is_some());
+            let record = crate::lifecycle::find_hosted_session(
+                &*store,
+                &[session["session_id"].as_str().unwrap()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(record.vendor, id);
+            assert_eq!(record.model.as_deref(), models[0]["id"].as_str());
+            assert!(!record.hosted && !record.runtime_spawned);
         }
     }
 
@@ -241,7 +264,7 @@ mod tests {
             response.json_value().unwrap()["error"],
             "unknown vendor `unknown`"
         );
-        assert_eq!(spin_up(&state, "unknown", &Value::Null).status, 400);
+        assert_eq!(spin_up(&state, "unknown", &Value::Null, false).status, 400);
     }
 
     #[test]
@@ -398,7 +421,7 @@ mod tests {
     fn settings_validate_model_and_effort_and_keep_legacy_overrides() {
         let home = TempDir::new().unwrap();
         let state = hub(&home);
-        assert_eq!(spin_up(&state, "codex", &Value::Null).status, 200);
+        assert_eq!(spin_up(&state, "codex", &Value::Null, true).status, 200);
         let settings = |body| {
             let req = HttpRequest::new("POST", "/api/v1/sessions/codex:fixture-codex/model")
                 .with_header("Authorization", "Bearer test-owner")

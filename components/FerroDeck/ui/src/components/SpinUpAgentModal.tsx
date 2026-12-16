@@ -591,16 +591,20 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const [effortChoice, setEffortChoice] = useState<{ model: ModelOption; id: string } | null>(null);
   const vendorList = useVendors(isOpen, apiClient, catalogAuthScope);
   const vendorOptions = vendorList.missing
-    ? LEGACY_SPIN_UP_VENDORS
-    : (vendorList.data ?? []).filter((entry) => entry.capabilities.includes("launch"))
-      .map((entry) => ({ value: entry.id, label: entry.label.trim() || entry.id }));
-  const vendor = vendorOptions.some((entry) => entry.value === vendorChoice)
-    ? vendorChoice
-    : (vendorOptions.find((entry) => entry.value === "claude") ?? vendorOptions[0])?.value ?? "";
+    ? LEGACY_SPIN_UP_VENDORS.map((entry) => ({ ...entry, registrationOnly: false }))
+    : (vendorList.data ?? [])
+      .filter(({ capabilities }) => capabilities.includes("launch") || capabilities.includes("register"))
+      .map(({ id, label, capabilities }) => ({
+        value: id, label: label.trim() || id, registrationOnly: !capabilities.includes("launch"),
+      }));
+  const selectedVendor = vendorOptions.find((entry) => entry.value === vendorChoice)
+    ?? vendorOptions.find((entry) => entry.value === "claude") ?? vendorOptions[0];
+  const vendor = selectedVendor?.value ?? "";
+  const registrationOnly = selectedVendor?.registrationOnly ?? false;
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient, catalogAuthScope);
   const modelCatalog = vendorCatalog.catalog;
   const model = modelChoice?.catalog === modelCatalog ? modelChoice.id : "";
-  const effectiveModel = spinUpEffectiveModel(modelCatalog, model);
+  const effectiveModel = registrationOnly ? null : spinUpEffectiveModel(modelCatalog, model);
   const efforts = effectiveModel?.efforts ?? [];
   const effortRequired = effectiveModel?.effort_required ?? false;
   const effort = effortChoice?.model === effectiveModel
@@ -691,8 +695,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       ...(model ? { model } : {}),
       ...(effort ? { thinking_level: effort } : {}),
       node_id: nodeId.trim() || "ai-lab-0",
-      hosted,
-      ...(worktreePolicyTouched
+      hosted: !registrationOnly && hosted,
+      ...(!registrationOnly && worktreePolicyTouched
         ? {
             worktree_policy: worktreePolicy,
             allocated_port: worktreePreview.allocatedPort,
@@ -767,8 +771,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
         </div>
 
         <p style={{ margin: "0 0 14px 0", fontSize: "12px", color: "var(--text-secondary)" }}>
-          Launch a zero-terminal agent runtime session, register its persona in the workspace
-          roster, and dispatch its root startup hydration prompt automatically.
+          {registrationOnly
+            ? "Register the agent and save a session record without starting a runtime. The Hub can send the startup prompt to an existing route."
+            : "Create an agent session and register its persona in the workspace roster."}
         </p>
 
         {error && (
@@ -904,7 +909,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   textTransform: "uppercase",
                 }}
               >
-                Vendor Runtime
+                {registrationOnly ? "Vendor" : "Vendor Runtime"}
               </label>
               <select
                 id="fd-spin-up-vendor"
@@ -988,7 +993,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
             {(launchBlockedReason || launchingWithDefault || modelCatalog?.stale) && (
               <div role="status" style={{ gridColumn: "1 / -1" }}>
                 {launchBlockedReason ?? (launchingWithDefault
-                  ? "The model catalog is unavailable. This launch uses the vendor default."
+                  ? "The model catalog is unavailable. The vendor default will be used."
                   : "The vendor catalog may be out of date.")}
               </div>
             )}
@@ -1035,7 +1040,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
           </div>
 
           {/* Record #72: Local Model & API-Key Endpoint Preset */}
-          <div
+          {!registrationOnly && <div
             data-testid="spin-up-local-provider-section"
             style={{
               display: "flex",
@@ -1096,10 +1101,10 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     ? "http://127.0.0.1:8080/v1 (vault://ferrogate/providers/local-vllm-key)"
                     : "Subscription CLI default"}
             </code>
-          </div>
+          </div>}
 
           {/* Record #87: Worktree Policy, Bootstrap (.fl/worktree.toml) & Port Allocation */}
-          {(() => {
+          {!registrationOnly && (() => {
             const preview = computeWorktreeBootstrapPreview(
               persona,
               project,
@@ -1194,7 +1199,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
           })()}
 
           {/* Record #103: Universal Agent Permission & Auto-Accept Management (3-Layer Model) */}
-          {(() => {
+          {!registrationOnly && (() => {
             const compileReceipt = compileUniversalPermissions(
               vendor,
               posture,
@@ -1520,9 +1525,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
             <input
               type="checkbox"
               data-testid="spin-up-hosted-checkbox"
-              checked={hosted}
+              checked={!registrationOnly && hosted}
               onChange={(e) => setHosted(e.target.checked)}
-              disabled={submitting}
+              disabled={submitting || registrationOnly}
             />
             <span>Supervised (Subscription Hosting)</span>
           </label>
@@ -1551,7 +1556,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               data-testid="spin-up-submit-btn"
               disabled={submitting || launchBlockedReason !== null}
             >
-              {submitting ? "Creating Agent..." : "New Agent"}
+              {registrationOnly
+                ? (submitting ? "Registering Agent..." : "Register Agent")
+                : (submitting ? "Creating Agent..." : "New Agent")}
             </button>
           </div>
         </form>
