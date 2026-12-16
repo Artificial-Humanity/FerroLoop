@@ -116,6 +116,137 @@ fn ferro_reopens_and_prunes_markers() {
     marker_lifecycle(|path| FerroStore::open(path).unwrap());
 }
 
+fn retained_id_preserves_delivery(store: &impl MessageStore) {
+    let (message, receipts) = store.send_wire_awaiting_daemon(args(1, "bea")).unwrap();
+    let replacement = args(1, "cy");
+    // Try to replace the envelope both before and after the original claim.
+    for can_claim in [true, false] {
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        for result in [
+            store.send_wire(replacement.clone()),
+            store.send_wire_awaiting_daemon(replacement.clone()),
+            store.send_wire_recover_hosted(replacement.clone(), At::from_unix_millis(12)),
+        ] {
+            assert!(matches!(
+                result,
+                Err(StoreError::AlreadyExists(id)) if &id == message.id.iri()
+            ));
+        }
+        assert!(
+            store
+                .send_wire_once_awaiting_daemon(replacement.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.wire_messages_after(0).unwrap(),
+            [(1, message.clone())]
+        );
+        assert_eq!(
+            store.wire_receipts_after(0).unwrap(),
+            [(1, receipts[0].clone())]
+        );
+        assert_eq!(store.list_wire_receipts(&message.id).unwrap(), receipts);
+        assert_eq!(store.list_wire_delivery_admissions().unwrap(), admissions);
+        assert_eq!(store.claim_wire_delivery(&receipts[0]).unwrap(), can_claim);
+        assert!(
+            store
+                .wire_guarded_delivery_messages(&[&message.id])
+                .unwrap()
+                .contains(&message.id)
+        );
+    }
+}
+
+#[test]
+fn redb_rejects_retained_ids_across_send_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    retained_id_preserves_delivery(&RedbStore::open(&dir.path().join("wire.redb")).unwrap());
+}
+
+#[test]
+fn ferro_rejects_retained_ids_across_send_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    retained_id_preserves_delivery(&FerroStore::open(dir.path().join("wire.fls")).unwrap());
+}
+
+fn stale_receipt_after_prune(store: &impl MessageStore) {
+    let mut send = args(1, "bea");
+    let (message, old) = store.send_wire_awaiting_daemon(send.clone()).unwrap();
+    store
+        .update_wire_receipt(
+            &message.id,
+            "bea",
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(11),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.prune_wire(At::from_unix_millis(12)).unwrap(), 1);
+
+    send.at = At::from_unix_millis(13);
+    let (_, current) = store.send_wire_awaiting_daemon(send).unwrap();
+    assert!(!store.claim_wire_delivery(&old[0]).unwrap());
+    assert!(store.claim_wire_delivery(&current[0]).unwrap());
+}
+
+#[test]
+fn redb_rejects_a_stale_receipt_after_reinsertion() {
+    let dir = tempfile::tempdir().unwrap();
+    stale_receipt_after_prune(&RedbStore::open(&dir.path().join("wire.redb")).unwrap());
+}
+
+#[test]
+fn ferro_rejects_a_stale_receipt_after_reinsertion() {
+    let dir = tempfile::tempdir().unwrap();
+    stale_receipt_after_prune(&FerroStore::open(dir.path().join("wire.fls")).unwrap());
+}
+
+fn compete<T: Send>(operation: impl Fn() -> T + Sync) -> [T; 2] {
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let workers = [(); 2].map(|_| {
+            scope.spawn(|| {
+                start.wait();
+                operation()
+            })
+        });
+        workers.map(|worker| worker.join().unwrap())
+    })
+}
+
+fn concurrent_send_and_claim(store: &(impl MessageStore + Sync)) {
+    let [first, second] = compete(|| {
+        store
+            .send_wire_once_awaiting_daemon(args(1, "bea"))
+            .unwrap()
+    });
+    assert_ne!(first.is_some(), second.is_some());
+    let (message, receipts) = first.or(second).unwrap();
+    assert_eq!(store.wire_messages_after(0).unwrap(), [(1, message)]);
+    assert_eq!(
+        store.wire_receipts_after(0).unwrap(),
+        [(1, receipts[0].clone())]
+    );
+
+    let [first, second] = compete(|| store.claim_wire_delivery(&receipts[0]).unwrap());
+    assert_ne!(first, second);
+    assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+}
+
+#[test]
+fn redb_concurrent_send_once_and_claim_each_have_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    concurrent_send_and_claim(&RedbStore::open(&dir.path().join("wire.redb")).unwrap());
+}
+
+#[test]
+fn ferro_concurrent_send_once_and_claim_each_have_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    concurrent_send_and_claim(&FerroStore::open(dir.path().join("wire.fls")).unwrap());
+}
+
 #[test]
 fn on_disk_ferro_meets_the_message_store_contract() {
     fl_core::conformance::message_store(|| {

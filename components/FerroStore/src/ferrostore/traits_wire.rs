@@ -174,16 +174,17 @@ impl FerroStore {
         prepared: PreparedWireSend,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
         self.with_write(|txn| {
-            if let Some(id) = prepared.once_id()
-                && txn.get(WIRE_MESSAGES, id.as_str()).is_some()
-            {
+            let Some(id) =
+                prepared.new_message_id(|id| Ok(txn.get(WIRE_MESSAGES, id).is_some()))?
+            else {
                 return Ok(None);
-            }
+            };
             let ResolvedWireSend {
                 message,
                 receipts,
                 marker,
             } = prepared.resolve(
+                id,
                 &doc::scan_json::<AgentRecord>(txn, AGENTS)?,
                 &doc::scan_json::<AreaRecord>(txn, AREAS)?,
                 |id| doc::get_json(txn, WIRE_MESSAGES, id.as_str()),

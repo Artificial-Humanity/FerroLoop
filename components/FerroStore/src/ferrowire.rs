@@ -84,15 +84,28 @@ impl PreparedWireSend {
         Ok(Self { args, mode })
     }
 
-    pub fn once_id(&self) -> Option<&MessageId> {
-        self.args
-            .id
-            .as_ref()
-            .filter(|_| matches!(self.mode, SendMode::Once))
+    /// Check the ID in the inserting transaction, before resolving a retry's
+    /// parent or recipients. Only send-once treats a retained ID as a no-op.
+    pub fn new_message_id(
+        &self,
+        is_retained: impl FnOnce(&str) -> Result<bool, StoreError>,
+    ) -> Result<Option<MessageId>, StoreError> {
+        let id = match &self.args.id {
+            Some(id) => id.clone(),
+            None => MessageId(mint()?),
+        };
+        if !is_retained(id.as_str())? {
+            Ok(Some(id))
+        } else if matches!(self.mode, SendMode::Once) {
+            Ok(None)
+        } else {
+            Err(StoreError::AlreadyExists(id.iri().clone()))
+        }
     }
 
     pub fn resolve(
         &self,
+        id: MessageId,
         agents: &[AgentRecord],
         areas: &[AreaRecord],
         load_parent: impl FnOnce(&MessageId) -> Result<Option<WireMessage>, StoreError>,
@@ -119,10 +132,6 @@ impl PreparedWireSend {
             None => (None, None),
         };
         check_group_address(&args.to, areas).map_err(StoreError::InvalidState)?;
-        let id = match &args.id {
-            Some(id) => id.clone(),
-            None => MessageId(mint()?),
-        };
         let sender_id = args.sender_id.clone().or_else(|| {
             agents
                 .iter()
@@ -206,8 +215,8 @@ impl PreparedWireSend {
 }
 
 /// Check the exact inbox row and the admission read by this write transaction.
-/// A legacy peer claim also requires its original, unchanged receipt and a
-/// matching claim history. It cannot consume a daemon admission.
+/// A legacy peer claim also requires a matching claim history and cannot
+/// consume a daemon admission.
 pub(crate) struct DeliveryState {
     pub current: Option<DeliveryReceipt>,
     pub hosted: Option<HostedDeliveryAdmission>,
@@ -227,13 +236,7 @@ impl DeliveryState {
         let legacy = guard.legacy_external_claim();
         if self.inbox_only
             || !receipt.is_unattempted()
-            || !self.current.as_ref().is_some_and(|row| {
-                row.message_id == receipt.message_id
-                    && row.recipient_id == receipt.recipient_id
-                    && row.recipient_name == receipt.recipient_name
-                    && row.is_unattempted()
-                    && (legacy.is_none() || row == receipt)
-            })
+            || self.current.as_ref() != Some(receipt)
             || self.claimed != legacy.unwrap_or(false)
             || self
                 .hosted
@@ -770,21 +773,23 @@ impl RedbStore {
         prepared: PreparedWireSend,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
-        if let Some(id) = prepared.once_id()
-            && tx
+        let Some(id) = prepared.new_message_id(|id| {
+            Ok(tx
                 .open_table(WIRE_MESSAGES)
                 .map_err(backend)?
-                .get(id.as_str())
+                .get(id)
                 .map_err(backend)?
-                .is_some()
-        {
+                .is_some())
+        })?
+        else {
             return Ok(None);
-        }
+        };
         let ResolvedWireSend {
             message,
             receipts,
             marker,
         } = prepared.resolve(
+            id,
             &self.all_agents_in_wtx(&tx)?,
             &self.all_areas_in_wtx(&tx)?,
             |id| json_at(&tx.open_table(WIRE_MESSAGES).map_err(backend)?, id.iri()),
