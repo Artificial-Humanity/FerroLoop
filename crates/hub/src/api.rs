@@ -109,8 +109,7 @@ use crate::nodes::{
 use crate::operators;
 use crate::records;
 use crate::session_actions::{
-    self, METHOD_OPERATOR_PROMPT, METHOD_OVERRIDE_ONLY, METHOD_STORED, ModelOverride,
-    ModelOverrideKey, route_vendor,
+    self, METHOD_OPERATOR_PROMPT, METHOD_OVERRIDE_ONLY, METHOD_STORED, ModelOverride, route_vendor,
 };
 use crate::settings;
 pub use crate::{HubState, QueuedOperatorPrompt, SavedPromptAttachment};
@@ -10414,6 +10413,16 @@ pub(crate) fn handle_post_session_model_with(
     } else {
         None
     };
+    // Publish in the same order as the record writes. Delivery can block, fail or
+    // finish after another write, and must never republish an older choice.
+    if let Some(record) = &persisted_record {
+        state.model_overrides_for(&sessions).replace_hosted(
+            &record.vendor,
+            &record.persona,
+            settings_model_session(&sessions, matched, Some(record)).map(|s| s.id.as_str()),
+            Some(ModelOverride::new(model.clone(), thinking_level.clone())),
+        );
+    }
     drop(store);
     let busy = matches!(route, Some(fl_wire::identity::VendorRoute::Claude { .. }))
         && state.is_session_busy_released(&canonical_id);
@@ -10433,22 +10442,16 @@ pub(crate) fn handle_post_session_model_with(
     let persisted = persisted_record.is_some();
     // A recordless choice exists only if the model command actually reached the CLI.
     // A failed effort command must not be shown as an applied effort.
-    if persisted || model_applied {
-        let override_effort = if persisted || live_status == "applied" {
-            thinking_level.clone()
+    if !persisted && model_applied {
+        let override_effort = thinking_level.clone().filter(|_| live_status == "applied");
+        let choice = ModelOverride::new(model.clone(), override_effort);
+        if let Some(session) = matched {
+            state
+                .model_overrides_for(&sessions)
+                .set_native(&session.id, choice);
         } else {
-            None
-        };
-        let key = match settings_model_session(&sessions, matched, hosted.as_ref()) {
-            Some(s) => ModelOverrideKey::Id(s.id.clone()),
-            None => {
-                let name = hosted.as_ref().map_or(trimmed, |r| r.persona.as_str());
-                ModelOverrideKey::Persona(name.to_ascii_lowercase())
-            }
-        };
-        state
-            .model_overrides_for(&sessions)
-            .insert(key, ModelOverride::new(model.clone(), override_effort));
+            state.set_session_model_override(&trimmed.to_ascii_lowercase(), choice);
+        }
     }
     // These launch adapters pass both the stored model and effort on restart.
     let restart_applies = persisted_record
@@ -10596,15 +10599,11 @@ fn handle_post_session_context_window(
                 )
             })
             .flatten();
-        // Without a native session the saved Grok model is authoritative.
-        // A persona fallback can still hold the choice from spin-up.
         let model = live_model
             .or_else(|| {
-                let key = ModelOverrideKey::Id(session?.id.clone());
                 state
                     .model_overrides_for(&sessions)
-                    .get(&key)
-                    .map(|o| o.model.clone())
+                    .model_for(session, hosted.as_ref())
             })
             .or_else(|| hosted.as_ref().and_then(|r| r.model.clone()));
         if let Err(why) = crate::context_window::validate_context_window(
@@ -10831,6 +10830,13 @@ fn handle_post_session_spin_up(
     }
     let persona = payload.persona.clone();
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
+        // A pending public key spelling this persona could be another route's
+        // exact ID. Resolve it before the launch can change discovery.
+        let sessions = if state.model_overrides().has_pending(&persona) {
+            lookup_sessions(&load_discovery_snapshot(state), state.route_files())
+        } else {
+            Vec::new()
+        };
         let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
         let assignments = lifecycle::protect_hosted_launch(&store)?;
@@ -10847,18 +10853,19 @@ fn handle_post_session_spin_up(
             &payload,
             authority.actor_name(),
             caller,
+            |out| {
+                state.model_overrides_for(&sessions).replace_hosted(
+                    &out.vendor,
+                    &out.persona,
+                    None,
+                    out.model
+                        .as_ref()
+                        .map(|model| ModelOverride::new(model.clone(), out.thinking_level.clone())),
+                );
+            },
         )
     }) {
         Ok(out) => {
-            // Show the chosen model and level before the first transcript turn reports them.
-            // The override needs a model: a level alone has nothing to overlay.
-            state.replace_hosted_model_override(
-                &out.session_id,
-                &out.persona,
-                out.model
-                    .as_ref()
-                    .map(|model| ModelOverride::new(model.clone(), out.thinking_level.clone())),
-            );
             let data = serde_json::to_value(&out).unwrap_or_default();
             state.broadcast("sessions", "session.spun_up", data.clone());
             HttpResponse::json(200, data)
@@ -11292,7 +11299,7 @@ pub(crate) fn run_remodel(
             restored_session_id,
         }) => {
             if restored_session_id.is_some() {
-                state.model_overrides().extend(cleared_overrides);
+                state.model_overrides().restore(cleared_overrides);
             }
             let data = json!({
                 "session_id": target.session_id,
@@ -11343,9 +11350,10 @@ pub(crate) fn run_remodel(
             for key in [&out.previous_session_id, &out.session_id, &out.persona] {
                 state.clear_legacy_session_prompt_queue(key);
             }
-            state.replace_hosted_model_override(
-                &out.session_id,
+            state.model_overrides().replace_hosted(
+                &out.vendor,
                 &out.persona,
+                None,
                 out.model
                     .as_ref()
                     .map(|model| ModelOverride::new(model.clone(), out.thinking_level.clone())),

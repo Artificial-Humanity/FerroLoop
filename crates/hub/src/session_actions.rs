@@ -35,27 +35,23 @@ pub const METHOD_STORED: &str = "stored";
 /// A live (model, thinking level) pair as discovery reported it for a session.
 type LivePair = (Option<String>, Option<String>);
 
-/// A discovered ID and a persona with the same spelling can own different choices.
+/// A native ID and a hosted persona with the same spelling can own different choices.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ModelOverrideKey {
     Id(String),
-    Persona(String),
+    Hosted(String),
     /// The public string setter can run before discovery knows which kind of key it got.
     Unqualified(String),
 }
 
 impl ModelOverrideKey {
-    /// Before a native ID is known, discovery can match the hosted ID or the persona.
-    pub(crate) fn hosted(session_id: &str, persona: &str) -> [Self; 2] {
-        [
-            Self::Persona(persona.to_ascii_lowercase()),
-            Self::Id(session_id.to_owned()),
-        ]
+    pub(crate) fn hosted(vendor: &str, persona: &str) -> Self {
+        Self::Hosted(format!("{vendor}:{}", persona.to_ascii_lowercase()))
     }
 
-    /// Bind a string key once. An exact ID must never become a persona fallback
+    /// Bind a public choice once. An exact ID must never become a persona fallback
     /// when the session later disappears from discovery.
-    pub(crate) fn resolve(&self, sessions: &[DiscoveredSessionSummary]) -> Option<Self> {
+    fn resolve(&self, sessions: &[DiscoveredSessionSummary]) -> Option<Self> {
         let Self::Unqualified(key) = self else {
             return None;
         };
@@ -67,8 +63,228 @@ impl ModelOverrideKey {
                 .as_ref()
                 .is_some_and(|name| name.to_ascii_lowercase() == *key)
         });
-        matches.next()?;
-        matches.next().is_none().then(|| Self::Persona(key.clone()))
+        let session = matches.next()?;
+        matches
+            .next()
+            .is_none()
+            .then(|| Self::Id(session.id.clone()))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PublishedModel {
+    order: u64,
+    choice: ModelOverride,
+    // The last known native alias of a hosted slot, even when its route is absent.
+    native_id: Option<String>,
+}
+
+/// Persisted settings have one slot per vendor and persona, independent of discovery.
+/// An exact public choice can predate the first sighting of its route. Compare the
+/// original publication order when discovery finally connects the two keys.
+#[derive(Debug, Default)]
+pub(crate) struct ModelOverrides {
+    order: u64,
+    choices: BTreeMap<ModelOverrideKey, PublishedModel>,
+}
+
+impl ModelOverrides {
+    fn publish(&mut self, key: ModelOverrideKey, choice: ModelOverride, native_id: Option<String>) {
+        self.order += 1;
+        self.choices.insert(
+            key,
+            PublishedModel {
+                order: self.order,
+                choice,
+                native_id,
+            },
+        );
+    }
+
+    pub(crate) fn set(&mut self, key: &str, choice: ModelOverride) {
+        let id = ModelOverrideKey::Id(key.to_owned());
+        let target = if self.choices.contains_key(&id) {
+            id
+        } else {
+            ModelOverrideKey::Unqualified(key.to_owned())
+        };
+        self.publish(target, choice, None);
+    }
+
+    pub(crate) fn set_native(&mut self, id: &str, choice: ModelOverride) {
+        self.publish(ModelOverrideKey::Id(id.to_owned()), choice, None);
+    }
+
+    pub(crate) fn has_pending(&self, persona: &str) -> bool {
+        self.choices.contains_key(&ModelOverrideKey::Unqualified(
+            persona.trim().to_ascii_lowercase(),
+        ))
+    }
+
+    pub(crate) fn replace_hosted(
+        &mut self,
+        vendor: &str,
+        persona: &str,
+        native: Option<&str>,
+        choice: Option<ModelOverride>,
+    ) {
+        let key = ModelOverrideKey::hosted(vendor, persona);
+        let previous = self.choices.remove(&key).and_then(|entry| entry.native_id);
+        let native = native.map(str::to_owned).or(previous);
+        if let Some(id) = &native {
+            self.choices.remove(&ModelOverrideKey::Id(id.clone()));
+            self.choices
+                .remove(&ModelOverrideKey::Unqualified(id.clone()));
+        }
+        self.choices
+            .remove(&ModelOverrideKey::Unqualified(persona.to_ascii_lowercase()));
+        self.choices.remove(&ModelOverrideKey::Unqualified(format!(
+            "{vendor}:{persona}"
+        )));
+        if let Some(choice) = choice {
+            self.publish(key, choice, native);
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, sessions: &[DiscoveredSessionSummary]) {
+        if self.choices.is_empty() {
+            return;
+        }
+        for session in sessions {
+            if let Some(name) = &session.persona
+                && let Some(entry) = self
+                    .choices
+                    .get_mut(&ModelOverrideKey::hosted(&session.adapter, name))
+            {
+                entry.native_id = Some(session.id.clone());
+            }
+        }
+        let resolved: Vec<_> = self
+            .choices
+            .keys()
+            .filter_map(|key| key.resolve(sessions).map(|typed| (key.clone(), typed)))
+            .collect();
+        for (key, typed) in resolved {
+            if let Some(choice) = self.choices.remove(&key)
+                && self
+                    .choices
+                    .get(&typed)
+                    .is_none_or(|old| old.order < choice.order)
+            {
+                self.choices.insert(typed, choice);
+            }
+        }
+    }
+
+    fn by_persona(&self, name: &str) -> Option<&ModelOverrideKey> {
+        let mut matches = self.choices.keys().filter(|key| {
+            matches!(key, ModelOverrideKey::Hosted(id)
+                if id.split_once(':').is_some_and(|(_, persona)| persona == name))
+        });
+        let key = matches.next()?;
+        matches.next().is_none().then_some(key)
+    }
+
+    // A temporarily missing route can still have an exact choice made since
+    // the last hosted write. Only use the alias already bound by discovery.
+    fn hosted_choice(&self, key: &ModelOverrideKey) -> Option<&PublishedModel> {
+        let hosted = self.choices.get(key)?;
+        let native = hosted
+            .native_id
+            .as_ref()
+            .and_then(|id| self.choices.get(&ModelOverrideKey::Id(id.clone())));
+        Some(
+            native
+                .filter(|entry| entry.order > hosted.order)
+                .unwrap_or(hosted),
+        )
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&ModelOverride> {
+        self.choices
+            .get(&ModelOverrideKey::Id(key.to_owned()))
+            .or_else(|| {
+                self.choices
+                    .get(&ModelOverrideKey::Unqualified(key.to_owned()))
+            })
+            .or_else(|| {
+                self.choices
+                    .values()
+                    .find(|entry| entry.native_id.as_deref() == Some(key))
+            })
+            .or_else(|| self.hosted_choice(&ModelOverrideKey::Hosted(key.to_owned())))
+            .or_else(|| self.hosted_choice(self.by_persona(key)?))
+            .map(|entry| &entry.choice)
+    }
+
+    pub(crate) fn take(&mut self, key: &str) -> Vec<(ModelOverrideKey, PublishedModel)> {
+        let mut keys = vec![
+            ModelOverrideKey::Id(key.to_owned()),
+            ModelOverrideKey::Unqualified(key.to_owned()),
+            ModelOverrideKey::Hosted(key.to_owned()),
+        ];
+        if let Some(hosted) = self.by_persona(&key.to_ascii_lowercase()) {
+            keys.push(hosted.clone());
+        }
+        keys.into_iter()
+            .filter_map(|k| self.choices.remove_entry(&k))
+            .collect()
+    }
+
+    pub(crate) fn restore(&mut self, choices: Vec<(ModelOverrideKey, PublishedModel)>) {
+        self.choices.extend(choices);
+    }
+
+    /// The same selector drives both the session list and the window check.
+    fn keys_for(
+        &mut self,
+        session: &DiscoveredSessionSummary,
+        allow_hosted: bool,
+    ) -> (Option<ModelOverrideKey>, Option<ModelOverrideKey>) {
+        let id = ModelOverrideKey::Id(session.id.clone());
+        let hosted = session
+            .persona
+            .as_deref()
+            .filter(|_| allow_hosted)
+            .and_then(|name| {
+                // Webhooks carry no vendor identity. Keep the unique persona fallback.
+                if session.adapter == "webhook" {
+                    self.by_persona(&name.to_ascii_lowercase()).cloned()
+                } else {
+                    let key = ModelOverrideKey::hosted(&session.adapter, name);
+                    self.choices.contains_key(&key).then_some(key)
+                }
+            });
+        if let Some(key) = &hosted
+            && let Some(native) = self.choices.get(&id)
+            && native.order < self.choices[key].order
+        {
+            self.choices.remove(&id);
+        }
+        (self.choices.contains_key(&id).then_some(id), hosted)
+    }
+
+    pub(crate) fn model_for(
+        &mut self,
+        session: Option<&DiscoveredSessionSummary>,
+        record: Option<&crate::lifecycle::HostedSessionRecord>,
+    ) -> Option<String> {
+        let selected = if let Some(session) = session {
+            let (id, hosted) = self.keys_for(session, record.is_some());
+            self.choices.get(&id.or(hosted)?)?
+        } else {
+            let record = record?;
+            self.hosted_choice(&ModelOverrideKey::hosted(&record.vendor, &record.persona))?
+        };
+        Some(selected.choice.model.clone())
+    }
+
+    pub(crate) fn apply(&mut self, sessions: &mut [DiscoveredSessionSummary]) {
+        if self.choices.is_empty() {
+            return;
+        }
+        let keys = sessions.iter().map(|s| self.keys_for(s, true)).collect();
+        apply_model_overrides_by(sessions, &mut self.choices, keys, |entry| &mut entry.choice);
     }
 }
 
@@ -179,16 +395,6 @@ pub fn apply_model_overrides(
     sessions: &mut [DiscoveredSessionSummary],
     overrides: &mut BTreeMap<String, ModelOverride>,
 ) {
-    apply_model_overrides_by(sessions, overrides, |id| id, |name| name);
-}
-
-/// Share the overlay and supersession rules with callers of the string-keyed API.
-pub(crate) fn apply_model_overrides_by<K: Ord + Clone>(
-    sessions: &mut [DiscoveredSessionSummary],
-    overrides: &mut BTreeMap<K, ModelOverride>,
-    id_key: fn(String) -> K,
-    persona_key: fn(String) -> K,
-) {
     if overrides.is_empty() {
         return;
     }
@@ -197,17 +403,24 @@ pub(crate) fn apply_model_overrides_by<K: Ord + Clone>(
     let keys: Vec<_> = sessions
         .iter()
         .map(|session| {
-            let id = id_key(session.id.clone());
-            let persona = session
-                .persona
-                .as_ref()
-                .map(|s| persona_key(s.to_ascii_lowercase()));
+            let id = session.id.clone();
+            let persona = session.persona.as_ref().map(|s| s.to_ascii_lowercase());
             (
                 overrides.contains_key(&id).then_some(id),
                 persona.filter(|key| overrides.contains_key(key)),
             )
         })
         .collect();
+    apply_model_overrides_by(sessions, overrides, keys, |choice| choice);
+}
+
+/// Share the overlay and supersession rules with callers of the string-keyed API.
+fn apply_model_overrides_by<K: Ord + Clone, V>(
+    sessions: &mut [DiscoveredSessionSummary],
+    overrides: &mut BTreeMap<K, V>,
+    keys: Vec<(Option<K>, Option<K>)>,
+    choice_of: fn(&mut V) -> &mut ModelOverride,
+) {
     // A persona key is shadowed by the id key of every session that has both. When that id key
     // is dropped the persona key goes with it, unless another session in this call has no id
     // key of its own and so relies on the persona key. Decided before any removal, so the order
@@ -235,7 +448,7 @@ pub(crate) fn apply_model_overrides_by<K: Ord + Clone>(
             .filter(|m| !m.trim().is_empty() && !session.model_is_default);
         if !decided.contains_key(&key)
             && let Some(live_model) = live_model
-            && let Some(over) = overrides.get_mut(&key)
+            && let Some(over) = overrides.get_mut(&key).map(choice_of)
         {
             let live: LivePair = (Some(live_model.to_string()), session.thinking_level.clone());
             let keep = match over.baseline.clone() {
@@ -266,7 +479,8 @@ pub(crate) fn apply_model_overrides_by<K: Ord + Clone>(
             Some(choice) => choice.clone(),
             // No session of this override reported a model yet: overlay it untouched.
             None => overrides
-                .get(&key)
+                .get_mut(&key)
+                .map(choice_of)
                 .map(|over| (over.model.clone(), over.thinking_level.clone())),
         };
         if let Some((model, thinking_level)) = choice {

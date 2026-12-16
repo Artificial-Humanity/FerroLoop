@@ -649,6 +649,115 @@ fn grok_sessions_with_colliding_names(tmp: &TempDir, zoe_model: &str) -> HubStat
     state
 }
 
+fn listed_model(state: &HubState, id: &str) -> Value {
+    let listed = send(state, "GET", "/api/v1/sessions", OWNER, None);
+    assert_eq!(listed.status, 200);
+    json_of(&listed)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap()["model"]
+        .clone()
+}
+
+fn remove_zoe_route(tmp: &TempDir) {
+    let path = tmp.path().join(".cache/agent-bus/routes.json");
+    let mut routes = fl_wire::identity::RouteTable::load(Some(&path));
+    routes.entries.remove("zoe").unwrap();
+    routes.save(Some(&path)).unwrap();
+}
+
+fn assert_large_window_refused(state: &HubState) {
+    let refused = set_window(
+        state,
+        OWNER,
+        "grok:zoe",
+        &json!({"context_window": 500_000}),
+    );
+    assert_eq!(refused.status, 400, "{}", json_of(&refused));
+    assert!(error_of(&refused).contains("grok-y"));
+    assert!(record(state, "grok:zoe").get("context_window").is_none());
+}
+
+#[test]
+fn record_only_model_write_survives_native_route_rediscovery() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    let choose = |model: &str| {
+        let response = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/grok:zoe/model",
+            OWNER,
+            Some(&json!({"model": model})),
+        );
+        assert_eq!(response.status, 200, "{}", error_of(&response));
+        assert_eq!(record(&state, "grok:zoe")["model"], model);
+    };
+    choose("grok-x");
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    remove_zoe_route(&tmp);
+    choose("grok-y");
+
+    install_grok_route(&tmp, "zoe", "ada");
+    assert_large_window_refused(&state);
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+}
+
+#[test]
+fn public_persona_model_decides_both_summary_and_window() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    state.set_session_model_override(
+        "zoe",
+        crate::session_actions::ModelOverride::new("grok-y".into(), None),
+    );
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+    assert_large_window_refused(&state);
+    assert_eq!(record(&state, "grok:zoe")["model"], "grok-x");
+    remove_zoe_route(&tmp);
+    assert_large_window_refused(&state);
+    assert_eq!(state.session_model_override("zoe").unwrap().model, "grok-y");
+}
+
+#[test]
+fn spin_up_supersedes_a_pending_persona_model() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    install_grok_route(&tmp, "ada", "gk-ada");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+}
+
+#[test]
+fn spin_up_preserves_a_pending_exact_id_on_another_route() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    // No intervening GET has bound the public key to Zoe's native ID.
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+}
+
 #[test]
 fn colliding_native_id_keeps_the_window_on_the_selected_personas_record() {
     let _lock = crate::TMUX_ENV_LOCK
@@ -706,10 +815,7 @@ fn qualified_and_native_windows_use_the_same_latest_model() {
     assert!(record(&state, "grok:zoe").get("context_window").is_none());
 
     // The saved choice still applies when discovery loses Zoe's route.
-    let path = tmp.path().join(".cache/agent-bus/routes.json");
-    let mut routes = fl_wire::identity::RouteTable::load(Some(&path));
-    routes.entries.remove("zoe");
-    routes.save(Some(&path)).unwrap();
+    remove_zoe_route(&tmp);
     let refused = large("grok:zoe");
     assert_eq!(refused.status, 400);
     assert!(error_of(&refused).contains("grok-y"));
@@ -754,6 +860,7 @@ fn colliding_native_id_keeps_the_model_on_the_selected_summary() {
     assert_eq!(json_of(&response)["record_id"], "grok:zoe");
     assert_eq!(record(&state, "grok:zoe")["model"], "grok-x");
     assert_eq!(record(&state, "grok:ada")["model"], "grok-y");
+    assert_eq!(state.session_model_override("ada").unwrap().model, "grok-x");
 
     let check_summaries = || {
         let listed = send(&state, "GET", "/api/v1/sessions", OWNER, None);

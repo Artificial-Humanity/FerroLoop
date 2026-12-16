@@ -8519,6 +8519,7 @@ pub(crate) fn spin_up_http_fenced<S, G, F>(
     req: &SpinUpRequest,
     by: &str,
     caller: Caller,
+    publish: impl Fn(&SpinUpResponse),
 ) -> Result<SpinUpResponse, LifecycleError>
 where
     S: AgentRegistry + StateStore + Catalog + MessageStore,
@@ -8533,14 +8534,14 @@ where
         by,
         caller,
         LaunchAuth::Observe,
-        SpinUpOrigin::Http,
+        SpinUpOrigin::Http(&publish),
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpinUpOrigin {
+#[derive(Clone, Copy)]
+enum SpinUpOrigin<'a> {
     Direct,
-    Http,
+    Http(&'a dyn Fn(&SpinUpResponse)),
     Remodel,
 }
 
@@ -8579,7 +8580,7 @@ fn spin_up_fenced_with_origin<S, G, F>(
     by: &str,
     caller: Caller,
     launch_auth: LaunchAuth<'_>,
-    origin: SpinUpOrigin,
+    origin: SpinUpOrigin<'_>,
 ) -> Result<SpinUpResponse, LifecycleError>
 where
     S: AgentRegistry + StateStore + Catalog + MessageStore,
@@ -8649,7 +8650,7 @@ where
             && (record.status == STATUS_DECOMMISSIONING
                 || !v.hosted
                 || !env.spawn_runtime
-                || origin == SpinUpOrigin::Remodel
+                || matches!(origin, SpinUpOrigin::Remodel)
                 || !codex_supervisor(&v.vendor, &v.role))
         {
             return Err(LifecycleError::Conflict(
@@ -8776,7 +8777,7 @@ where
 
     let native_supervisor = v.hosted
         && env.spawn_runtime
-        && origin != SpinUpOrigin::Remodel
+        && !matches!(origin, SpinUpOrigin::Remodel)
         && codex_supervisor(&v.vendor, &v.role);
     let incumbent = if native_supervisor {
         store.agent_by_name(&v.persona)?
@@ -8843,7 +8844,7 @@ where
             let mut sid = (v.vendor == "claude").then(|| uuid::Uuid::now_v7().to_string());
             let spec = if has_runtime && v.hosted && env.spawn_runtime {
                 env.runtime.preflight_spawn(&session_id)?;
-                let options = if origin == SpinUpOrigin::Http {
+                let options = if matches!(origin, SpinUpOrigin::Http(_)) {
                     validated_options
                 } else {
                     launch_options_for(env, &v.vendor, &v.permission)?
@@ -8851,7 +8852,7 @@ where
 
                 if will_spawn
                     && codex_supervisor(&v.vendor, &v.role)
-                    && origin != SpinUpOrigin::Remodel
+                    && !matches!(origin, SpinUpOrigin::Remodel)
                 {
                     check_registration(store, &v, OwnAgent::AsIs, policy)?;
                     // Native transfer keeps the prior route for rollback. Capture its exact
@@ -8914,7 +8915,7 @@ where
                 )?;
                 if let Some(mut prepared) = prepared {
                     if admission == NativeSpawnAdmission::RuntimeDefault
-                        && origin != SpinUpOrigin::Remodel
+                        && !matches!(origin, SpinUpOrigin::Remodel)
                         && let Some(adapter) = prepared.implicit_binary
                         && let Some(target) = tmux_target.as_deref()
                     {
@@ -9409,7 +9410,7 @@ where
         }
     }
 
-    Ok(SpinUpResponse {
+    let response = SpinUpResponse {
         warnings,
         runtime_spawned: spawned,
         session_id,
@@ -9431,7 +9432,13 @@ where
         context_window: v.context_window,
         posture: v.posture,
         permission_receipts: v.permission_receipts,
-    })
+    };
+    // Publish a successful HTTP launch before releasing the final store guard.
+    // A subsequent settings write must win even if the HTTP responses race.
+    if let SpinUpOrigin::Http(publish) = origin {
+        publish(&response);
+    }
+    Ok(response)
 }
 
 /// Decommission phase named by the request body.

@@ -78,7 +78,7 @@ use fl_exec::stamp;
 use fl_store::AnyStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use session_actions::{ModelOverride, ModelOverrideKey};
+use session_actions::{ModelOverride, ModelOverrideKey, ModelOverrides, PublishedModel};
 use tokio::sync::broadcast;
 
 pub use api::{
@@ -1164,7 +1164,7 @@ pub struct HubState {
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
     pub(crate) queue_epoch: uuid::Uuid,
-    model_overrides: Arc<Mutex<BTreeMap<ModelOverrideKey, ModelOverride>>>,
+    model_overrides: Arc<Mutex<ModelOverrides>>,
     /// Login throttling and passkey challenges, in memory only.
     login_guard: Arc<operators::LoginGuard>,
     /// One runtime probe at a time, and the last result (see [`runtime_matrix::ProbeGate`]).
@@ -1347,7 +1347,7 @@ impl HubState {
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             prompt_queues: Arc::new(Mutex::new(PromptQueueState::default())),
             queue_epoch: uuid::Uuid::now_v7(),
-            model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
+            model_overrides: Arc::new(Mutex::new(ModelOverrides::default())),
             login_guard: Arc::new(operators::LoginGuard::default()),
             probe_gate: Arc::new(runtime_matrix::ProbeGate::default()),
             update_gate: Arc::new(runtime_update::UpdateGate::default()),
@@ -1431,45 +1431,14 @@ impl HubState {
     /// the vendor session itself says, and an override is dropped by
     /// [`HubState::clear_session_model_override`] when its session is cleared, reforged,
     /// spun up again or torn down. `GET /api/v1/sessions` overlays it on every summary.
-    pub fn set_session_model_override(
-        &self,
-        session_id: &str,
-        model_override: session_actions::ModelOverride,
-    ) {
-        let mut overrides = self.model_overrides();
-        let id = ModelOverrideKey::Id(session_id.to_owned());
-        let key = if overrides.contains_key(&id) {
-            id
-        } else {
-            ModelOverrideKey::Unqualified(session_id.to_owned())
-        };
-        overrides.insert(key, model_override);
+    pub fn set_session_model_override(&self, session_id: &str, model_override: ModelOverride) {
+        self.model_overrides().set(session_id, model_override);
     }
 
-    fn model_overrides(
-        &self,
-    ) -> std::sync::MutexGuard<'_, BTreeMap<ModelOverrideKey, ModelOverride>> {
+    fn model_overrides(&self) -> std::sync::MutexGuard<'_, ModelOverrides> {
         self.model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Replace only this hosted run's keys. Its persona can spell another session's ID.
-    fn replace_hosted_model_override(
-        &self,
-        session_id: &str,
-        persona: &str,
-        choice: Option<ModelOverride>,
-    ) {
-        let mut guard = self.model_overrides();
-        guard.remove(&ModelOverrideKey::Unqualified(session_id.to_owned()));
-        for key in ModelOverrideKey::hosted(session_id, persona) {
-            if let Some(model) = &choice {
-                guard.insert(key, model.clone());
-            } else {
-                guard.remove(&key);
-            }
-        }
     }
 
     /// Drop the override recorded under `key`, or under its lowercased form (the persona key).
@@ -1479,45 +1448,21 @@ impl HubState {
         self.take_model_overrides(key);
     }
 
-    // Preserve the key kind if a failed remodel must restore the previous run.
-    fn take_model_overrides(&self, key: &str) -> Vec<(ModelOverrideKey, ModelOverride)> {
-        let mut guard = self.model_overrides();
-        [
-            ModelOverrideKey::Id(key.to_owned()),
-            ModelOverrideKey::Persona(key.to_ascii_lowercase()),
-            ModelOverrideKey::Unqualified(key.to_owned()),
-        ]
-        .into_iter()
-        .filter_map(|k| guard.remove_entry(&k))
-        .collect()
+    // Preserve the key kind and publication order if a failed remodel restores the old run.
+    fn take_model_overrides(&self, key: &str) -> Vec<(ModelOverrideKey, PublishedModel)> {
+        self.model_overrides().take(key)
     }
 
-    pub fn session_model_override(
-        &self,
-        session_id: &str,
-    ) -> Option<session_actions::ModelOverride> {
-        let guard = self.model_overrides();
-        guard
-            .get(&ModelOverrideKey::Id(session_id.to_owned()))
-            .or_else(|| guard.get(&ModelOverrideKey::Unqualified(session_id.to_owned())))
-            .or_else(|| guard.get(&ModelOverrideKey::Persona(session_id.to_owned())))
-            .cloned()
+    pub fn session_model_override(&self, session_id: &str) -> Option<ModelOverride> {
+        self.model_overrides().get(session_id).cloned()
     }
 
     fn model_overrides_for(
         &self,
         sessions: &[DiscoveredSessionSummary],
-    ) -> std::sync::MutexGuard<'_, BTreeMap<ModelOverrideKey, ModelOverride>> {
+    ) -> std::sync::MutexGuard<'_, ModelOverrides> {
         let mut guard = self.model_overrides();
-        let resolved: Vec<_> = guard
-            .keys()
-            .filter_map(|key| key.resolve(sessions).map(|typed| (key.clone(), typed)))
-            .collect();
-        for (key, typed) in resolved {
-            if let Some(choice) = guard.remove(&key) {
-                guard.insert(typed, choice);
-            }
-        }
+        guard.resolve(sessions);
         guard
     }
 
@@ -1527,13 +1472,7 @@ impl HubState {
         &self,
         mut sessions: Vec<DiscoveredSessionSummary>,
     ) -> Vec<DiscoveredSessionSummary> {
-        let mut guard = self.model_overrides_for(&sessions);
-        session_actions::apply_model_overrides_by(
-            &mut sessions,
-            &mut guard,
-            ModelOverrideKey::Id,
-            ModelOverrideKey::Persona,
-        );
+        self.model_overrides_for(&sessions).apply(&mut sessions);
         sessions
     }
 
@@ -11424,6 +11363,48 @@ mod tests {
         assert_eq!(result["live"]["status"], "failed");
         let list = call(&state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
         assert_eq!(list.json_value().unwrap()["sessions"][0]["model"], "sonnet");
+    }
+
+    #[test]
+    fn overlapping_model_writes_publish_in_record_order_before_delivery() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        install_route(
+            tmp.path(),
+            "ada",
+            fl_wire::identity::VendorRoute::Claude {
+                pid: 0,
+                session_id: "cs-ada".into(),
+                socket_path: tmp.path().join("missing.sock"),
+                key_path: None,
+            },
+        );
+        let req = HttpRequest::new("POST", "/api/v1/sessions/cs-ada/model")
+            .with_json_body(&json!({"model":"first"}));
+        let authority = auth::HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let result = crate::api::handle_post_session_model_with(
+            &state,
+            &authority,
+            "cs-ada",
+            &req,
+            lifecycle::set_hosted_session_model,
+            |_, command| {
+                assert_eq!(command, "/model first");
+                assert!(state.store_lock.try_lock().is_ok());
+                assert!(state.model_overrides.try_lock().is_ok());
+                // The native write reached disk, but its delivery has not returned.
+                set_model(&state, "claude:ada", "second");
+                Ok(())
+            },
+        );
+        assert_eq!(result.status, 200, "{}", error_text(&result));
+        assert_eq!(result.json_value().unwrap()["switched"], true);
+        let list = call(&state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
+        assert_eq!(list.json_value().unwrap()["sessions"][0]["model"], "second");
+        assert_eq!(listed_model(&state, "cs-ada"), "second");
     }
 
     fn set_model(state: &HubState, target: &str, model: &str) {

@@ -694,7 +694,15 @@ fn assert_http_spin_up_permission_snapshot(remote_control: bool) {
         LaunchPermission::axes(Posture::Auto)
     };
     let out = with_lifecycle_fence(&env, "ada", "spin-up", |env| {
-        spin_up_http_fenced(&store, || Ok(&store), env, &request, "owner", Caller::Owner)
+        spin_up_http_fenced(
+            &store,
+            || Ok(&store),
+            env,
+            &request,
+            "owner",
+            Caller::Owner,
+            |_| {},
+        )
     })
     .unwrap();
 
@@ -817,7 +825,15 @@ fn fresh_http_spin_up_keeps_validated_reviewer_when_occupied_slot_becomes_vacant
         ..runtime.fake.env(fx.home.path())
     };
     let out = with_lifecycle_fence(&env, "ada", "spin-up", |env| {
-        spin_up_http_fenced(&store, || Ok(&store), env, &request, "owner", Caller::Owner)
+        spin_up_http_fenced(
+            &store,
+            || Ok(&store),
+            env,
+            &request,
+            "owner",
+            Caller::Owner,
+            |_| {},
+        )
     })
     .unwrap();
 
