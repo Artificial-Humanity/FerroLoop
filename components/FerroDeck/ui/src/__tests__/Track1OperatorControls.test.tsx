@@ -39,10 +39,17 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
 
     it.each([
       ["grok-Native", "grok", "Native", undefined, true],
+      ["agy-Native", "antigravity", "Native", undefined, true],
       ["agy-Native", "antigravity", "Native", "Native", true],
+      ["antigravity-Native", "antigravity", "Native", undefined, false],
+      ["Native", "other", "Native", "Native", true],
+      ["other-Native", "other", "Native", undefined, false],
+      ["other-Native", "grok", "Native", "Native", false],
+      ["grok-Native", "muse", "Native", "Native", false],
       ["grok-Native", "muse", "Native", undefined, false],
       ["grok-Native", "grok", "native", undefined, false],
       ["grok-Native", "grok", "Native", "grok-Native", false],
+      ["grok-Native", "muse", "grok-Native", "grok-Native", true],
     ] as const)("checks %s against %s receipt %s with discovered ID %s", async (target, vendor, id, nativeId, accepted) => {
       const onInterruptSession = vi.fn().mockResolvedValue({
         session_id: id, vendor, method: "noop-test", interrupted: true,

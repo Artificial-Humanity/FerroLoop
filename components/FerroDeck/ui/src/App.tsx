@@ -150,6 +150,7 @@ interface PromptSelection {
   token: string | null;
   authority: HubAuthority | null;
   authGeneration: number;
+  registrationGeneration?: number;
   agentKey: string;
   explicitSession: string | null;
   sessionId: string | null;
@@ -737,12 +738,14 @@ export const App: React.FC<AppProps> = ({
   }, []);
   const editedQueueSelections = useRef(new WeakSet<PromptSelection>());
   const queueObservationRef = useRef(0);
+  const ownsAuthentication = useCallback((selection: PromptSelection) =>
+    mountedRef.current && !loggedOutRef.current && selection.client === workflowClientRef.current &&
+    selection.authority === selectionRef.current?.authority && selection.authGeneration === authGenerationRef.current &&
+    explicitAuthClientRef.current !== selection.client && selection.token === selection.client.getToken(), []);
   const ownsSelection = useCallback((selection: PromptSelection | null) =>
-    Boolean(selection && selectionRef.current === selection && mountedRef.current && !loggedOutRef.current &&
-      selection.authGeneration === authGenerationRef.current && explicitAuthClientRef.current !== selection.client &&
-      selection.token === selection.client.getToken() &&
+    Boolean(selection && selectionRef.current === selection && ownsAuthentication(selection) &&
       selection.agentKey === selectedAgentNameRef.current.trim().toLowerCase() &&
-      selection.explicitSession === selectedSessionIdRef.current), []);
+      selection.explicitSession === selectedSessionIdRef.current), [ownsAuthentication]);
   const updateQueue = useCallback((
     observation: { queue?: unknown; is_busy?: unknown },
     selection: PromptSelection | null,
@@ -1495,6 +1498,8 @@ export const App: React.FC<AppProps> = ({
     );
   }, [agents, selectedAgentName]);
 
+  // A spin-up can reuse either key before a pending teardown returns.
+  const spinUps = useRef({ generation: 0, personas: new Map<string, number>(), ids: new Map<string, number>() });
   const [spunUpByAgent, setSpunUpByAgent] = useState<
     Record<
       string,
@@ -1538,14 +1543,15 @@ export const App: React.FC<AppProps> = ({
   );
   const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
   const exactSessionId = selectedSessionId ?? activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  const registrationGeneration = exactSessionId ? spinUps.current.ids.get(exactSessionId) : undefined;
   const activeToken = apiClient.getToken();
   const priorSelection = selectionRef.current;
   if (!priorSelection || priorSelection.client !== apiClient || priorSelection.token !== activeToken ||
     priorSelection.authority !== authority || priorSelection.authGeneration !== authGenerationRef.current ||
-    priorSelection.agentKey !== activeAgentKey ||
+    priorSelection.agentKey !== activeAgentKey || priorSelection.registrationGeneration !== registrationGeneration ||
     priorSelection.explicitSession !== selectedSessionId || priorSelection.sessionId !== exactSessionId) {
     selectionRef.current = { client: apiClient, token: activeToken, authority, authGeneration: authGenerationRef.current,
-      agentKey: activeAgentKey, explicitSession: selectedSessionId, sessionId: exactSessionId };
+      agentKey: activeAgentKey, explicitSession: selectedSessionId, sessionId: exactSessionId, registrationGeneration };
   }
 
   const activeAdapter = useMemo(() => {
@@ -1945,9 +1951,13 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleSpinUpSession = async (req: SpinUpSessionRequest) => {
+    const selection = selectionRef.current;
     const res = await apiClient.spinUpSession(req);
+    if (!selection || !ownsAuthentication(selection)) return res;
+    const generation = ++spinUps.current.generation;
     const personaKey = (res.persona || req.persona || "").trim().toLowerCase();
     if (personaKey) {
+      spinUps.current.personas.set(personaKey, generation);
       setSpunUpByAgent((prev) => ({
         ...prev,
         [personaKey]: {
@@ -1966,6 +1976,7 @@ export const App: React.FC<AppProps> = ({
       setSelectedAgentName(res.persona);
     }
     if (res.session_id) {
+      spinUps.current.ids.set(res.session_id, generation);
       tornDownSessionIds.current.delete(res.session_id);
       selectedSessionIdRef.current = res.session_id;
       setSelectedSessionId(res.session_id);
@@ -1990,10 +2001,11 @@ export const App: React.FC<AppProps> = ({
 
   const handleDecommissionSession = async (mode: DecommissionMode) => {
     const targetId = sessionActionTarget();
+    const generation = spinUps.current.generation;
     const res = await apiClient.decommissionSession(targetId, mode);
-    if (!ownsSelection(actionSelection)) return res;
+    if (!actionSelection || !ownsAuthentication(actionSelection)) return res;
+    const agentKey = actionSelection.agentKey;
     if (mode === "teardown") {
-      const agentKey = activeAgentKey;
       // A native target can return the hosted vendor:persona registration.
       // Do not infer any other same-persona session from that receipt.
       const removed = new Set<string>();
@@ -2003,18 +2015,29 @@ export const App: React.FC<AppProps> = ({
           (settingsAdapter && res.session_id === `${settingsAdapter}:${agentKey}`))) {
         removed.add(res.session_id);
       }
-      for (const id of removed) tornDownSessionIds.current.add(id);
+      for (const id of removed) {
+        if ((spinUps.current.ids.get(id) ?? 0) <= generation) tornDownSessionIds.current.add(id);
+      }
       setSessions(visibleSessions);
       setRoutes(visibleSessions);
+      if ((spinUps.current.personas.get(agentKey) ?? 0) > generation) return res;
       if (agentKey) {
         tornDownPersonas.current.add(agentKey);
-        setSpunUpByAgent((prev) => {
-          const registration = prev[agentKey];
-          if (!registration?.sessionId || !removed.has(registration.sessionId)) return prev;
-          const next = { ...prev };
-          delete next[agentKey];
-          return next;
-        });
+        if (activeSpunUp?.sessionId && removed.has(activeSpunUp.sessionId)) {
+          setSpunUpByAgent((prev) => {
+            if (prev[agentKey]?.sessionId !== activeSpunUp.sessionId) return prev;
+            const next = { ...prev };
+            delete next[agentKey];
+            return next;
+          });
+        }
+      }
+    }
+    // The registration belongs to the Hub. The transcript and controls
+    // belong to the selection that initiated teardown.
+    if (!ownsSelection(actionSelection)) return res;
+    if (mode === "teardown") {
+      if (agentKey) {
         delete backgroundTranscriptsRef.current[agentKey];
         setBackgroundTranscripts((prev) => {
           const next = { ...prev };
@@ -2051,7 +2074,7 @@ export const App: React.FC<AppProps> = ({
     const targetId = sessionActionTarget();
     const res = await apiClient.interruptSession(targetId);
     if (!ownsSelection(actionSelection)) return res;
-    requireInterruptConfirmation(targetId, res, exactSessionId);
+    requireInterruptConfirmation(targetId, res, exactSessionId, sessionSettings.adapter);
     setIsSessionBusy(false);
     recordAgentBusy(activeAgentKey, false);
     await refreshSessionsAndTranscript(targetId, () => ownsSelection(actionSelection));
@@ -2337,6 +2360,7 @@ export const App: React.FC<AppProps> = ({
               activeSession?.execution_mode ?? activeRoute?.execution_mode
             }
             sessionId={exactSessionId}
+            registrationGeneration={registrationGeneration}
             authority={authority}
             turns={transcriptTurns}
             contextUsage={sessionContextUsage}
@@ -2679,6 +2703,7 @@ export const App: React.FC<AppProps> = ({
               activeSession?.execution_mode ?? activeRoute?.execution_mode
             }
             sessionId={exactSessionId}
+            registrationGeneration={registrationGeneration}
             authority={authority}
             turns={transcriptTurns}
             contextUsage={sessionContextUsage}

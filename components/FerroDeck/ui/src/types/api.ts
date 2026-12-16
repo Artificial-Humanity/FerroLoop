@@ -691,18 +691,29 @@ export interface InterruptSessionResponse {
   method: string;
 }
 
-// A discovered ID takes precedence over any alias, even if it looks prefixed.
-// Without discovery, only the receipt's own vendor can qualify a native ID.
-export function requireInterruptConfirmation(target: string, result: unknown, nativeId?: string | null): void {
+// Keep the Hub's route_vendor -> route_identity prefixes together. A vendor
+// string from a receipt cannot introduce a new alias.
+const routePrefixes = new Map([
+  ["claude", "claude-"],
+  ["antigravity", "agy-"],
+  ["codex", "codex-"],
+  ["muse", "muse-"],
+  ["grok", "grok-"],
+]);
+
+export function requireInterruptConfirmation(
+  target: string, result: unknown, nativeId?: string | null, adapter?: string | null,
+): void {
   const receipt = result as Partial<InterruptSessionResponse> | null;
   const id = receipt?.session_id;
   const vendor = receipt?.vendor;
-  if (receipt?.interrupted === true && typeof id === "string" && id.trim()) {
-    if (nativeId) {
-      if (id === nativeId && (target === id || target.endsWith(`-${id}`))) return;
-    } else if (target === id || (typeof vendor === "string" && vendor && target === `${vendor}-${id}`)) {
-      return;
-    }
+  // Discovery takes precedence even when the native ID looks like an alias.
+  if (receipt?.interrupted === true && typeof id === "string" && id.trim() &&
+    typeof vendor === "string" && vendor.trim() && (!adapter || adapter === vendor) &&
+    (!nativeId || nativeId === id)) {
+    if (target === id) return;
+    const prefix = routePrefixes.get(vendor);
+    if (prefix && target === prefix + id) return;
   }
   throw new Error("The Hub did not confirm Stop for the selected session.");
 }

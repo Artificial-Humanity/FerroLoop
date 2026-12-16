@@ -63,7 +63,7 @@ function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, w
       return actions(path, String(options?.body));
     }
     if (path.endsWith("/transcript")) {
-      return Response.json({ session_id: path.split("/").at(-2), is_busy: true, turns: [] });
+      return Response.json({ session_id: decodeURIComponent(path.split("/").at(-2)!), is_busy: true, turns: [] });
     }
     return Response.json({});
   });
@@ -145,6 +145,7 @@ describe.each([
 
     it.each([
       { session_id: "exact-thread", interrupted: true },
+      { session_id: sibling.id, vendor: "muse", interrupted: true },
       { session_id: sibling.id.toUpperCase(), interrupted: true },
       { session_id: sibling.id, interrupted: false },
       { session_id: sibling.id },
@@ -160,6 +161,86 @@ describe.each([
       expect(refresh).not.toHaveBeenCalled();
     });
   } else {
+    const registrationId = "codex:ferris";
+    async function pendingTeardown(target: string) {
+      const pending = deferred<Response>();
+      const { apiClient, actions } = dashboard({ registrationId, action: pending.promise });
+      render(<App apiClient={apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);
+      await screen.findByTestId("session-selector");
+      vi.spyOn(apiClient, "getAgents").mockResolvedValue({ agents: [], areas: [], routes: [] });
+      await spinUpFerris();
+      if (target !== registrationId) {
+        fireEvent.change(screen.getByTestId("session-selector"), { target: { value: target } });
+      }
+      await openSettings();
+      fireEvent.click(screen.getByTestId(open));
+      fireEvent.click(screen.getByTestId(confirm));
+      expect(actions).toHaveBeenCalledExactlyOnceWith(
+        `/api/v1/sessions/${encodeURIComponent(target)}/decommission`, JSON.stringify(body),
+      );
+      const finish = () => act(async () => pending.resolve(Response.json({
+        session_id: registrationId, persona: "ferris", ...body, status: "decommissioned", unregistered: false,
+      })));
+      return { apiClient, finish };
+    }
+
+    it("retires both old IDs after switching to a sibling without clearing its state", async () => {
+      const { apiClient, finish } = await pendingTeardown("exact-thread");
+      fireEvent.change(screen.getByTestId("session-selector"), { target: { value: sibling.id } });
+      await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy"));
+      const transcripts = vi.spyOn(apiClient, "getSessionTranscript");
+      await finish();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+      expect(transcripts).not.toHaveBeenCalled();
+
+      // Reselect the persona after discovery drops the sibling.
+      const sessions = vi.spyOn(apiClient, "getSessions").mockResolvedValue({ sessions: [] });
+      await act(async () => { fireEvent.focus(window); });
+      await act(async () => { fireEvent.click(screen.getByTestId("agent-row-ferris")); });
+      await openSettings();
+      expect(screen.queryByTestId("session-id-pill")).toBeNull();
+      sessions.mockResolvedValue({ sessions: [registrationId, "exact-thread"].map((id) => ({
+        ...sibling, id, adapter: "codex",
+      })) });
+      await act(async () => { fireEvent.focus(window); });
+      expect(screen.queryByTestId("session-id-pill")).toBeNull();
+      expect(transcripts).not.toHaveBeenCalledWith(registrationId);
+      expect(transcripts).not.toHaveBeenCalledWith("exact-thread");
+      expect(transcripts).not.toHaveBeenCalledWith("ferris");
+    });
+
+    it("preserves a fresh spin-up that reuses the same persona and registration ID", async () => {
+      const { apiClient, finish } = await pendingTeardown(registrationId);
+      vi.spyOn(apiClient, "getSessions").mockResolvedValue({ sessions: [] });
+      await spinUpFerris();
+      await finish();
+      expect(screen.queryByText("Tore down session")).toBeNull();
+      const transcripts = vi.spyOn(apiClient, "getSessionTranscript");
+      await act(async () => { fireEvent.click(screen.getByTestId("agent-row-ferris")); });
+      await act(async () => { fireEvent.focus(window); });
+      await openSettings();
+      expect(screen.getByTestId("session-id-pill")).toHaveAttribute("title", registrationId);
+      expect(transcripts).toHaveBeenCalledWith(registrationId);
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+    });
+
+    it("ignores teardown across a new cookie authentication on the same client", async () => {
+      const { apiClient, finish } = await pendingTeardown("exact-thread");
+      vi.spyOn(apiClient, "pair").mockResolvedValue({
+        authenticated: true, authority: { tier: "owner", login: "new-owner" },
+      });
+      fireEvent.click(screen.getByTestId("authority-status-btn"));
+      fireEvent.change(screen.getByRole("textbox", { name: "1-Hour Pairing Code" }), {
+        target: { value: "FL-123456" },
+      });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair with Code" })); });
+      expect(screen.getByTestId("authority-status-btn")).toHaveTextContent("Owner: new-owner");
+      await finish();
+      await act(async () => { fireEvent.focus(window); });
+      expect(screen.getByTestId("session-selector")).toHaveValue("exact-thread");
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+    });
+
     it.each([sibling.id.toUpperCase(), "ferris"])("loads a distinct replacement named %s after teardown", async (id) => {
       const { apiClient } = await arm(Promise.resolve(Response.json({
         session_id: sibling.id, persona: "ferris", ...body, status: "decommissioned", unregistered: false,
@@ -173,7 +254,6 @@ describe.each([
     });
 
     it.each(["exact-thread", sibling.id])("only retires a registration matched by teardown of %s", async (target) => {
-      const registrationId = "codex:ferris";
       const matching = target === "exact-thread";
       const { apiClient, actions } = dashboard({ registrationId, action: Promise.resolve(Response.json({
         session_id: matching ? registrationId : target, persona: "ferris", ...body, status: "decommissioned",
@@ -237,8 +317,16 @@ describe.each([
     await act(async () => pending.resolve(Response.json({ session_id: sibling.id, ...body,
       ...(endpoint === "interrupt" ? { interrupted: true, vendor: "claude", method: "sigint" } : {}),
     })));
-    if (endpoint === "decommission") expect(screen.getByTestId(confirm)).toBeEnabled();
-    expect(screen.getByTestId("session-selector")).toHaveValue("exact-thread");
+    if (endpoint === "decommission") {
+      expect(screen.getByTestId(confirm)).toBeEnabled();
+      // Only the selected session remains, so the multi-session picker disappears.
+      expect(screen.queryByTestId("session-selector")).toBeNull();
+      fireEvent.click(screen.getByTestId("decommission-modal-close-btn"));
+      await openSettings();
+      expect(screen.getByTestId("session-id-pill")).toHaveAttribute("title", "exact-thread");
+    } else {
+      expect(screen.getByTestId("session-selector")).toHaveValue("exact-thread");
+    }
     expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
     expect(screen.queryByTestId("compact-feedback")).toBeNull();
   });

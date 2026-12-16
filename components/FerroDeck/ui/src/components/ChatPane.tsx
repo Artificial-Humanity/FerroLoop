@@ -856,6 +856,7 @@ export interface ChatPaneProps {
   /** Effective execution mode reported for the session (`auto`, `yolo`, `plan`, `default`, `accept-edits`, or a vendor value). */
   executionMode?: string | null;
   sessionId?: string | null;
+  registrationGeneration?: number;
   turns?: TranscriptTurn[];
   /** Server-measured context usage; estimates apply when absent. */
   contextUsage?: SessionContextUsage | null;
@@ -929,6 +930,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   thinkingLevel = null,
   executionMode,
   sessionId,
+  registrationGeneration,
   turns,
   contextUsage = null,
   quotaUsage = null,
@@ -1035,7 +1037,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const readAuthEpochRef = React.useRef(getSessionSettingsAuthEpoch);
   readAuthEpochRef.current = getSessionSettingsAuthEpoch;
   const authEpoch = getSessionSettingsAuthEpoch?.();
-  const operationRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, authEpoch, agentName, sessionId });
+  const operationRef = React.useRef({
+    apiClient, token, tier: authority?.tier, principal, authEpoch, agentName, sessionId, registrationGeneration,
+  });
   const authGeneration = React.useRef(0);
   const pendingQueueDispatches = React.useRef(new Set<string>());
   const unconfirmedQueueDispatches = React.useRef(new Set<string>());
@@ -1048,8 +1052,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     pendingQueueDispatches.current = new Set();
     unconfirmedQueueDispatches.current = new Set();
   }
-  if (authenticationChanged || previousOperation.agentName !== agentName || previousOperation.sessionId !== sessionId) {
-    operationRef.current = { apiClient, token, tier: authority?.tier, principal, authEpoch, agentName, sessionId };
+  if (authenticationChanged || previousOperation.agentName !== agentName || previousOperation.sessionId !== sessionId ||
+    previousOperation.registrationGeneration !== registrationGeneration) {
+    operationRef.current = {
+      apiClient, token, tier: authority?.tier, principal, authEpoch, agentName, sessionId, registrationGeneration,
+    };
   }
   const operation = operationRef.current;
   const operationAuthGeneration = authGeneration.current;
@@ -1353,7 +1360,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         ? await onInterruptSession()
         : await apiClient?.interruptSession(submittedTarget);
       if (!isCurrentOperation()) return;
-      requireInterruptConfirmation(submittedTarget, receipt, sessionSettings?.sessionId);
+      requireInterruptConfirmation(submittedTarget, receipt, sessionSettings?.sessionId, settingsAdapter);
       if (!onInterruptSession) {
         setInternalIsBusy(false);
         onRefresh?.();
