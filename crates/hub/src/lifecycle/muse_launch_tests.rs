@@ -2261,6 +2261,191 @@ fn a_spawn_marks_its_muse_window_with_the_hosted_session_id_and_a_blank_session_
     assert!(fake.owns("Ada", "claude:ada"), "a session needs no mark");
 }
 
+/// Answer preflight and the initial existence probe, then disconnect before the
+/// restart can query the exact owner or confirm runtime presence.
+fn muse_host_until_inventory(
+    endpoint: fl_host_proto::HostEndpoint,
+    stream: fl_host_proto::StreamId,
+) -> std::thread::JoinHandle<()> {
+    use fl_host_proto::{
+        ChildRecord, ChildState, ExtensionRequest, ExtensionResponse, HostConfig, HostListener,
+        HostRequest, HostResponse, InputState, SessionMode, SessionSummary, SpawnKind,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listener = rt
+        .block_on(HostListener::bind(HostConfig::new(endpoint)))
+        .unwrap();
+    std::thread::spawn(move || {
+        rt.block_on(async {
+            let mut conn = listener.accept().await.unwrap();
+            let HostRequest::Extended {
+                id,
+                request: ExtensionRequest::Capabilities,
+            } = conn.recv().await.unwrap()
+            else {
+                panic!("expected preflight")
+            };
+            conn.respond(&HostResponse::Extended {
+                id,
+                response: ExtensionResponse::Capabilities {
+                    host: stream.host.clone(),
+                    limits: Default::default(),
+                    features: fl_host_proto::SESSION_OWNER_FEATURE,
+                },
+            })
+            .await
+            .unwrap();
+            let mut conn = listener.accept().await.unwrap();
+            let HostRequest::Extended {
+                id,
+                request: ExtensionRequest::ListSessions,
+            } = conn.recv().await.unwrap()
+            else {
+                panic!("expected inventory")
+            };
+            drop(listener);
+            let summary = SessionSummary {
+                state: ChildState::Running(ChildRecord {
+                    pid: 123,
+                    session: stream.session.clone(),
+                    session_epoch: stream.epoch,
+                    kind: SpawnKind::Pty,
+                    input: InputState::Writable,
+                    started_at_ms: 1,
+                    exit: None,
+                    consumer_stalled: false,
+                }),
+                stream,
+                mode: SessionMode::Pty,
+                acked: 0,
+                latest: 0,
+                input: InputState::Writable,
+            };
+            conn.respond(&HostResponse::Extended {
+                id,
+                response: ExtensionResponse::Sessions {
+                    records: vec![summary],
+                },
+            })
+            .await
+            .unwrap();
+        })
+    })
+}
+
+#[test]
+fn restart_unknown_muse_host_keeps_ownership_until_reconciliation() {
+    use fl_host_proto::{
+        ChildExit, HostEndpoint, HostInstance, HostedExitEvidence, SessionEpoch, StreamId,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for bound in [true, false] {
+        let home = TempDir::new().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let stream = StreamId {
+            host: HostInstance::new([1; 16]),
+            session: exact_host_unit("muse:ada", "muse:ada").unwrap(),
+            epoch: SessionEpoch(1),
+        };
+        if bound {
+            *fake.hosted_exit_fixture.borrow_mut() = Some(HostedExitEvidence {
+                stream: StreamId {
+                    epoch: SessionEpoch(0),
+                    ..stream.clone()
+                },
+                exit: ChildExit {
+                    code: None,
+                    signal: None,
+                },
+                started_at_ms: 1,
+                captured_at_ms: 2,
+                terminal_tail: String::new(),
+            });
+        }
+        spin(&store, &env, "ada", "muse");
+        let owned = record_of(&store);
+        let state = load_hosted_respawn_state(&store, &owned.session_id).unwrap();
+        assert_eq!(
+            state.exit_evidence.bound_stream(&owned),
+            bound.then_some(&stream)
+        );
+        assert!(owned.runtime_spawned);
+
+        let socket = home.path().join("test-lifecycle-host.sock");
+        let _fixture = fl_host_proto::register_hub_test_host_fixture(&socket).unwrap();
+        let server = muse_host_until_inventory(HostEndpoint::unix(&socket).unwrap(), stream);
+        let native = LifecycleEnv {
+            runtime: &HostRuntime,
+            ..env
+        };
+        let out = restart_hosted_session(&store, &native, "muse:ada", "owner").unwrap();
+        server.join().unwrap();
+        assert_eq!(out.record.status, STATUS_STOPPED);
+        assert!(!out.runtime_live && !out.record.hydration_dispatched);
+        assert_eq!(
+            out.record.stop_reason.as_deref(),
+            Some(STOP_REASON_RESTART_UNCONFIRMED)
+        );
+        assert!(out.record.runtime_spawned, "bound stream: {bound}");
+        assert_eq!(record_of(&store), out.record);
+        assert_eq!(
+            load_hosted_respawn_state(&store, &owned.session_id).unwrap(),
+            state
+        );
+
+        reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+        let recovered = record_of(&store);
+        assert_eq!(recovered.status, STATUS_RUNNING);
+        assert!(recovered.runtime_spawned && recovered.stop_reason.is_none());
+        assert_eq!(recovered.hydration_generation, owned.hydration_generation);
+        assert_eq!(fake.launches.borrow().len(), 1);
+        assert!(teardown(&store, &env, "muse:ada").runtime_stopped);
+    }
+}
+
+#[test]
+fn restart_unknown_muse_reconciliation_drops_ownership_of_a_foreign_window() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(home.path());
+    spin(&store, &env, "ada", "muse");
+    fake.presence_of
+        .borrow_mut()
+        .insert("muse:ada".into(), RuntimePresence::Unknown);
+    let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(!out.runtime_live && out.record.runtime_spawned);
+    assert_eq!(
+        out.record.stop_reason.as_deref(),
+        Some(STOP_REASON_RESTART_UNCONFIRMED)
+    );
+
+    fake.close_window("muse:ada");
+    fake.open_foreign_window("muse:ada");
+    fake.presence_of.borrow_mut().clear();
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    let foreign = record_of(&store);
+    assert_eq!(foreign.status, STATUS_STOPPED);
+    assert_eq!(foreign.stop_reason, out.record.stop_reason);
+    assert!(!foreign.runtime_spawned);
+    assert!(!foreign.hydration_dispatched);
+    assert_eq!(fake.launches.borrow().len(), 1);
+    assert!(!teardown(&store, &env, "muse:ada").runtime_stopped);
+    assert!(killed(&fake).is_empty());
+    assert!(fake.is_live("muse:ada"));
+}
+
 #[test]
 fn restart_unknown_muse_mark_preserves_ownership_until_a_verified_retry() {
     let home = TempDir::new().unwrap();

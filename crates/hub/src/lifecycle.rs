@@ -839,6 +839,14 @@ pub trait SessionRuntime: std::fmt::Debug {
     fn owns_host_stream(&self, _stream: &fl_host_proto::StreamId, _hosted_id: &str) -> bool {
         false
     }
+    /// A restart must distinguish a failed lookup from a confirmed owner mismatch.
+    fn host_stream_ownership(
+        &self,
+        stream: &fl_host_proto::StreamId,
+        hosted_id: &str,
+    ) -> Option<bool> {
+        Some(self.owns_host_stream(stream, hosted_id))
+    }
     /// Whether a native supervisor can later verify exact ownership and writable input.
     fn supports_writable_owner(&self) -> bool {
         false
@@ -2585,6 +2593,15 @@ fn exact_host_unit(unit: &str, hosted_id: &str) -> Option<fl_host_proto::Session
     fl_wire::vendor_adapter::unit_to_host_session_id(&target)
 }
 
+fn host_unit_ownership(unit: &str, hosted_id: &str) -> Option<bool> {
+    let wanted = exact_host_unit(unit, hosted_id)?;
+    let mut client = connect_host_client()?;
+    let session = client.list_sessions().ok()?.into_iter().find(|s| {
+        s.stream.session == wanted && matches!(s.state, fl_host_proto::ChildState::Running(_))
+    })?;
+    client.check_session_owner(session.stream, hosted_id).ok()
+}
+
 fn host_spawn_slot_is_free(
     sessions: &[fl_host_proto::SessionSummary],
     id: &fl_host_proto::SessionId,
@@ -3064,11 +3081,18 @@ impl SessionRuntime for HostRuntime {
     }
 
     fn owns_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
-        connect_host_client().is_some_and(|mut client| {
-            client
-                .check_session_owner(stream.clone(), hosted_id)
-                .unwrap_or(false)
-        })
+        self.host_stream_ownership(stream, hosted_id)
+            .unwrap_or(false)
+    }
+
+    fn host_stream_ownership(
+        &self,
+        stream: &fl_host_proto::StreamId,
+        hosted_id: &str,
+    ) -> Option<bool> {
+        connect_host_client()?
+            .check_session_owner(stream.clone(), hosted_id)
+            .ok()
     }
 
     fn supports_writable_owner(&self) -> bool {
@@ -3223,33 +3247,14 @@ impl SessionRuntime for HostRuntime {
         if use_legacy_tmux_fallback() {
             return TmuxRuntime.owns(unit, hosted_id);
         }
-        let Some(wanted) = exact_host_unit(unit, hosted_id) else {
-            return false;
-        };
-        let Some(mut client) = connect_host_client() else {
-            return false;
-        };
-        let Ok(sessions) = client.list_sessions() else {
-            return false;
-        };
-        sessions
-            .into_iter()
-            .find(|s| {
-                s.stream.session == wanted
-                    && matches!(s.state, fl_host_proto::ChildState::Running(_))
-            })
-            .is_some_and(|s| {
-                client
-                    .check_session_owner(s.stream, hosted_id)
-                    .unwrap_or(false)
-            })
+        host_unit_ownership(unit, hosted_id).unwrap_or(false)
     }
 
     fn muse_window_ownership(&self, unit: &str, hosted_id: &str) -> Option<bool> {
         if use_legacy_tmux_fallback() {
             return TmuxRuntime.muse_window_ownership(unit, hosted_id);
         }
-        Some(self.owns(unit, hosted_id))
+        host_unit_ownership(unit, hosted_id)
     }
 
     fn recorded_pid(&self, unit: &str, hosted_id: &str) -> Option<u32> {
@@ -10504,13 +10509,22 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
     // A route can suppress a death observation, but only the runtime can
     // confirm a restart. Reuse this probe below if the route is absent.
     let recheck = (unconfirmed && env.spawn_runtime).then(|| env.runtime.presence(&target));
-    if recheck == Some(RuntimePresence::Alive)
-        && restart_ownership(env.runtime, &respawn_state, &record, &target) == Some(true)
-    {
-        record.status = STATUS_RUNNING.into();
-        record.stop_reason = None;
-        record.updated_at_ms = now_ms();
-        persist_hosted_session(store, &record, by)?;
+    if recheck == Some(RuntimePresence::Alive) {
+        match restart_ownership(env.runtime, &respawn_state, &record, &target) {
+            Some(true) => {
+                record.status = STATUS_RUNNING.into();
+                record.stop_reason = None;
+                record.updated_at_ms = now_ms();
+                persist_hosted_session(store, &record, by)?;
+            }
+            Some(false) if record.runtime_spawned && is_muse_window_target(&target) => {
+                // A foreign window is still alive, but we no longer own its cleanup.
+                record.runtime_spawned = false;
+                record.updated_at_ms = now_ms();
+                persist_hosted_session(store, &record, by)?;
+            }
+            _ => {}
+        }
     }
     if vendor_route_live_for_record(env.route_files(), &record) {
         if env.spawn_runtime
@@ -11357,7 +11371,7 @@ fn restart_ownership(
     target: &str,
 ) -> Option<bool> {
     if let Some(stream) = state.exit_evidence.bound_stream(record) {
-        return Some(runtime.owns_host_stream(stream, &record.session_id));
+        return runtime.host_stream_ownership(stream, &record.session_id);
     }
     let unit = runtime.unit(target);
     if is_muse_window_target(target) {
@@ -11950,7 +11964,7 @@ where
         }
         return Ok(RestartResponse {
             record: prepared,
-            prompt,
+            prompt: String::new(),
             warnings,
             runtime_live: false,
         });
@@ -19144,6 +19158,10 @@ mod tests {
             runtime.calls.borrow_mut().clear();
             let refused = restart_hosted_session(&store, &env, id, "owner").unwrap();
             assert!(!refused.runtime_live);
+            assert!(
+                refused.prompt.is_empty(),
+                "the reserved generation was discarded"
+            );
             assert_eq!(&*runtime.calls.borrow(), &["spawn Ada:codex"]);
             assert_eq!(refused.record, prepared);
             assert_eq!(
