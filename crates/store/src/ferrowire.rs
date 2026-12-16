@@ -5,9 +5,9 @@ use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
     WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard,
-    WireDeliveryRuntime, WireFilter, WireGroupAdmission, WireGroupChange, WireGroupStage,
-    WireHubDelivery, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
-    WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
+    WireDeliveryRuntime, WireFilter, WireGroupAdmission, WireGroupChange, WireGroupSelection,
+    WireGroupStage, WireHubDelivery, WireImportBatch, WireImportRejectReason, WireImportReport,
+    WireInboxItem, WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
     WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
     resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
     wire_import_hosted_recipient,
@@ -35,6 +35,7 @@ use crate::{
 pub(crate) enum WireSendMode<'a> {
     Mailbox,
     Daemon,
+    Partitioned(&'a WireGroupSelection),
     RecoverHosted(&'a At),
     Hub(&'a WireHubDelivery, Option<&'a str>),
 }
@@ -45,6 +46,11 @@ impl<'a> WireSendMode<'a> {
         address: &WireAddress,
         recipients: &[(Iri, String)],
     ) -> Result<(), StoreError> {
+        if matches!(self, Self::Partitioned(_)) && !address.is_legacy_group() {
+            return Err(StoreError::InvalidState(
+                "expected a Wire group address".into(),
+            ));
+        }
         if let (Self::Hub(_, Some(expected)), WireAddress::AgentId(id)) = (self, address)
             && !matches!(recipients, [(recipient, name)] if recipient == id.iri() && name == expected)
         {
@@ -60,6 +66,9 @@ impl<'a> WireSendMode<'a> {
         msg: &WireMessage,
         receipts: &[DeliveryReceipt],
     ) -> Option<WireGroupAdmission> {
+        if let Self::Partitioned(selection) = self {
+            return Some(selection.partition(msg, receipts, None));
+        }
         (msg.to.is_legacy_group() && matches!(self, Self::Daemon | Self::Hub(..))).then(|| {
             WireGroupAdmission::pending(
                 msg,
@@ -83,7 +92,7 @@ impl<'a> WireSendMode<'a> {
 
     pub(crate) fn direct_queued_at(self, message: &'a WireMessage) -> Option<&'a At> {
         match self {
-            Self::Mailbox => None,
+            Self::Mailbox | Self::Partitioned(_) => None,
             Self::Daemon | Self::Hub(..) => Some(&message.created_at),
             Self::RecoverHosted(at) => Some(at),
         }
@@ -135,19 +144,28 @@ impl DaemonMarker {
                     }))
                 .then(|| local.clone())
             }
-            WireGroupChange::Confirm(pending) => {
+            WireGroupChange::Confirm {
+                pending,
+                require_original,
+            } => {
                 let Self::Group(group) = current? else {
                     return None;
                 };
                 (group.stage == WireGroupStage::Local
                     && !pending.is_empty()
-                    && pending.iter().all(|(id, name)| {
-                        group.recipients.get(id) == Some(name)
-                            || group.claimed.get(id) == Some(name)
+                    && pending.iter().all(|(id, offered)| {
+                        let owned = group.recipients.get(id) == Some(&offered.recipient_name)
+                            || group.claimed.get(id) == Some(&offered.recipient_name);
+                        owned
+                            && match group.offered_at.get(id) {
+                                Some(at) if offered.is_unattempted() => at == &offered.updated_at,
+                                Some(_) => true,
+                                None => !require_original,
+                            }
                     }))
                 .then_some(group)
             }
-            WireGroupChange::Claim(receipt) => {
+            WireGroupChange::Claim(receipt, _) => {
                 let Self::Group(mut group) = current? else {
                     return None;
                 };
@@ -1646,6 +1664,15 @@ impl MessageStore for RedbStore {
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
+    fn send_wire_partitioned_group(
+        &self,
+        args: SendWireArgs,
+        selection: &WireGroupSelection,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_inner(args, WireSendMode::Partitioned(selection), false, None)
+            .map(|value| value.expect("ordinary send always inserts").into_send())
+    }
+
     fn send_wire_from_hub_checked(
         &self,
         args: SendWireArgs,
@@ -1795,10 +1822,21 @@ impl MessageStore for RedbStore {
         change: WireGroupChange<'_>,
     ) -> Result<bool, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
-        if let WireGroupChange::Claim(receipt) | WireGroupChange::RestoreZero(receipt) = change
+        if let WireGroupChange::Claim(receipt, _) | WireGroupChange::RestoreZero(receipt) = change
             && (&receipt.message_id != id || !Self::has_exact_pending_wire_receipt(&tx, receipt)?)
         {
             return Ok(false);
+        }
+        if let WireGroupChange::Claim(_, Some(runtime)) = change {
+            let head = if Self::wtx_has_table(&tx, STATE_KEYS.name())? {
+                self.authority_state_in(&tx, &runtime.slug)?
+                    .map(|entry| entry.head_revision)
+            } else {
+                None
+            };
+            if head != runtime.head_revision {
+                return Ok(false);
+            }
         }
         {
             let mut table = tx.open_table(WIRE_AWAITING_DAEMON).map_err(backend)?;
@@ -1810,12 +1848,9 @@ impl MessageStore for RedbStore {
             let Some(next) = DaemonMarker::change(current, change) else {
                 return Ok(false);
             };
-            if next.exhausted() && next.claimed.is_empty() {
-                table.remove(id.as_str()).map_err(backend)?;
-            } else {
-                let json = serde_json::to_string(&next).map_err(backend)?;
-                table.insert(id.as_str(), json.as_str()).map_err(backend)?;
-            }
+            // Keep closed partitions until prune. Absence permits a fresh inbound offer.
+            let json = serde_json::to_string(&next).map_err(backend)?;
+            table.insert(id.as_str(), json.as_str()).map_err(backend)?;
         }
         tx.commit().map_err(backend)?;
         Ok(true)

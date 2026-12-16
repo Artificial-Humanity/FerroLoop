@@ -512,8 +512,8 @@ fn run_remote_group_publication() {
     use super::tests_wire::receipt_snapshot_args;
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
     use fl_core::ferrowire::{
-        DeliveryStatus, WireAddress, WireGroupAdmission, WireGroupChange, WireGroupStage,
-        WireHubDelivery,
+        DeliveryStatus, WireAddress, WireGroupAdmission, WireGroupChange, WireGroupSelection,
+        WireGroupStage, WireHubDelivery,
     };
     use fl_core::{AgentRegistry, At, MessageStore};
 
@@ -579,7 +579,7 @@ fn run_remote_group_publication() {
             expected: Some(&original),
             local: &local,
         },
-        WireGroupChange::Claim(&rows[0]),
+        WireGroupChange::Claim(&rows[0], None),
         WireGroupChange::RestoreZero(&rows[0]),
         WireGroupChange::Expire(&local),
     ] {
@@ -590,6 +590,19 @@ fn run_remote_group_publication() {
         );
     }
     assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+
+    let mut args = receipt_snapshot_args(5);
+    args.to = WireAddress::All;
+    let selection = WireGroupSelection {
+        queued_at: args.at.clone(),
+        local: BTreeSet::new(),
+        remote: BTreeMap::from([("recipient".into(), "peer".into())]),
+    };
+    let (message, rows) = store.send_wire_partitioned_group(args, &selection).unwrap();
+    assert_eq!(
+        store.list_wire_delivery_admissions().unwrap()[0].group,
+        Some(selection.partition(&message, &rows, None))
+    );
 }
 
 fn run_legacy_remote_receipt_updates_and_prune() {

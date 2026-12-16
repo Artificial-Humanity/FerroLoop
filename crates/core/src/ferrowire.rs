@@ -570,6 +570,48 @@ pub struct WireDeliveryAdmission {
     pub group: Option<WireGroupAdmission>,
 }
 
+/// Unambiguous owners observed by the daemon before a group send. Resolve
+/// names to exact Inbox keys in the same write that creates the receipts.
+pub struct WireGroupSelection {
+    pub queued_at: At,
+    pub local: BTreeSet<String>,
+    pub remote: BTreeMap<String, String>,
+}
+
+impl WireGroupSelection {
+    pub fn partition(
+        &self,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        original: Option<&WireGroupAdmission>,
+    ) -> WireGroupAdmission {
+        let mut group = WireGroupAdmission::pending(message, &[], WireGroupStage::Local);
+        group.queued_at = self.queued_at.clone();
+        for row in group_offer_receipts(message, receipts, receipts, &self.queued_at) {
+            let name = &row.recipient_name;
+            if original.is_some_and(|g| !g.matches(row))
+                || validate_slug(name.trim()).as_ref() != Ok(name)
+            {
+                continue;
+            }
+            match (self.local.contains(name), self.remote.get(name)) {
+                (true, None) if !original.is_some_and(|g| g.stage == WireGroupStage::Hub) => {
+                    group
+                        .recipients
+                        .insert(row.recipient_id.clone(), name.clone());
+                }
+                (false, Some(owner)) if !owner.is_empty() => {
+                    group
+                        .remote
+                        .insert(row.recipient_id.clone(), (name.clone(), owner.clone()));
+                }
+                _ => {}
+            }
+        }
+        group
+    }
+}
+
 /// Original group recipients that still have a first delivery available.
 /// A partition fixes one owner per original Inbox identity. A consumed local
 /// claim survives until prune so replaying an offer cannot create a new one.
@@ -584,6 +626,10 @@ pub struct WireGroupAdmission {
     pub remote: BTreeMap<Iri, (String, String)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub claimed: BTreeMap<Iri, String>,
+    /// Original Pending(0) evidence on a receiver. A proven zero-input
+    /// refusal can advance the Inbox timestamp without changing this proof.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub offered_at: BTreeMap<Iri, At>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,6 +658,7 @@ impl WireGroupAdmission {
                 .collect(),
             remote: BTreeMap::new(),
             claimed: BTreeMap::new(),
+            offered_at: BTreeMap::new(),
             stage,
         }
     }
@@ -634,9 +681,12 @@ pub enum WireGroupChange<'a> {
         expected: Option<&'a WireGroupAdmission>,
         local: &'a WireGroupAdmission,
     },
-    Claim(&'a DeliveryReceipt),
+    Claim(&'a DeliveryReceipt, Option<&'a WireDeliveryRuntime>),
     /// A replay can acknowledge pending recipients already reserved or consumed.
-    Confirm(&'a BTreeMap<Iri, String>),
+    Confirm {
+        pending: &'a BTreeMap<Iri, &'a DeliveryReceipt>,
+        require_original: bool,
+    },
     /// The worker proved it sent no keys and committed this exact Pending(0) row.
     RestoreZero(&'a DeliveryReceipt),
     /// The destination has committed its entire subset, even if it already claimed it.
@@ -961,6 +1011,8 @@ pub struct WireImportReport {
     pub tree_receipt_appends: Vec<DeliveryReceipt>,
     /// Final committed values for changed legacy receipts, keyed by exact Inbox identity.
     pub legacy_receipt_changes: BTreeMap<(MessageId, Iri), DeliveryReceipt>,
+    /// Group envelopes with committed changes, including receipt-only batches.
+    pub changed_groups: BTreeSet<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1229,6 +1281,14 @@ impl WireImportBatch {
                 }
             }
         } else {
+            if matches!(
+                self.targets.get(&incoming.message_id),
+                Some(ReceiptTarget::Group)
+            ) {
+                self.report
+                    .changed_groups
+                    .insert(incoming.message_id.clone());
+            }
             self.report.legacy_receipt_changes.insert(
                 (incoming.message_id.clone(), incoming.recipient_id.clone()),
                 merged.clone(),

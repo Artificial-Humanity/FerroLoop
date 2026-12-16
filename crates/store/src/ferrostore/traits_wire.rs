@@ -19,11 +19,11 @@ use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
     WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard,
-    WireDeliveryRuntime, WireFilter, WireGroupChange, WireHubDelivery, WireImportBatch,
-    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, WireQueueGuardArm,
-    WireQueueGuardEvidence, WireQueueGuardHeads, WireQueueGuardQuery, check_group_address,
-    check_local_wire_address, group_offer_receipts, resolve_recipients, validate_sender_name,
-    validate_subject, validate_wire_body, wire_import_hosted_recipient,
+    WireDeliveryRuntime, WireFilter, WireGroupChange, WireGroupSelection, WireHubDelivery,
+    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
+    WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads, WireQueueGuardQuery,
+    check_group_address, check_local_wire_address, group_offer_receipts, resolve_recipients,
+    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
@@ -1446,6 +1446,15 @@ impl MessageStore for FerroStore {
             .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
+    fn send_wire_partitioned_group(
+        &self,
+        args: SendWireArgs,
+        selection: &WireGroupSelection,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_inner(args, WireSendMode::Partitioned(selection), false, None)
+            .map(|value| value.expect("ordinary send always inserts").into_send())
+    }
+
     fn send_wire_from_hub_checked(
         &self,
         args: SendWireArgs,
@@ -1555,7 +1564,8 @@ impl MessageStore for FerroStore {
         change: WireGroupChange<'_>,
     ) -> Result<bool, StoreError> {
         self.with_write(|txn| {
-            if let WireGroupChange::Claim(receipt) | WireGroupChange::RestoreZero(receipt) = change
+            if let WireGroupChange::Claim(receipt, _) | WireGroupChange::RestoreZero(receipt) =
+                change
                 && (&receipt.message_id != id
                     || !has_exact_pending_wire_receipt(
                         txn,
@@ -1565,15 +1575,19 @@ impl MessageStore for FerroStore {
             {
                 return Ok(false);
             }
+            if let WireGroupChange::Claim(_, Some(runtime)) = change
+                && wire_delivery_runtime_state(txn, &self.label, &runtime.slug)?
+                    .map(|entry| entry.head_revision)
+                    != runtime.head_revision
+            {
+                return Ok(false);
+            }
             let current = doc::get_json(txn, WIRE_AWAITING_DAEMON, id.as_str())?;
             let Some(next) = DaemonMarker::change(current, change) else {
                 return Ok(false);
             };
-            if next.exhausted() && next.claimed.is_empty() {
-                txn.delete(WIRE_AWAITING_DAEMON, id.as_str());
-            } else {
-                doc::put_json(txn, WIRE_AWAITING_DAEMON, id.as_str(), &next)?;
-            }
+            // Keep closed partitions until prune. Absence permits a fresh inbound offer.
+            doc::put_json(txn, WIRE_AWAITING_DAEMON, id.as_str(), &next)?;
             Ok(true)
         })
     }

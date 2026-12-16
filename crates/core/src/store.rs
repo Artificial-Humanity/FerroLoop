@@ -1380,6 +1380,18 @@ pub trait MessageStore {
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
 
+    /// Atomically store a socket group send and its final ownership partition,
+    /// including a history-only decision. Never fall back to a deferred send.
+    fn send_wire_partitioned_group(
+        &self,
+        _args: SendWireArgs,
+        _selection: &crate::ferrowire::WireGroupSelection,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        Err(StoreError::Backend(
+            "atomic Wire group selection is unsupported".into(),
+        ))
+    }
+
     /// Accept inline mail without delegating a direct attempt to a peer.
     fn send_wire_for_publication(
         &self,

@@ -1514,6 +1514,7 @@ delegate! {
         fn claim_wire_delivery_after_ack(&self, selected: &WireMessage, receipt: &DeliveryReceipt, runtime: &WireDeliveryRuntime, admission: &WireQueueTailAdmission) -> Result<WireQueueTailClaim, StoreError>;
         fn prune_wire(&self, before: At) -> Result<usize, StoreError>;
         fn send_wire_awaiting_daemon(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn send_wire_partitioned_group(&self, args: SendWireArgs, selection: &fl_core::ferrowire::WireGroupSelection) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
         fn mark_wire_awaiting_daemon(&self, message_id: &MessageId, queued_at: At) -> Result<(), StoreError>;
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;
         fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError>;
