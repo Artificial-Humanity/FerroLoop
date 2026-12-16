@@ -6,7 +6,8 @@ use fl_core::authority::{DIRECTOR_SETTING_SLUG, authority_runtime_args};
 use fl_core::ids::{RevisionId, StateId, seq_iri};
 use fl_core::state::{
     MemoryBasis, MemoryCategory, MemoryEntry, MemoryLifecycle, MergeMode, RuntimeEntry,
-    SensitivityPatch, StateConcern, StatePayload, StateRevision, StateScope, UpsertStateArgs,
+    SensitivityPatch, StateConcern, StateError, StatePayload, StateRevision, StateScope,
+    UpsertStateArgs,
 };
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use fl_store::{AnyStore, BackendKind, FerroStore, StoreOptions, open_store_with, physical_path};
@@ -744,7 +745,74 @@ fn relocated_revisions_round_trip_without_reversing_the_alias() -> Result<(), St
 }
 
 #[test]
-fn overlapping_export_needs_a_verified_relocation() -> Result<(), StoreError> {
+fn relay_replay_preserves_the_primary_whenever_the_export_repeats_it() -> Result<(), StoreError> {
+    for (relay_backend, peer_backend) in PEERS {
+        for cursor_revisions in 0..=2 {
+            let (_origin_dir, open_origin) = fixture(peer_backend);
+            let (_relay_dir, open_relay) = fixture(relay_backend);
+            let (_peer_dir, open_peer) = fixture(peer_backend);
+            let origin = open_origin();
+            let relay = open_relay();
+            let peer = open_peer();
+
+            let old = origin.upsert_state(runtime(1))?;
+            let original = export(&origin, 0)?;
+            let primary = peer.upsert_state(runtime(2))?;
+            let primary_revision = peer.state_revisions(&primary.id)?.remove(0);
+            relay.upsert_state(UpsertStateArgs {
+                slug: "unrelated".into(),
+                ..runtime(3)
+            })?;
+            relay.import_state_revisions(std::slice::from_ref(&primary_revision), at(4))?;
+            let prefix = relay.state_revisions_after(0)?;
+            let consumed = &prefix[..cursor_revisions];
+            let cursor = consumed.last().map_or(0, |(seq, _)| *seq);
+            peer.import_state_revisions(
+                &consumed
+                    .iter()
+                    .map(|(_, rev)| rev.clone())
+                    .collect::<Vec<_>>(),
+                at(4),
+            )?;
+
+            origin.import_state_revisions(std::slice::from_ref(&primary_revision), at(4))?;
+            relay.import_state_revisions(&export(&origin, 0)?, at(5))?;
+            assert_eq!(relay.get_state(&old.id)?.unwrap().id, primary.id);
+            assert_eq!(&relay.state_revisions_after(0)?[..prefix.len()], prefix);
+
+            let batch = export(&relay, cursor)?;
+            let expected = if cursor_revisions == prefix.len() {
+                // Once the cursor has consumed the replay, the relay's suffix
+                // is identical to the original independent root. It carries
+                // no replay or parent evidence, so the incoming ID wins.
+                assert_eq!(batch, original);
+                assert!(batch[0].parent_revisions.is_empty());
+                old.id.clone()
+            } else {
+                assert_eq!(
+                    &batch[prefix.len() - cursor_revisions - 1],
+                    &primary_revision
+                );
+                primary.id.clone()
+            };
+            peer.import_state_revisions(&batch, at(6))?;
+            let logged = peer.state_revisions_after(0)?;
+            peer.import_state_revisions(&batch, at(7))?;
+            assert_eq!(peer.state_revisions_after(0)?, logged);
+            for id in [&old.id, &primary.id] {
+                assert_eq!(
+                    peer.get_state(id)?.unwrap().id,
+                    expected,
+                    "{peer_backend:?}, relay cursor {cursor}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_export_rejects_unverified_replays() -> Result<(), StoreError> {
     for (local, remote) in PEERS {
         let (_dir, open) = fixture(local);
         let (_peer_dir, open_peer) = fixture(remote);
@@ -777,7 +845,10 @@ fn overlapping_export_needs_a_verified_relocation() -> Result<(), StoreError> {
         open_peer().import_state_revisions(&overlap, at(6))?;
         let peer = open_peer();
         peer.import_state_revisions(&overlap, at(7))?;
-        assert_eq!(peer.get_state(&old.id)?.unwrap().id, primary.id);
+        // The exact replay anchors the receiver's retained primary. The same
+        // independent roots can come from senders that chose either ID.
+        assert_eq!(peer.get_state(&old.id)?.unwrap().id, old.id);
+        assert_eq!(peer.get_state(&primary.id)?.unwrap().id, old.id);
         assert_eq!(peer.state_revisions(&primary.id)?[0], original[0]);
         assert_eq!(export(&peer, 0)?, overlap);
         assert_eq!(peer.list_conflicts()?.len(), 1);
@@ -826,6 +897,121 @@ fn linked_memories(store: &AnyStore) -> Result<(StateId, StateId), StoreError> {
     let dependent = store.upsert_state(memory("dependent", old.id.as_str()))?;
     supersede(store, &dependent.slug, &old.id)?;
     Ok((old.id, dependent.id))
+}
+
+#[test]
+fn memory_links_resolve_through_a_chain_of_relocations() -> Result<(), StoreError> {
+    for (local, remote) in PEERS {
+        let (_origin_dir, open_origin) = fixture(remote);
+        let (_middle_dir, open_middle) = fixture(remote);
+        let (_peer_dir, open_peer) = fixture(local);
+        let origin = open_origin();
+        let middle_store = open_middle();
+        let peer = open_peer();
+
+        let old = origin.upsert_state(memory("target", "old"))?;
+        let old_revision = origin.state_revisions(&old.id)?.remove(0);
+        let middle = middle_store.upsert_state(memory("target", "middle"))?;
+        let middle_revision = middle_store.state_revisions(&middle.id)?.remove(0);
+        origin.import_state_revisions(std::slice::from_ref(&middle_revision), at(2))?;
+        assert_eq!(origin.get_state(&old.id)?.unwrap().id, middle.id);
+        let primary = peer.upsert_state(memory("target", "live"))?;
+        let primary_revision = peer.state_revisions(&primary.id)?.remove(0);
+        origin.import_state_revisions(std::slice::from_ref(&primary_revision), at(3))?;
+        assert_eq!(origin.get_state(&old.id)?.unwrap().id, primary.id);
+        assert_eq!(origin.get_state(&middle.id)?.unwrap().id, primary.id);
+
+        let mut links = Vec::new();
+        for (slug, target) in [("link-old", &old.id), ("link-middle", &middle.id)] {
+            let dependent = origin.upsert_state(memory(slug, "details"))?;
+            supersede(&origin, slug, target)?;
+            let revisions = origin.state_revisions(&dependent.id)?;
+            let StatePayload::Memory(link) = &revisions[1].payload else {
+                panic!("expected a memory link");
+            };
+            assert_eq!(link.superseded_by.as_ref(), Some(target));
+            links.extend(revisions);
+        }
+
+        drop(peer);
+        for batch in [
+            [
+                links.clone(),
+                vec![
+                    old_revision.clone(),
+                    middle_revision.clone(),
+                    primary_revision.clone(),
+                ],
+            ]
+            .concat(),
+            export(&origin, 0)?,
+            [
+                vec![primary_revision.clone()],
+                links.clone(),
+                vec![middle_revision, old_revision],
+            ]
+            .concat(),
+        ] {
+            let (_reader_dir, open_reader) = fixture(local);
+            let peer = open_reader();
+            peer.import_state_revisions(std::slice::from_ref(&primary_revision), at(4))?;
+            peer.import_state_revisions(&batch, at(5))?;
+            for id in [&old.id, &middle.id, &primary.id] {
+                assert_eq!(peer.get_state(id)?.unwrap().id, primary.id);
+            }
+            for link in links.as_chunks::<2>().0 {
+                assert_eq!(
+                    peer.get_state(&link[1].entry_id)?.unwrap().payload,
+                    link[1].payload
+                );
+                assert_eq!(peer.state_revisions(&link[1].entry_id)?, link);
+            }
+            let expected: Vec<_> = std::iter::once(&primary_revision)
+                .chain(batch.iter().filter(|rev| **rev != primary_revision))
+                .cloned()
+                .collect();
+            assert_eq!(export(&peer, 0)?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_self_links_through_incoming_aliases_roll_back() -> Result<(), StoreError> {
+    for (local, remote) in PEERS {
+        let (_origin_dir, open_origin) = fixture(remote);
+        let (_peer_dir, open_peer) = fixture(local);
+        let origin = open_origin();
+        let peer = open_peer();
+        let old = origin.upsert_state(memory("target", "old"))?;
+        let primary = peer.upsert_state(memory("target", "live"))?;
+        let retained = export(&peer, 0)?;
+        let mut self_link = retained[0].clone();
+        self_link.revision_id = RevisionId(seq_iri(60));
+        self_link.parent_revisions = vec![primary.head_revision.clone()];
+        let payload = memory_payload(&mut self_link);
+        payload.lifecycle = MemoryLifecycle::Superseded;
+        payload.superseded_by = Some(old.id.clone());
+        let original = export(&origin, 0)?;
+
+        for batch in [
+            [vec![self_link.clone()], original.clone(), retained.clone()].concat(),
+            [retained.clone(), original, vec![self_link]].concat(),
+        ] {
+            assert!(matches!(
+                peer.import_state_revisions(&batch, at(4)),
+                Err(StoreError::InvalidState(detail))
+                    if detail == StateError::SelfSupersede(primary.id.clone()).to_string()
+            ));
+            assert!(matches!(
+                peer.get_state(&old.id),
+                Err(StoreError::NotOwned { id, .. }) if id == old.id.0
+            ));
+            assert_eq!(peer.get_state(&primary.id)?, Some(primary.clone()));
+            assert_eq!(export(&peer, 0)?, retained);
+        }
+    }
+    Ok(())
 }
 
 // The integrated test starts this executable to get bytes from the standalone
@@ -1062,7 +1248,9 @@ fn overlapping_memory_export_resolves_new_and_replayed_targets() -> Result<(), S
             // Exercise both a cursor suffix and an overlapping full export.
             let after = if known == 2 { 2 } else { 0 };
             peer.import_state_revisions(&export(&store, after)?, at(6))?;
-            assert_eq!(peer.get_state(&old)?.unwrap().id, primary.id);
+            let expected = if known == 2 { &primary.id } else { &old };
+            assert_eq!(&peer.get_state(&old)?.unwrap().id, expected);
+            assert_eq!(&peer.get_state(&primary.id)?.unwrap().id, expected);
             assert_eq!(export(&peer, 2)?, suffix);
             let mut logged = peer.state_revisions(&dependent)?.pop().unwrap();
             assert_eq!(

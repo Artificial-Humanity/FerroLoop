@@ -138,7 +138,6 @@ fn apply_imported_state_revision(
     label: &str,
     rev: StateRevision,
     merge_at: At,
-    position: usize,
     checks: &mut StateImportChecks<'_>,
 ) -> Result<(), StoreError> {
     rev.payload
@@ -197,11 +196,11 @@ fn apply_imported_state_revision(
                 &primary,
                 doc::get_json(txn, STATE_ENTRIES, existing_id.as_str())?.map(canonical_entry),
             )?;
+            let incoming_id = resolved_entry_id.clone();
             if !known_id
                 && existing_entry.is_none()
-                && checks.has_later_primary_replay(position, &key_rev, &existing_id, |id| {
-                    stored_revision(txn, id)
-                })?
+                && checks
+                    .has_primary_replay(&key_rev, &existing_id, |id| stored_revision(txn, id))?
             {
                 doc::alias_unpublished(
                     txn,
@@ -219,7 +218,6 @@ fn apply_imported_state_revision(
                 )?;
                 txn.delete(STATE_ENTRIES, existing_id.as_str());
                 local_entry.id = resolved_entry_id.clone();
-                checks.relocated(&local_entry, |id| doc::resolve_iri(txn, label, id))?;
                 if let Some(mut conflict) =
                     doc::take_json::<StateConflict>(txn, STATE_CONFLICTS, existing_id.as_str())?
                 {
@@ -227,6 +225,9 @@ fn apply_imported_state_revision(
                     doc::put_json(txn, STATE_CONFLICTS, resolved_entry_id.as_str(), &conflict)?;
                 }
             }
+            checks.resolve_pending_target(&incoming_id, &local_entry, |id| {
+                doc::resolve_iri(txn, label, id)
+            })?;
             doc::put_json(txn, STATE_ENTRIES, resolved_entry_id.as_str(), &local_entry)?;
             existing_entry = Some(local_entry);
         }
@@ -1266,7 +1267,7 @@ impl StateStore for FerroStore {
             let retained_through =
                 doc::get_json::<u64>(txn, doc::META, NEXT_STATE_REV)?.unwrap_or(0);
             let mut checks = StateImportChecks::new(revs, retained_through);
-            for (position, mut rev) in revs.iter().cloned().enumerate() {
+            for mut rev in revs.iter().cloned() {
                 rev.scope = canonical_scope(&rev.scope)?;
                 if let Some((_, existing)) = stored_revision(txn, &rev.revision_id)? {
                     checks.replay(existing, rev)?;
@@ -1277,7 +1278,6 @@ impl StateStore for FerroStore {
                     &self.label,
                     rev,
                     merge_at.clone(),
-                    position,
                     &mut checks,
                 )?;
             }

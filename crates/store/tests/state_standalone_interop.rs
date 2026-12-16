@@ -8,7 +8,7 @@ use std::process::Command;
 use fl_core::at::At;
 use fl_core::state::{StatePayload, StateRevision};
 use fl_core::store::{StateStore, StoreError};
-use fl_store::{BackendKind, StoreOptions, open_store_with};
+use fl_store::{BackendKind, FerroStore, RedbStore};
 
 #[test]
 #[ignore = "requires the separately built standalone core_registry_state test executable"]
@@ -46,16 +46,17 @@ fn integrated_readers_accept_overlapping_standalone_memory_relocation()
 
         for backend in [BackendKind::Redb, BackendKind::Ferro] {
             let reader_dir = tempfile::tempdir_in(dir.path())?;
-            let open_reader = |file| {
-                open_store_with(
-                    &reader_dir.path().join(file),
-                    &StoreOptions {
-                        backend: Some(backend),
-                        ..Default::default()
-                    },
-                )
+            let open_reader = |file| -> Result<Box<dyn StateStore>, StoreError> {
+                Ok(match backend {
+                    BackendKind::Redb => Box::new(RedbStore::open(
+                        &reader_dir.path().join(file).with_extension("redb"),
+                    )?),
+                    BackendKind::Ferro => Box::new(FerroStore::open(
+                        reader_dir.path().join(file).with_extension("fls"),
+                    )?),
+                })
             };
-            let reader = open_reader("reader.redb")?;
+            let reader = open_reader("reader")?;
             reader.import_state_revisions(&prefix, At::from_unix_millis(5))?;
             assert_eq!(reader.state_revisions_after(0)?, before);
             reader
@@ -94,7 +95,7 @@ fn integrated_readers_accept_overlapping_standalone_memory_relocation()
             // A legacy receiver that first saw the projected prefix has no
             // alias for the original ID and cannot replay the restored bytes.
             projected[0].entry_id = primary.clone();
-            let legacy = open_reader("legacy.redb")?;
+            let legacy = open_reader("legacy")?;
             legacy.import_state_revisions(&projected, At::from_unix_millis(5))?;
             let legacy_log = legacy.state_revisions_after(0)?;
             assert!(matches!(

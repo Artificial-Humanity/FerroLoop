@@ -81,7 +81,7 @@ fn state_ids(rev: &mut StateRevision) -> impl Iterator<Item = &mut StateId> {
 
 #[derive(Default)]
 pub(crate) struct StateImportChecks<'a> {
-    by_entry: BTreeMap<&'a StateId, Vec<(usize, &'a StateRevision)>>,
+    by_entry: BTreeMap<&'a StateId, Vec<&'a StateRevision>>,
     retained_through: u64,
     replay_ids: Vec<(RevisionId, StateId, StateId)>,
     pending_targets: BTreeMap<StateId, Vec<StateId>>,
@@ -141,22 +141,17 @@ impl<'a> StateImportChecks<'a> {
             retained_through,
             ..Self::default()
         };
-        for (position, rev) in revs.iter().enumerate() {
-            checks
-                .by_entry
-                .entry(&rev.entry_id)
-                .or_default()
-                .push((position, rev));
+        for rev in revs {
+            checks.by_entry.entry(&rev.entry_id).or_default().push(rev);
         }
         checks
     }
 
-    /// An immutable history can introduce an old ID before replaying the live
-    /// primary. Require a later exact same-key replay before aliasing the
-    /// previously unseen ID to the primary already held by this peer.
-    pub(crate) fn has_later_primary_replay(
+    /// An exact same-key replay anywhere in the batch anchors this peer's
+    /// retained primary. Independent roots carry only their original IDs.
+    /// When a cursor omits the replay, the ordinary collision rule applies.
+    pub(crate) fn has_primary_replay(
         &self,
-        position: usize,
         key: &StateRevision,
         primary: &StateId,
         load: impl Fn(&RevisionId) -> Result<Option<(u64, StateRevision)>, StoreError>,
@@ -164,10 +159,7 @@ impl<'a> StateImportChecks<'a> {
         let Some(revisions) = self.by_entry.get(primary) else {
             return Ok(false);
         };
-        for &(later, rev) in revisions.iter().rev() {
-            if later <= position {
-                break;
-            }
+        for &rev in revisions {
             if rev.concern == key.concern
                 && rev.slug.eq_ignore_ascii_case(&key.slug)
                 && canonical_scope(&rev.scope)? == key.scope
@@ -205,14 +197,15 @@ impl<'a> StateImportChecks<'a> {
         Ok(())
     }
 
-    // Called only after a verified same-key move, never a new entry.
-    pub(crate) fn relocated(
+    // A same-key collision can make a pending ID refer to the surviving entry.
+    pub(crate) fn resolve_pending_target(
         &mut self,
+        incoming_id: &StateId,
         entry: &StateEntry,
         resolve: impl Fn(&Iri) -> Result<Iri, StoreError>,
     ) -> Result<(), StoreError> {
         if entry.concern == StateConcern::Memory
-            && let Some(sources) = self.pending_targets.remove(&entry.id)
+            && let Some(sources) = self.pending_targets.remove(incoming_id)
         {
             for source in sources {
                 check_replacement(&resolve(source.iri())?, &entry.id)?;
@@ -753,7 +746,6 @@ impl RedbStore {
         tx: &redb::WriteTransaction,
         rev: StateRevision,
         merge_at: At,
-        position: usize,
         checks: &mut StateImportChecks<'_>,
     ) -> Result<(), StoreError> {
         rev.payload
@@ -839,9 +831,10 @@ impl RedbStore {
                     )?
                     .map(canonical_entry),
                 )?;
+                let incoming_id = resolved_entry_id.clone();
                 if !known_id
                     && existing_entry.is_none()
-                    && checks.has_later_primary_replay(position, &key_rev, &existing_id, |id| {
+                    && checks.has_primary_replay(&key_rev, &existing_id, |id| {
                         Self::state_revision_in(tx, id)
                     })?
                 {
@@ -864,7 +857,6 @@ impl RedbStore {
                         .remove(existing_id.as_str())
                         .map_err(backend)?;
                     local_entry.id = resolved_entry_id.clone();
-                    checks.relocated(&local_entry, |id| self.resolve_in_wtx(tx, id))?;
                     let mut conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
                     let removed = conflicts
                         .remove(existing_id.as_str())
@@ -879,6 +871,9 @@ impl RedbStore {
                             .map_err(backend)?;
                     }
                 }
+                checks.resolve_pending_target(&incoming_id, &local_entry, |id| {
+                    self.resolve_in_wtx(tx, id)
+                })?;
                 let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
                 tx.open_table(STATE_ENTRIES)
                     .map_err(backend)?
@@ -2221,19 +2216,13 @@ impl StateStore for RedbStore {
             .map_err(backend)?
             .map_or(0, |seq| seq.value());
         let mut checks = StateImportChecks::new(revs, retained_through);
-        for (position, mut rev) in revs.iter().cloned().enumerate() {
+        for mut rev in revs.iter().cloned() {
             rev.scope = canonical_scope(&rev.scope)?;
             if let Some((_, existing)) = Self::state_revision_in(&tx, &rev.revision_id)? {
                 checks.replay(existing, rev)?;
                 continue;
             }
-            self.apply_imported_state_revision_in(
-                &tx,
-                rev,
-                merge_at.clone(),
-                position,
-                &mut checks,
-            )?;
+            self.apply_imported_state_revision_in(&tx, rev, merge_at.clone(), &mut checks)?;
         }
         checks.finish(
             |id| self.resolve_in_wtx(&tx, id),
