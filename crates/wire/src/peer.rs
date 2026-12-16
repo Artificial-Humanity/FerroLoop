@@ -1,7 +1,7 @@
 //! Cross-boundary WebSocket/TLS peer protocol, mutual HMAC-SHA256 PSK handshake,
 //! and catch-up sync framing (spec §3.4).
 
-use std::{io, time::Duration};
+use std::{collections::BTreeSet, io, time::Duration};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -12,6 +12,8 @@ use fl_core::ferrowire::peer_sync::{
     positioned_auth_transcript,
 };
 use fl_core::ferrowire::{DeliveryReceipt, WireMessage};
+use fl_core::ids::MessageId;
+use fl_core::iri::Iri;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,19 @@ pub enum PeerFrame {
         last_rcpt_seq: u64,
         last_agent_seq: u64,
     },
+    GroupRoutes {
+        names: BTreeSet<String>,
+    },
+    /// One immutable subset per destination. The complete mailbox envelope
+    /// travels with it, independently of the journal and its cursors.
+    GroupOffer {
+        message: WireMessage,
+        receipts: Vec<DeliveryReceipt>,
+        recipients: BTreeSet<Iri>,
+    },
+    GroupAccepted {
+        message_id: MessageId,
+    },
     SyncBatch {
         registry_events: Vec<RegistryEvent>,
         messages: Vec<WireMessage>,
@@ -56,7 +71,7 @@ pub enum PeerFrame {
     Publish {
         message: WireMessage,
         receipts: Vec<DeliveryReceipt>,
-        /// The unattempted rows in this live group Publish were selected as offers.
+        /// Legacy v2 marker. Never authorizes group delivery.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         group_offer: bool,
         /// Absence indicates a legacy peer or an envelope outside direct delivery.
@@ -99,6 +114,16 @@ pub(crate) fn new_peer_journal_incarnation() -> io::Result<PeerJournalIncarnatio
         .fill(&mut bytes)
         .map_err(|_| io::Error::other("could not generate a Wire journal incarnation"))?;
     Ok(PeerJournalIncarnation(bytes))
+}
+
+/// Extra v2 capabilities stay outside the legacy Auth payload. Both
+/// endpoints must opt in before sending any group control frame.
+#[derive(Serialize, Deserialize)]
+struct PeerAuth {
+    #[serde(flatten)]
+    frame: PeerFrame,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    group_handoff: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,10 +280,16 @@ pub fn handshake_peer_with_cursors(
     psk: &[u8],
     cursors_for_remote: impl FnOnce(&str) -> (u64, u64, u64),
 ) -> Result<PeerHandshakeOutcome, WsError> {
-    handshake_with_mode(ws, local_node_id, local_host, psk, None, |node_id, _| {
-        cursors_for_remote(node_id)
-    })
-    .map(|(peer, _)| peer)
+    handshake_with_mode(
+        ws,
+        local_node_id,
+        local_host,
+        psk,
+        None,
+        false,
+        |node_id, _| cursors_for_remote(node_id),
+    )
+    .map(|(peer, _, _)| peer)
 }
 
 /// A positioned link has authenticated both running journal incarnations.
@@ -268,14 +299,16 @@ pub(crate) fn negotiate_peer_sync(
     local_host: &str,
     psk: &[u8],
     local_journal: PeerJournalIncarnation,
+    group_handoff: bool,
     cursors_for_remote: impl FnOnce(&str, PeerJournalIncarnation) -> (u64, u64, u64),
-) -> Result<(PeerHandshakeOutcome, Option<PeerSyncProgress>), WsError> {
+) -> Result<(PeerHandshakeOutcome, Option<PeerSyncProgress>, bool), WsError> {
     handshake_with_mode(
         ws,
         local_node_id,
         local_host,
         psk,
         Some(local_journal),
+        group_handoff,
         |node_id, incarnation| {
             incarnation
                 .map(|id| cursors_for_remote(node_id, id))
@@ -290,8 +323,9 @@ fn handshake_with_mode(
     local_host: &str,
     psk: &[u8],
     local_journal: Option<PeerJournalIncarnation>,
+    group_handoff: bool,
     cursors_for_remote: impl FnOnce(&str, Option<PeerJournalIncarnation>) -> (u64, u64, u64),
-) -> Result<(PeerHandshakeOutcome, Option<PeerSyncProgress>), WsError> {
+) -> Result<(PeerHandshakeOutcome, Option<PeerSyncProgress>, bool), WsError> {
     ws.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     ws.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
@@ -364,20 +398,23 @@ fn handshake_with_mode(
         psk,
         &build_auth_mac_input(local_role, &remote_challenge, &local_challenge, requested),
     );
-    ws.send_json(&PeerFrame::Auth {
-        mac: local_mac,
-        last_msg_seq,
-        last_rcpt_seq,
-        last_agent_seq,
+    ws.send_json(&PeerAuth {
+        group_handoff,
+        frame: PeerFrame::Auth {
+            mac: local_mac,
+            last_msg_seq,
+            last_rcpt_seq,
+            last_agent_seq,
+        },
     })?;
 
-    let auth: PeerFrame = ws.recv_json()?;
+    let auth: PeerAuth = ws.recv_json()?;
     let PeerFrame::Auth {
         mac: remote_mac,
         last_msg_seq: remote_last_msg_seq,
         last_rcpt_seq: remote_last_rcpt_seq,
         last_agent_seq: remote_last_agent_seq,
-    } = auth
+    } = auth.frame
     else {
         let _ = ws.close();
         return Err(WsError::Handshake("expected PeerFrame::Auth".into()));
@@ -421,6 +458,7 @@ fn handshake_with_mode(
             remote_last_agent_seq,
         },
         sync,
+        group_handoff && auth.group_handoff,
     ))
 }
 
@@ -543,16 +581,18 @@ mod tests {
             assert_eq!((last_msg_seq, last_rcpt_seq, last_agent_seq), (0, 0, 0));
         };
         let upgraded = |mut ws: WsStream, flag_only: bool| {
-            let (peer, sync) = negotiate_peer_sync(
+            let (peer, sync, groups) = negotiate_peer_sync(
                 &mut ws,
                 "new",
                 "new-host",
                 PSK,
                 PeerJournalIncarnation([5; 16]),
+                true,
                 |_, _| panic!("a legacy challenge cannot select a journal cursor"),
             )
             .unwrap();
             assert_eq!(peer.remote_node_id, "legacy");
+            assert!(!groups);
             assert_eq!(
                 (
                     peer.remote_last_msg_seq,
@@ -723,6 +763,44 @@ mod tests {
             serde_json::from_value::<LegacyDeliveryFrame>(proved_json).unwrap(),
             legacy
         );
+    }
+
+    #[test]
+    fn group_handoff_requires_both_v2_peers_to_opt_in() {
+        for (a, b) in [(true, true), (true, false), (false, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut ws =
+                    WsStream::accept(listener.accept().unwrap().0, HANDSHAKE_TIMEOUT).unwrap();
+                negotiate_peer_sync(
+                    &mut ws,
+                    "b",
+                    "host-b",
+                    b"fixture",
+                    PeerJournalIncarnation([2; 16]),
+                    b,
+                    |_, _| (0, 0, 0),
+                )
+                .unwrap()
+                .2
+            });
+            let mut ws = WsStream::connect(&format!("ws://{addr}/"), HANDSHAKE_TIMEOUT).unwrap();
+            let (_, sync, enabled) = negotiate_peer_sync(
+                &mut ws,
+                "a",
+                "host-a",
+                b"fixture",
+                PeerJournalIncarnation([1; 16]),
+                a,
+                |_, _| (0, 0, 0),
+            )
+            .unwrap();
+            assert!(sync.is_some());
+            assert_eq!(enabled, a && b);
+            assert_eq!(server.join().unwrap(), a && b);
+        }
     }
 
     #[test]

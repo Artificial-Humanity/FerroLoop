@@ -2972,6 +2972,11 @@ impl MessageStore for MemStore {
             s.append_wire_message(msg.clone());
             batch.record_new_message(msg);
 
+            // Peer group membership comes from the sender's receipt journal,
+            // which may arrive in a later batch. Never mint local alternatives.
+            if queued_at.is_some() && msg.to.is_legacy_group() {
+                continue;
+            }
             let resolved = resolve_recipients(
                 &msg.to,
                 msg.sender_id.as_ref(),

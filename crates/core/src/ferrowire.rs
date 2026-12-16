@@ -571,13 +571,19 @@ pub struct WireDeliveryAdmission {
 }
 
 /// Original group recipients that still have a first delivery available.
-/// Once partitioned, only the local subset remains and it cannot be offered again.
+/// A partition fixes one owner per original Inbox identity. A consumed local
+/// claim survives until prune so replaying an offer cannot create a new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGroupAdmission {
     pub queued_at: At,
     pub recipients: BTreeMap<Iri, String>,
     pub stage: WireGroupStage,
+    /// Exact recipient ID -> (persona, destination node) awaiting durable acceptance.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote: BTreeMap<Iri, (String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claimed: BTreeMap<Iri, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,11 +593,33 @@ pub enum WireGroupStage {
     Hub,
     /// A daemon send has yet to select local and peer recipients.
     Daemon,
-    /// Only these recipients can still claim a local first attempt.
+    /// Partitioned. Only the remaining local recipients can claim transport.
     Local,
 }
 
 impl WireGroupAdmission {
+    pub fn pending(
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        stage: WireGroupStage,
+    ) -> Self {
+        Self {
+            queued_at: message.created_at.clone(),
+            recipients: receipts
+                .iter()
+                .filter(|r| r.is_unattempted() && r.message_id == message.id)
+                .map(|r| (r.recipient_id.clone(), r.recipient_name.clone()))
+                .collect(),
+            remote: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+            stage,
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.stage == WireGroupStage::Local && self.recipients.is_empty() && self.remote.is_empty()
+    }
+
     pub fn matches(&self, receipt: &DeliveryReceipt) -> bool {
         receipt.is_unattempted()
             && self.recipients.get(&receipt.recipient_id) == Some(&receipt.recipient_name)
@@ -607,6 +635,12 @@ pub enum WireGroupChange<'a> {
         local: &'a WireGroupAdmission,
     },
     Claim(&'a DeliveryReceipt),
+    /// The worker proved it sent no keys and committed this exact Pending(0) row.
+    RestoreZero(&'a DeliveryReceipt),
+    /// The destination has committed its entire subset, even if it already claimed it.
+    Accepted(&'a str),
+    /// Expire a stale snapshot without erasing claims or a newer partition.
+    Expire(&'a WireGroupAdmission),
 }
 
 /// The workspace runtime revision observed during a direct route check.

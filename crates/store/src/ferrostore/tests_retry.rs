@@ -508,6 +508,90 @@ pub(super) fn run_contracts() {
     fl_core::conformance::wire_queue_guard_store(fresh_remote);
 }
 
+fn run_remote_group_publication() {
+    use super::tests_wire::receipt_snapshot_args;
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::ferrowire::{
+        DeliveryStatus, WireAddress, WireGroupAdmission, WireGroupChange, WireGroupStage,
+        WireHubDelivery,
+    };
+    use fl_core::{AgentRegistry, At, MessageStore};
+
+    let (store, _server) = fresh_remote();
+    store
+        .register_agent(RegisterAgentArgs {
+            display_name: "recipient".into(),
+            email: None,
+            project: "mail".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(1),
+            by: "test".into(),
+        })
+        .unwrap();
+    let mut args = receipt_snapshot_args(2);
+    args.to = WireAddress::All;
+    let (message, rows) = store
+        .send_wire_from_hub(args, &WireHubDelivery::Group(BTreeSet::new()))
+        .unwrap();
+    let id = &message.id;
+    let row = &rows[0];
+    let original = WireGroupAdmission::pending(&message, &rows, WireGroupStage::Hub);
+    let mut remote = WireGroupAdmission::pending(&message, &[], WireGroupStage::Local);
+    remote.remote.insert(
+        row.recipient_id.clone(),
+        (row.recipient_name.clone(), "peer".into()),
+    );
+    let change = |op| assert!(store.change_wire_group_admission(id, op).unwrap());
+    change(WireGroupChange::Reserve {
+        expected: Some(&original),
+        local: &remote,
+    });
+    store.clear_wire_publication(id).unwrap();
+    change(WireGroupChange::Accepted("peer"));
+    store
+        .update_wire_receipt(
+            id,
+            "recipient",
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(3),
+        )
+        .unwrap()
+        .unwrap();
+    let updates = store.list_wire_receipt_publications().unwrap();
+    assert_eq!(&updates[0].0, id);
+    store
+        .clear_wire_receipt_publication(id, updates[0].1)
+        .unwrap();
+    assert!(store.list_wire_receipt_publications().unwrap().is_empty());
+    assert!(store.list_wire_publications().unwrap().is_empty());
+
+    let mut args = receipt_snapshot_args(4);
+    args.to = WireAddress::All;
+    let (message, rows) = store.send_wire_awaiting_daemon(args).unwrap();
+    let original = WireGroupAdmission::pending(&message, &rows, WireGroupStage::Daemon);
+    let local = WireGroupAdmission::pending(&message, &rows, WireGroupStage::Local);
+    for change in [
+        WireGroupChange::Reserve {
+            expected: Some(&original),
+            local: &local,
+        },
+        WireGroupChange::Claim(&rows[0]),
+        WireGroupChange::RestoreZero(&rows[0]),
+        WireGroupChange::Expire(&local),
+    ] {
+        assert!(
+            store
+                .change_wire_group_admission(&message.id, change)
+                .unwrap()
+        );
+    }
+    assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+}
+
 fn run_legacy_remote_receipt_updates_and_prune() {
     use super::tests_auth::{Net, psk_auth};
     use super::tests_wire::receipt_snapshot_args;
@@ -810,6 +894,7 @@ fn every_remote_write_body_runs_twice_to_the_same_ops() {
     run_contracts();
     run_public_writes();
     run_legacy_remote_receipt_updates_and_prune();
+    run_remote_group_publication();
     let twice = twice.borrow();
     assert!(
         twice.mismatches.is_empty(),

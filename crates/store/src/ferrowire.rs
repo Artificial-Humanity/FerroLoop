@@ -8,8 +8,9 @@ use fl_core::ferrowire::{
     WireDeliveryRuntime, WireFilter, WireGroupAdmission, WireGroupChange, WireGroupStage,
     WireHubDelivery, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
     WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
-    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts, resolve_recipients,
-    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
+    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
+    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
+    wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
@@ -60,19 +61,15 @@ impl<'a> WireSendMode<'a> {
         receipts: &[DeliveryReceipt],
     ) -> Option<WireGroupAdmission> {
         (msg.to.is_legacy_group() && matches!(self, Self::Daemon | Self::Hub(..))).then(|| {
-            WireGroupAdmission {
-                queued_at: msg.created_at.clone(),
-                recipients: receipts
-                    .iter()
-                    .filter(|r| r.is_unattempted())
-                    .map(|r| (r.recipient_id.clone(), r.recipient_name.clone()))
-                    .collect(),
-                stage: if matches!(self, Self::Daemon) {
+            WireGroupAdmission::pending(
+                msg,
+                receipts,
+                if matches!(self, Self::Daemon) {
                     WireGroupStage::Daemon
                 } else {
                     WireGroupStage::Hub
                 },
-            }
+            )
         })
     }
 
@@ -123,6 +120,12 @@ impl DaemonMarker {
                 };
                 (local.stage == WireGroupStage::Local
                     && previous == expected
+                    && local.claimed.is_empty()
+                    && local.remote.iter().all(|(id, (name, node))| {
+                        !node.is_empty()
+                            && !local.recipients.contains_key(id)
+                            && previous.is_some_and(|g| g.recipients.get(id) == Some(name))
+                    })
                     && previous.is_none_or(|g| {
                         g.stage != WireGroupStage::Local
                             && local
@@ -140,7 +143,46 @@ impl DaemonMarker {
                     return None;
                 }
                 group.recipients.remove(&receipt.recipient_id);
+                group
+                    .claimed
+                    .insert(receipt.recipient_id.clone(), receipt.recipient_name.clone());
                 Some(group)
+            }
+            WireGroupChange::RestoreZero(receipt) => {
+                let Self::Group(mut group) = current? else {
+                    return None;
+                };
+                if group.stage != WireGroupStage::Local
+                    || !receipt.is_unattempted()
+                    || group.claimed.remove(&receipt.recipient_id).as_ref()
+                        != Some(&receipt.recipient_name)
+                {
+                    return None;
+                }
+                group
+                    .recipients
+                    .insert(receipt.recipient_id.clone(), receipt.recipient_name.clone());
+                Some(group)
+            }
+            WireGroupChange::Expire(expected) => {
+                let Self::Group(mut group) = current? else {
+                    return None;
+                };
+                if &group != expected {
+                    return None;
+                }
+                group.stage = WireGroupStage::Local;
+                group.recipients.clear();
+                group.remote.clear();
+                Some(group)
+            }
+            WireGroupChange::Accepted(node) => {
+                let Self::Group(mut group) = current? else {
+                    return None;
+                };
+                let count = group.remote.len();
+                group.remote.retain(|_, (_, owner)| owner != node);
+                (group.remote.len() != count).then_some(group)
             }
         }
     }
@@ -1741,7 +1783,7 @@ impl MessageStore for RedbStore {
         change: WireGroupChange<'_>,
     ) -> Result<bool, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
-        if let WireGroupChange::Claim(receipt) = change
+        if let WireGroupChange::Claim(receipt) | WireGroupChange::RestoreZero(receipt) = change
             && (&receipt.message_id != id || !Self::has_exact_pending_wire_receipt(&tx, receipt)?)
         {
             return Ok(false);
@@ -1756,7 +1798,7 @@ impl MessageStore for RedbStore {
             let Some(next) = DaemonMarker::change(current, change) else {
                 return Ok(false);
             };
-            if next.recipients.is_empty() {
+            if next.exhausted() && next.claimed.is_empty() {
                 table.remove(id.as_str()).map_err(backend)?;
             } else {
                 let json = serde_json::to_string(&next).map_err(backend)?;
@@ -1794,6 +1836,9 @@ impl MessageStore for RedbStore {
                         .into_admission();
                     (at, None, group)
                 };
+                if group.as_ref().is_some_and(|g| g.exhausted()) {
+                    continue;
+                }
                 out.push(WireDeliveryAdmission {
                     message_id: MessageId(iri),
                     queued_at,
@@ -2588,6 +2633,11 @@ impl MessageStore for RedbStore {
             self.append_wire_message_in(&tx, msg, false)?;
             batch.record_new_message(msg);
 
+            // Peer group membership comes from the sender's receipt journal,
+            // which may arrive in a later batch. Never mint local alternatives.
+            if queued_at.is_some() && msg.to.is_legacy_group() {
+                continue;
+            }
             let resolved = resolve_recipients(
                 &msg.to,
                 msg.sender_id.as_ref(),

@@ -22,8 +22,8 @@ use fl_core::ferrowire::{
     WireDeliveryRuntime, WireFilter, WireGroupChange, WireHubDelivery, WireImportBatch,
     WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, WireQueueGuardArm,
     WireQueueGuardEvidence, WireQueueGuardHeads, WireQueueGuardQuery, check_group_address,
-    check_local_wire_address, group_offer_receipts, resolve_recipients, validate_sender_name, validate_subject,
-    validate_wire_body, wire_import_hosted_recipient,
+    check_local_wire_address, group_offer_receipts, resolve_recipients, validate_sender_name,
+    validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
@@ -1555,7 +1555,7 @@ impl MessageStore for FerroStore {
         change: WireGroupChange<'_>,
     ) -> Result<bool, StoreError> {
         self.with_write(|txn| {
-            if let WireGroupChange::Claim(receipt) = change
+            if let WireGroupChange::Claim(receipt) | WireGroupChange::RestoreZero(receipt) = change
                 && (&receipt.message_id != id
                     || !has_exact_pending_wire_receipt(
                         txn,
@@ -1569,7 +1569,7 @@ impl MessageStore for FerroStore {
             let Some(next) = DaemonMarker::change(current, change) else {
                 return Ok(false);
             };
-            if next.recipients.is_empty() {
+            if next.exhausted() && next.claimed.is_empty() {
                 txn.delete(WIRE_AWAITING_DAEMON, id.as_str());
             } else {
                 doc::put_json(txn, WIRE_AWAITING_DAEMON, id.as_str(), &next)?;
@@ -1599,6 +1599,9 @@ impl MessageStore for FerroStore {
                             .into_admission();
                         (at, None, group)
                     };
+                    if group.as_ref().is_some_and(|g| g.exhausted()) {
+                        continue;
+                    }
                     out.push(WireDeliveryAdmission {
                         message_id: MessageId(iri),
                         queued_at,
@@ -2207,6 +2210,11 @@ impl MessageStore for FerroStore {
                 }
                 append_wire_message(txn, msg, false)?;
                 batch.record_new_message(msg);
+                // Peer group membership comes from the sender's receipt journal,
+                // which may arrive in a later batch. Never mint local alternatives.
+                if queued_at.is_some() && msg.to.is_legacy_group() {
+                    continue;
+                }
                 let resolved = resolve_recipients(
                     &msg.to,
                     msg.sender_id.as_ref(),
