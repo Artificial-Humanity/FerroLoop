@@ -462,8 +462,19 @@ pub(crate) fn handle_delete_project(
         workspace_roots: &workspace_roots,
         lifecycle: &env,
     };
-    // Decommission calls the cleanup hook while the workspace guard is held.
-    // Capture the route owners with that guard before teardown removes routes.
+    // Discover passive native IDs before taking the deletion fences. The
+    // workspace guard must be gone before the vendor directories are scanned.
+    let mut open = open_workspace(state);
+    let sessions = if body.decommission_agents {
+        let snap = match open() {
+            Ok(store) => crate::discovery::snapshot_discovery_names(&store),
+            Err(e) => return init_error_response(&e),
+        };
+        crate::discovery::lookup_sessions(&snap, state.route_files())
+    } else {
+        Vec::new()
+    };
+    // Refresh saved owners under the workspace guard before teardown removes routes.
     let model_targets = std::cell::RefCell::new(Vec::new());
     let result = delete_project_with_cleanup(
         &slug,
@@ -472,9 +483,7 @@ pub(crate) fn handle_delete_project(
         &ctx,
         home.clone(),
         || {
-            let store = state
-                .open_store()
-                .map_err(|e| InitError::Failed(format!("workspace store: {e}")))?;
+            let store = open()?;
             if body.decommission_agents {
                 *model_targets.borrow_mut() = state.saved_model_targets(&store);
             }
@@ -482,9 +491,12 @@ pub(crate) fn handle_delete_project(
         },
         |target, cleanup| match cleanup {
             TeardownQueueCleanup::Started { vendor, persona } => {
-                state
-                    .model_overrides()
-                    .take_hosted(vendor, persona, &model_targets.borrow());
+                state.model_overrides().take_hosted(
+                    vendor,
+                    persona,
+                    &model_targets.borrow(),
+                    &sessions,
+                );
             }
             TeardownQueueCleanup::Key(key) => {
                 state.clear_session_prompt_queue(key);
@@ -492,6 +504,7 @@ pub(crate) fn handle_delete_project(
                     target,
                     key,
                     &model_targets.borrow(),
+                    &sessions,
                 );
             }
         },

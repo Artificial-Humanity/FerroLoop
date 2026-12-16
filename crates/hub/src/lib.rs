@@ -1462,15 +1462,13 @@ impl HubState {
         }
     }
 
-    // Resolve ownership before a launch or teardown changes the route file.
+    // Capture ownership even with no choices yet. A public setter can publish
+    // after this snapshot and before the launch or teardown changes the routes.
     // Use discovery's registered, non-retired winners without probing terminals.
     fn saved_model_targets(
         &self,
         store: &AnyStore,
     ) -> Vec<(String, String, fl_wire::identity::VendorRoute)> {
-        if self.model_overrides().is_empty() {
-            return Vec::new();
-        }
         discovery::saved_reset_targets(
             &discovery::snapshot_discovery_names(store),
             self.route_files(),

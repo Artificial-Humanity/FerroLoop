@@ -1208,16 +1208,29 @@ where
         }
     } else if req.decommission_agents {
         for agent in &agents {
-            let done = SessionTarget::resolve(&*ws, &agent.name_key, None).and_then(|target| {
-                lifecycle::teardown_session_with_queue_cleanup(
-                    &*ws,
-                    ctx.lifecycle,
-                    &target,
-                    by,
-                    caller,
-                    |event| clear_queue(&target, event),
-                )
-            });
+            let done =
+                SessionTarget::resolve(&*ws, &agent.name_key, None).and_then(|mut target| {
+                    // Membership selects a persona. Only its record identifies a session.
+                    // Leaving the bare name in either ID would remove and tombstone
+                    // another persona's native session with the same spelling.
+                    if !target.persona.eq_ignore_ascii_case(&agent.name_key) {
+                        return Err(lifecycle::LifecycleError::Conflict(
+                            "project member and session owner differ".into(),
+                        ));
+                    }
+                    if target.hosted.is_some() {
+                        target.raw_id.clone_from(&target.session_id);
+                        target.discovered_id.clone_from(&target.session_id);
+                    }
+                    lifecycle::teardown_session_with_queue_cleanup(
+                        &*ws,
+                        ctx.lifecycle,
+                        &target,
+                        by,
+                        caller,
+                        |event| clear_queue(&target, event),
+                    )
+                });
             done.map_err(|e| {
                 if let lifecycle::LifecycleError::Conflict(detail) = &e {
                     return conflict(detail.clone());

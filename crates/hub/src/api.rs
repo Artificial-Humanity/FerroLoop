@@ -10861,8 +10861,9 @@ fn handle_post_session_spin_up(
                 });
                 // A pending persona can bind to a pre-launch ID (including a
                 // webhook). Invalidate that choice even on a model-less launch.
-                let mut overrides = state.model_overrides_for(&sessions);
-                let native = overrides.resolve_hosted(&out.vendor, &out.persona, &targets);
+                let mut overrides = state.model_overrides();
+                let native =
+                    overrides.resolve_hosted(&out.vendor, &out.persona, &targets, &sessions);
                 overrides.replace_hosted(
                     &out.vendor,
                     &out.persona,
@@ -10904,6 +10905,8 @@ thread_local! {
     static BEFORE_LIFECYCLE_ARTIFACT_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     pub(crate) static BEFORE_REMODEL_STORE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    pub(crate) static BEFORE_REMODEL_MODEL_RESTORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     pub(crate) static BEFORE_SPIN_UP_MODEL_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
@@ -11088,16 +11091,19 @@ fn handle_post_session_decommission(
                             lifecycle::TeardownQueueCleanup::Started { vendor, persona } => {
                                 state
                                     .model_overrides()
-                                    .take_hosted(vendor, persona, &targets);
+                                    .take_hosted(vendor, persona, &targets, &[]);
                                 if vendor == "claude" {
                                     state.invalidate_restarted_claude_prompts(persona, watermark);
                                 }
                             }
                             lifecycle::TeardownQueueCleanup::Key(key) => {
                                 state.clear_session_prompt_queue(key);
-                                state
-                                    .model_overrides()
-                                    .take_supervisor_thread(&target, key, &targets);
+                                state.model_overrides().take_supervisor_thread(
+                                    &target,
+                                    key,
+                                    &targets,
+                                    &[],
+                                );
                             }
                         },
                     )
@@ -11293,25 +11299,40 @@ pub(crate) fn run_remodel(
         by,
         caller,
         observations,
-        |cleanup| match cleanup {
-            lifecycle::TeardownQueueCleanup::Started { vendor, persona } => {
-                cleared_overrides = state
+        |cleanup| {
+            cleared_overrides.extend(
+                state
                     .model_overrides()
-                    .take_hosted(vendor, persona, &targets);
-                if vendor == "claude" {
+                    .take_for_remodel(target, &cleanup, &targets),
+            );
+            match cleanup {
+                lifecycle::TeardownQueueCleanup::Started {
+                    vendor: "claude",
+                    persona,
+                } => {
                     state.invalidate_restarted_claude_prompts(persona, queue_watermark);
                 }
-            }
-            lifecycle::TeardownQueueCleanup::Key(key) => {
-                cleared_overrides.extend(
-                    state
-                        .model_overrides()
-                        .take_supervisor_thread(target, key, &targets),
-                );
-                state.clear_legacy_session_prompt_queue(key);
+                lifecycle::TeardownQueueCleanup::Started { .. } => {}
+                lifecycle::TeardownQueueCleanup::Key(key) => {
+                    state.clear_legacy_session_prompt_queue(key);
+                }
             }
         },
     );
+    let restored = matches!(
+        &result,
+        Err(LifecycleError::Partial {
+            restored_session_id: Some(_),
+            ..
+        })
+    );
+    #[cfg(test)]
+    if restored && let Some(hook) = BEFORE_REMODEL_MODEL_RESTORE.take() {
+        hook();
+    }
+    state
+        .model_overrides()
+        .finish_remodel(cleared_overrides, restored, &targets);
     // Teardown and spin-up dropped the route scan; the store snapshot is dropped for every
     // write request. Drop the scan here too, so a failed remodel's restore shows at once.
     crate::discovery::invalidate_route_discovery_cache();
@@ -11321,9 +11342,6 @@ pub(crate) fn run_remodel(
             message,
             restored_session_id,
         }) => {
-            if restored_session_id.is_some() {
-                state.model_overrides().restore(cleared_overrides);
-            }
             let data = json!({
                 "session_id": target.session_id,
                 "persona": target.persona,

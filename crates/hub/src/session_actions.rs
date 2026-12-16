@@ -109,6 +109,9 @@ pub(crate) struct ModelOverrides {
     choices: BTreeMap<ModelOverrideKey, PublishedModel>,
     // The last publication visible to each public clear awaiting discovery.
     pending_clears: BTreeMap<String, u64>,
+    // The workspace guard serializes remodels. A poll must not consume a
+    // clear while teardown has the affected choices out for possible rollback.
+    remodel_pending: bool,
 }
 
 impl ModelOverrides {
@@ -151,7 +154,7 @@ impl ModelOverrides {
     }
 
     pub(crate) fn request_clear(&mut self, key: &str) {
-        if !self.is_empty() {
+        if !self.is_empty() || self.remodel_pending {
             self.pending_clears.insert(key.to_owned(), self.order);
         }
     }
@@ -201,22 +204,44 @@ impl ModelOverrides {
     }
 
     pub(crate) fn resolve(&mut self, sessions: &[DiscoveredSessionSummary]) {
-        if self.choices.is_empty() {
-            return;
-        }
-        self.bind(sessions.iter().map(|s| ModelRoute {
-            id: &s.id,
-            vendor: &s.adapter,
-            persona: s.persona.as_deref(),
-        }));
+        self.resolve_routes(&[], sessions);
     }
 
     pub(crate) fn resolve_saved(&mut self, targets: &[(String, String, VendorRoute)]) {
-        self.bind(targets.iter().map(|(id, name, route)| ModelRoute {
+        self.resolve_routes(targets, &[]);
+    }
+
+    fn resolve_routes(
+        &mut self,
+        targets: &[(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
+    ) {
+        if self.choices.is_empty() && !self.has_pending_clears() {
+            return;
+        }
+        // Bind once so an exact passive ID wins over a bare persona, but
+        // never displace a newer saved claim with an earlier discovery scan.
+        let saved = targets.iter().map(|(id, name, route)| ModelRoute {
             id,
             vendor: route.canonical_vendor(),
             persona: Some(name),
-        }));
+        });
+        let discovered = sessions
+            .iter()
+            .filter(|s| {
+                !targets.iter().any(|(id, name, _)| {
+                    s.id == *id
+                        || s.persona
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(name))
+                })
+            })
+            .map(|s| ModelRoute {
+                id: &s.id,
+                vendor: &s.adapter,
+                persona: s.persona.as_deref(),
+            });
+        self.bind(saved.chain(discovered));
     }
 
     /// Only the selected slot's route can name a native override. Queue aliases
@@ -226,8 +251,9 @@ impl ModelOverrides {
         vendor: &str,
         persona: &str,
         targets: &'a [(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
     ) -> Option<&'a str> {
-        self.resolve_saved(targets);
+        self.resolve_routes(targets, sessions);
         let mut matches = targets.iter().filter_map(|(id, name, route)| {
             (name.eq_ignore_ascii_case(persona)
                 && (route.canonical_vendor().eq_ignore_ascii_case(vendor)
@@ -274,18 +300,26 @@ impl ModelOverrides {
                 entry.alias = None;
             }
         }
-        for (key, through) in std::mem::take(&mut self.pending_clears) {
-            self.clear_bound(&key, &sessions, through);
+        if !self.remodel_pending {
+            for (key, through) in std::mem::take(&mut self.pending_clears) {
+                self.clear_bound(&key, &sessions, through);
+            }
         }
     }
 
     fn by_persona(&self, name: &str) -> Option<&ModelOverrideKey> {
-        let mut matches = self.choices.keys().filter(|key| {
-            matches!(key, ModelOverrideKey::Hosted(id)
-                if id.split_once(':').is_some_and(|(_, persona)| persona == name))
-        });
+        // After restart only the native choice may remember this slot. Count
+        // both ends of the same binding once, but never guess between vendors.
+        let mut matches = self
+            .choices
+            .iter()
+            .flat_map(|(key, entry)| std::iter::once(key).chain(entry.alias.as_ref()))
+            .filter(|key| {
+                matches!(key, ModelOverrideKey::Hosted(id)
+                    if id.split_once(':').is_some_and(|(_, persona)| persona == name))
+            });
         let key = matches.next()?;
-        matches.next().is_none().then_some(key)
+        matches.all(|other| other == key).then_some(key)
     }
 
     fn alias(&self, key: &ModelOverrideKey) -> Option<&ModelOverrideKey> {
@@ -313,12 +347,12 @@ impl ModelOverrides {
 
     fn route_slot(&self, vendor: &str, persona: &str) -> Option<ModelOverrideKey> {
         // Webhooks carry no vendor identity. Keep the unique persona fallback.
-        if vendor == "webhook" {
-            self.by_persona(&persona.to_ascii_lowercase()).cloned()
+        let key = if vendor == "webhook" {
+            self.by_persona(&persona.to_ascii_lowercase())?.clone()
         } else {
-            let key = ModelOverrideKey::hosted(vendor, persona);
-            self.choices.contains_key(&key).then_some(key)
-        }
+            ModelOverrideKey::hosted(vendor, persona)
+        };
+        self.choices.contains_key(&key).then_some(key)
     }
 
     // A temporarily missing route can still have an exact choice made since
@@ -352,13 +386,16 @@ impl ModelOverrides {
         vendor: &str,
         persona: &str,
         targets: &[(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
     ) -> Vec<(ModelOverrideKey, PublishedModel)> {
         let hosted = ModelOverrideKey::hosted(vendor, persona);
-        let native = self.resolve_hosted(vendor, persona, targets).or_else(|| {
-            // Fall back only on route loss, never on ambiguous current claims.
-            self.native_alias(&hosted)
-                .filter(|id| !targets.iter().any(|(native, _, _)| native == id))
-        });
+        let native = self
+            .resolve_hosted(vendor, persona, targets, sessions)
+            .or_else(|| {
+                // Fall back only on route loss, never on ambiguous current claims.
+                self.native_alias(&hosted)
+                    .filter(|id| !targets.iter().any(|(native, _, _)| native == id))
+            });
         let mut keys = vec![
             hosted,
             ModelOverrideKey::Unqualified(persona.to_ascii_lowercase()),
@@ -379,6 +416,7 @@ impl ModelOverrides {
         target: &crate::lifecycle::SessionTarget,
         thread: &str,
         targets: &[(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
     ) -> Vec<(ModelOverrideKey, PublishedModel)> {
         let Some(record) = target
             .hosted
@@ -387,7 +425,7 @@ impl ModelOverrides {
         else {
             return Vec::new();
         };
-        self.resolve_saved(targets);
+        self.resolve_routes(targets, sessions);
         let hosted = ModelOverrideKey::hosted(&record.vendor, &record.persona);
         let mut keys = vec![
             ModelOverrideKey::Id(thread.to_owned()),
@@ -454,9 +492,44 @@ impl ModelOverrides {
         }
     }
 
-    pub(crate) fn restore(&mut self, choices: Vec<(ModelOverrideKey, PublishedModel)>) {
-        for (key, choice) in choices {
-            self.insert_if_newer(key, choice);
+    pub(crate) fn take_for_remodel(
+        &mut self,
+        target: &crate::lifecycle::SessionTarget,
+        cleanup: &crate::lifecycle::TeardownQueueCleanup<'_>,
+        targets: &[(String, String, VendorRoute)],
+    ) -> Vec<(ModelOverrideKey, PublishedModel)> {
+        use crate::lifecycle::TeardownQueueCleanup;
+        let choices = match *cleanup {
+            TeardownQueueCleanup::Started { vendor, persona } => {
+                self.take_hosted(vendor, persona, targets, &[])
+            }
+            TeardownQueueCleanup::Key(key) => {
+                self.take_supervisor_thread(target, key, targets, &[])
+            }
+        };
+        self.remodel_pending |= !choices.is_empty();
+        choices
+    }
+
+    pub(crate) fn finish_remodel(
+        &mut self,
+        choices: Vec<(ModelOverrideKey, PublishedModel)>,
+        restored: bool,
+        targets: &[(String, String, VendorRoute)],
+    ) {
+        if choices.is_empty() {
+            return;
+        }
+        self.remodel_pending = false;
+        if restored {
+            for (key, choice) in choices {
+                self.insert_if_newer(key, choice);
+            }
+        }
+        if self.has_pending_clears() {
+            // Resolve against the original owners before exposing a restored
+            // choice. The cutoff protects any publication after the clear.
+            self.resolve_saved(targets);
         }
     }
 
@@ -943,6 +1016,47 @@ mod tests {
 
     fn over(model: &str, thinking: Option<&str>) -> ModelOverride {
         ModelOverride::new(model.to_string(), thinking.map(str::to_string))
+    }
+
+    #[test]
+    fn model_cleanup_counts_remembered_and_hosted_owners_once_each() {
+        let mut models = ModelOverrides::default();
+        models.replace_hosted("grok", "zoe", None, Some(over("hosted", None)));
+        models.set("ada", over("native", None));
+        models.resolve(&[session("ada", Some("zoe"))]);
+        models.request_clear("zoe");
+        models.resolve_saved(&[]);
+        assert_eq!(models.get("ada"), Some(&over("native", None)));
+        assert_eq!(models.get("grok:zoe"), Some(&over("hosted", None)));
+
+        models.replace_hosted("claude", "zoe", Some("ada"), Some(over("first", None)));
+        models.set("ada", over("second", None));
+        models.resolve(&[session("ada", Some("zoe"))]);
+        models.request_clear("grok:zoe");
+        models.resolve_saved(&[]);
+        models.request_clear("zoe");
+        models.resolve_saved(&[]);
+        assert!(models.is_empty());
+    }
+
+    #[test]
+    fn model_cleanup_prefers_saved_native_ownership_over_a_stale_persona_scan() {
+        let saved = [(
+            "ada".to_owned(),
+            "zoe".to_owned(),
+            VendorRoute::Grok {
+                session_id: "ada".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        )];
+        for earlier in [session("old", Some("ada")), session("ada", Some("eve"))] {
+            let mut models = ModelOverrides::default();
+            models.set("ada", over("native", None));
+            models.take_hosted("claude", "ada", &saved, &[earlier]);
+            assert_eq!(models.get("grok:zoe"), Some(&over("native", None)));
+        }
     }
 
     #[test]
