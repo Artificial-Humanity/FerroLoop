@@ -20,6 +20,42 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
   });
 
   describe("Record 47 — Session Interrupt / Stop Execution Control with Accidental-Click Guard", () => {
+    it("rejects an unrelated direct-client receipt without clearing busy or refreshing", async () => {
+      const apiClient = new HubApiClient({ fetchImpl: async (input) => Response.json(
+        String(input).endsWith("/interrupt")
+          ? { session_id: "other", interrupted: true, vendor: "grok", method: "tmux" }
+          : { session_id: "Native", turns: [], is_busy: true },
+      ) });
+      const refresh = vi.fn();
+      render(<ChatPane agentName="ferris" sessionId="Native" apiClient={apiClient} onRefresh={refresh} />);
+      await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy"));
+      fireEvent.click(screen.getByTestId("interrupt-session-btn"));
+      await act(async () => { fireEvent.click(screen.getByTestId("interrupt-confirm-btn")); });
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+      expect(screen.queryByText("Stopped session")).toBeNull();
+      expect(screen.getByRole("alert")).toHaveTextContent(/confirm/i);
+      expect(refresh).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["grok-Native", "grok", "Native", undefined, true],
+      ["agy-Native", "antigravity", "Native", "Native", true],
+      ["grok-Native", "muse", "Native", undefined, false],
+      ["grok-Native", "grok", "native", undefined, false],
+      ["grok-Native", "grok", "Native", "grok-Native", false],
+    ] as const)("checks %s against %s receipt %s with discovered ID %s", async (target, vendor, id, nativeId, accepted) => {
+      const onInterruptSession = vi.fn().mockResolvedValue({
+        session_id: id, vendor, method: "noop-test", interrupted: true,
+      });
+      render(<ChatPane agentName="ferris" sessionId={target} turns={[]} onInterruptSession={onInterruptSession}
+        sessionSettings={nativeId ? { sessionId: nativeId, adapter: vendor, model: null, thinkingLevel: null } : undefined}
+      />);
+      fireEvent.click(screen.getByTestId("interrupt-session-btn"));
+      await act(async () => { fireEvent.click(screen.getByTestId("interrupt-confirm-btn")); });
+      expect(Boolean(screen.queryByText("Stopped session"))).toBe(accepted);
+      if (!accepted) expect(screen.getByRole("alert")).toHaveTextContent(/confirm/i);
+    });
+
     it("arms for 3 seconds on first click without firing, cancels or auto-disarms after 3s, and fires only on Confirm Stop", async () => {
       vi.useFakeTimers();
       const onInterruptSession = vi.fn().mockResolvedValue({

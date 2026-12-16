@@ -17,12 +17,13 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, write, action }: {
+function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, write, action, registrationId }: {
   unknown?: boolean;
   model?: string;
   launched?: boolean;
   write?: Promise<Response>;
   action?: Promise<Response>;
+  registrationId?: string;
 } = {}) {
   const actions = vi.fn((path: string, body: string) => action ?? Response.json({}));
   const modelWrites = vi.fn((path: string, body: string) => write ?? Promise.resolve(Response.json({
@@ -51,8 +52,8 @@ function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, w
     }
     if (path === "/api/v1/sessions/spin-up") {
       return Response.json({
-        session_id: "launched-thread", persona: "ferris", project: "ferroloop",
-        vendor: "codex", model: "gpt-6-astra", status: "running", hosted: true, hydration_dispatched: true,
+        session_id: registrationId ?? "launched-thread", persona: "ferris", project: "ferroloop",
+        vendor: "codex", model: "gpt-6-astra", status: "running", hosted: !registrationId, hydration_dispatched: !registrationId,
       });
     }
     if (path.endsWith("/model")) {
@@ -68,7 +69,9 @@ function dashboard({ unknown = false, model = "gpt-6-astra", launched = false, w
   });
   const apiClient = new HubApiClient({ fetchImpl, baseUrl: "https://settings-app-fixture.invalid" });
   const catalog = vi.spyOn(apiClient, "getVendorCatalog").mockImplementation(async (vendor) => operatorCatalog(vendor));
-  vi.spyOn(apiClient, "getVendors").mockResolvedValue([{ id: "codex", label: "Codex", capabilities: ["launch"] }]);
+  vi.spyOn(apiClient, "getVendors").mockResolvedValue([
+    { id: "codex", label: "Codex", capabilities: [registrationId ? "register" : "launch"] },
+  ]);
   return { apiClient, catalog, modelWrites, actions };
 }
 
@@ -85,6 +88,16 @@ async function openSettings(discoveredId?: string) {
   }
   fireEvent.click(screen.getByTestId("agent-settings-btn-ferris"));
   return screen.findByTestId<HTMLSelectElement>("session-model-select");
+}
+
+async function spinUpFerris() {
+  fireEvent.click(await screen.findByTestId("spin-up-agent-btn"));
+  fireEvent.change(await screen.findByTestId("spin-up-persona-input"), { target: { value: "ferris" } });
+  fireEvent.change(screen.getByTestId("spin-up-project-select"), { target: { value: "ferroloop" } });
+  const submit = screen.getByTestId("spin-up-submit-btn");
+  await waitFor(() => expect(submit).toBeEnabled());
+  fireEvent.click(submit);
+  await waitFor(() => expect(screen.queryByTestId("spin-up-agent-modal")).toBeNull());
 }
 
 beforeEach(() => window.localStorage.clear());
@@ -118,7 +131,85 @@ describe.each([
     expect(screen.getByText(/selected session is no longer available/i)).toBeInTheDocument();
   });
 
-  if (endpoint === "decommission") {
+  if (endpoint === "interrupt") {
+    it("confirms a positive Stop receipt for the selected native ID", async () => {
+      const { apiClient } = await arm(Promise.resolve(Response.json({
+        session_id: sibling.id, vendor: sibling.adapter, interrupted: true, method: "noop-test",
+      })));
+      await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy"));
+      vi.spyOn(apiClient, "getSessionTranscript").mockResolvedValue({ session_id: sibling.id, turns: [], is_busy: false });
+      await act(async () => { fireEvent.click(screen.getByTestId(confirm)); });
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+      expect(screen.getByTestId("compact-feedback")).toHaveTextContent("Stopped session");
+    });
+
+    it.each([
+      { session_id: "exact-thread", interrupted: true },
+      { session_id: sibling.id.toUpperCase(), interrupted: true },
+      { session_id: sibling.id, interrupted: false },
+      { session_id: sibling.id },
+      { interrupted: true },
+    ])("keeps the selection busy without a matching positive receipt %j", async (receipt) => {
+      const { apiClient } = await arm(Promise.resolve(Response.json({ vendor: "claude", method: "sigint", ...receipt })));
+      await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy"));
+      const refresh = vi.spyOn(apiClient, "getSessionTranscript").mockRejectedValue(new Error("offline"));
+      await act(async () => { fireEvent.click(screen.getByTestId(confirm)); });
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+      expect(screen.queryByText("Stopped session")).toBeNull();
+      expect(screen.getByRole("alert")).toHaveTextContent(/confirm/i);
+      expect(refresh).not.toHaveBeenCalled();
+    });
+  } else {
+    it.each([sibling.id.toUpperCase(), "ferris"])("loads a distinct replacement named %s after teardown", async (id) => {
+      const { apiClient } = await arm(Promise.resolve(Response.json({
+        session_id: sibling.id, persona: "ferris", ...body, status: "decommissioned", unregistered: false,
+      })));
+      vi.spyOn(apiClient, "getSessions").mockResolvedValue({ sessions: [sibling, { ...sibling, id }] });
+      const transcripts = vi.spyOn(apiClient, "getSessionTranscript");
+      await act(async () => { fireEvent.click(screen.getByTestId(confirm)); });
+      expect(transcripts).toHaveBeenCalledWith(id);
+      expect(transcripts).not.toHaveBeenCalledWith(sibling.id);
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+    });
+
+    it.each(["exact-thread", sibling.id])("only retires a registration matched by teardown of %s", async (target) => {
+      const registrationId = "codex:ferris";
+      const matching = target === "exact-thread";
+      const { apiClient, actions } = dashboard({ registrationId, action: Promise.resolve(Response.json({
+        session_id: matching ? registrationId : target, persona: "ferris", ...body, status: "decommissioned",
+        handshake_dispatched: false, runtime_stopped: true, unregistered: false, prompt: null,
+      })) });
+      render(<App apiClient={apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);
+      await spinUpFerris();
+      fireEvent.change(screen.getByTestId("session-selector"), { target: { value: target } });
+      await openSettings(target);
+      expect(screen.getByTestId("session-id-pill")).toHaveAttribute("title", target);
+      fireEvent.click(screen.getByTestId(open));
+      const sessions = vi.spyOn(apiClient, "getSessions").mockResolvedValue({ sessions: [] });
+      vi.spyOn(apiClient, "getAgents").mockResolvedValue({ agents: [], areas: [], routes: [] });
+      const transcripts = vi.spyOn(apiClient, "getSessionTranscript");
+      await act(async () => { fireEvent.click(screen.getByTestId(confirm)); });
+      expect(actions).toHaveBeenCalledExactlyOnceWith(`/api/v1/sessions/${target}/decommission`, JSON.stringify(body));
+      await openSettings();
+      if (!matching) {
+        expect(screen.getByTestId("session-id-pill")).toHaveAttribute("title", registrationId);
+        expect(transcripts).toHaveBeenCalledWith(registrationId);
+        return;
+      }
+      expect(transcripts).not.toHaveBeenCalledWith(registrationId);
+      expect(screen.queryByTestId("session-id-pill")).toBeNull();
+
+      // Stale discovery must not restore either ID or fall back to the bare persona.
+      sessions.mockResolvedValue({ sessions: [registrationId, "exact-thread"].map((id) => ({
+        ...sibling, id, adapter: "codex",
+      })) });
+      await act(async () => { fireEvent.focus(window); });
+      expect(screen.queryByTestId("session-selector")).toBeNull();
+      expect(transcripts).not.toHaveBeenCalledWith(registrationId);
+      expect(transcripts).not.toHaveBeenCalledWith("exact-thread");
+      expect(transcripts).not.toHaveBeenCalledWith("ferris");
+    });
+
     it("keeps the replacement visible when teardown finishes after discovery changes", async () => {
       const pending = deferred<Response>();
       const { apiClient } = await arm(pending.promise);
@@ -143,7 +234,9 @@ describe.each([
       fireEvent.click(screen.getByTestId("agent-settings-btn-ferris"));
       fireEvent.click(screen.getByTestId(open));
     }
-    await act(async () => pending.resolve(Response.json({ session_id: sibling.id, ...body })));
+    await act(async () => pending.resolve(Response.json({ session_id: sibling.id, ...body,
+      ...(endpoint === "interrupt" ? { interrupted: true, vendor: "claude", method: "sigint" } : {}),
+    })));
     if (endpoint === "decommission") expect(screen.getByTestId(confirm)).toBeEnabled();
     expect(screen.getByTestId("session-selector")).toHaveValue("exact-thread");
     expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
@@ -165,13 +258,7 @@ describe("App session settings selection", () => {
   it("writes to the launched exact ID when discovery still shows its same-persona sibling", async () => {
     const { apiClient, modelWrites } = dashboard({ launched: true });
     render(<App apiClient={apiClient} wsClient={socket()} initialSelectedAgentName="ferris" />);
-    fireEvent.click(await screen.findByTestId("spin-up-agent-btn"));
-    fireEvent.change(await screen.findByTestId("spin-up-persona-input"), { target: { value: "ferris" } });
-    fireEvent.change(screen.getByTestId("spin-up-project-select"), { target: { value: "ferroloop" } });
-    const submit = screen.getByTestId("spin-up-submit-btn");
-    await waitFor(() => expect(submit).toBeEnabled());
-    fireEvent.click(submit);
-    await waitFor(() => expect(screen.queryByTestId("spin-up-agent-modal")).toBeNull());
+    await spinUpFerris();
     const select = await openSettings();
     await waitFor(() => expect(select).toHaveValue("gpt-6-astra"));
     await waitFor(() => expect(select).toBeEnabled());

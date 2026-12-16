@@ -63,6 +63,7 @@ import {
 import {
   DEFAULT_WORKSPACE_AGENTS,
   hasPromptDeliveryAcceptance,
+  requireInterruptConfirmation,
   type AgentLivenessItem,
   type AgentRecord,
   type AuthSessionResponse,
@@ -711,7 +712,15 @@ export const App: React.FC<AppProps> = ({
     useState<SessionQuotaUsage | null>(null);
   const optimisticPromptRef = useRef<OptimisticPrompt[]>([]);
   const refreshInFlightRef = useRef<boolean>(false);
-  const tornDownTargetsRef = useRef<Set<string>>(new Set());
+  // Native IDs are opaque. Only a bare-persona fallback is case insensitive.
+  const tornDownSessionIds = useRef(new Set<string>());
+  const tornDownPersonas = useRef(new Set<string>());
+  const visibleSessions = useCallback((list: DiscoveredSessionSummary[]) =>
+    list.filter(({ id }) => !tornDownSessionIds.current.has(id)), []);
+  const transcriptTarget = useCallback((sessionId: string | null | undefined, persona: string) => {
+    if (sessionId) return tornDownSessionIds.current.has(sessionId) ? null : sessionId;
+    return tornDownPersonas.current.has(persona.trim().toLowerCase()) ? null : persona;
+  }, []);
   const loggedOutRef = useRef<boolean>(false);
   // Cookie-backed sign-in can change the principal without changing the token.
   const authGenerationRef = useRef(0);
@@ -968,7 +977,7 @@ export const App: React.FC<AppProps> = ({
           setAgents(agentsRes.agents);
         }
         if (agentsRes.routes) {
-          setRoutes(agentsRes.routes);
+          setRoutes(visibleSessions(agentsRes.routes));
         }
       }
       if (livenessRes?.liveness) {
@@ -980,7 +989,7 @@ export const App: React.FC<AppProps> = ({
     } catch {
       // Ignore background refresh errors
     }
-  }, [apiClient]);
+  }, [apiClient, visibleSessions]);
 
   // Refresh background agents' transcripts only when their session stamp
   // moved, so roster badges track new assistant output without refetching
@@ -1060,25 +1069,17 @@ export const App: React.FC<AppProps> = ({
         const sessRes = await apiClient.getSessions().catch(() => null);
         // A session list can outlive a roster selection within the same authenticated Hub.
         if (!isCurrent()) return;
-        const rawList = sessRes?.sessions ?? [];
-        const list = rawList.filter((s) => !tornDownTargetsRef.current.has(s.id.toLowerCase()));
+        const list = visibleSessions(sessRes?.sessions ?? []);
         if (sessRes) {
           setSessions(list);
         }
         if (!acceptsResult) void scanBackgroundTranscripts(list, isCurrent);
         if (!ownsSelection(selection)) return;
-        const rawTargetId =
-          sessionOverride === null
-            ? null
-            : (sessionOverride ?? requestedSessionId ?? requestedAgentName);
-        const targetId =
-          rawTargetId &&
-          !tornDownTargetsRef.current.has(rawTargetId.trim().toLowerCase())
-            ? rawTargetId
-            : null;
+        const sessionId = sessionOverride ?? requestedSessionId;
+        const targetId = sessionOverride === null ? null : transcriptTarget(sessionId, requestedAgentName);
         if (targetId) {
           const trRes = await apiClient.getSessionTranscript(targetId).catch(() => null);
-          if (!isCurrent() || !ownsSelection(selection)) return;
+          if (!isCurrent() || !ownsSelection(selection) || !transcriptTarget(sessionId, requestedAgentName)) return;
           if (trRes && (!selection?.sessionId || (
             targetId === selection.sessionId && trRes.session_id === selection.sessionId
           ))) {
@@ -1108,6 +1109,8 @@ export const App: React.FC<AppProps> = ({
     [
       apiClient,
       applyTranscriptTurns,
+      visibleSessions,
+      transcriptTarget,
       scanBackgroundTranscripts,
       recordTranscript,
       recordAgentBusy,
@@ -1220,20 +1223,22 @@ export const App: React.FC<AppProps> = ({
         setNodes(nodesRes);
       }
 
+      const initialRoutes = agentsRes?.routes && visibleSessions(agentsRes.routes);
+      const initialSessions = sessionsRes?.sessions && visibleSessions(sessionsRes.sessions);
       if (agentsRes) {
         if (agentsRes.agents && agentsRes.agents.length > 0) {
           setAgents(agentsRes.agents);
         }
-        if (agentsRes.routes) {
-          setRoutes(agentsRes.routes);
+        if (initialRoutes) {
+          setRoutes(initialRoutes);
         }
       }
       if (livenessRes?.liveness) {
         setLiveness(livenessRes.liveness);
       }
-      if (sessionsRes?.sessions) {
-        setSessions(sessionsRes.sessions);
-        void scanBackgroundTranscripts(sessionsRes.sessions, canApply);
+      if (initialSessions) {
+        setSessions(initialSessions);
+        void scanBackgroundTranscripts(initialSessions, canApply);
       }
       if (worktreesRes?.worktrees) {
         setWorktrees(worktreesRes.worktrees);
@@ -1258,14 +1263,14 @@ export const App: React.FC<AppProps> = ({
       const observedQueue = queueObservationRef.current;
       const { agentKey, sessionId } = selection;
       const matchedSessionId = sessionId ??
-        sessionsRes?.sessions?.find((session) => session.persona?.toLowerCase() === agentKey)?.id ??
-        agentsRes?.routes?.find((route) => route.persona?.toLowerCase() === agentKey)?.id ??
-        agentKey;
-      if (!matchedSessionId || tornDownTargetsRef.current.has(matchedSessionId.toLowerCase())) return;
-      const transcript = await apiClient.getSessionTranscript(matchedSessionId).catch(() => null);
+        initialSessions?.find((session) => session.persona?.toLowerCase() === agentKey)?.id ??
+        initialRoutes?.find((route) => route.persona?.toLowerCase() === agentKey)?.id;
+      const targetId = transcriptTarget(matchedSessionId, agentKey);
+      if (!targetId) return;
+      const transcript = await apiClient.getSessionTranscript(targetId).catch(() => null);
       if (!transcript || !canApply() || !ownsSelection(selection) ||
         (sessionId && transcript.session_id && transcript.session_id !== sessionId) ||
-        tornDownTargetsRef.current.has(matchedSessionId.toLowerCase())) return;
+        !transcriptTarget(matchedSessionId, agentKey)) return;
 
       recordTranscript(agentKey, transcript.turns ?? []);
       if (transcript.context_usage !== undefined) {
@@ -1284,6 +1289,8 @@ export const App: React.FC<AppProps> = ({
   }, [
     apiClient,
     applyTranscriptTurns,
+    visibleSessions,
+    transcriptTarget,
     ownsSelection,
     updateQueue,
     scanBackgroundTranscripts,
@@ -1609,12 +1616,8 @@ export const App: React.FC<AppProps> = ({
     const nextAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
     const selection = selectionRef.current;
     const observedQueue = queueObservationRef.current;
-    const targetId = selection?.sessionId || selectedAgent?.name_key;
-    if (
-      loggedOutRef.current ||
-      !targetId ||
-      tornDownTargetsRef.current.has(targetId.trim().toLowerCase())
-    ) {
+    const targetId = transcriptTarget(selection?.sessionId, selectedAgent?.name_key ?? "");
+    if (loggedOutRef.current || !targetId) {
       prevLoadedAgentKeyRef.current = nextAgentKey;
       setTranscriptTurns([]);
       setSessionQueue([]);
@@ -1643,7 +1646,8 @@ export const App: React.FC<AppProps> = ({
     apiClient
       .getSessionTranscript(targetId)
       .then((res) => {
-        if (!cancelled && ownsSelection(selection) && (!selection?.sessionId || res.session_id === selection.sessionId)) {
+        if (!cancelled && ownsSelection(selection) && transcriptTarget(selection?.sessionId, nextAgentKey) &&
+          (!selection?.sessionId || res.session_id === selection.sessionId)) {
           applyTranscriptTurns(res.turns ?? []);
           recordTranscript(selectedAgent?.name_key, res.turns ?? []);
           recordAgentBusy(
@@ -1674,7 +1678,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, exactSessionId, selectedAgent?.name_key, authority, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, ownsSelection, updateQueue]);
+  }, [apiClient, exactSessionId, selectedAgent?.name_key, authority, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, ownsSelection, updateQueue, transcriptTarget]);
 
   // The hub emits no WebSocket event for raw transcript.jsonl appends, so
   // poll the active transcript while the chat is on screen.
@@ -1954,15 +1958,15 @@ export const App: React.FC<AppProps> = ({
       }));
     }
     if (req.persona) {
-      tornDownTargetsRef.current.delete(req.persona.trim().toLowerCase());
+      tornDownPersonas.current.delete(req.persona.trim().toLowerCase());
     }
     if (res.persona) {
-      tornDownTargetsRef.current.delete(res.persona.trim().toLowerCase());
+      tornDownPersonas.current.delete(res.persona.trim().toLowerCase());
       selectedAgentNameRef.current = res.persona;
       setSelectedAgentName(res.persona);
     }
     if (res.session_id) {
-      tornDownTargetsRef.current.delete(res.session_id.trim().toLowerCase());
+      tornDownSessionIds.current.delete(res.session_id);
       selectedSessionIdRef.current = res.session_id;
       setSelectedSessionId(res.session_id);
     }
@@ -1989,12 +1993,28 @@ export const App: React.FC<AppProps> = ({
     const res = await apiClient.decommissionSession(targetId, mode);
     if (!ownsSelection(actionSelection)) return res;
     if (mode === "teardown") {
-      // Suppress the old ID and bare-persona fallback, never another session for this agent.
-      tornDownTargetsRef.current.add(targetId.trim().toLowerCase());
-      if (!exactSessionId && res.session_id) tornDownTargetsRef.current.add(res.session_id.trim().toLowerCase());
       const agentKey = activeAgentKey;
+      // A native target can return the hosted vendor:persona registration.
+      // Do not infer any other same-persona session from that receipt.
+      const removed = new Set<string>();
+      if (exactSessionId) removed.add(exactSessionId);
+      if (res.session_id && (!res.persona || res.persona.trim().toLowerCase() === agentKey) &&
+        (!exactSessionId || res.session_id === activeSpunUp?.sessionId ||
+          (settingsAdapter && res.session_id === `${settingsAdapter}:${agentKey}`))) {
+        removed.add(res.session_id);
+      }
+      for (const id of removed) tornDownSessionIds.current.add(id);
+      setSessions(visibleSessions);
+      setRoutes(visibleSessions);
       if (agentKey) {
-        tornDownTargetsRef.current.add(agentKey);
+        tornDownPersonas.current.add(agentKey);
+        setSpunUpByAgent((prev) => {
+          const registration = prev[agentKey];
+          if (!registration?.sessionId || !removed.has(registration.sessionId)) return prev;
+          const next = { ...prev };
+          delete next[agentKey];
+          return next;
+        });
         delete backgroundTranscriptsRef.current[agentKey];
         setBackgroundTranscripts((prev) => {
           const next = { ...prev };
@@ -2031,6 +2051,7 @@ export const App: React.FC<AppProps> = ({
     const targetId = sessionActionTarget();
     const res = await apiClient.interruptSession(targetId);
     if (!ownsSelection(actionSelection)) return res;
+    requireInterruptConfirmation(targetId, res, exactSessionId);
     setIsSessionBusy(false);
     recordAgentBusy(activeAgentKey, false);
     await refreshSessionsAndTranscript(targetId, () => ownsSelection(actionSelection));

@@ -7,6 +7,7 @@ import {
   isPromptDeliveryFailure,
   isPromptQueued,
   promptDeliveryStatus,
+  requireInterruptConfirmation,
   UNCONFIRMED_PROMPT_DELIVERY,
   type HubAuthority,
   type ClearSessionMode,
@@ -1345,15 +1346,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setCompactFeedback(null);
     setSubmitError(null);
     try {
-      if (onInterruptSession) {
-        await onInterruptSession();
-      } else if (apiClient) {
-        await apiClient.interruptSession(submittedTarget);
-        if (!isCurrentOperation()) return;
+      if (!onInterruptSession && !apiClient) {
+        throw new Error("No session route is configured for interrupt.");
+      }
+      const receipt = onInterruptSession
+        ? await onInterruptSession()
+        : await apiClient?.interruptSession(submittedTarget);
+      if (!isCurrentOperation()) return;
+      requireInterruptConfirmation(submittedTarget, receipt, sessionSettings?.sessionId);
+      if (!onInterruptSession) {
         setInternalIsBusy(false);
         onRefresh?.();
-      } else {
-        throw new Error("No session route is configured for interrupt.");
       }
       if (isCurrentOperation()) {
         setCompactFeedback("Stopped session");

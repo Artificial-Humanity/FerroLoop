@@ -691,6 +691,22 @@ export interface InterruptSessionResponse {
   method: string;
 }
 
+// A discovered ID takes precedence over any alias, even if it looks prefixed.
+// Without discovery, only the receipt's own vendor can qualify a native ID.
+export function requireInterruptConfirmation(target: string, result: unknown, nativeId?: string | null): void {
+  const receipt = result as Partial<InterruptSessionResponse> | null;
+  const id = receipt?.session_id;
+  const vendor = receipt?.vendor;
+  if (receipt?.interrupted === true && typeof id === "string" && id.trim()) {
+    if (nativeId) {
+      if (id === nativeId && (target === id || target.endsWith(`-${id}`))) return;
+    } else if (target === id || (typeof vendor === "string" && vendor && target === `${vendor}-${id}`)) {
+      return;
+    }
+  }
+  throw new Error("The Hub did not confirm Stop for the selected session.");
+}
+
 export interface SetSessionModelRequest {
   model: string;
   thinking_level?: string | null;
