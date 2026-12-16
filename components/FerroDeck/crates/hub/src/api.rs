@@ -5219,17 +5219,12 @@ fn reset_session(
     Ok(data)
 }
 
-/// `{ "reason"?: string }`: an optional body. An empty body or `{}` is fine.
-fn optional_reason(req: &HttpRequest) -> Result<Option<String>, HttpResponse> {
-    let body = json_object_body(req)?;
-    match body.get("reason") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(reason)) => Ok(Some(reason.chars().take(500).collect())),
-        Some(_) => Err(HttpResponse::json(
-            400,
-            json!({ "error": "`reason` must be a string" }),
-        )),
-    }
+#[derive(Deserialize)]
+struct InterruptRequest {
+    reason: Option<String>,
+    /// Deck pins the selected native ID. Legacy callers can still address aliases.
+    #[serde(default)]
+    require_exact_native_id: bool,
 }
 
 /// `POST /api/v1/sessions/:id/interrupt` (Record 47): stop the turn the session is running.
@@ -5249,10 +5244,17 @@ fn handle_post_session_interrupt(
             json!({ "error": "only Owner authority may interrupt a session" }),
         );
     }
-    let reason = match optional_reason(req) {
-        Ok(reason) => reason,
+    let body = match json_object_body(req) {
+        Ok(body) => body,
         Err(resp) => return resp,
     };
+    let request: InterruptRequest = match serde_json::from_value(body) {
+        Ok(request) => request,
+        Err(e) => return HttpResponse::json(400, json!({ "error": e.to_string() })),
+    };
+    let reason = request
+        .reason
+        .map(|s| s.chars().take(500).collect::<String>());
     let view = PromptDiscovery::load(state, &load_discovery_snapshot(state));
     let Some(entry) = crate::discovery::interrupt_target(&view.routes, session_id) else {
         return HttpResponse::json(
@@ -5262,6 +5264,17 @@ fn handle_post_session_interrupt(
     };
     let persona = entry.persona.as_str();
     let canonical_id = crate::discovery::route_session_id(persona, &entry.route);
+    // A vanished ID can now name another session by persona or vendor prefix.
+    // A provisional window ID also cannot prove the selected native identity.
+    if request.require_exact_native_id
+        && (canonical_id != session_id
+            || route_identity(&entry.route).is_none_or(|(_, native)| native != canonical_id))
+    {
+        return HttpResponse::json(
+            404,
+            json!({"error": "The selected native session is no longer available."}),
+        );
+    }
     let unique = view.unique_native_id(persona, &canonical_id);
     let saved = PromptRoute::capture(&entry.route);
     let target = PromptTarget {

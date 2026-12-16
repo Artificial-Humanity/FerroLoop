@@ -8333,6 +8333,72 @@ mod tests {
         assert!(!state.is_session_busy_from_turns("cs-felicity", &[]));
     }
 
+    fn assert_stale_interrupt_refused(original_id: &str) {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_pane(original_id, "%11"));
+        let listed = call(&state, "GET", "/api/v1/sessions", OWNER, &json!({}));
+        let snapshot = listed.json_value().unwrap();
+        let selected = snapshot["sessions"][0]["id"].as_str().unwrap();
+        assert_eq!(selected, original_id);
+        let url = format!("/api/v1/sessions/{selected}/interrupt");
+
+        // The route changes after selection, without a Deck refresh before Stop.
+        let successor = muse_pane("next", "%12");
+        install_route(tmp.path(), "ada", successor.clone());
+        state.mark_session_in_flight_from_turns("next", &[]);
+        let mut frames = state.subscribe();
+        let stop = |body| call(&state, "POST", &url, OWNER, &body);
+        let refused = stop(json!({"require_exact_native_id": true}));
+        assert_eq!(session_actions::LAST_INTERRUPT.take(), None);
+        assert_eq!(refused.status, 404);
+        assert!(state.is_session_busy_from_turns("next", &[]));
+        assert!(frames.try_recv().is_err());
+
+        // Legacy callers can still address the same route by persona or vendor alias.
+        let legacy = stop(json!({}));
+        assert_eq!(legacy.status, 200);
+        assert_eq!(legacy.json_value().unwrap()["session_id"], "next");
+        assert_eq!(session_actions::LAST_INTERRUPT.take(), Some(successor));
+        assert!(!state.is_session_busy_from_turns("next", &[]));
+    }
+
+    #[test]
+    fn interrupt_endpoint_exact_id_never_falls_back_to_persona() {
+        assert_stale_interrupt_refused("ada");
+    }
+
+    #[test]
+    fn interrupt_endpoint_exact_id_never_falls_back_to_prefixed_alias() {
+        assert_stale_interrupt_refused("muse-next");
+    }
+
+    #[test]
+    fn interrupt_endpoint_exact_id_requires_a_native_match_before_dispatch() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let url = "/api/v1/sessions/muse-ada/interrupt";
+        let stop = |body| call(&state, "POST", url, OWNER, &body);
+        let exact = json!({"require_exact_native_id": true, "reason": "stuck"});
+        // A provisional window ID alone cannot prove a native identity.
+        install_route(tmp.path(), "ada", muse_pane("", "%11"));
+        assert_eq!(stop(exact.clone()).status, 404);
+        assert_eq!(stop(json!({"require_exact_native_id": "true"})).status, 400);
+        assert_eq!(session_actions::LAST_INTERRUPT.take(), None);
+
+        let selected = muse_pane("muse-ada", "%12");
+        install_route(tmp.path(), "ada", selected.clone());
+        install_route(tmp.path(), "bob", muse_pane("ada", "%13"));
+        let mut frames = state.subscribe();
+        let accepted = stop(exact);
+        assert_eq!(accepted.status, 200);
+        assert_eq!(session_actions::LAST_INTERRUPT.take(), Some(selected));
+        assert_eq!(accepted.json_value().unwrap()["session_id"], "muse-ada");
+        let frame = frames.try_recv().unwrap();
+        assert_eq!(frame.data["session_id"], "muse-ada");
+        assert_eq!(frame.data["reason"], "stuck");
+    }
+
     #[test]
     fn interrupt_endpoint_never_clears_a_legacy_native_key_through_a_persona_alias() {
         let tmp = TempDir::new().unwrap();

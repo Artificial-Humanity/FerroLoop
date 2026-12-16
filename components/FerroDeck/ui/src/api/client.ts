@@ -989,7 +989,7 @@ export class HubApiClient {
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/interrupt`,
       {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({ require_exact_native_id: true }),
       },
     );
   }

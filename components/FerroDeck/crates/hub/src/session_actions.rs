@@ -256,6 +256,11 @@ pub fn route_vendor(route: &VendorRoute) -> &'static str {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAST_INTERRUPT: std::cell::Cell<Option<VendorRoute>> = const { std::cell::Cell::new(None) };
+}
+
 /// Interrupt the turn running on `route` and return the `method` label.
 ///
 /// The plan is built first, so a route that cannot be interrupted is an error in every mode.
@@ -266,6 +271,8 @@ pub fn interrupt_route(
     route: &VendorRoute,
     tmux_fallback: Option<&str>,
 ) -> Result<&'static str, String> {
+    #[cfg(test)]
+    LAST_INTERRUPT.set(Some(route.clone()));
     let mut plan = plan_interrupt(route, tmux_fallback)?;
     // Wire can also try a reusable window. Stop needs the selected pane
     // even when the window is still live or the pane has disappeared.
