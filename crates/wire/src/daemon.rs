@@ -248,7 +248,7 @@ pub fn resolve_socket_path(
     default_socket_path()
 }
 
-fn now_at() -> At {
+pub(crate) fn now_at() -> At {
     #[cfg(test)]
     if let Some(now) = tests::CLOCK_MS.get() {
         return At::from_unix_millis(now);
@@ -2415,7 +2415,7 @@ where
         use ferrohost_claude_route_evidence as claude;
 
         let target = fresh.route.claude_binding()?;
-        let session = target.session_identity()?;
+        target.session_identity()?;
         if prior.route.explicit || fresh.explicit || fresh.persona != recipient {
             return None;
         }
@@ -2428,20 +2428,6 @@ where
             return None;
         }
         let runtime = runtime?;
-        let mut live = lock(&self.routes);
-        if live.get(recipient) != base.get(recipient)
-            || live.entries.iter().any(|(name, entry)| {
-                name != recipient
-                    && entry.route.claude_binding().is_some_and(|other| {
-                        other.session_identity() == Some(session)
-                            || other.socket_path() == target.socket_path()
-                            || (target.route_pid().is_some()
-                                && target.route_pid() == other.route_pid())
-                    })
-            })
-        {
-            return None;
-        }
         // The scan ran outside the lock. Check the current named session and
         // endpoint again before publishing it as the winner for this persona.
         let home = self
@@ -2464,6 +2450,14 @@ where
         {
             return None;
         }
+        let mut live = lock(&self.routes);
+        if live.get(recipient) != base.get(recipient)
+            || live.entries.iter().any(|(name, entry)| {
+                name != recipient && entry.route.shares_claude_endpoint(target)
+            })
+        {
+            return None;
+        }
         let mut candidate = RouteTable::default();
         candidate
             .entries
@@ -2471,6 +2465,12 @@ where
         let mut merged = live.clone();
         merged.merge_newer(candidate);
         if !merged.get(recipient)?.same_registration_identity(fresh) {
+            return None;
+        }
+        // A decommission can leave the named session record intact.
+        let banned =
+            crate::identity::load_decommissioned_session_ids(self.config.home_override.as_deref());
+        if crate::identity::route_is_decommissioned(&fresh.route, &banned) {
             return None;
         }
         self.persist_route_change(live.clone(), &mut merged)
@@ -14208,28 +14208,37 @@ mod tests {
         assert!(peer.accept().is_err());
     }
 
+    // Neither a socket nor a terminal can receive input on the first call.
+    fn stale_group_claude_route(home: &Path) -> VendorRoute {
+        let key = home.join("stale.key");
+        fs::write(&key, "{}").unwrap();
+        VendorRoute::Claude {
+            pid: 0,
+            session_id: String::new(),
+            socket_path: home.join("stale.sock"),
+            key_path: Some(key),
+        }
+    }
+
     #[test]
     fn group_claude_redispatch_after_no_submit_yields_to_concurrent_ack() {
-        for change in ["ack", "registration", "runtime", "sibling", "owner", "none"] {
+        for change in [
+            "ack",
+            "registration",
+            "runtime",
+            "sibling",
+            "owner",
+            "decommission",
+            "none",
+        ] {
             let node = group_rig();
             let inner = &node.inner;
             let home = node._tmp.path().to_path_buf();
             let peer_path = home.join("peer.sock");
             let peer = crate::test_isolation::bind_unix_fixture(&peer_path).unwrap();
             peer.set_nonblocking(true).unwrap();
-            // The first session has neither a socket nor a terminal.
-            let stale_key = home.join("stale.key");
-            fs::write(&stale_key, "{}").unwrap();
-            lock(&inner.routes).upsert(
-                "held",
-                VendorRoute::Claude {
-                    pid: 0,
-                    session_id: String::new(),
-                    socket_path: home.join("stale.sock"),
-                    key_path: Some(stale_key),
-                },
-                now_at(),
-            );
+            let stale = stale_group_claude_route(&home);
+            lock(&inner.routes).upsert("held", stale.clone(), At::from_unix_millis(1));
             let message = queue_group_composer(inner);
             // Publish the replacement after selection, then pause at its admission.
             let (at_retry, retry) = mpsc::channel();
@@ -14290,10 +14299,21 @@ mod tests {
             } else if change == "owner" {
                 let record = ferrohost_claude_route_evidence::sessions_root(home).join("0.json");
                 fs::remove_file(record).unwrap();
+            } else if change == "decommission" {
+                crate::identity::ensure_decommissioned_session_id(Some(home), "group-session")
+                    .unwrap();
             }
             resume.send(()).unwrap();
             worker.join().unwrap();
 
+            if change == "decommission" {
+                assert!(
+                    RouteTable::load(inner.config.routes_path.as_deref())
+                        .get("held")
+                        .is_none()
+                );
+                assert_eq!(lock(&inner.routes).get("held").unwrap().route, stale);
+            }
             if change == "none" {
                 peer.accept()
                     .expect("the pending receipt permits one retry");
@@ -14310,6 +14330,90 @@ mod tests {
             assert_eq!(receipt.status, expected, "{change}");
             assert_eq!(receipt.attempts, 1);
         }
+    }
+
+    #[test]
+    fn group_claude_rediscovery_rejects_same_scan_socket_sibling() {
+        check_group_claude_scan(500, Some("other-session"), false);
+    }
+
+    #[test]
+    fn group_claude_rediscovery_rejects_same_scan_session_sibling() {
+        check_group_claude_scan(500, Some("group-session"), false);
+    }
+
+    #[test]
+    fn group_claude_rediscovery_uses_scan_time_when_enqueue_ties_incumbent() {
+        check_group_claude_scan(1000, None, true);
+        // A real tie at observation time still belongs to the incumbent.
+        check_group_claude_scan(2000, None, false);
+    }
+
+    fn check_group_claude_scan(
+        incumbent_ms: u64,
+        sibling: Option<&'static str>,
+        expect_retry: bool,
+    ) {
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path().to_path_buf();
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let stale = stale_group_claude_route(&home);
+        lock(&inner.routes).upsert("held", stale.clone(), At::from_unix_millis(incumbent_ms));
+        CLOCK_MS.set(Some(1000));
+        let message = queue_group_composer(inner);
+        assert_eq!(
+            lock(&inner.dispatch_queues)["held"].pending[0].enqueued_at,
+            now_at()
+        );
+        let daemon = Arc::clone(inner);
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&home, &socket);
+            if let Some(id) = sibling {
+                let sibling_socket = if id == "group-session" {
+                    home.join("other.sock")
+                } else {
+                    socket
+                };
+                fs::write(
+                    ferrohost_claude_route_evidence::sessions_root(&home).join("42.json"),
+                    serde_json::json!({
+                        "name": "sibling", "nameSource": "user", "sessionId": id,
+                        "messagingSocketPath": sibling_socket, "status": "idle",
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            CLOCK_MS.set(Some(2000));
+            *lock(&daemon.before_direct_route_admission) = Some(Box::new(|| {
+                CLOCK_MS.set(Some(3000));
+            }));
+        }));
+        Arc::clone(inner).run_recipient_queue("held".into());
+        CLOCK_MS.take();
+        let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+        let saved = RouteTable::load(inner.config.routes_path.as_deref());
+        let live = lock(&inner.routes);
+        if expect_retry {
+            peer.accept().expect("the later scan permits one retry");
+            let entry = saved.get("held").unwrap();
+            assert_eq!(
+                entry.identity_evidence_at(),
+                Some(&At::from_unix_millis(2000))
+            );
+            assert_eq!(live.get("held"), Some(entry));
+            assert_eq!(receipt.status, DeliveryStatus::Acked);
+        } else {
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(live.get("held").unwrap().route, stale);
+            assert!(saved.get("held").is_none());
+            assert!(live.get("sibling").is_none() && saved.get("sibling").is_none());
+        }
+        assert_eq!(receipt.attempts, 1);
+        assert!(matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
 
     #[test]
@@ -14332,7 +14436,7 @@ mod tests {
         lock(&inner.routes).upsert(
             "held",
             VendorRoute::Webhook { socket_path: stale },
-            now_at(),
+            At::from_unix_millis(1),
         );
         let message = queue_group_composer(inner);
         let peer_path = home.join("peer.sock");

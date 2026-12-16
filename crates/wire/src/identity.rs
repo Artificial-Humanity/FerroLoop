@@ -205,6 +205,18 @@ impl VendorRoute {
         ))
     }
 
+    pub(crate) fn shares_claude_endpoint(
+        &self,
+        target: claude_route::DirectRouteBinding<'_>,
+    ) -> bool {
+        self.claude_binding().is_some_and(|other| {
+            (target.session_identity().is_some()
+                && other.session_identity() == target.session_identity())
+                || other.socket_path() == target.socket_path()
+                || (target.route_pid().is_some() && other.route_pid() == target.route_pid())
+        })
+    }
+
     /// Borrow native Codex route fields without normalizing the stored ID or path.
     pub fn codex_binding(&self) -> Option<DirectRouteBinding<'_>> {
         let Self::Codex { thread_id, cwd } = self else {
@@ -4201,6 +4213,44 @@ impl RouteTable {
         self.get(persona).map(|e| e.route.clone()) != before
     }
 
+    /// Keep conflicting evidence out of both retry selection and the later dispatch merge.
+    /// Passive upserts can evict a sibling with the same session ID, so inspect the
+    /// observations from this scan as well as the resulting table.
+    pub(crate) fn refresh_group_persona(
+        &mut self,
+        prior: &RouteEntry,
+        home: Option<&Path>,
+        at: At,
+    ) -> bool {
+        let mut scan = self.clone();
+        let mut observed = Vec::new();
+        scan.discover_routes_inner(home, at, Some(&mut observed));
+        let persona = &prior.persona;
+        let fresh = scan.get(persona).map(|entry| &entry.route);
+        // If a sibling evicted this persona, check its last observation before
+        // accepting the removal. Uncontested prunes still reach the live table.
+        let candidate = fresh.or_else(|| {
+            observed
+                .iter()
+                .rfind(|(name, _)| name == persona)
+                .map(|(_, route)| route)
+        });
+        if let Some(target) = candidate.and_then(VendorRoute::claude_binding)
+            && (scan
+                .entries
+                .iter()
+                .any(|(name, entry)| name != persona && entry.route.shares_claude_endpoint(target))
+                || observed
+                    .iter()
+                    .any(|(name, route)| name != persona && route.shares_claude_endpoint(target)))
+        {
+            return false;
+        }
+        let changed = Some(&prior.route) != fresh;
+        *self = scan;
+        changed
+    }
+
     /// `true` when no discovery has run yet, or the last one was more than `interval` ago.
     pub fn discovery_due(&self, interval: Duration) -> bool {
         self.last_discovery
@@ -4215,6 +4265,15 @@ impl RouteTable {
 
     /// Passively discover Claude, Antigravity, Codex, Meta Muse, and xAI Grok routes from vendor session files.
     pub fn discover_routes(&mut self, home_override: Option<&Path>, at: At) {
+        self.discover_routes_inner(home_override, at, None);
+    }
+
+    fn discover_routes_inner(
+        &mut self,
+        home_override: Option<&Path>,
+        at: At,
+        observed: Option<&mut Vec<(String, VendorRoute)>>,
+    ) {
         self.last_discovery = Some(Instant::now());
         #[cfg(test)]
         {
@@ -4244,7 +4303,7 @@ impl RouteTable {
             .map(|k| k.to_ascii_lowercase())
             .collect();
         let agy_candidates = self.revalidate_passive_agy_entries(&home);
-        self.discover_claude_routes(&home, check_proc, &at);
+        self.discover_claude_routes(&home, check_proc, &at, observed);
         self.discover_agy_routes_with_candidates(&home, check_proc, &at, agy_candidates);
         self.discover_codex_routes(&home, &at);
         self.discover_muse_routes(&home, home_override.is_some(), &at);
@@ -4347,7 +4406,13 @@ impl RouteTable {
         }
     }
 
-    fn discover_claude_routes(&mut self, home: &Path, check_proc: bool, at: &At) {
+    fn discover_claude_routes(
+        &mut self,
+        home: &Path,
+        check_proc: bool,
+        at: &At,
+        mut observed: Option<&mut Vec<(String, VendorRoute)>>,
+    ) {
         if check_proc {
             self.entries.retain(|_, entry| {
                 entry.explicit
@@ -4395,16 +4460,16 @@ impl RouteTable {
             let socket_path = PathBuf::from(sock_str);
             let session_id = claude_route::session_id(&record).unwrap_or("").to_string();
             let key_path = resolve_claude_key_path(&sessions_dir, pid, &socket_path);
-            self.upsert_passive(
-                &persona,
-                VendorRoute::Claude {
-                    pid,
-                    session_id,
-                    socket_path,
-                    key_path,
-                },
-                at.clone(),
-            );
+            let route = VendorRoute::Claude {
+                pid,
+                session_id,
+                socket_path,
+                key_path,
+            };
+            if let Some(observed) = &mut observed {
+                observed.push((persona.clone(), route.clone()));
+            }
+            self.upsert_passive(&persona, route, at.clone());
         }
     }
 
@@ -5415,7 +5480,7 @@ impl RouteTable {
 /// `true` when `route` names a decommissioned native session id.
 /// Webhook routes are not vendor sessions. An empty id and a persona-derived id
 /// (`vendor:persona`, `grok-ada`, `claude-ada-1234`) match nothing.
-fn route_is_decommissioned(route: &VendorRoute, banned: &BTreeSet<String>) -> bool {
+pub(crate) fn route_is_decommissioned(route: &VendorRoute, banned: &BTreeSet<String>) -> bool {
     matches!(
         route.session_identity(),
         Some((_, id)) if is_native_session_id(id) && banned.contains(id)
@@ -8196,7 +8261,7 @@ mod tests {
             )
             .unwrap();
             let mut table = RouteTable::default();
-            table.discover_claude_routes(home, false, &At::from_unix_millis(100));
+            table.discover_claude_routes(home, false, &At::from_unix_millis(100), None);
             table
         };
         assert!(

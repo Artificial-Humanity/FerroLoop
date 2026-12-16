@@ -8417,11 +8417,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         routes.discover_routes(home_override, now.clone());
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
-    let admit_direct = admit_direct.filter(|_| {
-        msg.to.is_direct()
-            || report.rechecking_queue_guard
-            || (msg.to.is_legacy_group() && report.required_receipt_id.is_some())
-    });
+    let group_claim = msg.to.is_legacy_group() && report.required_receipt_id.is_some();
+    let admit_direct =
+        admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard || group_claim);
     let mut updated = Vec::new();
     let mut attempted = false;
     #[cfg(test)]
@@ -8540,8 +8538,16 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     && (matches!(err, WirePushError::ClaudeInput { .. })
                         || (msg.to.is_direct()
                             && matches!(&entry.route, VendorRoute::Codex { .. })));
-                if recovery.is_none()
-                    && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
+                // A group worker's `now` is the enqueue time. Date the replacement
+                // at the scan, before admission can wait on a registration writer.
+                let refreshed = if recovery.is_some() {
+                    false
+                } else if group_claim && !may_have_sent_keys {
+                    routes.refresh_group_persona(&entry, home_override, crate::daemon::now_at())
+                } else {
+                    routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
+                };
+                if refreshed
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
                     && admit_direct.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
