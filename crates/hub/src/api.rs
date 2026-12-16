@@ -9122,25 +9122,9 @@ fn handle_post_session_prompt(
         });
     let codex_legacy = codex_legacy_key.as_deref();
     // `send_now` bypasses the transcript busy gate. Its dispatch can still take a Codex cursor.
-    let activity = if payload.send_now {
-        crate::DirectPromptActivity::Idle
-    } else if retained_target.is_some() {
-        crate::DirectPromptActivity::Retained
-    } else {
-        let transcript = observe_transcript_from_sessions(
-            &canonical_session_id,
-            &sessions,
-            &snap,
-            home,
-            &mut files,
-        );
-        state.observe_direct_prompt_activity(
-            &canonical_session_id,
-            &transcript,
-            codex_rollout,
-            codex_legacy,
-        )
-    };
+    let transcript = (!payload.send_now && retained_target.is_none()).then(|| {
+        observe_transcript_from_sessions(&canonical_session_id, &sessions, &snap, home, &mut files)
+    });
 
     let registration = match &retained_target {
         Some(target) => target.registration.clone(),
@@ -9170,6 +9154,35 @@ fn handle_post_session_prompt(
         input.registration.clone(),
         claude_binding.clone(),
     );
+    if let Some((vendor, _)) = &peer_identity
+        && vendor == "claude"
+    {
+        // Check the discovery pin against the receipt's primary evidence after
+        // transcript I/O but before the busy check can update in-flight state.
+        let matches_primary = match (
+            &input.registration,
+            &queue_route.claude_binding,
+            &queue_route.registration,
+        ) {
+            (Some(pin), Some(binding), _) => pin.matches_claude_binding(binding),
+            (Some(pin), None, Some(current)) => pin.same_registration(current),
+            _ => false,
+        };
+        if !matches_primary {
+            cleanup_undelivered_attachments();
+            return refuse(&REGISTRATION_CHANGED);
+        }
+    }
+    let activity = match transcript {
+        Some(transcript) => state.observe_direct_prompt_activity(
+            &canonical_session_id,
+            &transcript,
+            codex_rollout,
+            codex_legacy,
+        ),
+        None if payload.send_now => crate::DirectPromptActivity::Idle,
+        None => crate::DirectPromptActivity::Retained,
+    };
     let mut claim = match state.admit_direct_prompt_with_codex_alias(
         &canonical_session_id,
         session_id,
@@ -18134,8 +18147,10 @@ mod claude_registration_binding_tests {
         let admitted = handle_dynamic_api_routes(&state, &peer, &request)
             .json_value()
             .unwrap();
+        assert_eq!(admitted["queued"], true, "{admitted}");
         assert_eq!(admitted["queue"][0]["id"], id, "{admitted}");
         let peer_id = admitted["queued_prompt"]["id"].as_str().unwrap();
+        assert_eq!(admitted["queue"][1]["id"], peer_id, "{admitted}");
         let peer_path = format!("queue/{peer_id}");
         assert_eq!(call("PATCH", &peer_path).status, 200);
         let visible = call("GET", "queue").json_value().unwrap();
@@ -18147,6 +18162,19 @@ mod claude_registration_binding_tests {
             stale.get("ada").unwrap().hydration_generation.as_deref(),
             Some("one")
         );
+        let mut events = state.subscribe();
+        let request = HttpRequest::new("POST", "/api/v1/sessions/claude:ada/prompt")
+            .with_json_body(&json!({
+                "prompt": "stale",
+                "attachments": [{"name": "evidence.txt", "data_base64": "aGVsbG8="}]
+            }));
+        let refused = handle_dynamic_api_routes(&state, &peer, &request);
+        let body = refused.json_value().unwrap();
+        assert_eq!(refused.status, 409, "{body}");
+        assert_eq!(body["refusal_reason"], "registration_unverified");
+        assert_eq!(fs::read_dir(attachments_dir(&state)).unwrap().count(), 0);
+        assert_eq!(state.session_queue(&native), original);
+        assert!(events.try_recv().is_err());
         for suffix in ["queue", "transcript"] {
             let body = call("GET", suffix).json_value().unwrap();
             assert_eq!(body["queue"], json!([]), "{body}");
