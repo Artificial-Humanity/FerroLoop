@@ -1415,7 +1415,8 @@ fn find_adapter_transcript(home: &Path, session_id: &str, adapter: Option<&str>)
                 continue;
             };
             let native = match (vendor, stem) {
-                ("codex", _) => rollout_thread(stem),
+                // Legacy Codex transcripts use the exact thread ID as the stem.
+                ("codex", _) if stem != session_id => rollout_thread(stem),
                 ("muse", "session") | ("grok", "chat_history") => p
                     .parent()
                     .and_then(Path::file_name)

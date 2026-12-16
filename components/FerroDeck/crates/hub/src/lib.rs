@@ -949,14 +949,30 @@ impl HubState {
     }
 
     fn clear_prompt_queue(&self, target: &PromptTarget) {
+        self.clear_pending_prompts(|row| target.includes(row), |key| key.matches(target));
+    }
+
+    // A bare persona without a route cannot own a previously resolved native
+    // session, even when both spellings share a physical queue.
+    fn clear_legacy_prompt_queue(&self, persona: &str) {
+        self.clear_pending_prompts(
+            |row| row.admitted_as.is_none() && row.session_id == persona,
+            |key| !key.resolved && key.session_id == persona,
+        );
+    }
+
+    fn clear_pending_prompts(
+        &self,
+        includes: impl Fn(&QueuedOperatorPrompt) -> bool,
+        matches: impl Fn(&InFlightKey) -> bool,
+    ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         for queue in guard.queues.values_mut() {
-            queue.retain(|row| {
-                row.delivery_state != QueuedDeliveryState::Pending || !target.includes(row)
-            });
+            queue
+                .retain(|row| row.delivery_state != QueuedDeliveryState::Pending || !includes(row));
         }
         guard.in_flight.retain(|key, marker| {
-            if !key.matches(target) {
+            if !matches(key) {
                 return true;
             }
             marker.accepted = None;
@@ -3253,6 +3269,143 @@ mod tests {
             &json!({}),
         );
         assert_eq!(response.json_value().unwrap()["queue"], json!([]));
+    }
+
+    #[test]
+    fn queue_busy_codex_legacy_transcript_requires_an_exact_stem() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "one".into(),
+                cwd: None,
+            },
+        );
+        let dir = tmp.path().join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let busy = r#"{"role":"user","content":"busy"}"#;
+        fs::write(dir.join("other-one.jsonl"), busy).unwrap();
+        fs::write(dir.join("rollout-invalid-one.jsonl"), busy).unwrap();
+        let transcript = || {
+            call(
+                &state,
+                "GET",
+                "/api/v1/sessions/one/transcript",
+                OWNER,
+                &json!({}),
+            )
+            .json_value()
+            .unwrap()
+        };
+        assert_eq!(transcript()["turns"], json!([]));
+        fs::write(dir.join("one.jsonl"), busy).unwrap();
+        let pending = queue_fixture(&state, "ada");
+        api::stub_prompt_transport_with(|| panic!("drained a busy legacy Codex session"));
+        let read = transcript();
+        assert_eq!(read["is_busy"], true);
+        assert_eq!(read["queue"][0]["id"], pending.id);
+        drain_ready_session_queues(&state);
+        assert_eq!(state.session_queue("one"), [pending]);
+    }
+
+    #[test]
+    fn queue_teardown_native_id_selects_the_discovered_hosted_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        body["vendor"] = json!("codex");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        let other = queue_fixture(&state, "claude:ada");
+        queue_fixture(&state, "codex:ada");
+        // Neither hosted vendor owns a bare persona without a registration.
+        assert_eq!(
+            decommission_as(&state, OWNER, "ada", "teardown").status,
+            409
+        );
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "one".into(),
+                cwd: None,
+            },
+        );
+        // Discovery refreshes the timestamp, leaving the registration intact.
+        fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        fs::write(
+            tmp.path().join(".codex/session_index.jsonl"),
+            r#"{"id":"one","persona":"ada","updated_at":"2026-10-29T01:39:41Z"}"#,
+        )
+        .unwrap();
+        queue_fixture(&state, "one");
+        let torn = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(torn.status, 200);
+        let out = torn.json_value().unwrap();
+        assert_eq!(out["session_id"], "codex:ada");
+        assert_eq!(out["unregistered"], false);
+        assert_eq!(state.session_queue("claude:ada"), [other]);
+        assert!(state.session_queue("codex:ada").is_empty());
+        assert!(state.session_queue("one").is_empty());
+        let path = tmp.path().join(".cache/agent-bus/routes.json");
+        assert!(
+            fl_wire::identity::RouteTable::load(Some(&path))
+                .get("ada")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn queue_teardown_offline_persona_clears_only_legacy_rows() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("one")).status, 200);
+        queue_fixture(&state, "claude:one");
+        let legacy = queue_fixture(&state, "one");
+        assert!(legacy.admitted_as.is_none());
+        install_route(tmp.path(), "ada", muse_route("one", None));
+        let native = queue_fixture(&state, "ada");
+        let target = api::resolve_prompt_target(&state, &Default::default(), "ada");
+        state.record_prompt_dispatch(&target, &[], false);
+        install_route(tmp.path(), "ada", muse_route("two", None));
+
+        let torn = decommission_as(&state, OWNER, "claude:one", "teardown");
+        assert_eq!(torn.status, 200);
+        assert!(state.session_queue("claude:one").is_empty());
+        assert_eq!(state.session_queue("one"), [native]);
+        assert!(state.is_session_busy_from_turns("one", &[]));
+    }
+
+    #[test]
+    fn queue_teardown_preserves_a_same_vendor_replacement_after_discovery() {
+        for (initial, replacement) in [(Some("old"), "new"), (Some("new"), "new"), (None, "new")] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut body = spin_up_body("ada");
+            body["vendor"] = json!("muse");
+            assert_eq!(spin_up(&state, &body).status, 200);
+            if let Some(id) = initial {
+                install_route(tmp.path(), "ada", muse_route(id, Some("old-pane")));
+            }
+            let home = tmp.path().to_owned();
+            let concurrent = state.clone();
+            api::BEFORE_TEARDOWN.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    install_route(&home, "ada", muse_route(replacement, Some("new-pane")));
+                    queue_fixture(&concurrent, "ada");
+                })));
+            });
+            let torn = decommission_as(&state, OWNER, "muse:ada", "teardown");
+            let current = api::resolve_prompt_target(&state, &Default::default(), "ada");
+            assert_eq!(
+                current.route.as_deref(),
+                Some(&muse_route(replacement, Some("new-pane")))
+            );
+            assert_eq!(state.session_queue(replacement).len(), 1);
+            assert_eq!(torn.status, 409);
+        }
     }
 
     #[test]

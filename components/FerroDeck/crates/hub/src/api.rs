@@ -4335,6 +4335,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_PROMPT_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_TEARDOWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -5549,10 +5551,17 @@ fn handle_post_session_decommission(
     let Ok(store) = open_store_response(state) else {
         return store_open_failure();
     };
-    let target = match SessionTarget::resolve(&*store, session_id, Some(discovered)) {
-        Ok(target) => target,
-        Err(e) => return lifecycle_error_response(&e),
+    let vendor = match (mode, selected.route.as_deref()) {
+        (DecommissionMode::Teardown, Some(route)) if route_identity(route).is_some() => {
+            Some(crate::session_actions::route_vendor(route))
+        }
+        _ => None,
     };
+    let target =
+        match SessionTarget::resolve_with_vendor(&*store, session_id, Some(discovered), vendor) {
+            Ok(target) => target,
+            Err(e) => return lifecycle_error_response(&e),
+        };
     let caller = caller_of(authority);
     let result = match mode {
         DecommissionMode::Prepare => {
@@ -5567,14 +5576,23 @@ fn handle_post_session_decommission(
                 archive_session_artifacts(state, &target, &discovered_id, artifact_candidates);
             }
             let native = discovery.teardown_target(&target);
-            lifecycle::teardown_session(&*store, &env, &target, by, caller, |key| {
+            let pinned = discovery.routes.get(&target.persona);
+            #[cfg(test)]
+            if let Some(replace) = BEFORE_TEARDOWN.with(|next| next.take()) {
+                replace();
+            }
+            lifecycle::teardown_session_pinned(&*store, &env, &target, by, caller, pinned, |key| {
                 if key == target.session_id {
                     state.clear_prompt_queue(&PromptTarget::unresolved(key));
                 }
                 if let Some((owner_key, prompt_target)) = &native
                     && key == *owner_key
                 {
-                    state.clear_prompt_queue(prompt_target);
+                    if prompt_target.discovery.is_some() {
+                        state.clear_prompt_queue(prompt_target);
+                    } else {
+                        state.clear_legacy_prompt_queue(key);
+                    }
                 }
                 state.clear_session_model_override(key);
             })

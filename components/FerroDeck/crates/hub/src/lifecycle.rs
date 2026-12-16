@@ -18,7 +18,9 @@ use fl_core::state::{
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use fl_exec::stamp;
 use fl_wire::dispatcher::dispatch_operator_prompt_to_route;
-use fl_wire::identity::{RouteTable, VendorRoute, default_routes_path, legacy_routes_path};
+use fl_wire::identity::{
+    RouteEntry, RouteTable, VendorRoute, default_routes_path, legacy_routes_path,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
@@ -671,33 +673,45 @@ fn route_table_paths(home_override: Option<&Path>) -> Vec<PathBuf> {
     }
 }
 
-/// Remove only this session's routes. Report whether a different session
-/// still uses the persona, including a route without a hosted record.
-fn remove_routes(home_override: Option<&Path>, target: &SessionTarget, mut shared: bool) -> bool {
+/// Remove only the registration pinned before teardown. Check both files
+/// before pruning either one. A missing pin never authorizes a new route.
+fn remove_routes(
+    home_override: Option<&Path>,
+    target: &SessionTarget,
+    pinned: Option<&RouteEntry>,
+    shared: bool,
+) -> Result<bool, LifecycleError> {
+    if pinned.is_some_and(|entry| {
+        !target.matches_route(&entry.route)
+            || (shared && matches!(entry.route, VendorRoute::Webhook { .. }))
+    }) {
+        return Ok(true);
+    }
+    let mut updates = Vec::new();
     for path in route_table_paths(home_override) {
         if !path.is_file() {
             continue;
         }
         let mut table = RouteTable::load(Some(&path));
-        let before = table.entries.len();
-        table.entries.retain(|key, entry| {
-            let by_key = key.eq_ignore_ascii_case(&target.persona);
-            let by_id = route_identity(&entry.route)
-                .is_some_and(|(_, id)| !id.is_empty() && id == target.discovered_id);
-            if !by_key && !by_id {
-                return true;
-            }
-            let keep = !target.matches_route(&entry.route)
-                || (shared && matches!(entry.route, VendorRoute::Webhook { .. }));
-            shared |= by_key && keep;
-            keep
-        });
-        let dropped = before - table.entries.len();
-        if dropped > 0 {
-            let _ = table.save(Some(&path));
+        let Some(entry) = table.get(&target.persona) else {
+            continue;
+        };
+        // Passive discovery can refresh updated_at for the same registration.
+        if !pinned.is_some_and(|saved| saved.persona == entry.persona && saved.route == entry.route)
+        {
+            return Err(LifecycleError::Conflict(
+                "Session registration changed during teardown.".into(),
+            ));
         }
+        table.entries.remove(&target.persona);
+        updates.push((path, table));
     }
-    shared
+    for (path, table) in updates {
+        table
+            .save(Some(&path))
+            .map_err(|e| LifecycleError::Store(e.to_string()))?;
+    }
+    Ok(shared)
 }
 
 /// Spin up a session: register the agent, persist its record, open its tmux runtime, hydrate it.
@@ -847,6 +861,15 @@ impl SessionTarget {
         raw_id: &str,
         discovered: Option<(String, Option<String>)>,
     ) -> Result<Self, LifecycleError> {
+        Self::resolve_with_vendor(store, raw_id, discovered, None)
+    }
+
+    pub(crate) fn resolve_with_vendor<S: StateStore>(
+        store: &S,
+        raw_id: &str,
+        discovered: Option<(String, Option<String>)>,
+        vendor: Option<&str>,
+    ) -> Result<Self, LifecycleError> {
         let raw = raw_id.trim();
         let (disc_id, disc_persona) = discovered.unwrap_or_else(|| (raw.to_string(), None));
         // `vendor:persona` ids name their persona even when no record exists.
@@ -854,13 +877,19 @@ impl SessionTarget {
         let persona_guess = disc_persona
             .map(|p| p.rsplit(':').next().unwrap_or(&p).to_ascii_lowercase())
             .unwrap_or(derived);
-        // A `vendor:persona` id is exact: it never falls back to another vendor's record of the
-        // same persona, so the bare persona is not offered as a lookup key for it.
-        let mut keys = vec![raw, disc_id.as_str()];
-        if split_vendor_id(raw).is_none() {
-            keys.push(persona_guess.as_str());
-        }
-        let hosted = find_hosted_session(store, &keys)?;
+        // A native registration identifies the vendor even when the requested
+        // ID is bare. Never offer a bare key that can match a sibling vendor.
+        let hosted = if let Some(vendor) = vendor {
+            let qualified = format!("{vendor}:{persona_guess}");
+            // A previously adopted session can have the same vendor and
+            // persona but a different native ID.
+            find_hosted_session(store, &[&qualified])?
+                .filter(|r| r.session_id == qualified || r.session_id == disc_id)
+        } else if split_vendor_id(raw).is_some() {
+            find_hosted_session(store, &[raw, &disc_id])?
+        } else {
+            find_hosted_session(store, &[raw, &disc_id, &persona_guess])?
+        };
         Ok(match hosted {
             Some(rec) => Self {
                 raw_id: raw.to_string(),
@@ -1143,6 +1172,32 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
     target: &SessionTarget,
     by: &str,
     caller: Caller,
+    clear_queue: impl FnMut(&str),
+) -> Result<DecommissionResponse, LifecycleError> {
+    let path = env
+        .home_override
+        .map(|h| h.join(".cache/agent-bus/routes.json"));
+    let routes = RouteTable::load(path.as_deref());
+    teardown_session_pinned(
+        store,
+        env,
+        target,
+        by,
+        caller,
+        routes.get(&target.persona),
+        clear_queue,
+    )
+}
+
+/// The Hub already selected the session from a discovery snapshot. Use its
+/// registration, including absence, instead of selecting again at teardown.
+pub(crate) fn teardown_session_pinned<S: AgentRegistry + StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    target: &SessionTarget,
+    by: &str,
+    caller: Caller,
+    pinned: Option<&RouteEntry>,
     mut clear_queue: impl FnMut(&str),
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_teardown(store, target, caller)?;
@@ -1155,6 +1210,18 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         .filter(|r| r.session_id != record.session_id && is_live_hosted(r))
         .collect();
     let shared_persona = others.iter().any(|r| r.persona == target.persona);
+    // The general hosted lookup may prefer the first live sibling. Teardown
+    // needs an explicit vendor or a native registration that proves the choice.
+    if shared_persona
+        && split_vendor_id(&target.raw_id).is_none()
+        && !pinned.is_some_and(|entry| {
+            route_identity(&entry.route).is_some() && target.matches_route(&entry.route)
+        })
+    {
+        return Err(LifecycleError::Conflict(
+            "Multiple sessions share this persona. Specify vendor:persona.".into(),
+        ));
+    }
     let sharing: Vec<HostedSessionRecord> = match record.tmux_target.as_deref() {
         Some(tmux_target) => others
             .into_iter()
@@ -1166,6 +1233,7 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         None => Vec::new(),
     };
     let shared_runtime = record.runtime_spawned && !sharing.is_empty();
+    let shared_persona = remove_routes(env.home_override, target, pinned, shared_persona)?;
     if shared_runtime {
         // The runtime stays up for the other sessions, so ownership of it moves to them: the
         // last one torn down then stops it.
@@ -1177,7 +1245,6 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         record.runtime_spawned = false;
     }
 
-    let shared_persona = remove_routes(env.home_override, target, shared_persona);
     for key in target.keys() {
         if !shared_persona || !key.eq_ignore_ascii_case(&target.persona) {
             clear_queue(key);
