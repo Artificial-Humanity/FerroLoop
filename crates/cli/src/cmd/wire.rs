@@ -2587,12 +2587,13 @@ fn claude_resume_pid_pending(store: &AnyStore, claim: &HostedClaudeHook) -> bool
     let Some(persona) = fl_wire::identity::normalize_persona(&claim.persona) else {
         return false;
     };
-    let Ok(Some(record)) = get_hosted_session_by_id(store, &format!("claude:{persona}")) else {
+    let vendor = ferrohost_claude_route_evidence::VENDOR_ID;
+    let Ok(Some(record)) = get_hosted_session_by_id(store, &format!("{vendor}:{persona}")) else {
         return false;
     };
     record.hosted
         && record.status == STATUS_RUNNING
-        && record.vendor == "claude"
+        && record.vendor == vendor
         && record.persona.eq_ignore_ascii_case(&persona)
         && record.hydration_status == HydrationStatus::Confirmed
         && record.hydration_dispatched
