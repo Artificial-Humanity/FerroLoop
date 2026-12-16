@@ -89,6 +89,14 @@ def run_case(directory, name, origin, owners, expected, timeout, quiet_ms):
         "WIRE_FIXTURE_TIMEOUT_SECS": str(timeout),
         "WIRE_FIXTURE_QUIET_MS": str(quiet_ms),
     }
+    if expected == "codex":
+        queue = shared / "fake-codex"
+        queue.write_text(
+            '#!/bin/sh\n[ "$1 $2 $3 $4" = "queue --thread fixture-thread --message" ] || exit 1\n'
+            'echo queued >> "$HOME/submissions"\n'
+        )
+        queue.chmod(0o700)
+        environment["FL_WIRE_CODEX_BIN"] = str(queue)
     with ExitStack() as children:
         receivers = []
         for index, (binary, links) in enumerate(owners):
@@ -131,6 +139,7 @@ def main():
         standalone = build_fixture(directory, "standalone")
         cases = [
             ("integrated-to-standalone", integrated, [(standalone, 1)], "handoff"),
+            ("codex-unread", integrated, [(standalone, 1)], "codex"),
             ("standalone-to-integrated-parallel", standalone, [(integrated, 2)], "handoff"),
             ("missing-capability", standalone, [(integrated, 1)], "downgrade"),
             ("distinct-owners", standalone, [(integrated, 1), (standalone, 1)], "overlap"),

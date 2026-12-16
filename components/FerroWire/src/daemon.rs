@@ -17,8 +17,8 @@ use fl_core::ferrowire::peer_sync::{
     PeerSyncPosition, PeerSyncProgress, positioned_terminal_warning, sanitize_for_warning,
 };
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, SendWireArgs, WireFilter, WireImportReport, WireInboxItem,
-    WireMessage, group_offer_receipts,
+    DeliveryReceipt, DeliveryStatus, SendWireArgs, WireFilter, WireGroupAdmission, WireGroupChange,
+    WireGroupStage, WireImportReport, WireInboxItem, WireMessage, group_offer_receipts,
 };
 use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
@@ -766,6 +766,9 @@ where
                 DeliveryStatus::Expired
             } else {
                 match dispatch_to_route(route, message) {
+                    Ok(()) if matches!(route, VendorRoute::Codex { .. }) => {
+                        DeliveryStatus::Delivered
+                    }
                     Ok(()) => DeliveryStatus::Acked,
                     Err(_) => DeliveryStatus::Pending,
                 }
@@ -774,7 +777,9 @@ where
                 &message.id,
                 &receipt.recipient_id,
                 status,
-                false,
+                // Local sends already journaled the attempt. Inbound offers
+                // consume a durable group claim before transport instead.
+                receipt.is_unattempted(),
                 now_at(),
             );
             let receipt = observed.ok().flatten().unwrap_or(receipt);
@@ -1475,12 +1480,15 @@ where
             .and_then(|peer| peer.group_routes.as_ref())
             .map(|routes| routes.advertised.clone())
             .ok_or_else(|| StoreError::InvalidState("group handoff was not negotiated".into()))?;
-        let evidence: BTreeSet<_> = receipts.iter().map(|row| &row.recipient_id).collect();
+        let evidence: BTreeMap<_, _> = receipts
+            .iter()
+            .map(|row| (&row.recipient_id, row))
+            .collect();
         if !message.to.is_group()
             || recipients.is_empty()
             || receipts.iter().any(|row| row.message_id != message.id)
             || evidence.len() != receipts.len()
-            || recipients.iter().any(|id| !evidence.contains(id))
+            || recipients.iter().any(|id| !evidence.contains_key(id))
         {
             return Err(StoreError::InvalidState(
                 "invalid group offer envelope".into(),
@@ -1506,24 +1514,65 @@ where
         // an inexact match into delivery authorization via receipt merging.
         let history: Vec<_> = receipts
             .iter()
-            .filter(|row| !recipients.contains(&row.recipient_id) || !conflicts_with_history(row))
+            .filter(|row| {
+                !row.is_unattempted()
+                    || !recipients.contains(&row.recipient_id)
+                    || !conflicts_with_history(row)
+            })
             .cloned()
             .collect();
         let messages = std::slice::from_ref(&message);
         let imported = self
             .store
-            .import_peer_wire_batch(messages, &history, &[], now);
+            .import_peer_wire_batch(messages, &history, &[], now.clone());
         self.warn_on_import(from_peer_id, "GroupOffer", &imported);
         let report = imported?;
+        let clean = report.is_clean();
+        self.announce_imported_messages(from_peer_id, messages, &report);
+        if !report.new_legacy.contains(&message.id) && !report.rejects_message(&message.id) {
+            self.announce_new_group_recipients(&message, &previous, &report);
+            for receipt in report.legacy_receipt_changes.into_values() {
+                self.notify_subscribers_receipt(&receipt);
+                self.broadcast_to_peers(Some(from_peer_id), &PeerFrame::ReceiptUpdate { receipt });
+            }
+        }
+        if !clean {
+            return Ok(());
+        }
+
+        // GroupAccepted releases every recipient pinned to this node. Only
+        // delivered or terminal rows can be discharged without local ownership.
         let current = self.store.list_wire_receipts(&message.id)?;
+        let rows: BTreeMap<_, _> = current.iter().map(|row| (&row.recipient_id, row)).collect();
+        let mut pending = BTreeMap::new();
+        let mut exact = true;
+        for id in &recipients {
+            let Some(row) = rows.get(id).copied() else {
+                return Ok(());
+            };
+            let offered = evidence[id];
+            if row.recipient_name != offered.recipient_name {
+                return Ok(());
+            }
+            if row.status == DeliveryStatus::Pending {
+                if row.is_unattempted() && !offered.is_unattempted() {
+                    return Ok(());
+                }
+                pending.insert(id.clone(), offered);
+                exact &= row == offered && !conflicts_with_history(row);
+            }
+        }
+
         let mut local_routes = BTreeMap::new();
         let mut local_offers = Vec::new();
-        if report.is_clean() && advertised.len() < MAX_GROUP_ROUTES {
+        if !pending.is_empty() && advertised.len() < MAX_GROUP_ROUTES {
             self.discover_group_routes();
             let routes = lock(&self.routes);
-            for row in group_offer_receipts(&message, &current, &receipts, &now_at()) {
-                if recipients.contains(&row.recipient_id)
-                    && !conflicts_with_history(row)
+            // A zero-submission restore can advance the mailbox timestamp.
+            // Only Confirm against the original offer can authorize that row.
+            let candidates = if exact { &receipts } else { &current };
+            for row in group_offer_receipts(&message, &current, candidates, &now_at()) {
+                if pending.contains_key(&row.recipient_id)
                     && let Some(name) = normalize_persona(&row.recipient_name)
                     && advertised.contains(&name)
                     && let Some(entry) = routes.get(&name)
@@ -1533,23 +1582,47 @@ where
                 }
             }
         }
-        let claimed = if local_offers.is_empty() {
-            Vec::new()
+        let reserved = if exact && !pending.is_empty() && local_offers.len() == pending.len() {
+            let mut local =
+                WireGroupAdmission::pending(&message, &local_offers, WireGroupStage::Local);
+            local.queued_at = now;
+            local.offered_at = local_offers
+                .iter()
+                .map(|r| (r.recipient_id.clone(), r.updated_at.clone()))
+                .collect();
+            self.store.change_wire_group_admission(
+                &message.id,
+                WireGroupChange::Reserve {
+                    expected: None,
+                    local: &local,
+                },
+            )?
         } else {
-            self.store
-                .claim_wire_group_deliveries(&message, &local_offers, &now_at())?
+            false
         };
-
-        self.announce_imported_messages(from_peer_id, messages, &report);
-        if !report.new_legacy.contains(&message.id) && !report.rejects_message(&message.id) {
-            self.announce_new_group_recipients(&message, &previous, &report);
-            for receipt in report.legacy_receipt_changes.into_values() {
-                self.notify_subscribers_receipt(&receipt);
-                self.broadcast_to_peers(Some(from_peer_id), &PeerFrame::ReceiptUpdate { receipt });
+        // A replay can confirm a consumed claim, but only an unconsumed
+        // reservation (including a proven zero submission) can dispatch.
+        if !pending.is_empty()
+            && !reserved
+            && !self.store.change_wire_group_admission(
+                &message.id,
+                WireGroupChange::Confirm {
+                    pending: &pending,
+                    require_original: !exact,
+                },
+            )?
+        {
+            return Ok(());
+        }
+        let mut claimed = Vec::new();
+        for row in local_offers {
+            if self
+                .store
+                .change_wire_group_admission(&message.id, WireGroupChange::Claim(&row, None))?
+            {
+                claimed.push(row);
             }
         }
-        // Acknowledgment closes this offer even if it was stale or unroutable.
-        // It authorizes neither a retry nor forwarding to a different owner.
         if let Some(peer) = lock(&self.peers).get(&from_peer_id) {
             let _ = peer.tx.send(PeerFrame::GroupAccepted {
                 message_id: message.id.clone(),
@@ -2826,6 +2899,118 @@ mod tests {
         }
     }
 
+    fn replay_group(rig: &Rig, names: &[&str], offer: &PeerFrame) {
+        let (link, replies) = group_peer(rig, "origin", 1, &[], names);
+        rig.inner
+            .process_incoming_peer_frame(link, offer.clone())
+            .unwrap();
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(PeerFrame::GroupAccepted { .. })
+        ));
+        rig.inner.unregister_peer(link);
+    }
+
+    #[test]
+    fn group_withdrawal_defers_the_whole_offer_until_reconnect() {
+        let rig = rig();
+        let inner = &rig.inner;
+        let names = ["first", "second"];
+        for name in names {
+            group_agent(&rig.source, name);
+        }
+        let first = group_webhook(&rig, "first");
+        let second = group_webhook(&rig, "second");
+        let (link, replies) = group_peer(&rig, "origin", 1, &[], &names);
+        let (message, rows) = group_mail(&rig, "withdrawn after advertisement");
+        let offer = group_handoff(&message, &rows, &names);
+        let withdrawn = lock(&inner.routes).entries.remove("second").unwrap();
+        inner
+            .process_incoming_peer_frame(link, offer.clone())
+            .unwrap();
+        assert!(replies.try_recv().is_err());
+        let saved = inner.store.list_wire_receipts(&message.id).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(DeliveryReceipt::is_unattempted));
+        assert!(
+            inner
+                .store
+                .list_wire_delivery_admissions()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            first.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        inner.unregister_peer(link);
+        lock(&inner.routes)
+            .entries
+            .insert("second".into(), withdrawn);
+        replay_group(&rig, &names, &offer);
+        replay_group(&rig, &names, &offer);
+        for listener in [first, second] {
+            let (stream, _) = listener.accept().unwrap();
+            assert_eq!(
+                serde_json::from_reader::<_, WireMessage>(stream).unwrap(),
+                message
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn group_reconnect_retries_only_a_restored_zero_submission() {
+        let rig = rig();
+        let names = ["recipient"];
+        group_agent(&rig.source, names[0]);
+        let listener = group_webhook(&rig, names[0]);
+        let (message, rows) = group_mail(&rig, "lost acceptance");
+        receive(&rig, group_publish(&message, &rows, false));
+        let row = &rows[0];
+        let store = &rig.inner.store;
+        let mut local = WireGroupAdmission::pending(&message, &rows, WireGroupStage::Local);
+        local
+            .offered_at
+            .insert(row.recipient_id.clone(), row.updated_at.clone());
+        let change = |op| store.change_wire_group_admission(&message.id, op).unwrap();
+        assert!(change(WireGroupChange::Reserve {
+            expected: None,
+            local: &local
+        }));
+        assert!(change(WireGroupChange::Claim(row, None)));
+
+        // The original claim is durable even if the process lost its reply
+        // before it could record a transport result.
+        let offer = group_handoff(&message, &rows, &names);
+        replay_group(&rig, &names, &offer);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let zero = store
+            .update_wire_receipt_for_recipient_id(
+                &message.id,
+                &row.recipient_id,
+                DeliveryStatus::Pending,
+                false,
+                now_at(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(change(WireGroupChange::RestoreZero(&zero)));
+        replay_group(&rig, &names, &offer);
+        assert!(listener.accept().is_ok());
+        assert_eq!(
+            store.list_wire_receipts(&message.id).unwrap()[0].attempts,
+            1
+        );
+    }
+
     #[test]
     fn directed_group_handoff_requires_current_unambiguous_local_evidence() {
         let rig = rig();
@@ -2961,7 +3146,7 @@ mod tests {
                 .try_iter()
                 .filter(|frame| matches!(frame, PeerFrame::GroupAccepted { .. }))
                 .count(),
-            6
+            0
         );
         assert_eq!(
             listener.accept().unwrap_err().kind(),

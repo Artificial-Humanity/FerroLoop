@@ -13,7 +13,7 @@ use fl_core::{
     at::At,
     ferrowire::{
         DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
-        WireMessage,
+        WireFilter, WireMessage,
     },
     store::{AgentRegistry, MessageStore},
 };
@@ -210,7 +210,33 @@ fn take_webhook(listener: &UnixListener) -> Option<WireMessage> {
     }
 }
 
-fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
+fn wait_for_unread_codex(store: &RedbStore, message: &WireMessage) {
+    let mut filter = WireFilter {
+        recipient: Some(RECIPIENT.into()),
+        ..Default::default()
+    };
+    wait("Codex queue result", || {
+        store
+            .list_wire_inbox(&filter)
+            .unwrap()
+            .iter()
+            .any(|item| item.receipt.status != DeliveryStatus::Pending)
+    });
+    filter.unread_only = true;
+    let items = store.list_wire_inbox(&filter).unwrap();
+    assert_eq!(items.len(), 1, "queue submission must stay unread");
+    assert_eq!(&items[0].message, message);
+    let receipt = &items[0].receipt;
+    assert_eq!(
+        (receipt.status, receipt.attempts),
+        (DeliveryStatus::Delivered, 1)
+    );
+    assert!(receipt.acked_at.is_none());
+}
+
+fn receive(shared: &Path, node: &str, links: usize, case: &str) {
+    let codex = case == "codex";
+    let handoff = case == "handoff" || codex;
     let work = shared.join(node);
     let store = open_store(&work);
     seed_registry(&store, shared, node);
@@ -219,7 +245,14 @@ fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
     webhook.set_nonblocking(true).unwrap();
 
     let daemon = start_daemon(&store, &work, node, true, vec![]);
-    let route = VendorRoute::Webhook { socket_path };
+    let route = if codex {
+        VendorRoute::Codex {
+            thread_id: "fixture-thread".into(),
+            cwd: None,
+        }
+    } else {
+        VendorRoute::Webhook { socket_path }
+    };
     #[cfg(integrated)]
     let register = LocalRequest::register(RECIPIENT, route, true);
     #[cfg(not(integrated))]
@@ -244,7 +277,21 @@ fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
     wait("origin's committed envelope", || expectation.is_file());
     let (message, receipts): (WireMessage, Vec<DeliveryReceipt>) =
         serde_json::from_slice(&fs::read(expectation).unwrap()).unwrap();
-    let mut submitted = false;
+    if codex {
+        wait_for_unread_codex(&store, &message);
+        wait("origin sees unread delivery", || {
+            shared.join("unread").is_file()
+        });
+        let ack = LocalRequest::Ack {
+            message_ids: vec![message.id.clone()],
+            recipient: RECIPIENT.into(),
+        };
+        assert!(matches!(
+            local_request(&daemon, &ack),
+            LocalResponse::Acked { .. }
+        ));
+    }
+    let mut submitted = codex;
     wait("exact group mailbox and webhook outcome", || {
         if let Some(pushed) = take_webhook(&webhook) {
             assert!(handoff, "mailbox history triggered a native submission");
@@ -278,6 +325,12 @@ fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
             break;
         }
         thread::sleep(POLL);
+    }
+    if codex {
+        assert_eq!(
+            fs::read_to_string(shared.join("submissions")).unwrap(),
+            "queued\n"
+        );
     }
     write_atomic(&work.join("done"), []);
 }
@@ -401,7 +454,7 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
             })
             .collect(),
     );
-    let handoff = case == "handoff";
+    let handoff = matches!(case, "handoff" | "codex");
     assert_eq!(response_receipts.len(), receipts.len());
     check_receipts(response_receipts, &receipts, handoff);
     write_atomic(
@@ -412,6 +465,10 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
     #[cfg(not(integrated))]
     if let Some(peer) = &mut legacy {
         legacy_history(peer, &message, &receipts);
+    }
+    if case == "codex" {
+        wait_for_unread_codex(&store, &message);
+        write_atomic(&shared.join("unread"), []);
     }
     wait(
         "recipient observations and origin receipt convergence",
@@ -433,8 +490,8 @@ fn main() {
         "receive" => {
             let node = arguments.next().unwrap();
             let links = arguments.next().unwrap().parse().unwrap();
-            let handoff = arguments.next().unwrap() == "handoff";
-            receive(&shared, &node, links, handoff);
+            let case = arguments.next().unwrap();
+            receive(&shared, &node, links, &case);
         }
         "send" => {
             let case = arguments.next().unwrap();
