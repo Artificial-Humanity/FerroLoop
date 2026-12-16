@@ -722,6 +722,77 @@ fn public_persona_model_decides_both_summary_and_window() {
 }
 
 #[test]
+fn public_persona_model_survives_route_loss_after_hub_restart() {
+    let tmp = TempDir::new().unwrap();
+    drop(grok_sessions_with_colliding_names(&tmp, "grok-x"));
+    let state = hub(&tmp);
+    state.set_session_model_override(
+        "zoe",
+        crate::session_actions::ModelOverride::new("grok-y".into(), None),
+    );
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+    remove_zoe_route(&tmp);
+    assert_large_window_refused(&state);
+    assert_eq!(
+        state.session_model_override("grok:zoe").unwrap().model,
+        "grok-y"
+    );
+}
+
+#[test]
+fn public_persona_model_follows_grok_from_placeholder_to_native_id() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    install_grok_route(&tmp, "zoe", "");
+    state.set_session_model_override(
+        "zoe",
+        crate::session_actions::ModelOverride::new("grok-y".into(), None),
+    );
+    assert_eq!(listed_model(&state, "grok-zoe"), "grok-y");
+    install_grok_route(&tmp, "zoe", "ada");
+    assert_large_window_refused(&state);
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+    assert!(state.session_model_override("grok-zoe").is_none());
+}
+
+#[test]
+fn clearing_a_native_model_alias_removes_only_its_hosted_choice() {
+    for poll_first in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+        if poll_first {
+            assert_eq!(listed_model(&state, "ada"), "grok-x");
+            assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+            remove_zoe_route(&tmp);
+        }
+        state.clear_session_model_override("ada");
+        assert_eq!(
+            state.session_model_override("grok:ada").unwrap().model,
+            "grok-y"
+        );
+        assert!(state.session_model_override("grok:zoe").is_none());
+        state.clear_session_model_override("gk-ada");
+        assert!(state.session_model_override("grok:ada").is_none());
+        assert!(state.session_model_override("gk-ada").is_none());
+    }
+}
+
+#[test]
+fn model_less_spin_up_supersedes_pending_persona_on_an_existing_route() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    install_grok_route(&tmp, "ada", "gk-ada");
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    let spun = spin_up(&state, OWNER, &spin_up_body("ada", "grok", None, None));
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert!(state.session_model_override("gk-ada").is_none());
+    assert_ne!(listed_model(&state, "gk-ada"), "grok-x");
+}
+
+#[test]
 fn spin_up_supersedes_a_pending_persona_model() {
     let tmp = TempDir::new().unwrap();
     let state = hub(&tmp);

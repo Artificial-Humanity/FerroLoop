@@ -9410,6 +9410,13 @@ where
         }
     }
 
+    // A surviving resume reloaded this generation after releasing the store.
+    // Publish any settings written during the watch instead of the launch inputs.
+    let (model, thinking_level) = if resumed_existing {
+        (record.model, record.thinking_level)
+    } else {
+        (v.model, v.thinking_level)
+    };
     let response = SpinUpResponse {
         warnings,
         runtime_spawned: spawned,
@@ -9418,8 +9425,8 @@ where
         project: v.project,
         role: v.role,
         vendor: v.vendor,
-        model: v.model,
-        thinking_level: v.thinking_level,
+        model,
+        thinking_level,
         node_id: v.node_id,
         hosted: v.hosted,
         status: STATUS_RUNNING.to_string(),
@@ -23795,6 +23802,54 @@ mod tests {
         runtime.clear();
         runtime.calls.borrow_mut().clear();
         runtime.launches.borrow_mut().clear();
+    }
+
+    #[test]
+    fn claude_resume_publishes_settings_written_during_the_survival_watch() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        resume_ready_ada(&store, &runtime, home.path());
+        let env = runtime.env(home.path());
+        let mut request = req("ada", "assistant", "claude");
+        request.model = Some("opus".into());
+        request.thinking_level = Some("low".into());
+        let published = std::cell::Cell::new(false);
+        let out = with_lifecycle_fence(&env, "ada", "spin-up", |env| {
+            spin_up_http_fenced(
+                &store,
+                || {
+                    if load_claude_resume_state(&store, "claude:ada").in_survival_window {
+                        set_hosted_session_model(
+                            &store,
+                            &["claude:ada"],
+                            "sonnet",
+                            Some("high"),
+                            "owner",
+                        )?
+                        .unwrap();
+                    }
+                    Ok(&store)
+                },
+                env,
+                &request,
+                "owner",
+                Caller::Owner,
+                |out| {
+                    let saved = get_hosted_session_by_id(&store, "claude:ada")
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(saved.model.as_deref(), Some("sonnet"));
+                    assert_eq!(saved.hydration_generation, out.hydration_generation);
+                    assert_eq!(out.model, saved.model);
+                    assert_eq!(out.thinking_level, saved.thinking_level);
+                    published.set(true);
+                },
+            )
+        })
+        .unwrap();
+        assert!(out.runtime_spawned && published.get());
+        assert_eq!(out.thinking_level.as_deref(), Some("high"));
     }
 
     #[test]

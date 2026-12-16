@@ -64,10 +64,16 @@ impl ModelOverrideKey {
                 .is_some_and(|name| name.to_ascii_lowercase() == *key)
         });
         let session = matches.next()?;
-        matches
-            .next()
-            .is_none()
-            .then(|| Self::Id(session.id.clone()))
+        if matches.next().is_some() {
+            return None;
+        }
+        // A persona names the vendor slot even before it has a native ID or
+        // an in-memory choice. A webhook has no vendor identity to bind.
+        Some(if session.adapter == "webhook" {
+            Self::Id(session.id.clone())
+        } else {
+            Self::hosted(&session.adapter, key)
+        })
     }
 }
 
@@ -75,6 +81,8 @@ impl ModelOverrideKey {
 pub(crate) struct PublishedModel {
     order: u64,
     choice: ModelOverride,
+    // Public choices can also apply to live sessions without a hosted record.
+    from_record: bool,
     // The last known native alias of a hosted slot, even when its route is absent.
     native_id: Option<String>,
 }
@@ -91,11 +99,13 @@ pub(crate) struct ModelOverrides {
 impl ModelOverrides {
     fn publish(&mut self, key: ModelOverrideKey, choice: ModelOverride, native_id: Option<String>) {
         self.order += 1;
+        let from_record = matches!(key, ModelOverrideKey::Hosted(_));
         self.choices.insert(
             key,
             PublishedModel {
                 order: self.order,
                 choice,
+                from_record,
                 native_id,
             },
         );
@@ -121,6 +131,12 @@ impl ModelOverrides {
         ))
     }
 
+    fn remove_native(&mut self, id: &str) {
+        self.choices.remove(&ModelOverrideKey::Id(id.to_owned()));
+        self.choices
+            .remove(&ModelOverrideKey::Unqualified(id.to_owned()));
+    }
+
     pub(crate) fn replace_hosted(
         &mut self,
         vendor: &str,
@@ -132,9 +148,7 @@ impl ModelOverrides {
         let previous = self.choices.remove(&key).and_then(|entry| entry.native_id);
         let native = native.map(str::to_owned).or(previous);
         if let Some(id) = &native {
-            self.choices.remove(&ModelOverrideKey::Id(id.clone()));
-            self.choices
-                .remove(&ModelOverrideKey::Unqualified(id.clone()));
+            self.remove_native(id);
         }
         self.choices
             .remove(&ModelOverrideKey::Unqualified(persona.to_ascii_lowercase()));
@@ -149,15 +163,6 @@ impl ModelOverrides {
     pub(crate) fn resolve(&mut self, sessions: &[DiscoveredSessionSummary]) {
         if self.choices.is_empty() {
             return;
-        }
-        for session in sessions {
-            if let Some(name) = &session.persona
-                && let Some(entry) = self
-                    .choices
-                    .get_mut(&ModelOverrideKey::hosted(&session.adapter, name))
-            {
-                entry.native_id = Some(session.id.clone());
-            }
         }
         let resolved: Vec<_> = self
             .choices
@@ -174,6 +179,16 @@ impl ModelOverrides {
                 self.choices.insert(typed, choice);
             }
         }
+        // Include slots just created from public persona choices on this poll.
+        for session in sessions {
+            if let Some(name) = &session.persona
+                && let Some(entry) = self
+                    .choices
+                    .get_mut(&ModelOverrideKey::hosted(&session.adapter, name))
+            {
+                entry.native_id = Some(session.id.clone());
+            }
+        }
     }
 
     fn by_persona(&self, name: &str) -> Option<&ModelOverrideKey> {
@@ -183,6 +198,22 @@ impl ModelOverrides {
         });
         let key = matches.next()?;
         matches.next().is_none().then_some(key)
+    }
+
+    fn by_native(&self, id: &str) -> Option<&ModelOverrideKey> {
+        self.choices
+            .iter()
+            .find_map(|(key, entry)| (entry.native_id.as_deref() == Some(id)).then_some(key))
+    }
+
+    fn route_slot(&self, vendor: &str, persona: &str) -> Option<ModelOverrideKey> {
+        // Webhooks carry no vendor identity. Keep the unique persona fallback.
+        if vendor == "webhook" {
+            self.by_persona(&persona.to_ascii_lowercase()).cloned()
+        } else {
+            let key = ModelOverrideKey::hosted(vendor, persona);
+            self.choices.contains_key(&key).then_some(key)
+        }
     }
 
     // A temporarily missing route can still have an exact choice made since
@@ -207,28 +238,56 @@ impl ModelOverrides {
                 self.choices
                     .get(&ModelOverrideKey::Unqualified(key.to_owned()))
             })
-            .or_else(|| {
-                self.choices
-                    .values()
-                    .find(|entry| entry.native_id.as_deref() == Some(key))
-            })
+            .or_else(|| self.hosted_choice(self.by_native(key)?))
             .or_else(|| self.hosted_choice(&ModelOverrideKey::Hosted(key.to_owned())))
             .or_else(|| self.hosted_choice(self.by_persona(key)?))
             .map(|entry| &entry.choice)
     }
 
     pub(crate) fn take(&mut self, key: &str) -> Vec<(ModelOverrideKey, PublishedModel)> {
-        let mut keys = vec![
-            ModelOverrideKey::Id(key.to_owned()),
-            ModelOverrideKey::Unqualified(key.to_owned()),
-            ModelOverrideKey::Hosted(key.to_owned()),
-        ];
-        if let Some(hosted) = self.by_persona(&key.to_ascii_lowercase()) {
-            keys.push(hosted.clone());
+        // An exact native ID wins even when another persona has this spelling.
+        let id = ModelOverrideKey::Id(key.to_owned());
+        let mut owner = self.by_native(key).cloned();
+        if owner.is_none() && !self.choices.contains_key(&id) {
+            let qualified = ModelOverrideKey::Hosted(key.to_owned());
+            owner = if self.choices.contains_key(&qualified) {
+                Some(qualified)
+            } else {
+                self.by_persona(&key.to_ascii_lowercase()).cloned()
+            };
+        }
+        let mut keys = vec![id, ModelOverrideKey::Unqualified(key.to_owned())];
+        if let Some(hosted) = owner {
+            if let Some(native) = self
+                .choices
+                .get(&hosted)
+                .and_then(|entry| entry.native_id.as_ref())
+            {
+                keys.push(ModelOverrideKey::Id(native.clone()));
+                keys.push(ModelOverrideKey::Unqualified(native.clone()));
+            }
+            keys.push(hosted);
         }
         keys.into_iter()
             .filter_map(|k| self.choices.remove_entry(&k))
             .collect()
+    }
+
+    pub(crate) fn clear_route(
+        &mut self,
+        vendor: &str,
+        persona: &str,
+        id: &str,
+        persona_is_native: bool,
+    ) {
+        self.remove_native(id);
+        if !persona_is_native {
+            self.choices
+                .remove(&ModelOverrideKey::Unqualified(persona.to_owned()));
+        }
+        if let Some(key) = self.route_slot(vendor, persona) {
+            self.choices.remove(&key);
+        }
     }
 
     pub(crate) fn restore(&mut self, choices: Vec<(ModelOverrideKey, PublishedModel)>) {
@@ -245,16 +304,8 @@ impl ModelOverrides {
         let hosted = session
             .persona
             .as_deref()
-            .filter(|_| allow_hosted)
-            .and_then(|name| {
-                // Webhooks carry no vendor identity. Keep the unique persona fallback.
-                if session.adapter == "webhook" {
-                    self.by_persona(&name.to_ascii_lowercase()).cloned()
-                } else {
-                    let key = ModelOverrideKey::hosted(&session.adapter, name);
-                    self.choices.contains_key(&key).then_some(key)
-                }
-            });
+            .and_then(|name| self.route_slot(&session.adapter, name))
+            .filter(|key| allow_hosted || !self.choices[key].from_record);
         if let Some(key) = &hosted
             && let Some(native) = self.choices.get(&id)
             && native.order < self.choices[key].order

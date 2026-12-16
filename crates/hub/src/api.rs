@@ -9590,11 +9590,15 @@ fn handle_post_session_clear(
     let snap = load_discovery_snapshot(state);
     let targets = crate::discovery::saved_reset_targets(&snap, state.route_files());
     let requested = session_id.trim();
-    let Some((canonical_id, persona, route)) = targets.iter().find(|(id, persona, route)| {
-        id == requested
-            || persona.eq_ignore_ascii_case(requested)
-            || route.matches_session_id(requested)
-    }) else {
+    let Some((canonical_id, persona, route)) = targets
+        .iter()
+        .find(|(id, _, _)| id == requested)
+        .or_else(|| {
+            targets.iter().find(|(_, persona, route)| {
+                persona.eq_ignore_ascii_case(requested) || route.matches_session_id(requested)
+            })
+        })
+    else {
         log_session_clear(authority.actor_name(), Some(requested), "-", mode, "failed");
         return HttpResponse::json(
             404,
@@ -9735,13 +9739,8 @@ fn reset_session_with_prompt(
     {
         state.clear_session_prompt_queue(name);
     }
-    // The session starts over, so a model the operator chose for the old run no longer applies.
-    for key in [Some(canonical_id), Some(raw_session_id), persona]
-        .into_iter()
-        .flatten()
-    {
-        state.clear_session_model_override(key);
-    }
+    // Only the selected route owns this reset. The raw queue alias can name another session.
+    state.clear_route_model_override(canonical_id, persona.map(|name| (vendor.as_str(), name)));
 
     let reset_mode = if mode == "reforge" {
         SessionResetMode::Reforge
@@ -10854,10 +10853,19 @@ fn handle_post_session_spin_up(
             authority.actor_name(),
             caller,
             |out| {
+                // A pending persona can bind to a pre-launch ID (including a
+                // webhook). Invalidate that choice even on a model-less launch.
+                let native = sessions.iter().find(|session| {
+                    (session.adapter == out.vendor || session.adapter == "webhook")
+                        && session
+                            .persona
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&out.persona))
+                });
                 state.model_overrides_for(&sessions).replace_hosted(
                     &out.vendor,
                     &out.persona,
-                    None,
+                    native.map(|session| session.id.as_str()),
                     out.model
                         .as_ref()
                         .map(|model| ModelOverride::new(model.clone(), out.thinking_level.clone())),
@@ -15871,6 +15879,59 @@ mod council_guidance_tests {
             assert_eq!(state.session_queue("missing").len(), 1);
             assert!(state.session_model_override("missing").is_some());
         }
+    }
+
+    #[test]
+    fn reset_clears_only_the_selected_sessions_model_aliases() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let state = HubState::new(HubServerConfig {
+            store_path: home.join("fixture.fls"),
+            repo_root: home.into(),
+            home_override: Some(home.into()),
+            ..HubServerConfig::default()
+        });
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let mut routes = RouteTable::default();
+        for (persona, id, model) in [("ada", "cs-ada", "sonnet"), ("zoe", "ada", "opus")] {
+            let req = HttpRequest::new("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+                "persona": persona, "vendor": "claude", "model": model,
+                "project": "FerroLoop", "role": "assistant"
+            }));
+            let spun = handle_post_session_spin_up(&state, &owner, &req);
+            assert_eq!(spun.status, 200, "{:?}", spun.json_value());
+            routes.upsert(
+                persona,
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id: id.into(),
+                    socket_path: home.join(persona),
+                    key_path: None,
+                },
+                fl_core::at::At::from_unix_millis(1),
+            );
+        }
+        routes
+            .save(Some(&home.join(".cache/agent-bus/routes.json")))
+            .unwrap();
+        // Ada's name is Zoe's native ID, even before a sessions poll resolves it.
+        state.set_session_model_override("ada", ModelOverride::new("haiku".into(), None));
+        let clear = |id: &str| {
+            RESET_DISPATCH_STUB.with(|slot| *slot.borrow_mut() = Some(Box::new(|| {})));
+            let req = HttpRequest::new("POST", "/fixture").with_json_body(&json!({"mode":"clear"}));
+            let response = handle_post_session_clear(&state, &owner, id, &req);
+            assert_eq!(response.status, 200, "{:?}", response.json_value());
+            assert_eq!(response.json_value().unwrap()["session_id"], id);
+        };
+        clear("cs-ada");
+        assert!(state.session_model_override("claude:ada").is_none());
+        assert_eq!(state.session_model_override("ada").unwrap().model, "haiku");
+        clear("ada");
+        assert!(state.session_model_override("claude:zoe").is_none());
+        assert!(state.session_model_override("ada").is_none());
     }
 
     #[test]

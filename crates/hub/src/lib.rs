@@ -1441,11 +1441,30 @@ impl HubState {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Drop the override recorded under `key`, or under its lowercased form (the persona key).
+    /// Drop the choice owned by this exact session ID, qualified slot or unique persona.
     /// A session that is cleared, reforged, spun up or torn down no longer runs the model the
     /// operator chose for its previous run, so the override must not mask what it reports now.
     pub fn clear_session_model_override(&self, key: &str) {
-        self.take_model_overrides(key);
+        self.clear_route_model_override(key, None);
+    }
+
+    fn clear_route_model_override(&self, id: &str, selected: Option<(&str, &str)>) {
+        // A clear can precede the first discovery poll. Use saved identities only,
+        // without probing a terminal or holding the overrides lock during file I/O.
+        let routes = self.route_files().load();
+        let native_owner = |id: &str| {
+            routes.entries.iter().find_map(|(name, entry)| {
+                (discovery::route_session_id(name, &entry.route) == id)
+                    .then(|| (entry.route.canonical_vendor(), name.as_str()))
+            })
+        };
+        if let Some((vendor, name)) = selected.or_else(|| native_owner(id)) {
+            let name = name.to_ascii_lowercase();
+            self.model_overrides()
+                .clear_route(vendor, &name, id, native_owner(&name).is_some());
+        } else {
+            self.take_model_overrides(id);
+        }
     }
 
     // Preserve the key kind and publication order if a failed remodel restores the old run.
@@ -11809,6 +11828,15 @@ mod tests {
         lines.join().unwrap();
         assert!(state.session_model_override("webhook-felicia").is_none());
         assert_eq!(listed_model(&state, "webhook-felicia"), Value::Null);
+
+        // A pending persona can resolve to a webhook ID during spin-up. Its
+        // old model must not survive a launch that chooses the default.
+        state.set_session_model_override(
+            "felicia",
+            session_actions::ModelOverride::new("model-a".into(), None),
+        );
+        assert_eq!(spin_up(&state, &spin_up_body("felicia")).status, 200);
+        assert!(state.session_model_override("webhook-felicia").is_none());
 
         // Spin-up again of a persona with an override waiting.
         assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
