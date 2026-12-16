@@ -68,6 +68,25 @@ pub(crate) fn canonical_scope(scope: &StateScope) -> Result<StateScope, StoreErr
     StateScope::from_wire(&scope.as_wire()).map_err(|e| StoreError::InvalidState(e.to_string()))
 }
 
+pub(crate) fn check_state_revision_replay(
+    existing: StateRevision,
+    mut rev: StateRevision,
+) -> Result<(), StoreError> {
+    // Older imports stored raw slugs. Accept an exact replay of those rows too.
+    if rev.slug != existing.slug
+        && let Ok(slug) = validate_slug(&rev.slug)
+    {
+        rev.slug = slug;
+    }
+    if existing != rev {
+        return Err(StoreError::Tampered {
+            id: rev.revision_id.0,
+            detail: "state revision payload differs from stored copy".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) enum StateAccess<'a> {
     Read(&'a StateScope),
     Write,
@@ -501,8 +520,15 @@ impl RedbStore {
         )?;
         if let Some((physical, indexed_id)) = indexed {
             let existing_id = StateId(indexed_id);
-            if existing_id != rev.entry_id {
-                let primary = self.resolve_typed_id(tx, existing_id.iri(), Kind::State)?;
+            let primary = self.resolve_typed_id(tx, existing_id.iri(), Kind::State)?;
+            if &primary == rev.entry_id.iri() {
+                existing_entry = Some(checked_state_entry(
+                    existing_id.0.clone(),
+                    (primary, Kind::State),
+                    (&rev.scope, rev.concern, &slug),
+                    |_| Ok(existing_entry),
+                )?);
+            } else {
                 let mut local_entry = check_state_revision_relocation_source(
                     &rev,
                     &existing_id,
@@ -1899,14 +1925,11 @@ impl StateStore for RedbStore {
                     .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
                 let existing: StateRevision = serde_json::from_str(raw.value()).map_err(decode)?;
                 rev.entry_id = StateId(self.resolve_in_wtx(&tx, rev.entry_id.iri())?);
-                if existing != rev {
-                    return Err(StoreError::Tampered {
-                        id: rev.revision_id.0.clone(),
-                        detail: "state revision payload differs from stored copy".into(),
-                    });
-                }
+                check_state_revision_replay(existing, rev)?;
                 continue;
             }
+            rev.slug =
+                validate_slug(&rev.slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
             self.apply_imported_state_revision_in(&tx, rev, merge_at.clone())?;
         }
         tx.commit().map_err(backend)?;

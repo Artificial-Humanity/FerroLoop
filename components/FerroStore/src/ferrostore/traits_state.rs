@@ -9,8 +9,8 @@ use super::doc::{
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
 use crate::state::{
-    RegistryImportMode, StateAccess, canonical_scope, checked_state_entry, registry_event_format,
-    state_key_scope,
+    RegistryImportMode, StateAccess, canonical_scope, check_state_revision_replay,
+    checked_state_entry, registry_event_format, state_key_scope,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -166,8 +166,15 @@ fn apply_imported_state_revision(
         state_index(txn, &rev.scope, rev.concern, &slug, StateAccess::Write)?
     {
         let existing_id = StateId(indexed_id);
-        if existing_id != rev.entry_id {
-            let primary = doc::resolve_if_kind(txn, label, existing_id.iri(), Kind::State)?;
+        let primary = doc::resolve_if_kind(txn, label, existing_id.iri(), Kind::State)?;
+        if &primary == rev.entry_id.iri() {
+            existing_entry = Some(checked_state_entry(
+                existing_id.0.clone(),
+                (primary, Kind::State),
+                (&rev.scope, rev.concern, &slug),
+                |_| Ok(existing_entry),
+            )?);
+        } else {
             let mut local_entry = check_state_revision_relocation_source(
                 &rev,
                 &existing_id,
@@ -1269,14 +1276,11 @@ impl StateStore for FerroStore {
                     )?
                     .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
                     rev.entry_id = StateId(doc::resolve_iri(txn, &self.label, rev.entry_id.iri())?);
-                    if existing != rev {
-                        return Err(StoreError::Tampered {
-                            id: rev.revision_id.0.clone(),
-                            detail: "state revision payload differs from stored copy".into(),
-                        });
-                    }
+                    check_state_revision_replay(existing, rev)?;
                     continue;
                 }
+                rev.slug = validate_slug(&rev.slug)
+                    .map_err(|err| StoreError::InvalidState(err.to_string()))?;
                 apply_imported_state_revision(txn, &self.label, rev, merge_at.clone())?;
             }
             Ok(())

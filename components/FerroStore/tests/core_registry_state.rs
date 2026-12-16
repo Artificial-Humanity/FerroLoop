@@ -2,7 +2,7 @@
 
 use fl_core::agent::{AreaRecord, RegistryEvent, RegistryEventKind};
 use fl_core::at::At;
-use fl_core::ids::{RevisionId, seq_iri};
+use fl_core::ids::{RevisionId, StateId, seq_iri};
 use fl_core::state::{
     MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
     UpsertStateArgs,
@@ -283,6 +283,16 @@ fn project(scope: &str, value: u64) -> UpsertStateArgs {
 
 // Reproduce the old physical index independently of how upsert spells new keys.
 fn move_project_key(dir: &tempfile::TempDir, backend: BackendKind, from: &str, to: &str) {
+    rewrite_project_key(dir, backend, from, to, None);
+}
+
+fn rewrite_project_key(
+    dir: &tempfile::TempDir,
+    backend: BackendKind,
+    from: &str,
+    to: &str,
+    alias: Option<&StateId>,
+) {
     let path = physical_path(&dir.path().join("store.redb"), backend);
     let from = format!("project:{from}");
     let to = format!("project:{to}");
@@ -302,8 +312,9 @@ fn move_project_key(dir: &tempfile::TempDir, backend: BackendKind, from: &str, t
                     .unwrap()
                     .value()
                     .to_owned();
+                let target = alias.map_or(id.as_str(), |id| id.as_str());
                 assert!(
-                    keys.insert((to.as_str(), "runtime", "key"), id.as_str())
+                    keys.insert((to.as_str(), "runtime", "key"), target)
                         .unwrap()
                         .is_none()
                 );
@@ -315,6 +326,7 @@ fn move_project_key(dir: &tempfile::TempDir, backend: BackendKind, from: &str, t
             let from = format!("{from}\x1fruntime\x1fkey");
             let to = format!("{to}\x1fruntime\x1fkey");
             let id = store.get_doc("state_keys", &from).unwrap().unwrap();
+            let id = alias.map_or(id, |id| serde_json::json!(id.as_str()));
             assert!(store.get_doc("state_keys", &to).unwrap().is_none());
             store.delete_doc("state_keys", &from).unwrap();
             store.put_doc("state_keys", &to, &id).unwrap();
@@ -397,6 +409,84 @@ fn imported_project_scope_uses_the_existing_legacy_key() -> Result<(), StoreErro
                 .upsert_state_if_current(project("Demo", 4), Some(&next.revision_id))?
                 .is_some()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn import_through_a_legacy_alias_updates_only_its_live_primary() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (dir, open) = fixture(backend);
+        let old = open().upsert_state(project("demo", 1))?;
+        let mut next = open().state_revisions(&old.id)?.remove(0);
+        next.entry_id = StateId(seq_iri(14));
+        next.parent_revisions = vec![next.revision_id];
+        next.revision_id = RevisionId(seq_iri(15));
+        open().import_state_revisions(std::slice::from_ref(&next), at(2))?;
+        let history = open().state_revisions_after(0)?;
+        rewrite_project_key(&dir, backend, "demo", "Demo", Some(&old.id));
+
+        next.parent_revisions = vec![next.revision_id];
+        next.revision_id = RevisionId(seq_iri(16));
+        next.payload = runtime(3).payload;
+        let mut other = next.clone();
+        other.entry_id = StateId(seq_iri(17));
+        assert!(matches!(
+            open().import_state_revisions(&[other], at(4)),
+            Err(StoreError::Tampered { .. })
+        ));
+        assert_eq!(open().state_revisions_after(0)?, history);
+        open().import_state_revisions(std::slice::from_ref(&next), at(4))?;
+
+        let store = open();
+        let saved = store
+            .get_state_by_key(&old.scope, old.concern, "key")?
+            .unwrap();
+        assert_eq!(saved.id, next.entry_id);
+        assert_eq!(saved.head_revision, next.revision_id);
+        assert_eq!(store.get_state(&old.id)?, Some(saved));
+        let log = store.state_revisions_after(0)?;
+        assert_eq!(log.len(), 3);
+        assert_eq!(&log[..2], history);
+        assert_eq!(log[2].1, next);
+    }
+    Ok(())
+}
+
+#[test]
+fn import_validates_the_slug_before_indexing() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (_source_dir, source) = fixture(backend);
+        let initial = source().upsert_state(project("demo", 1))?;
+        let mut rev = source().state_revisions(&initial.id)?.remove(0);
+        rev.scope = StateScope::Project("Demo".into());
+        rev.slug = "KEY".into();
+        let (_dir, open) = fixture(backend);
+        open().import_state_revisions(std::slice::from_ref(&rev), at(2))?;
+
+        let store = open();
+        assert!(
+            store
+                .upsert_state_if_current(project("demo", 3), None)?
+                .is_none()
+        );
+        assert_eq!(store.list_state(None, None)?, [initial]);
+        store.import_state_revisions(std::slice::from_ref(&rev), at(4))?;
+        let log = store.state_revisions_after(0)?;
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].1.slug, "key");
+        rev.slug = "other".into();
+        assert!(matches!(
+            store.import_state_revisions(std::slice::from_ref(&rev), at(5)),
+            Err(StoreError::Tampered { .. })
+        ));
+        rev.revision_id = RevisionId(seq_iri(18));
+        rev.slug = "invalid slug".into();
+        assert!(matches!(
+            store.import_state_revisions(&[rev], at(6)),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert_eq!(store.state_revisions_after(0)?, log);
     }
     Ok(())
 }
