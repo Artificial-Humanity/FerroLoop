@@ -2593,13 +2593,25 @@ fn exact_host_unit(unit: &str, hosted_id: &str) -> Option<fl_host_proto::Session
     fl_wire::vendor_adapter::unit_to_host_session_id(&target)
 }
 
+fn query_host_ownership(
+    mut client: fl_host_proto::BlockingHostClient,
+    stream: fl_host_proto::StreamId,
+    hosted_id: &str,
+) -> Option<bool> {
+    // The boolean check also returns false on older Hosts that cannot check ownership.
+    if !client.supports_session_owner().ok()? {
+        return None;
+    }
+    client.check_session_owner(stream, hosted_id).ok()
+}
+
 fn host_unit_ownership(unit: &str, hosted_id: &str) -> Option<bool> {
     let wanted = exact_host_unit(unit, hosted_id)?;
     let mut client = connect_host_client()?;
     let session = client.list_sessions().ok()?.into_iter().find(|s| {
         s.stream.session == wanted && matches!(s.state, fl_host_proto::ChildState::Running(_))
     })?;
-    client.check_session_owner(session.stream, hosted_id).ok()
+    query_host_ownership(client, session.stream, hosted_id)
 }
 
 fn host_spawn_slot_is_free(
@@ -3090,9 +3102,7 @@ impl SessionRuntime for HostRuntime {
         stream: &fl_host_proto::StreamId,
         hosted_id: &str,
     ) -> Option<bool> {
-        connect_host_client()?
-            .check_session_owner(stream.clone(), hosted_id)
-            .ok()
+        query_host_ownership(connect_host_client()?, stream.clone(), hosted_id)
     }
 
     fn supports_writable_owner(&self) -> bool {

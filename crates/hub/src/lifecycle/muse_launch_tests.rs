@@ -2261,15 +2261,20 @@ fn a_spawn_marks_its_muse_window_with_the_hosted_session_id_and_a_blank_session_
     assert!(fake.owns("Ada", "claude:ada"), "a session needs no mark");
 }
 
-/// Answer preflight and the initial existence probe, then disconnect before the
-/// restart can query the exact owner or confirm runtime presence.
-fn muse_host_until_inventory(
+enum MuseHostPhase {
+    DisconnectAfterInventory,
+    ReconcileWithoutOwnerSupport { bound: bool },
+}
+
+fn muse_restart_host(
     endpoint: fl_host_proto::HostEndpoint,
     stream: fl_host_proto::StreamId,
+    phase: MuseHostPhase,
 ) -> std::thread::JoinHandle<()> {
     use fl_host_proto::{
-        ChildRecord, ChildState, ExtensionRequest, ExtensionResponse, HostConfig, HostListener,
-        HostRequest, HostResponse, InputState, SessionMode, SessionSummary, SpawnKind,
+        ChildRecord, ChildState, ExtensionRequest, ExtensionResponse, HostConfig, HostConn,
+        HostListener, HostRequest, HostResponse, InputState, SessionMode, SessionSummary,
+        SpawnKind,
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -2280,26 +2285,26 @@ fn muse_host_until_inventory(
         .block_on(HostListener::bind(HostConfig::new(endpoint)))
         .unwrap();
     std::thread::spawn(move || {
-        rt.block_on(async {
-            let mut conn = listener.accept().await.unwrap();
+        let capabilities = async |conn: &mut HostConn, features| {
             let HostRequest::Extended {
                 id,
                 request: ExtensionRequest::Capabilities,
             } = conn.recv().await.unwrap()
             else {
-                panic!("expected preflight")
+                panic!("expected capabilities")
             };
             conn.respond(&HostResponse::Extended {
                 id,
                 response: ExtensionResponse::Capabilities {
                     host: stream.host.clone(),
                     limits: Default::default(),
-                    features: fl_host_proto::SESSION_OWNER_FEATURE,
+                    features,
                 },
             })
             .await
             .unwrap();
-            let mut conn = listener.accept().await.unwrap();
+        };
+        let inventory = async |conn: &mut HostConn| {
             let HostRequest::Extended {
                 id,
                 request: ExtensionRequest::ListSessions,
@@ -2307,7 +2312,6 @@ fn muse_host_until_inventory(
             else {
                 panic!("expected inventory")
             };
-            drop(listener);
             let summary = SessionSummary {
                 state: ChildState::Running(ChildRecord {
                     pid: 123,
@@ -2319,7 +2323,7 @@ fn muse_host_until_inventory(
                     exit: None,
                     consumer_stalled: false,
                 }),
-                stream,
+                stream: stream.clone(),
                 mode: SessionMode::Pty,
                 acked: 0,
                 latest: 0,
@@ -2333,6 +2337,32 @@ fn muse_host_until_inventory(
             })
             .await
             .unwrap();
+        };
+        let serve = async {
+            let mut conn = listener.accept().await.unwrap();
+            match phase {
+                MuseHostPhase::DisconnectAfterInventory => {
+                    capabilities(&mut conn, fl_host_proto::SESSION_OWNER_FEATURE).await;
+                    let mut conn = listener.accept().await.unwrap();
+                    // Disconnect before restart can verify ownership or final presence.
+                    drop(listener);
+                    inventory(&mut conn).await;
+                }
+                MuseHostPhase::ReconcileWithoutOwnerSupport { bound } => {
+                    inventory(&mut conn).await;
+                    let mut conn = listener.accept().await.unwrap();
+                    if !bound {
+                        inventory(&mut conn).await;
+                    }
+                    capabilities(&mut conn, fl_host_proto::RELIABLE_FEATURE).await;
+                    assert!(conn.recv().await.is_err(), "unexpected ownership request");
+                }
+            }
+        };
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), serve)
+                .await
+                .unwrap()
         })
     })
 }
@@ -2344,9 +2374,22 @@ fn restart_unknown_muse_host_keeps_ownership_until_reconciliation() {
     };
     use std::os::unix::fs::PermissionsExt;
 
+    struct RestoreTmuxBin(Option<std::ffi::OsString>);
+    impl Drop for RestoreTmuxBin {
+        fn drop(&mut self) {
+            if let Some(bin) = self.0.take() {
+                // SAFETY: the guard drops before TMUX_ENV_LOCK is released.
+                unsafe { std::env::set_var("FL_WIRE_TMUX_BIN", bin) };
+            }
+        }
+    }
+
     let _lock = crate::TMUX_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreTmuxBin(std::env::var_os("FL_WIRE_TMUX_BIN"));
+    // SAFETY: hold TMUX_ENV_LOCK and restore on drop. Avoid the fallback connection probe.
+    unsafe { std::env::remove_var("FL_WIRE_TMUX_BIN") };
     for bound in [true, false] {
         let home = TempDir::new().unwrap();
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2384,7 +2427,12 @@ fn restart_unknown_muse_host_keeps_ownership_until_reconciliation() {
 
         let socket = home.path().join("test-lifecycle-host.sock");
         let _fixture = fl_host_proto::register_hub_test_host_fixture(&socket).unwrap();
-        let server = muse_host_until_inventory(HostEndpoint::unix(&socket).unwrap(), stream);
+        let endpoint = HostEndpoint::unix(&socket).unwrap();
+        let server = muse_restart_host(
+            endpoint.clone(),
+            stream.clone(),
+            MuseHostPhase::DisconnectAfterInventory,
+        );
         let native = LifecycleEnv {
             runtime: &HostRuntime,
             ..env
@@ -2403,6 +2451,16 @@ fn restart_unknown_muse_host_keeps_ownership_until_reconciliation() {
             load_hosted_respawn_state(&store, &owned.session_id).unwrap(),
             state
         );
+
+        // An older Host sees the live session but cannot confirm or deny ownership.
+        let server = muse_restart_host(
+            endpoint,
+            stream,
+            MuseHostPhase::ReconcileWithoutOwnerSupport { bound },
+        );
+        reconcile_dead_hosted_sessions(&store, &native, "owner").unwrap();
+        server.join().unwrap();
+        assert_eq!(record_of(&store), out.record, "bound stream: {bound}");
 
         reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
         let recovered = record_of(&store);
