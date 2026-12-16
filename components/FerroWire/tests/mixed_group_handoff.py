@@ -121,7 +121,7 @@ def positive_int(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=positive_int, default=15, help="seconds per readiness wait")
-    parser.add_argument("--quiet-ms", type=positive_int, default=750, help="observe webhook after convergence")
+    parser.add_argument("--quiet-ms", type=positive_int, default=750, help="observe webhooks and the legacy link")
     options = parser.parse_args()
     os.environ.setdefault("CARGO_BUILD_JOBS", "1")
 

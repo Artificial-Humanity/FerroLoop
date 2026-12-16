@@ -45,6 +45,10 @@ fn timeout() -> Duration {
     )
 }
 
+fn quiet_window() -> Duration {
+    Duration::from_millis(env::var("WIRE_FIXTURE_QUIET_MS").unwrap().parse().unwrap())
+}
+
 fn wait(event: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout();
     while !ready() {
@@ -254,8 +258,7 @@ fn receive(shared: &Path, node: &str, links: usize, handoff: bool) {
         ) && (submitted == handoff)
     });
 
-    let quiet_ms = env::var("WIRE_FIXTURE_QUIET_MS").unwrap().parse().unwrap();
-    let deadline = Instant::now() + Duration::from_millis(quiet_ms);
+    let deadline = Instant::now() + quiet_window();
     loop {
         assert!(
             take_webhook(&webhook).is_none(),
@@ -294,13 +297,25 @@ fn legacy_history(
     message: &WireMessage,
     receipts: &[DeliveryReceipt],
 ) {
-    let deadline = Instant::now() + timeout();
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "legacy peer did not receive history"
-        );
-        let frame: serde_json::Value = ws.recv_json().unwrap();
+    use fl_wire::ws::WsError;
+
+    let mut saw_publish = false;
+    let mut deadline = Instant::now() + timeout();
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        ws.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .unwrap();
+        let frame: serde_json::Value = match ws.recv_json() {
+            Ok(frame) => frame,
+            Err(WsError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => panic!("legacy peer read failed: {error}"),
+        };
         match frame["type"].as_str() {
             Some("publish") => {
                 assert!(frame.get("group_offer").is_none());
@@ -309,12 +324,16 @@ fn legacy_history(
                 let rows: Vec<DeliveryReceipt> =
                     serde_json::from_value(frame["receipts"].clone()).unwrap();
                 assert_eq!(sorted(rows), receipts);
-                break;
+                if !saw_publish {
+                    saw_publish = true;
+                    deadline = Instant::now() + quiet_window();
+                }
             }
             Some("sync_batch" | "registry_update" | "receipt_update") => {}
             kind => panic!("unexpected frame on legacy link: {kind:?}"),
         }
     }
+    assert!(saw_publish, "legacy peer did not receive history");
 }
 
 fn send(shared: &Path, case: &str, links: Vec<usize>) {
@@ -352,27 +371,36 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
                 .all(|name| store.agent_by_name(name).unwrap().is_some())
     });
 
-    let LocalResponse::Sent { message, receipts } = client
+    let LocalResponse::Sent {
+        message,
+        receipts: response_receipts,
+    } = client
         .request(&LocalRequest::Send { args: group() })
         .unwrap()
     else {
         panic!("unexpected response to group send");
     };
     assert_eq!(message.to, WireAddress::All);
-    let receipts = sorted(receipts);
-    assert_eq!(receipts.len(), 2);
-    for name in [RECIPIENT, MAILBOX_ONLY] {
-        let agent = store.agent_by_name(name).unwrap().unwrap();
-        let receipt = receipts
-            .iter()
-            .find(|row| row.recipient_name == name)
-            .unwrap();
-        assert_eq!(receipt.recipient_id, agent.id.0);
-        assert!(
-            receipt.is_unattempted(),
-            "staged receipt was already attempted"
-        );
-    }
+    // The receiver can report a native attempt before the origin returns Sent.
+    // Reconstruct the staged rows independently so mailbox-only rows still have
+    // to match the original receipt in both the response and the final store.
+    let receipts = sorted(
+        [RECIPIENT, MAILBOX_ONLY]
+            .into_iter()
+            .map(|name| DeliveryReceipt {
+                message_id: message.id.clone(),
+                recipient_id: store.agent_by_name(name).unwrap().unwrap().id.0,
+                recipient_name: name.into(),
+                status: DeliveryStatus::Pending,
+                attempts: 0,
+                updated_at: message.created_at.clone(),
+                acked_at: None,
+            })
+            .collect(),
+    );
+    let handoff = case == "handoff";
+    assert_eq!(response_receipts.len(), receipts.len());
+    check_receipts(response_receipts, &receipts, handoff);
     write_atomic(
         &shared.join("envelope.json"),
         serde_json::to_vec(&(&message, &receipts)).unwrap(),
@@ -388,7 +416,7 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
             check_receipts(
                 store.list_wire_receipts(&message.id).unwrap(),
                 &receipts,
-                case == "handoff",
+                handoff,
             ) && owners.iter().all(|owner| owner.join("done").is_file())
         },
     );
