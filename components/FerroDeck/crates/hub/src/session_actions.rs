@@ -27,6 +27,111 @@ pub struct ModelOverride {
     pub thinking_level: Option<String>,
 }
 
+impl ModelOverride {
+    fn apply(&self, session: &mut DiscoveredSessionSummary) {
+        session.model = Some(self.model.clone());
+        if self.thinking_level.is_some() {
+            session.thinking_level.clone_from(&self.thinking_level);
+        }
+    }
+}
+
+/// Keep the caller-visible lookup key separate from the identity that owns the choice.
+/// In particular a mixed-case alias and the exact ID replace the same map entry.
+#[derive(Debug)]
+struct BoundModel {
+    key: String,
+    owner: Option<(String, String)>,
+    choice: ModelOverride,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ModelOverrides {
+    native: BTreeMap<String, BoundModel>,
+    // A hosted run can precede its first registration. Keep sibling vendors separate.
+    pending: BTreeMap<(String, String), ModelOverride>,
+}
+
+impl ModelOverrides {
+    pub(crate) fn set_native(
+        &mut self,
+        id: &str,
+        key: &str,
+        owner: Option<(&str, &str)>,
+        choice: ModelOverride,
+    ) {
+        let owner =
+            owner.map(|(vendor, persona)| (vendor.to_owned(), persona.to_ascii_lowercase()));
+        if let Some(owner) = &owner {
+            self.pending.remove(owner);
+        }
+        self.native.insert(
+            id.to_owned(),
+            BoundModel {
+                key: key.to_owned(),
+                owner,
+                choice,
+            },
+        );
+    }
+
+    pub(crate) fn set_pending(&mut self, vendor: &str, persona: &str, choice: ModelOverride) {
+        let owner = (vendor.to_owned(), persona.to_ascii_lowercase());
+        self.native
+            .retain(|_, entry| entry.owner.as_ref() != Some(&owner));
+        self.pending.insert(owner, choice);
+    }
+
+    fn unique_pending(&self, persona: &str) -> Option<&ModelOverride> {
+        let mut matches = self.pending.iter().filter(|((_, name), _)| name == persona);
+        let (_, choice) = matches.next()?;
+        matches.next().is_none().then_some(choice)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&ModelOverride> {
+        self.native
+            .get(key)
+            .filter(|entry| entry.key == key)
+            .or_else(|| self.native.values().find(|entry| entry.key == key))
+            .map(|entry| &entry.choice)
+            .or_else(|| self.unique_pending(key))
+    }
+
+    pub(crate) fn clear(&mut self, key: &str) {
+        self.native
+            .retain(|id, entry| id != key && entry.key != key);
+        self.pending
+            .retain(|(_, name), _| !name.eq_ignore_ascii_case(key));
+    }
+
+    pub(crate) fn apply(&self, sessions: &mut [DiscoveredSessionSummary]) {
+        if self.native.is_empty() && self.pending.is_empty() {
+            return;
+        }
+        for session in sessions {
+            let owner = session
+                .persona
+                .as_ref()
+                .map(|name| (session.adapter.clone(), name.to_ascii_lowercase()));
+            if let Some(entry) = self.native.get(&session.id)
+                && (entry.owner.is_none() || entry.owner == owner)
+            {
+                entry.choice.apply(session);
+            } else if let Some(owner) = owner {
+                // Webhooks have no vendor evidence. Only a unique pending choice can apply.
+                let pending = if session.adapter == "webhook" {
+                    self.unique_pending(&owner.1)
+                } else {
+                    self.pending.get(&owner)
+                };
+                if let Some(choice) = pending {
+                    choice.apply(session);
+                }
+            }
+        }
+    }
+}
+
 /// A model id the endpoint accepts: trimmed, non-empty, one line, at most
 /// [`MAX_MODEL_CHARS`] characters and no control character, because it is later
 /// pasted into a CLI as `/model <id>`.
@@ -55,10 +160,8 @@ pub fn validate_thinking_level(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Put each session's override over what discovery found. An override is keyed by a session id
-/// or by a lowercased persona (see `HubState::set_session_model_override`): a session matches on
-/// its id first and its persona second. A session with no override is untouched. An override
-/// without a thinking level keeps the discovered one.
+/// Apply a caller-supplied, unqualified map to a single discovery snapshot. Hub state
+/// uses `ModelOverrides` to retain ownership across snapshots.
 pub fn apply_model_overrides(
     sessions: &mut [DiscoveredSessionSummary],
     overrides: &BTreeMap<String, ModelOverride>,
@@ -79,10 +182,7 @@ pub fn apply_model_overrides(
                 .and_then(|persona| by_persona.get(&persona.to_ascii_lowercase()).copied())
         });
         if let Some(over) = found {
-            session.model = Some(over.model.clone());
-            if over.thinking_level.is_some() {
-                session.thinking_level = over.thinking_level.clone();
-            }
+            over.apply(session);
         }
     }
 }

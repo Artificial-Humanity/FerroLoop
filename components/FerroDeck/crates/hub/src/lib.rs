@@ -641,7 +641,7 @@ pub struct HubState {
     /// One lock per per-project store file (see [`HubState::open_project_store_at`]).
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
-    model_overrides: Arc<Mutex<BTreeMap<String, session_actions::ModelOverride>>>,
+    model_overrides: Arc<Mutex<session_actions::ModelOverrides>>,
     /// Login throttling and passkey challenges, in memory only.
     login_guard: Arc<operators::LoginGuard>,
     /// One runtime probe at a time, and the last result (see [`runtime_matrix::ProbeGate`]).
@@ -748,19 +748,13 @@ impl HubState {
             store_lock: Arc::new(Mutex::new(())),
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             prompt_queues: Arc::new(Mutex::new(PromptQueueState::default())),
-            model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
+            model_overrides: Arc::new(Mutex::new(session_actions::ModelOverrides::default())),
             login_guard: Arc::new(operators::LoginGuard::default()),
             probe_gate: Arc::new(runtime_matrix::ProbeGate::default()),
         }
     }
 
-    /// Remember the model an operator chose. `key` is the discovered session id when discovery
-    /// lists the session, else the lowercased persona: [`session_actions::apply_model_overrides`]
-    /// matches a summary on its id first and its persona second, so either key applies. The map
-    /// is in memory only: it is lost when the hub restarts, after which discovery reports what
-    /// the vendor session itself says, and an override is dropped by
-    /// [`HubState::clear_session_model_override`] when its session is cleared, reforged,
-    /// spun up again or torn down. `GET /api/v1/sessions` overlays it on every summary.
+    /// Remember a choice for an exact session ID until reset or Hub restart.
     pub fn set_session_model_override(
         &self,
         session_id: &str,
@@ -770,10 +764,10 @@ impl HubState {
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.insert(session_id.to_string(), model_override);
+        guard.set_native(session_id, session_id, None, model_override);
     }
 
-    /// Drop the override recorded under `key`, or under its lowercased form (the persona key).
+    /// Drop the override recorded under an exact ID or persona key.
     /// A session that is cleared, reforged, spun up or torn down no longer runs the model the
     /// operator chose for its previous run, so the override must not mask what it reports now.
     pub fn clear_session_model_override(&self, key: &str) {
@@ -781,8 +775,7 @@ impl HubState {
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.remove(key);
-        guard.remove(&key.to_ascii_lowercase());
+        guard.clear(key);
     }
 
     pub fn session_model_override(
@@ -805,7 +798,7 @@ impl HubState {
             .model_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        session_actions::apply_model_overrides(&mut sessions, &guard);
+        guard.apply(&mut sessions);
         sessions
     }
 
@@ -8524,6 +8517,173 @@ mod tests {
             .unwrap()
             .clone();
         sessions.iter().find(|s| s["id"] == id).unwrap()["model"].clone()
+    }
+
+    #[test]
+    fn model_endpoint_supersedes_the_previous_choice_in_either_request_order() {
+        for (first, last) in [("webhook-ada", "aDa"), ("aDa", "webhook-ada")] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            install_webhook_route(tmp.path(), "ada", &tmp.path().join("ada.sock"));
+            set_model(&state, first, "first");
+            assert_eq!(listed_model(&state, "webhook-ada"), "first");
+            let receipt = set_model(&state, last, "last");
+            assert_eq!(receipt["session_id"], "webhook-ada");
+            assert_eq!(listed_model(&state, "webhook-ada"), receipt["model"]);
+            assert!(
+                state
+                    .session_model_override(&first.to_ascii_lowercase())
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn model_endpoint_does_not_reinterpret_an_id_after_registration_removal() {
+        use fl_wire::identity::RouteTable;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_webhook_route(tmp.path(), "zoe", &tmp.path().join("zoe.sock"));
+        install_webhook_route(tmp.path(), "webhook-zoe", &tmp.path().join("other.sock"));
+        set_model(&state, "webhook-zoe", "original");
+        let path = tmp.path().join(".cache/agent-bus/routes.json");
+        let mut routes = RouteTable::load(Some(&path));
+        routes.entries.remove("zoe").unwrap();
+        routes.save(Some(&path)).unwrap();
+        assert_eq!(listed_model(&state, "webhook-webhook-zoe"), Value::Null);
+
+        set_model(&state, "Webhook-Zoe", "namesake");
+        install_webhook_route(tmp.path(), "zoe", &tmp.path().join("zoe.sock"));
+        assert_eq!(listed_model(&state, "webhook-zoe"), "original");
+        assert_eq!(listed_model(&state, "webhook-webhook-zoe"), "namesake");
+    }
+
+    fn agy_model_route(id: &str, pid: u32) -> VendorRoute {
+        VendorRoute::Agy {
+            conversation_id: id.into(),
+            ls_pid: Some(pid),
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: None,
+        }
+    }
+
+    fn refused_model_change(state: &HubState, target: &str) {
+        let mut frames = state.subscribe();
+        let resp = call(
+            state,
+            "POST",
+            &format!("/api/v1/sessions/{target}/model"),
+            OWNER,
+            &json!({ "model": "stale" }),
+        );
+        assert!(
+            matches!(resp.status, 404 | 409),
+            "{target}: {:?}",
+            resp.json_value()
+        );
+        while let Ok(frame) = frames.try_recv() {
+            assert_ne!(frame.event, "session.model_changed");
+        }
+        assert!(state.session_model_override("ada").is_none());
+        let hosted = call(state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
+        let records = hosted.json_value().unwrap();
+        let records = records["sessions"].as_array().unwrap();
+        assert!(!records.is_empty());
+        assert!(records.iter().all(|record| record["model"].is_null()));
+    }
+
+    #[test]
+    fn model_endpoint_rechecks_registration_and_unique_ownership_before_any_effect() {
+        // A different process, a different conversation, a second owner or a late route.
+        for (original, name, id) in [
+            (true, "ada", "one"),
+            (true, "ada", "two"),
+            (true, "other", "one"),
+            (false, "ada", "one"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut body = spin_up_body("ada");
+            body["vendor"] = json!("antigravity");
+            assert_eq!(spin_up(&state, &body).status, 200);
+            if original {
+                install_route(tmp.path(), "ada", agy_model_route("one", 1));
+            }
+            let home = tmp.path().to_owned();
+            api::BEFORE_MODEL_UPDATE.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    install_route(&home, name, agy_model_route(id, 2));
+                })));
+            });
+            refused_model_change(&state, "aDa");
+            assert!(state.session_model_override("one").is_none());
+        }
+    }
+
+    #[test]
+    fn model_endpoint_rejects_a_new_run_under_the_same_hosted_id() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        let hub = state.clone();
+        api::BEFORE_MODEL_UPDATE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                assert_eq!(spin_up(&hub, &spin_up_body("ada")).status, 200);
+            })));
+        });
+        refused_model_change(&state, "claude:ada");
+    }
+
+    #[test]
+    fn model_endpoint_does_not_update_an_older_adopted_native_session() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        register_resident(
+            &state,
+            "ada",
+            fl_core::agent::AgentRole::Assistant,
+            "FerroLoop",
+        );
+        install_route(tmp.path(), "ada", agy_model_route("one", 1));
+        api::stub_prompt_transport(Ok(()));
+        assert_eq!(decommission_as(&state, OWNER, "one", "prepare").status, 200);
+        install_route(tmp.path(), "ada", agy_model_route("two", 2));
+        refused_model_change(&state, "antigravity:ada");
+        set_model(&state, "two", "new");
+        let hosted = call(&state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
+        let record = &hosted.json_value().unwrap()["sessions"][0];
+        assert_eq!(record["session_id"], "one");
+        assert!(record["model"].is_null());
+        assert_eq!(listed_model(&state, "two"), "new");
+        // The adoption also pins the registered process, even if the native ID recurs.
+        install_route(tmp.path(), "ada", agy_model_route("one", 2));
+        refused_model_change(&state, "aDa");
+        install_route(tmp.path(), "ada", agy_model_route("one", 1));
+        assert_eq!(listed_model(&state, "one"), Value::Null);
+        set_model(&state, "one", "original");
+        let hosted = call(&state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
+        assert_eq!(
+            hosted.json_value().unwrap()["sessions"][0]["model"],
+            "original"
+        );
+    }
+
+    #[test]
+    fn model_endpoint_rejects_an_ambiguous_hosted_only_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        body["vendor"] = json!("codex");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        refused_model_change(&state, "aDa");
+        set_model(&state, "codex:ada", "specific");
+        let hosted = call(&state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
+        let records = hosted.json_value().unwrap();
+        assert!(records["sessions"][0]["model"].is_null());
+        assert_eq!(records["sessions"][1]["model"], "specific");
     }
 
     #[test]

@@ -465,6 +465,62 @@ fn hosted_match<'a>(
     exact.or_else(by_persona)
 }
 
+impl HostedSessionRecord {
+    // A spin-up can precede discovery. An adopted native record already has an owner,
+    // even when it predates the explicit run metadata.
+    pub(crate) fn model_native_id(&self) -> Option<&str> {
+        self.run
+            .as_ref()
+            .and_then(|run| run.native_id.as_deref())
+            .or_else(|| {
+                (self.session_id != format!("{}:{}", self.vendor, self.persona))
+                    .then_some(self.session_id.as_str())
+            })
+    }
+
+    pub(crate) fn same_model_run(&self, other: &Self, route: Option<&VendorRoute>) -> bool {
+        // Preparation can pin a specific registration in addition to the native ID.
+        if let Some(prepared) = self.run.as_ref().and_then(|run| run.preparation.as_ref())
+            && route.map(registration).transpose().as_ref() != Ok(&prepared.registration)
+        {
+            return false;
+        }
+        self.session_id == other.session_id
+            && self.persona == other.persona
+            && self.vendor == other.vendor
+            && self.status == other.status
+            && self.run == other.run
+            && (self.run.is_some() || self == other)
+    }
+}
+
+/// Model changes cannot follow a persona to an older adoption or choose a vendor by order.
+pub(crate) fn model_record(
+    records: Vec<HostedSessionRecord>,
+    requested: &str,
+    discovered: Option<&crate::DiscoveredSessionSummary>,
+) -> Result<Option<HostedSessionRecord>, LifecycleError> {
+    if discovered.is_none()
+        && let Some(exact) = records.iter().find(|r| r.session_id == requested)
+    {
+        return Ok(is_live_hosted(exact).then(|| exact.clone()));
+    }
+    let mut matches = records.into_iter().filter(is_live_hosted).filter(|record| {
+        if let Some(session) = discovered {
+            session.persona.as_ref() == Some(&record.persona)
+                && session.adapter == record.vendor
+                && record.model_native_id().is_none_or(|id| id == session.id)
+        } else {
+            persona_key_matches(record, requested)
+        }
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(LifecycleError::Conflict("Ambiguous hosted session.".into()));
+    }
+    Ok(first)
+}
+
 /// Record `model` on the hosted-session record that `keys` name (same lookup as
 /// [`find_hosted_session`]), so the record and a later restart agree with an operator's model
 /// switch. Returns the updated record, or `None` when no record matches.
@@ -474,13 +530,22 @@ pub fn set_hosted_session_model<S: StateStore>(
     model: &str,
     by: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
-    let Some(mut record) = find_hosted_session(store, keys)? else {
+    let Some(record) = find_hosted_session(store, keys)? else {
         return Ok(None);
     };
+    write_model_record(store, record, model, by).map(Some)
+}
+
+pub(crate) fn write_model_record<S: StateStore>(
+    store: &S,
+    mut record: HostedSessionRecord,
+    model: &str,
+    by: &str,
+) -> Result<HostedSessionRecord, LifecycleError> {
     record.model = Some(model.to_string());
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
-    Ok(Some(record))
+    Ok(record)
 }
 
 fn now_ms() -> u64 {

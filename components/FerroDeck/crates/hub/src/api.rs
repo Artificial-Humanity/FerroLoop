@@ -4384,6 +4384,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_TEARDOWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_MODEL_UPDATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -5299,11 +5301,47 @@ fn handle_post_session_interrupt(
     HttpResponse::json(200, data)
 }
 
-fn hosted_record_for(state: &HubState, key: &str) -> Option<lifecycle::HostedSessionRecord> {
-    let store = state.open_store().ok()?;
-    lifecycle::find_hosted_session(&*store, &[key])
-        .ok()
-        .flatten()
+// A hosted-only choice depends on the absence of a route, just as a live choice
+// depends on its exact registration. Recheck both before publishing either one.
+fn model_registration_is_current(
+    state: &HubState,
+    view: &PromptDiscovery,
+    name: &str,
+    native: Option<&str>,
+) -> bool {
+    let home = state.config.home_override.as_deref();
+    let path = home.map(|h| h.join(".cache/agent-bus/routes.json"));
+    let load = || RouteTable::load(path.as_deref());
+    let mut routes = load();
+    let saved = routes.get(name).cloned();
+    routes.discover_routes(home, stamp::now());
+    if saved.as_ref() != load().get(name) {
+        return false;
+    }
+    match (view.routes.get(name), routes.get(name)) {
+        (None, None) => {}
+        (Some(old), Some(now))
+            if old.persona == name
+                && now.persona == name
+                && lifecycle::same_registration(&old.route, &now.route) =>
+        {
+            // Discovery must not disguise a replacement in the saved table.
+            if let Some(saved) = saved
+                && native
+                    .is_some_and(|id| crate::discovery::route_session_id(name, &saved.route) == id)
+                && !lifecycle::same_registration(&saved.route, &now.route)
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    native.is_none_or(|id| {
+        view.unique_native_id(name, id)
+            && routes.entries.iter().all(|(key, other)| {
+                key == name || crate::discovery::route_session_id(key, &other.route) != id
+            })
+    })
 }
 
 /// `POST /api/v1/sessions/:id/model` (Records 48 and 57): switch the model of a session.
@@ -5349,7 +5387,18 @@ fn handle_post_session_model(
         }
     };
 
-    let view = PromptDiscovery::load(state, &load_discovery_snapshot(state));
+    // Capture the hosted run before discovery. A spin-up can reuse the exact same ID.
+    let (snap, records) = {
+        let Ok(store) = open_store_response(state) else {
+            return store_open_failure();
+        };
+        let records = match lifecycle::list_hosted_sessions(&*store) {
+            Ok(records) => records,
+            Err(e) => return lifecycle_error_response(&e),
+        };
+        (snapshot_discovery_store(&store), records)
+    };
+    let view = PromptDiscovery::load(state, &snap);
     let trimmed = session_id.trim();
     let unknown = || {
         HttpResponse::json(
@@ -5373,26 +5422,13 @@ fn handle_post_session_model(
         first
     };
 
-    let persona = matched.and_then(|s| s.persona.as_deref());
-    let (route, hosted) = match (matched, persona) {
-        (Some(s), Some(name)) => {
-            // Summaries deduplicate IDs. Never use that ordering to select a registration.
-            if !view.unique_native_id(name, &s.id) {
-                return unknown();
-            }
-            let Some(entry) = view.routes.entries.get(name) else {
-                return unknown();
-            };
-            let route = vendor_route_for_session(state, Some(name), &s.id)
-                .ok()
-                .filter(|route| lifecycle::same_registration(&entry.route, route));
-            // A native ID can name a different hosted persona.
-            let key = format!("{}:{name}", s.adapter);
-            (route, hosted_record_for(state, &key))
-        }
-        (Some(_), None) => (None, None),
-        (None, _) => (None, hosted_record_for(state, trimmed)),
+    let hosted = match lifecycle::model_record(records, trimmed, matched) {
+        Ok(record) => record,
+        Err(e) => return lifecycle_error_response(&e),
     };
+    let persona = matched
+        .and_then(|s| s.persona.as_deref())
+        .or_else(|| hosted.as_ref().map(|record| record.persona.as_str()));
     // A case-only fallback keeps its legacy persona key, unless another ID owns it.
     let (canonical_id, vendor, override_key) = match (matched, &hosted) {
         (Some(s), _) => {
@@ -5409,29 +5445,77 @@ fn handle_post_session_model(
     if override_key != canonical_id && view.sessions.iter().any(|s| s.id == override_key) {
         return unknown();
     }
-    state.set_session_model_override(
-        &override_key,
-        ModelOverride {
-            model: model.clone(),
-            thinking_level: thinking_level.clone(),
-        },
-    );
-    if let Some(record) = &hosted {
-        match open_store_response(state) {
-            Ok(store) => {
-                // Best effort: the override above already answers `GET /api/v1/sessions`.
-                let _ = lifecycle::set_hosted_session_model(
-                    &*store,
-                    &[&record.session_id],
-                    &model,
-                    authority.actor_name(),
-                );
-            }
-            Err(()) => return store_open_failure(),
-        }
+    let route = persona
+        .and_then(|name| view.routes.get(name))
+        .map(|entry| &entry.route)
+        .filter(|route| route_vendor(route) == vendor);
+    let registered_id = persona
+        .zip(route)
+        .map(|(name, r)| crate::discovery::route_session_id(name, r));
+    let native = matched
+        .map(|s| s.id.as_str())
+        .or_else(|| hosted.as_ref().and_then(|r| r.model_native_id()))
+        .or(registered_id.as_deref());
+    if registered_id.is_some() && native != registered_id.as_deref() {
+        return unknown();
+    }
+    #[cfg(test)]
+    if let Some(replace) = BEFORE_MODEL_UPDATE.with(|slot| slot.take()) {
+        replace();
+    }
+    // Recheck both the selection and the run under the guard that orders the durable
+    // write and publication. No second persona lookup can redirect the write.
+    let Ok(store) = open_store_response(state) else {
+        return store_open_failure();
+    };
+    let current = match lifecycle::list_hosted_sessions(&*store)
+        .and_then(|records| lifecycle::model_record(records, trimmed, matched))
+    {
+        Ok(record) => record,
+        Err(e) => return lifecycle_error_response(&e),
+    };
+    match (&hosted, &current) {
+        (None, None) => {}
+        (Some(old), Some(now)) if old.same_model_run(now, route) => {}
+        _ => return HttpResponse::json(409, json!({"error": "Hosted session changed."})),
     }
 
-    let method = match &route {
+    if let Some(name) = persona
+        && (matched.is_some() && route.is_none()
+            || !model_registration_is_current(state, &view, name, native))
+    {
+        return unknown();
+    }
+    if let Some(record) = current
+        && let Err(e) =
+            lifecycle::write_model_record(&*store, record, &model, authority.actor_name())
+    {
+        return lifecycle_error_response(&e);
+    }
+    let choice = ModelOverride {
+        model: model.clone(),
+        thinking_level: thinking_level.clone(),
+    };
+    {
+        let mut overrides = state
+            .model_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = native {
+            overrides.set_native(
+                id,
+                &override_key,
+                persona.map(|name| (vendor.as_str(), name)),
+                choice,
+            );
+        } else if let Some(name) = persona {
+            overrides.set_pending(vendor, name, choice);
+        }
+    }
+    drop(store);
+
+    // A hosted-only request never dispatches to a route.
+    let method = match matched.and(route) {
         Some(route) if !matches!(route, fl_wire::identity::VendorRoute::Agy { .. }) => {
             match dispatch_operator_prompt_to_route(
                 route,
