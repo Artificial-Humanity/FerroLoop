@@ -5332,12 +5332,18 @@ fn model_registration_is_current(
     state: &HubState,
     view: &PromptDiscovery,
     original: &RouteTable,
-    routes: &RouteTable,
     name: &str,
     native: Option<&str>,
 ) -> bool {
-    // A Claude session file can mask a new saved route even when its ID has changed.
+    // Rebuild the effective view under the update guards. A writer can replace
+    // a Claude session file and release the store without changing saved routes.
     let saved = original.get(name);
+    let mut routes = state.saved_model_routes();
+    if routes.get(name) != saved {
+        return false;
+    }
+    routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
+    // A session file can also mask a replacement in the saved table.
     let current = state.saved_model_routes();
     if current.get(name) != saved {
         return false;
@@ -5492,26 +5498,16 @@ fn handle_post_session_model(
         .map(|s| s.id.as_str())
         .or_else(|| hosted.as_ref().and_then(|r| r.model_native_id()))
         .or(registered_id.as_deref());
-    if registered_id.is_some() && native != registered_id.as_deref() {
+    if (registered_id.is_some() && native != registered_id.as_deref())
+        || (persona.is_some() && matched.is_some() && route.is_none())
+    {
         return unknown();
     }
-    #[cfg(test)]
-    if let Some(replace) = BEFORE_MODEL_UPDATE.with(|slot| slot.take()) {
-        replace();
-    }
-    // Discovery may probe vendors. Never carry its result across a wait for
-    // either Hub lock or the database file. Wait outside the scan, then retry.
+    // Wait for each lock separately on contention, then try the pair once more.
     let mut waited = false;
-    let (store, mut overrides, routes) = loop {
-        let mut routes = state.saved_model_routes();
-        if let Some(name) = persona {
-            if matched.is_some() && route.is_none() || routes.get(name) != saved.get(name) {
-                return unknown();
-            }
-            routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
-        }
-        if let Some((store, overrides)) = state.try_model_update() {
-            break (store, overrides, routes);
+    let (store, mut overrides) = loop {
+        if let Some(guards) = state.try_model_update() {
+            break guards;
         }
         if waited {
             return HttpResponse::json(
@@ -5523,9 +5519,10 @@ fn handle_post_session_model(
         if let Some(waiting) = ON_MODEL_STORE_CONTENTION.with(|slot| slot.take()) {
             waiting();
         }
-        let Ok(_store) = open_store_response(state) else {
+        let Ok(store) = open_store_response(state) else {
             return store_open_failure();
         };
+        drop(store);
         let _overrides = state
             .model_overrides
             .lock()
@@ -5552,7 +5549,7 @@ fn handle_post_session_model(
     }
 
     if let Some(name) = persona
-        && !model_registration_is_current(state, &view, &saved, &routes, name, native)
+        && !model_registration_is_current(state, &view, &saved, name, native)
     {
         return unknown();
     }

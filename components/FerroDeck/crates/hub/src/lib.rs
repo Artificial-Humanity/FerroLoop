@@ -1326,6 +1326,10 @@ impl HubState {
                 Err(TryLockError::WouldBlock) => None,
             }
         }
+        #[cfg(test)]
+        if let Some(replace) = api::BEFORE_MODEL_UPDATE.with(|slot| slot.take()) {
+            replace();
+        }
         let guard = try_lock(&self.store_lock)?;
         let store = HubStoreGuard {
             store: Some(RedbStore::open_with_retries(&self.config.store_path, 0).ok()?),
@@ -9125,8 +9129,8 @@ mod tests {
             assert_eq!(spin_up(&state, &body).status, 200);
             install_route(tmp.path(), "ada", agy_model_route("one", 1));
 
-            // Take the Store after selection. Replace the route only once the POST
-            // has completed its route scan and found the Store occupied.
+            // Take the store after selection. Replace the route only once the
+            // POST has tried to acquire the update guards and found it occupied.
             let hub = state.clone();
             let home = tmp.path().to_owned();
             let (locked, ready) = sync_channel(0);
@@ -9166,6 +9170,43 @@ mod tests {
                 assert!(state.session_model_override("one").is_none());
             }
         }
+    }
+
+    #[test]
+    fn model_endpoint_rejects_a_claude_file_replaced_before_first_store_try() {
+        use std::os::unix::net::UnixListener;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        let sessions = tmp.path().join(".claude/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let socket = tmp.path().join("ada.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        fs::write(sessions.join("0.test.key"), r#"{"peerToken":"test"}"#).unwrap();
+        let publish = move |id: &str| {
+            let entry = json!({"name":"ada", "sessionId":id, "messagingSocketPath":socket});
+            fs::write(sessions.join("0.json"), entry.to_string()).unwrap();
+        };
+        publish("one");
+
+        // The writer releases the store before the first try. No contention
+        // triggers a retry, and the saved route table never changes.
+        let hub = state.clone();
+        api::BEFORE_MODEL_UPDATE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                let _store = hub.open_store().unwrap();
+                publish("two");
+            })));
+        });
+        refused_model_change(&state, "one");
+        assert!(state.session_model_override("one").is_none());
+        assert_eq!(listed_model(&state, "two"), Value::Null);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
