@@ -467,6 +467,11 @@ impl ClaudeRegistrationBinding {
         self.0.same_registration(&other.0)
     }
 
+    /// Compare a peer's saved route with this binding without granting terminal access.
+    pub fn matches_entry(&self, entry: &crate::identity::RouteEntry) -> bool {
+        self.0.matches_entry(entry)
+    }
+
     pub fn validate_source(source: &Path) -> Result<(), ClaudeRegistrationError> {
         crate::registration_evidence::RegistrationBinding::validate_source(source)
     }

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use fl_wire::dispatcher::{plan_interrupt, run_interrupt};
+use fl_wire::dispatcher::{InterruptPlan, plan_interrupt, run_interrupt};
 use fl_wire::identity::VendorRoute;
 
 use crate::discovery::DiscoveredSessionSummary;
@@ -104,7 +104,22 @@ pub fn interrupt_route(
     route: &VendorRoute,
     tmux_fallback: Option<&str>,
 ) -> Result<&'static str, String> {
-    let plan = plan_interrupt(route, tmux_fallback)?;
+    let mut plan = plan_interrupt(route, tmux_fallback)?;
+    // Pinned Wire tries Muse's window first and Grok's window after the pane.
+    // A reused window cannot stand in for a registered pane, even if the pane died.
+    if let VendorRoute::Muse {
+        tmux_pane: Some(pane),
+        ..
+    }
+    | VendorRoute::Grok {
+        tmux_pane: Some(pane),
+        ..
+    } = route
+        && !pane.trim().is_empty()
+        && let InterruptPlan::TmuxKey { targets, .. } = &mut plan
+    {
+        targets.retain(|target| target == pane.trim());
+    }
     if !env.spawn_runtime {
         return Ok(METHOD_NOOP_TEST);
     }

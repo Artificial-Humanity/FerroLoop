@@ -7145,6 +7145,51 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_route_never_uses_a_reused_window_when_a_pane_is_registered() {
+        use fl_wire::identity::VendorRoute;
+
+        let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let tmux = FakeTmux::install_with_dead_pane(tmp.path(), "%13");
+        let env = lifecycle::LifecycleEnv {
+            home_override: Some(tmp.path()),
+            spawn_runtime: true,
+        };
+        // Both window names now resolve to %12. Only %11 is still the original pane.
+        for pane in ["%11", "%13"] {
+            for route in [
+                VendorRoute::Muse {
+                    session_id: "original".into(),
+                    cwd: None,
+                    tmux_target: Some("muse:ada".into()),
+                    tmux_pane: Some(pane.into()),
+                },
+                VendorRoute::Grok {
+                    session_id: "original".into(),
+                    cwd: None,
+                    tmux_target: Some("Ada:grok".into()),
+                    tmux_pane: Some(pane.into()),
+                },
+            ] {
+                tmux.forget();
+                let result = session_actions::interrupt_route(&env, &route, None);
+                let log = tmux.log();
+                if pane == "%11" {
+                    assert_eq!(result.unwrap(), "tmux-send-keys");
+                    assert!(log.contains("send-keys -t %11 Escape"), "{log}");
+                } else {
+                    assert!(result.is_err(), "{log}");
+                    assert!(!log.contains("send-keys"), "{log}");
+                }
+                assert!(
+                    !log.contains("muse:ada") && !log.contains("Ada:grok"),
+                    "{log}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn interrupt_endpoint_gates_resolves_and_reports_the_method() {
         // The route names a tmux pane; holding the fake keeps any pane call out of other tests.
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7994,7 +8039,8 @@ mod tests {
     static TMUX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Points `FL_WIRE_TMUX_BIN` at a fake tmux that records its arguments in `<dir>/tmux.out`
-    /// and reports every pane alive, then restores the variable on drop. Hold `TMUX_ENV_LOCK`.
+    /// and reports every pane alive by default, then restores the variable on drop.
+    /// Hold `TMUX_ENV_LOCK`.
     struct FakeTmux {
         out: std::path::PathBuf,
         prev: Option<std::ffi::OsString>,
@@ -8002,6 +8048,10 @@ mod tests {
 
     impl FakeTmux {
         fn install(dir: &std::path::Path) -> Self {
+            Self::install_with_dead_pane(dir, "")
+        }
+
+        fn install_with_dead_pane(dir: &std::path::Path, dead_pane: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
             let out = dir.join("tmux.out");
@@ -8009,7 +8059,18 @@ mod tests {
             fs::write(
                 &bin,
                 format!(
-                    "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"display-message\" ]; then\n  echo \"%12\"\nelif [ \"$1\" = \"load-buffer\" ]; then\n  cat > /dev/null\nfi\n",
+                    r#"#!/bin/sh
+echo "$*" >> "{}"
+if [ "$1" = "display-message" ]; then
+  [ "$4" != "{dead_pane}" ] || exit 1
+  case "$4" in
+    %*) echo "$4" ;;
+    *) echo "%12" ;;
+  esac
+elif [ "$1" = "load-buffer" ]; then
+  cat > /dev/null
+fi
+"#,
                     out.display()
                 ),
             )

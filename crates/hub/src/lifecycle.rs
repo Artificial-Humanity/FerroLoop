@@ -7400,6 +7400,13 @@ impl RouteRegistration {
         self.matches(&other.0)
     }
 
+    pub(crate) fn matches_claude_binding(
+        &self,
+        binding: &fl_wire::vendor_adapter::ClaudeRegistrationBinding,
+    ) -> bool {
+        binding.matches_entry(&self.0)
+    }
+
     pub(crate) fn replaced(&self, files: RouteFiles<'_>) -> bool {
         files
             .load()

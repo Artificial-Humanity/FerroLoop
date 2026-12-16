@@ -395,12 +395,20 @@ impl QueueRoute {
         if item.retained_as_draft {
             return item.registered_as(vendor, name);
         }
-        if let Some(binding) = &item.claude_binding {
+        if let Some(current) = &self.claude_binding {
+            // Peer rows hold a route pin, terminal rows a binding. Compare both to
+            // the same primary evidence, even while discovery shows the old route.
             return item.registered_as(vendor, name)
-                && self
-                    .claude_binding
-                    .as_ref()
-                    .is_some_and(|current| binding.same_registration(current));
+                && match &item.claude_binding {
+                    Some(binding) => binding.same_registration(current),
+                    None => item
+                        .registration
+                        .as_ref()
+                        .is_some_and(|pin| pin.matches_claude_binding(current)),
+                };
+        }
+        if item.claude_binding.is_some() {
+            return false;
         }
         self.registration.as_ref().is_some_and(|selected| {
             selected.vendor() == vendor
@@ -13714,8 +13722,9 @@ mod tests {
                 .unwrap();
             assert_eq!(frame.data["prompt_id"], id);
             assert_eq!(frame.data["accepted_at"], first["accepted_at"]);
-            if !late {
-                assert_eq!(first["session_id"], thread, "{first}");
+            for receipt in [&first, &frame.data] {
+                assert_eq!(receipt["session_id"], thread, "{receipt}");
+                assert_eq!(receipt["persona"], "seat", "{receipt}");
             }
         }
         if late {

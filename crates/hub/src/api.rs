@@ -6500,20 +6500,49 @@ fn is_exact_codex_queue_request(canonical: &str, legacy: &str, requested: &str) 
     requested == canonical || requested == legacy
 }
 
-// Read the primary outside the queue lock. Passive summaries cannot verify
-// the registration that authorized a terminal prompt.
-fn qualified_claude_binding(
+// Read Claude evidence outside the queue lock. Discovery may still show a
+// previous generation, even for the same persona and native session.
+fn queue_route(
     state: &HubState,
-    qualified: Option<&(String, String)>,
+    qualified: Option<(String, String)>,
     native: &str,
-) -> Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding> {
-    let (_, persona) = qualified.filter(|(vendor, _)| vendor == "claude")?;
-    fl_wire::vendor_adapter::ClaudeRegistrationBinding::acquire(
-        state.route_files().primary(),
-        native,
-        persona,
-    )
-    .ok()
+    mut registration: Option<lifecycle::RouteRegistration>,
+    mut claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
+) -> crate::QueueRoute {
+    if let Some((vendor, persona)) = &qualified
+        && vendor == "claude"
+    {
+        let primary = state.route_files().primary();
+        claude_binding = claude_binding.or_else(|| {
+            fl_wire::vendor_adapter::ClaudeRegistrationBinding::acquire(
+                primary.clone(),
+                native,
+                persona,
+            )
+            .ok()
+        });
+        // Socket-only peer routes have no terminal binding. Only a matching
+        // primary entry can identify their rows, never a passive discovery.
+        registration = if claude_binding.is_none() {
+            RouteTable::read_writer_file(&primary)
+                .ok()
+                .flatten()
+                .and_then(|routes| {
+                    let entry = routes.get(persona)?;
+                    (entry.hosted_id.is_none()
+                        && entry.hydration_generation.is_none()
+                        && entry.route.matches_session_id(native))
+                    .then(|| lifecycle::RouteRegistration::from_entry(entry))
+                })
+        } else {
+            None
+        };
+    }
+    crate::QueueRoute {
+        qualified,
+        registration,
+        claude_binding,
+    }
 }
 
 /// Use the same snapshot and alias precedence as prompt submission.
@@ -6562,17 +6591,8 @@ fn lookup_queue_sessions(
                 (id, name, None)
             }
         });
-    let claude_binding = qualified_claude_binding(state, qualified.as_ref(), &canonical);
-    (
-        sessions,
-        canonical,
-        persona,
-        crate::QueueRoute {
-            qualified,
-            registration,
-            claude_binding,
-        },
-    )
+    let route = queue_route(state, qualified, &canonical, registration, None);
+    (sessions, canonical, persona, route)
 }
 
 fn resolve_queued_prompt_target(
@@ -7294,6 +7314,14 @@ fn dispatch_operator_prompt_with_intent_for_session(
             let delivery = push_operator_prompt_with_receipt(route, sender_name, body, intent);
             delivery
                 .map(|(outcome, receipt)| {
+                    // A direct native address can first resolve here. Keep the registration
+                    // that accepted the prompt, even if it changes before the receipt.
+                    if actual_thread.is_some()
+                        && let Some(claim) = claim.as_deref_mut()
+                        && claim.registration.is_none()
+                    {
+                        claim.registration = Some(lifecycle::RouteRegistration::from_entry(entry));
+                    }
                     codex_evidence.receipt =
                         receipt.filter(|_| codex_evidence.submission.is_some());
                     outcome
@@ -8256,15 +8284,13 @@ fn handle_post_queued_prompt_send_now(
                 .unwrap_or_else(|| item.session_id.clone()),
             item.persona.clone(),
             None,
-            crate::QueueRoute {
-                claude_binding: qualified_claude_binding(
-                    state,
-                    qualified.as_ref(),
-                    &item.session_id,
-                ),
+            queue_route(
+                state,
                 qualified,
-                registration: item.registration.clone(),
-            },
+                &item.session_id,
+                item.registration.clone(),
+                None,
+            ),
         )
     } else {
         match state.prompt_queue_target(raw_session_id) {
@@ -9137,15 +9163,13 @@ fn handle_post_session_prompt(
         attachments: saved_attachments.clone(),
     };
     let qualified = fl_wire::identity::parse_hosted_identity(session_id).ok();
-    let queue_route = crate::QueueRoute {
-        // A peer can see the same registration's queue without acquiring
-        // terminal delivery authority on its own input.
-        claude_binding: claude_binding
-            .clone()
-            .or_else(|| qualified_claude_binding(state, qualified.as_ref(), &canonical_session_id)),
+    let queue_route = queue_route(
+        state,
         qualified,
-        registration: input.registration.clone(),
-    };
+        &canonical_session_id,
+        input.registration.clone(),
+        claude_binding.clone(),
+    );
     let mut claim = match state.admit_direct_prompt_with_codex_alias(
         &canonical_session_id,
         session_id,
@@ -9313,6 +9337,13 @@ fn handle_post_session_prompt(
         _ => {}
     }
     let pair = dispatch_codex_queue_pair(&claim, &delivery_res);
+    let target_persona = target_persona.or_else(|| {
+        claim
+            .registration
+            .as_ref()
+            .filter(|pin| delivery_res.is_ok() && pin.vendor() == codex_route::VENDOR_ID)
+            .map(|pin| pin.persona().to_owned())
+    });
     claim.finish();
     let (queue, in_flight_unconfirmed) = if let Some((native, legacy)) = &pair {
         let view = state.codex_queue_view(native, legacy);
@@ -18044,7 +18075,35 @@ mod claude_registration_binding_tests {
 
     #[test]
     fn qualified_claude_queue_actions_require_the_same_live_registration() {
-        let (_tmp, state, native, _stream) = parking_fixture();
+        // A home override bypasses the discovery cache. Exercise the normal cache with
+        // a private HOME and no host scan, isolated from other tests' invalidations.
+        const CHILD: &str = "FL_TEST_CLAUDE_QUEUE_CACHE";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::claude_registration_binding_tests::qualified_claude_queue_actions_require_the_same_live_registration",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("FL_WIRE_DISABLE_HOST_DISCOVERY", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (_tmp, mut state, native, _stream) = parking_fixture();
+        state.wire_routes_path = Some(state.route_files().primary());
+        state.config.home_override = None;
         let owner = HubAuthority::Owner {
             login: "owner".into(),
         };
@@ -18076,15 +18135,27 @@ mod claude_registration_binding_tests {
             .json_value()
             .unwrap();
         assert_eq!(admitted["queue"][0]["id"], id, "{admitted}");
+        let peer_id = admitted["queued_prompt"]["id"].as_str().unwrap();
+        let peer_path = format!("queue/{peer_id}");
+        assert_eq!(call("PATCH", &peer_path).status, 200);
+        let visible = call("GET", "queue").json_value().unwrap();
+        assert_eq!(visible["queue"][1]["id"], peer_id, "{visible}");
         let original = state.session_queue(&native);
         write(&primary, &changed(entry));
+        let stale = crate::discovery::discovered_route_table(state.route_files());
+        assert_eq!(
+            stale.get("ada").unwrap().hydration_generation.as_deref(),
+            Some("one")
+        );
         for suffix in ["queue", "transcript"] {
             let body = call("GET", suffix).json_value().unwrap();
             assert_eq!(body["queue"], json!([]), "{body}");
         }
-        assert_eq!(call("PATCH", &path).status, 404);
-        assert_eq!(call("POST", &format!("{path}/send-now")).status, 404);
-        assert_eq!(call("DELETE", &path).status, 404);
+        for path in [path, peer_path] {
+            assert_eq!(call("PATCH", &path).status, 404);
+            assert_eq!(call("POST", &format!("{path}/send-now")).status, 404);
+            assert_eq!(call("DELETE", &path).status, 404);
+        }
         assert_eq!(state.session_queue(&native), original);
     }
 
@@ -18805,6 +18876,21 @@ mod claude_registration_binding_tests {
         assert!(frames.contains("fixture-token"));
         assert!(frames.contains("hello"));
         assert!(frames.contains("fiona"));
+
+        // A socket-only peer can still see its current queued prompt by qualified name.
+        let request = HttpRequest::new("POST", "/api/v1/sessions/claude:ada/prompt")
+            .with_json_body(&json!({"prompt":"follow up"}));
+        let queued = handle_dynamic_api_routes(&state, &peer, &request)
+            .json_value()
+            .unwrap();
+        assert_eq!(queued["queued"], true, "{queued}");
+        let id = queued["queued_prompt"]["id"].as_str().unwrap();
+        assert_eq!(queued["queue"][0]["id"], id, "{queued}");
+        let read = HttpRequest::new("GET", "/api/v1/sessions/claude:ada/queue");
+        let body = handle_dynamic_api_routes(&state, &peer, &read)
+            .json_value()
+            .unwrap();
+        assert_eq!(body["queue"][0]["id"], id, "{body}");
     }
 
     #[test]
