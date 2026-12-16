@@ -4,8 +4,8 @@ use fl_core::agent::{AreaRecord, RegistryEvent, RegistryEventKind};
 use fl_core::at::At;
 use fl_core::ids::{RevisionId, StateId, seq_iri};
 use fl_core::state::{
-    MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
-    UpsertStateArgs,
+    MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateRevision,
+    StateScope, UpsertStateArgs,
 };
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use fl_store::{AnyStore, BackendKind, FerroStore, StoreOptions, open_store_with, physical_path};
@@ -474,7 +474,12 @@ fn import_validates_the_slug_before_indexing() -> Result<(), StoreError> {
         store.import_state_revisions(std::slice::from_ref(&rev), at(4))?;
         let log = store.state_revisions_after(0)?;
         assert_eq!(log.len(), 1);
-        assert_eq!(log[0].1.slug, "key");
+        assert_eq!(log[0].1.slug, "KEY");
+        rev.slug = "key".into();
+        assert!(matches!(
+            store.import_state_revisions(std::slice::from_ref(&rev), at(5)),
+            Err(StoreError::Tampered { .. })
+        ));
         rev.slug = "other".into();
         assert!(matches!(
             store.import_state_revisions(std::slice::from_ref(&rev), at(5)),
@@ -487,6 +492,229 @@ fn import_validates_the_slug_before_indexing() -> Result<(), StoreError> {
             Err(StoreError::InvalidState(_))
         ));
         assert_eq!(store.state_revisions_after(0)?, log);
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_rejects_a_change_only_in_slug_case() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (_dir, open) = fixture(backend);
+        let entry = open().upsert_state(runtime(1))?;
+        let original = open().state_revisions(&entry.id)?.remove(0);
+        open().import_state_revisions(std::slice::from_ref(&original), at(2))?;
+        let mut changed = original.clone();
+        changed.slug = "KEY".into();
+        assert!(matches!(
+            open().import_state_revisions(&[changed], at(3)),
+            Err(StoreError::Tampered { .. })
+        ));
+        assert_eq!(open().state_revisions_after(0)?, [(1, original)]);
+    }
+    Ok(())
+}
+
+// Older imports used the input slug for all three rows. Seed that layout
+// independently of the current import path, then reopen through AnyStore.
+fn legacy_slug(
+    backend: BackendKind,
+    scope: StateScope,
+    keep_canonical_key: bool,
+) -> Result<(tempfile::TempDir, impl Fn() -> AnyStore, StateRevision), StoreError> {
+    let (dir, open) = fixture(backend);
+    let mut entry = open().upsert_state(UpsertStateArgs {
+        scope: scope.clone(),
+        ..runtime(1)
+    })?;
+    let mut rev = open().state_revisions(&entry.id)?.remove(0);
+    if !keep_canonical_key {
+        entry.slug = "KEY".into();
+        rev.slug = entry.slug.clone();
+    }
+    let canonical = entry.scope.as_wire();
+    let wire = scope.as_wire();
+    let id = entry.id.as_str();
+    let path = physical_path(&dir.path().join("store.redb"), backend);
+    match backend {
+        BackendKind::Redb => {
+            let db = redb::Database::open(path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut keys = tx
+                    .open_table(redb::TableDefinition::<(&str, &str, &str), &str>::new(
+                        "state_keys",
+                    ))
+                    .unwrap();
+                if !keep_canonical_key {
+                    keys.remove((canonical.as_str(), "runtime", "key"))
+                        .unwrap()
+                        .unwrap();
+                }
+                keys.insert((wire.as_str(), "runtime", "KEY"), id).unwrap();
+                tx.open_table(redb::TableDefinition::<&str, &str>::new("state_entries"))
+                    .unwrap()
+                    .insert(id, serde_json::to_string(&entry).unwrap().as_str())
+                    .unwrap();
+                tx.open_table(redb::TableDefinition::<u64, &str>::new("state_revisions"))
+                    .unwrap()
+                    .insert(1, serde_json::to_string(&rev).unwrap().as_str())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        BackendKind::Ferro => {
+            let store = FerroStore::open(path)?;
+            if !keep_canonical_key {
+                store.delete_doc("state_keys", &format!("{canonical}\x1fruntime\x1fkey"))?;
+            }
+            store.put_doc(
+                "state_keys",
+                &format!("{wire}\x1fruntime\x1fKEY"),
+                &serde_json::json!(id),
+            )?;
+            store.put_doc("state_entries", id, &serde_json::json!(entry))?;
+            store.put_doc("state_revisions", "1", &serde_json::json!(rev))?;
+        }
+    }
+    Ok((dir, open, rev))
+}
+
+#[test]
+fn local_write_migrates_legacy_slug_once() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (_dir, open, original) = legacy_slug(backend, StateScope::Workspace, false)?;
+        let store = open();
+        for slug in ["key", "KeY", "KEY"] {
+            let entry = store
+                .get_state_by_key(&original.scope, original.concern, slug)?
+                .unwrap();
+            assert_eq!(entry.id, original.entry_id);
+        }
+        assert!(store.upsert_state_if_current(runtime(2), None)?.is_none());
+        let updated = store
+            .upsert_state_if_current(runtime(2), Some(&original.revision_id))?
+            .unwrap();
+        assert_eq!(updated.id, original.entry_id);
+        assert_eq!(updated.slug, "key");
+        drop(store);
+
+        let history = open().state_revisions(&updated.id)?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], original);
+        assert_eq!(history[1].parent_revisions, [original.revision_id]);
+        assert!(open().delete_state_if_current(
+            &updated.scope,
+            updated.concern,
+            "KEY",
+            &updated.head_revision
+        )?);
+        assert!(open().upsert_state_if_current(runtime(3), None)?.is_some());
+    }
+    Ok(())
+}
+
+fn check_legacy_slug_import(backend: BackendKind, relocate: bool) -> Result<(), StoreError> {
+    let (_dir, open, original) = legacy_slug(backend, StateScope::Project("Demo".into()), false)?;
+    let mut next = original.clone();
+    next.revision_id = RevisionId(seq_iri(19));
+    next.payload = runtime(2).payload;
+    if relocate {
+        next.entry_id = StateId(seq_iri(20));
+        next.slug = "key".into();
+    } else {
+        next.parent_revisions = vec![original.revision_id.clone()];
+    }
+    // A later bad replay must roll back the key migration and any relocation.
+    let mut changed = original.clone();
+    changed.slug = "key".into();
+    let before = open().list_state(None, None)?;
+    assert!(matches!(
+        open().import_state_revisions(&[next.clone(), changed.clone()], at(3)),
+        Err(StoreError::Tampered { .. })
+    ));
+    assert_eq!(open().list_state(None, None)?, before);
+    assert_eq!(open().state_revisions_after(0)?, [(1, original.clone())]);
+    assert!(open().list_conflicts()?.is_empty());
+    assert_eq!(
+        open().get_state(&original.entry_id)?.unwrap().id,
+        original.entry_id
+    );
+
+    open().import_state_revisions(std::slice::from_ref(&next), at(3))?;
+    let store = open();
+    let saved = store
+        .get_state_by_key(&original.scope, original.concern, "kEY")?
+        .unwrap();
+    assert_eq!(saved.id, next.entry_id);
+    assert_eq!(saved.slug, "key");
+    assert_eq!(store.get_state(&original.entry_id)?.as_ref(), Some(&saved));
+    assert_eq!(store.list_state(None, None)?, std::slice::from_ref(&saved));
+    let history = [original.clone(), next.clone()];
+    store.import_state_revisions(&history, at(4))?;
+    assert_eq!(store.state_revisions(&original.entry_id)?, history);
+    assert_eq!(
+        store.state_revisions_after(0)?,
+        [(1, original.clone()), (2, next.clone())]
+    );
+    assert!(matches!(
+        store.import_state_revisions(&[changed], at(4)),
+        Err(StoreError::Tampered { .. })
+    ));
+    if relocate {
+        assert_eq!(store.list_conflicts()?.len(), 1);
+        let resolved =
+            store.resolve_conflict(&original.entry_id, &original.revision_id, at(5), "owner")?;
+        assert_eq!(resolved.slug, "key");
+        assert_eq!(resolved.id, next.entry_id);
+    } else {
+        assert_eq!(saved.head_revision, next.revision_id);
+        assert!(
+            store
+                .upsert_state_if_current(project("demo", 5), Some(&saved.head_revision))?
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_slug_accepts_the_next_revision() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        check_legacy_slug_import(backend, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_slug_collision_keeps_alias_and_original_log() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        check_legacy_slug_import(backend, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_slug_spellings_refuse_writes_without_mutation() -> Result<(), StoreError> {
+    for backend in ENGINES {
+        let (_dir, open, original) = legacy_slug(backend, StateScope::Workspace, true)?;
+        let store = open();
+        let before = store.list_state(None, None)?;
+        let mut next = original.clone();
+        next.revision_id = RevisionId(seq_iri(21));
+        next.entry_id = StateId(seq_iri(22));
+        for err in [
+            store.upsert_state(runtime(2)).unwrap_err(),
+            store
+                .delete_state_by_key(&original.scope, original.concern, "KEY")
+                .unwrap_err(),
+            store.import_state_revisions(&[next], at(3)).unwrap_err(),
+        ] {
+            assert!(matches!(err, StoreError::Tampered { .. }));
+        }
+        drop(store);
+        assert_eq!(open().list_state(None, None)?, before);
+        assert_eq!(open().state_revisions_after(0)?, [(1, original)]);
+        assert!(open().list_conflicts()?.is_empty());
     }
     Ok(())
 }

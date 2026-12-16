@@ -9,8 +9,9 @@ use super::doc::{
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
 use crate::state::{
-    RegistryImportMode, StateAccess, canonical_scope, check_state_revision_replay,
-    checked_state_entry, registry_event_format, state_key_scope,
+    RegistryImportMode, StateAccess, canonical_entry, canonical_scope, check_live_key,
+    check_state_revision_replay, checked_state_entry, find_state_key, registry_event_format,
+    revision_key,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -29,7 +30,7 @@ use fl_core::state::{
 };
 use fl_core::store::{
     AgentRegistry, RegistryImportDeferrals, RegistryImportReport, StateStore, StoreError,
-    check_state_revision_key, check_state_revision_relocation_source,
+    check_state_revision_relocation_source,
 };
 
 fn append_registry_event(txn: &mut super::Txn, ev: &RegistryEvent) -> Result<u64, StoreError> {
@@ -53,27 +54,33 @@ fn state_index(
     slug: &str,
     access: StateAccess<'_>,
 ) -> Result<Option<(String, Iri)>, StoreError> {
-    let tail = doc::pair(concern.as_wire(), slug);
-    let indexed = state_key_scope(
+    let indexed = find_state_key(
         scope,
+        concern,
+        slug,
         access,
-        |wire| {
-            doc::get_json::<String>(txn, STATE_KEYS, &doc::pair(wire, &tail))?
+        |key| {
+            let (wire, kind, name) = key.parts();
+            doc::get_json::<String>(txn, STATE_KEYS, &doc::triple(wire, kind, name))?
                 .map(|id| Iri::parse(&id).map_err(decode))
                 .transpose()
         },
         |_, visit| {
             txn.visit(STATE_KEYS, |key, _| {
                 if let Some((wire, rest)) = doc::split_pair(key)
-                    && rest == tail
+                    && let Some((kind, name)) = doc::split_pair(rest)
+                    && kind == concern.as_wire()
                 {
-                    visit(wire);
+                    visit(wire, name);
                 }
             });
             Ok(())
         },
     )?;
-    Ok(indexed.map(|(wire, id)| (doc::pair(&wire, &tail), id)))
+    Ok(indexed.map(|(key, id)| {
+        let (wire, kind, name) = key.parts();
+        (doc::triple(wire, kind, name), id)
+    }))
 }
 
 fn put_state_key(
@@ -88,17 +95,19 @@ fn put_state_key(
     doc::put_json(txn, STATE_KEYS, key, &id.as_str())
 }
 
-fn load_revisions(
-    txn: &super::Txn,
-    entry_id: &StateId,
-) -> Result<BTreeMap<RevisionId, StateRevision>, StoreError> {
-    let mut dag = BTreeMap::new();
-    for (_seq, rev) in doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)? {
-        if &rev.entry_id == entry_id {
-            dag.insert(rev.revision_id.clone(), rev);
+// Include revisions logged before the live ID was relocated.
+fn state_history(txn: &super::Txn, entry_id: &StateId) -> Result<Vec<StateRevision>, StoreError> {
+    let mut aliases = std::collections::BTreeSet::new();
+    txn.visit(doc::ALIASES, |id, target| {
+        if target.as_str() == Some(entry_id.as_str()) {
+            aliases.insert(id.to_owned());
         }
-    }
-    Ok(dag)
+    });
+    Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
+        .into_iter()
+        .map(|(_, rev)| rev)
+        .filter(|rev| &rev.entry_id == entry_id || aliases.contains(rev.entry_id.as_str()))
+        .collect())
 }
 
 fn revision_at(txn: &super::Txn, rev_id: &RevisionId) -> Result<StateRevision, StoreError> {
@@ -151,15 +160,18 @@ fn apply_imported_state_revision(
         Kind::State,
     )?);
     rev.entry_id = resolved_entry_id.clone();
+    let key_rev = revision_key(&rev)?;
     let mut existing_entry =
         doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
-    if let Some(existing) = &existing_entry {
-        check_state_revision_key(&rev, existing)?;
+    if let Some(existing) = &mut existing_entry
+        && check_live_key(&key_rev, existing)?
+    {
+        doc::put_json(txn, STATE_ENTRIES, resolved_entry_id.as_str(), existing)?;
     }
 
     let scope_wire = rev.scope.as_wire();
     let concern_wire = rev.concern.as_wire();
-    let slug = rev.slug.clone();
+    let slug = key_rev.slug.clone();
     let key = doc::triple(&scope_wire, concern_wire, &slug);
 
     if let Some((physical, indexed_id)) =
@@ -176,10 +188,10 @@ fn apply_imported_state_revision(
             )?);
         } else {
             let mut local_entry = check_state_revision_relocation_source(
-                &rev,
+                &key_rev,
                 &existing_id,
                 &primary,
-                doc::get_json(txn, STATE_ENTRIES, existing_id.as_str())?,
+                doc::get_json(txn, STATE_ENTRIES, existing_id.as_str())?.map(canonical_entry),
             )?;
             doc::alias_unpublished(txn, Kind::State, existing_id.iri(), rev.entry_id.iri())?;
             txn.delete(STATE_ENTRIES, existing_id.as_str());
@@ -191,16 +203,6 @@ fn apply_imported_state_revision(
             {
                 conflict.entry_id = rev.entry_id.clone();
                 doc::put_json(txn, STATE_CONFLICTS, rev.entry_id.as_str(), &conflict)?;
-            }
-            let mut updates = Vec::new();
-            for (seq, mut stored) in doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)? {
-                if stored.entry_id == existing_id {
-                    stored.entry_id = rev.entry_id.clone();
-                    updates.push((seq, stored));
-                }
-            }
-            for (seq, stored) in updates {
-                doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), &stored)?;
             }
         }
         if physical != key || existing_id != rev.entry_id {
@@ -216,7 +218,7 @@ fn apply_imported_state_revision(
             id: resolved_entry_id.clone(),
             scope: rev.scope,
             concern: rev.concern,
-            slug: rev.slug,
+            slug,
             sensitive: rev.sensitive,
             ever_sensitive: rev.ever_sensitive || rev.sensitive,
             payload: rev.payload,
@@ -229,7 +231,10 @@ fn apply_imported_state_revision(
         return Ok(());
     };
 
-    let dag = load_revisions(txn, &resolved_entry_id)?;
+    let dag: BTreeMap<_, _> = state_history(txn, &resolved_entry_id)?
+        .into_iter()
+        .map(|r| (r.revision_id.clone(), r))
+        .collect();
     let local_head = existing.head_revision.clone();
     let remote_head = rev.revision_id.clone();
 
@@ -670,7 +675,7 @@ impl FerroStore {
             &StateScope::Workspace,
             StateConcern::Runtime,
             slug,
-            StateAccess::Read(&StateScope::Workspace),
+            StateAccess::Read(&StateScope::Workspace, slug),
         )
         .map(|found| found.map(|(_, entry)| entry))
     }
@@ -1079,10 +1084,11 @@ impl StateStore for FerroStore {
         concern: StateConcern,
         slug: &str,
     ) -> Result<Option<StateEntry>, StoreError> {
+        let requested = StateAccess::Read(scope, slug);
         let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
         let canonical = canonical_scope(scope)?;
         self.with_read(|txn| {
-            self.state_by_key(txn, &canonical, concern, &slug, StateAccess::Read(scope))
+            self.state_by_key(txn, &canonical, concern, &slug, requested)
                 .map(|found| found.map(|(_, entry)| entry))
         })
     }
@@ -1139,14 +1145,7 @@ impl StateStore for FerroStore {
                     found: kind,
                 });
             }
-            let resolved = StateId(primary);
-            let mut out = Vec::new();
-            for (_seq, rev) in doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)? {
-                if rev.entry_id == resolved {
-                    out.push(rev);
-                }
-            }
-            Ok(out)
+            state_history(txn, &StateId(primary))
         })
     }
 
@@ -1192,16 +1191,19 @@ impl StateStore for FerroStore {
             let chosen = revision_at(txn, &keep)?;
             let local_rev = revision_at(txn, &conflict.local_head)?;
             let remote_rev = revision_at(txn, &conflict.remote_head)?;
+            let slug = validate_slug(&chosen.slug)
+                .map_err(|err| StoreError::InvalidState(err.to_string()))?;
             let (physical, existing) = self
                 .state_by_key(
                     txn,
                     &chosen.scope,
                     chosen.concern,
-                    &chosen.slug,
+                    &slug,
                     StateAccess::Write,
                 )?
                 .filter(|(_, entry)| entry.id == resolved)
                 .ok_or_else(|| StoreError::NoSuchState(resolved.to_string()))?;
+            let existing = canonical_entry(existing);
             let key = doc::triple(
                 &existing.scope.as_wire(),
                 existing.concern.as_wire(),
@@ -1275,12 +1277,11 @@ impl StateStore for FerroStore {
                         &doc::key_u64(seq),
                     )?
                     .ok_or_else(|| decode("state_revision_ids points to missing sequence"))?;
-                    rev.entry_id = StateId(doc::resolve_iri(txn, &self.label, rev.entry_id.iri())?);
-                    check_state_revision_replay(existing, rev)?;
+                    check_state_revision_replay(existing, rev, |id| {
+                        doc::resolve_iri(txn, &self.label, id)
+                    })?;
                     continue;
                 }
-                rev.slug = validate_slug(&rev.slug)
-                    .map_err(|err| StoreError::InvalidState(err.to_string()))?;
                 apply_imported_state_revision(txn, &self.label, rev, merge_at.clone())?;
             }
             Ok(())
