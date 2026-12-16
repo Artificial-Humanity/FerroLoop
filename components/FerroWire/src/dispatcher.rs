@@ -44,6 +44,27 @@ pub fn format_push_message(msg: &WireMessage) -> String {
 }
 
 pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), String> {
+    dispatch_with_evidence(route, msg).map_err(|error| match error {
+        DispatchFailure::WebhookConnect(reason) | DispatchFailure::Uncertain(reason) => reason,
+    })
+}
+
+pub(crate) enum DispatchFailure {
+    WebhookConnect(String),
+    Uncertain(String),
+}
+
+// A vendor error or a failed write cannot rule out a partial submission.
+impl From<String> for DispatchFailure {
+    fn from(reason: String) -> Self {
+        Self::Uncertain(reason)
+    }
+}
+
+pub(crate) fn dispatch_with_evidence(
+    route: &VendorRoute,
+    msg: &WireMessage,
+) -> Result<(), DispatchFailure> {
     match route {
         VendorRoute::Claude {
             pid,
@@ -52,7 +73,7 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
             ..
         } => {
             if *pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
-                return Err(format!("claude pid {pid} is no longer running"));
+                return Err(format!("claude pid {pid} is no longer running").into());
             }
             let (kpath, key_json) = read_claude_key(*pid, socket_path, key_path.as_deref())?;
             let peer_token = key_json
@@ -86,7 +107,6 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 .write_all(payload.as_bytes())
                 .and_then(|()| stream.flush())
                 .map_err(|e| format!("failed to write to claude socket: {e}"))?;
-            Ok(())
         }
         VendorRoute::Agy {
             conversation_id,
@@ -115,11 +135,11 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 agentapi_exe,
                 &title,
                 &delivered_body,
-            )
+            )?;
         }
         VendorRoute::Codex { thread_id, cwd } => {
             let formatted = format_push_message(msg);
-            deliver_to_codex_route(thread_id, cwd.as_ref(), &formatted)
+            deliver_to_codex_route(thread_id, cwd.as_ref(), &formatted)?;
         }
         VendorRoute::Muse {
             session_id,
@@ -134,7 +154,7 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 tmux_target.as_deref(),
                 tmux_pane.as_deref(),
                 &formatted,
-            )
+            )?;
         }
         VendorRoute::Grok {
             session_id,
@@ -149,14 +169,14 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 tmux_target.as_deref(),
                 tmux_pane.as_deref(),
                 &formatted,
-            )
+            )?;
         }
         VendorRoute::Webhook { socket_path } => {
             let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-                format!(
+                DispatchFailure::WebhookConnect(format!(
                     "failed to connect to webhook socket {}: {e}",
                     socket_path.display()
-                )
+                ))
             })?;
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let mut line =
@@ -166,9 +186,9 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 .write_all(line.as_bytes())
                 .and_then(|()| stream.flush())
                 .map_err(|e| format!("failed to write to webhook socket: {e}"))?;
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Serialises tests that point `FL_WIRE_CODEX_BIN` (process-global) at a fake `codex`.

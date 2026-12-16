@@ -25,7 +25,7 @@ use fl_core::iri::Iri;
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use serde::{Deserialize, Serialize};
 
-use crate::dispatcher::{dispatch_selected_receipts, dispatch_to_route};
+use crate::dispatcher::{DispatchFailure, dispatch_selected_receipts, dispatch_with_evidence};
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
 use crate::peer::{
     DirectDeliveryProof, PeerFrame, negotiate_peer_sync, new_peer_journal_incarnation,
@@ -741,51 +741,51 @@ where
         });
         drop(peers);
         drop(group_mail);
-        self.dispatch_claimed_group(message, claimed, &local_routes);
+        if !claimed.is_empty() {
+            let _one_at_a_time = lock(&self.dispatch_gate);
+            for receipt in claimed {
+                if let Some(route) = local_routes.get(&receipt.recipient_id) {
+                    self.dispatch_claimed_group(message, &receipt, route);
+                }
+            }
+        }
     }
 
+    /// False only when an inbound claim can be returned without recording an attempt.
     fn dispatch_claimed_group(
         &self,
         message: &WireMessage,
-        claimed: Vec<DeliveryReceipt>,
-        local_routes: &BTreeMap<Iri, VendorRoute>,
-    ) {
-        if claimed.is_empty() {
-            return;
-        }
-        let _one_at_a_time = lock(&self.dispatch_gate);
-        for receipt in claimed {
-            let Some(route) = local_routes.get(&receipt.recipient_id) else {
-                continue;
-            };
-            let status = if message
-                .deadline_at
-                .as_ref()
-                .is_some_and(|deadline| deadline <= &now_at())
-            {
-                DeliveryStatus::Expired
-            } else {
-                match dispatch_to_route(route, message) {
-                    Ok(()) if matches!(route, VendorRoute::Codex { .. }) => {
-                        DeliveryStatus::Delivered
-                    }
-                    Ok(()) => DeliveryStatus::Acked,
-                    Err(_) => DeliveryStatus::Pending,
-                }
-            };
-            let observed = self.store.update_wire_receipt_for_recipient_id(
-                &message.id,
-                &receipt.recipient_id,
-                status,
-                // Local sends already journaled the attempt. Inbound offers
-                // consume a durable group claim before transport instead.
-                receipt.is_unattempted(),
-                now_at(),
-            );
-            let receipt = observed.ok().flatten().unwrap_or(receipt);
-            self.notify_subscribers_receipt(&receipt);
-            self.broadcast_to_peers(None, &PeerFrame::ReceiptUpdate { receipt });
-        }
+        receipt: &DeliveryReceipt,
+        route: &VendorRoute,
+    ) -> bool {
+        // Local sends already journaled the attempt. Inbound offers consume
+        // a durable group claim before transport instead.
+        let inbound = receipt.is_unattempted();
+        let status = if message
+            .deadline_at
+            .as_ref()
+            .is_some_and(|deadline| deadline <= &now_at())
+        {
+            DeliveryStatus::Expired
+        } else {
+            match dispatch_with_evidence(route, message) {
+                Ok(()) if matches!(route, VendorRoute::Codex { .. }) => DeliveryStatus::Delivered,
+                Ok(()) => DeliveryStatus::Acked,
+                Err(DispatchFailure::WebhookConnect(_)) if inbound => return false,
+                Err(_) => DeliveryStatus::Pending,
+            }
+        };
+        let observed = self.store.update_wire_receipt_for_recipient_id(
+            &message.id,
+            &receipt.recipient_id,
+            status,
+            inbound,
+            now_at(),
+        );
+        let receipt = observed.ok().flatten().unwrap_or_else(|| receipt.clone());
+        self.notify_subscribers_receipt(&receipt);
+        self.broadcast_to_peers(None, &PeerFrame::ReceiptUpdate { receipt });
+        true
     }
 
     fn dispatch_and_propagate(&self, msg: &WireMessage, now: At) {
@@ -1474,6 +1474,10 @@ where
         recipients: BTreeSet<Iri>,
         now: At,
     ) -> Result<(), StoreError> {
+        // A concurrent replay must not acknowledge a claim while its worker
+        // can still prove zero submission and restore it. Take this gate first
+        // so waiting for transport never holds up group imports.
+        let _one_at_a_time = lock(&self.dispatch_gate);
         let group_mail = lock(&self.group_mail_gate);
         let advertised = lock(&self.peers)
             .get(&from_peer_id)
@@ -1600,36 +1604,60 @@ where
         } else {
             false
         };
-        // A replay can confirm a consumed claim, but only an unconsumed
-        // reservation (including a proven zero submission) can dispatch.
-        if !pending.is_empty()
-            && !reserved
-            && !self.store.change_wire_group_admission(
+        if !pending.is_empty() && !reserved {
+            if !self.store.change_wire_group_admission(
                 &message.id,
                 WireGroupChange::Confirm {
                     pending: &pending,
                     require_original: !exact,
                 },
-            )?
-        {
-            return Ok(());
+            )? {
+                return Ok(());
+            }
+            // Confirm proves ownership, including consumed claims. The store
+            // omits exhausted partitions. Standalone has no drain for the
+            // remaining reservations, so each needs a live route on replay.
+            let open = self
+                .store
+                .list_wire_delivery_admissions()?
+                .into_iter()
+                .find(|entry| entry.message_id == message.id)
+                .and_then(|entry| entry.group);
+            pending.retain(|id, _| {
+                open.as_ref()
+                    .is_some_and(|group| group.recipients.contains_key(id))
+            });
+            local_offers.retain(|row| pending.contains_key(&row.recipient_id));
+            if local_offers.len() != pending.len() {
+                return Ok(());
+            }
         }
-        let mut claimed = Vec::new();
+        drop(group_mail);
+        let mut complete = true;
         for row in local_offers {
-            if self
+            let route = &local_routes[&row.recipient_id];
+            // Consume each claim immediately before its own transport. A
+            // later store error cannot abandon any earlier unattempted rows.
+            #[cfg(test)]
+            tests::before_group_claim()?;
+            if !self
                 .store
                 .change_wire_group_admission(&message.id, WireGroupChange::Claim(&row, None))?
             {
-                claimed.push(row);
+                return Ok(());
+            }
+            if !self.dispatch_claimed_group(&message, &row, route) {
+                // Leave the original Pending(0) evidence intact for replay.
+                self.store
+                    .change_wire_group_admission(&message.id, WireGroupChange::RestoreZero(&row))?;
+                complete = false;
             }
         }
-        if let Some(peer) = lock(&self.peers).get(&from_peer_id) {
+        if complete && let Some(peer) = lock(&self.peers).get(&from_peer_id) {
             let _ = peer.tx.send(PeerFrame::GroupAccepted {
                 message_id: message.id.clone(),
             });
         }
-        drop(group_mail);
-        self.dispatch_claimed_group(&message, claimed, &local_routes);
         Ok(())
     }
 
@@ -2045,9 +2073,19 @@ mod tests {
     use tempfile::TempDir;
 
     thread_local! {
+        static FAIL_GROUP_CLAIM_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The warning lines `warn` wrote on this thread.
         pub(super) static WARNINGS: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn before_group_claim() -> Result<(), StoreError> {
+        let remaining = FAIL_GROUP_CLAIM_IN.get();
+        FAIL_GROUP_CLAIM_IN.set(remaining.saturating_sub(1));
+        if remaining == 1 {
+            return Err(StoreError::Backend("injected group claim failure".into()));
+        }
+        Ok(())
     }
 
     fn take_warnings() -> Vec<String> {
@@ -2916,10 +2954,18 @@ mod tests {
         rig.inner
             .process_incoming_peer_frame(link, offer.clone())
             .unwrap();
-        assert!(matches!(
-            replies.try_recv(),
-            Ok(PeerFrame::GroupAccepted { .. })
-        ));
+        let PeerFrame::GroupOffer { message, .. } = offer else {
+            unreachable!()
+        };
+        assert_eq!(
+            replies
+                .try_iter()
+                .filter(|frame| matches!(
+                    frame, PeerFrame::GroupAccepted { message_id } if message_id == &message.id
+                ))
+                .count(),
+            1
+        );
         rig.inner.unregister_peer(link);
     }
 
@@ -2999,6 +3045,11 @@ mod tests {
         // The original claim is durable even if the process lost its reply
         // before it could record a transport result.
         let offer = group_handoff(&message, &rows, &names);
+        let withdrawn = lock(&rig.inner.routes).entries.remove(names[0]).unwrap();
+        replay_group(&rig, &[], &offer);
+        lock(&rig.inner.routes)
+            .entries
+            .insert(names[0].into(), withdrawn);
         replay_group(&rig, &names, &offer);
         assert_eq!(
             listener.accept().unwrap_err().kind(),
@@ -3015,11 +3066,171 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(change(WireGroupChange::RestoreZero(&zero)));
+        let withdrawn = lock(&rig.inner.routes).entries.remove(names[0]).unwrap();
+        let (link, replies) = group_peer(&rig, "origin", 1, &[], &names);
+        rig.inner
+            .process_incoming_peer_frame(link, offer.clone())
+            .unwrap();
+        assert!(
+            !replies
+                .try_iter()
+                .any(|frame| matches!(frame, PeerFrame::GroupAccepted { .. }))
+        );
+        assert_eq!(store.list_wire_receipts(&message.id).unwrap(), [zero]);
+        rig.inner.unregister_peer(link);
+        lock(&rig.inner.routes)
+            .entries
+            .insert(names[0].into(), withdrawn);
         replay_group(&rig, &names, &offer);
         assert!(listener.accept().is_ok());
         assert_eq!(
             store.list_wire_receipts(&message.id).unwrap()[0].attempts,
             1
+        );
+    }
+
+    #[test]
+    fn group_claim_error_does_not_strand_an_earlier_recipient() {
+        let rig = rig();
+        let names = ["first", "second"];
+        for name in names {
+            group_agent(&rig.source, name);
+        }
+        let listeners = names.map(|name| group_webhook(&rig, name));
+        let (message, rows) = group_mail(&rig, "second claim fails");
+        let offer = group_handoff(&message, &rows, &names);
+        let (link, replies) = group_peer(&rig, "origin", 1, &[], &names);
+        FAIL_GROUP_CLAIM_IN.set(2);
+        let result = rig.inner.process_incoming_peer_frame(link, offer.clone());
+        assert!(matches!(result, Err(StoreError::Backend(_))));
+        assert!(
+            !replies
+                .try_iter()
+                .any(|frame| matches!(frame, PeerFrame::GroupAccepted { .. }))
+        );
+        rig.inner.unregister_peer(link);
+        replay_group(&rig, &names, &offer);
+        replay_group(&rig, &names, &offer);
+        for listener in listeners {
+            assert!(listener.accept().is_ok());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn group_partial_webhook_write_stays_consumed_after_route_withdrawal() {
+        let rig = rig();
+        let names = ["recipient"];
+        group_agent(&rig.source, names[0]);
+        let listener = group_webhook(&rig, names[0]);
+        // The escaped body exceeds the socket buffer. Close after one byte
+        // so the sender cannot tell how much of the request arrived.
+        let mut args = send_args("partial write", &"\u{1}".repeat(256 * 1024), 10);
+        args.to = WireAddress::All;
+        let (message, rows) = rig.source.send_wire(args).unwrap();
+        let offer = group_handoff(&message, &rows, &names);
+        let inner = &rig.inner;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("webhook accept failed: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream.read_exact(&mut [0]).unwrap();
+                assert!(inner.group_mail_gate.try_lock().is_ok());
+            });
+            replay_group(&rig, &names, &offer);
+        });
+        let saved = inner.store.list_wire_receipts(&message.id).unwrap();
+        assert_eq!(
+            (saved[0].status, saved[0].attempts),
+            (DeliveryStatus::Pending, 1)
+        );
+        let withdrawn = lock(&inner.routes).entries.remove(names[0]).unwrap();
+        replay_group(&rig, &[], &offer);
+        lock(&inner.routes)
+            .entries
+            .insert(names[0].into(), withdrawn);
+        replay_group(&rig, &names, &offer);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(inner.store.list_wire_receipts(&message.id).unwrap(), saved);
+    }
+
+    #[test]
+    fn group_webhook_connect_failure_defers_acceptance_and_retries_only_that_recipient() {
+        let rig = rig();
+        let names = ["first", "second"];
+        for name in names {
+            group_agent(&rig.source, name);
+        }
+        let first = group_webhook(&rig, "first");
+        // Leave the socket path registered but refuse the actual connect.
+        drop(group_webhook(&rig, "second"));
+        let (message, rows) = group_mail(&rig, "connection refused");
+        let offer = group_handoff(&message, &rows, &names);
+        let (link, replies) = group_peer(&rig, "origin", 1, &[], &names);
+        rig.inner
+            .process_incoming_peer_frame(link, offer.clone())
+            .unwrap();
+        assert!(
+            !replies
+                .try_iter()
+                .any(|frame| matches!(frame, PeerFrame::GroupAccepted { .. }))
+        );
+        let store = &rig.inner.store;
+        let saved = store.list_wire_receipts(&message.id).unwrap();
+        let second = saved.iter().find(|r| r.recipient_name == "second").unwrap();
+        assert!(second.is_unattempted());
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        let group = admissions[0].group.as_ref().unwrap();
+        assert!(group.matches(second));
+        assert_eq!(group.recipients.len(), 1);
+        assert!(first.accept().is_ok());
+        rig.inner.unregister_peer(link);
+
+        fs::remove_file(rig._tmp.path().join("second.sock")).unwrap();
+        let second = group_webhook(&rig, "second");
+        assert_eq!(
+            second.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        replay_group(&rig, &names, &offer);
+        replay_group(&rig, &names, &offer);
+        let (stream, _) = second.accept().unwrap();
+        assert_eq!(
+            serde_json::from_reader::<_, WireMessage>(stream).unwrap(),
+            message
+        );
+        for listener in [first, second] {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        let saved = store.list_wire_receipts(&message.id).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(
+            saved
+                .iter()
+                .all(|r| r.status == DeliveryStatus::Acked && r.attempts == 1)
         );
     }
 
