@@ -9393,6 +9393,8 @@ fn handle_post_session_prompt(
             .map(|pin| pin.persona().to_owned())
     });
     claim.finish();
+    // A plan refusal can reconcile an earlier flight before we read its uncertainty flag.
+    let is_busy = busy_after_operator_prompt(state, &canonical_session_id, &delivery_res);
     let (queue, in_flight_unconfirmed) = if let Some((native, legacy)) = &pair {
         let view = state.codex_queue_view(native, legacy);
         (view.queue, view.in_flight_unconfirmed)
@@ -9413,7 +9415,7 @@ fn handle_post_session_prompt(
             "persona": target_persona,
             "status": "sent",
             "queued": false,
-            "is_busy": busy_after_operator_prompt(state, &canonical_session_id, &delivery_res),
+            "is_busy": is_busy,
             "accepted_at": accepted_at,
             "prompt_id": uuid::Uuid::now_v7().to_string(),
             "in_flight_unconfirmed": in_flight_unconfirmed,

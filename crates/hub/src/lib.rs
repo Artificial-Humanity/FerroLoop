@@ -12665,6 +12665,42 @@ mod tests {
     }
 
     #[test]
+    fn terminal_plan_refusal_on_direct_send_now_reconciles_an_uncertain_flight() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("", None));
+        let session = "muse-ada";
+        let transcript =
+            ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), session);
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        state.mark_generic_dispatch(session, None, false, None);
+
+        let send_now = |expected_busy: bool| {
+            assert!(state.session_in_flight_unconfirmed(session));
+            let receipt = post_prompt(
+                &state,
+                "ada",
+                OWNER,
+                None,
+                &json!({"prompt": "send now", "send_now": true}),
+            );
+            assert_eq!(receipt["refusal_reason"], "plan_refused", "{receipt}");
+            assert_eq!(receipt["status"], "delivery_failed");
+            assert_eq!(receipt["is_busy"], expected_busy, "{receipt}");
+            assert_eq!(receipt["in_flight_unconfirmed"], expected_busy, "{receipt}");
+            assert_eq!(state.session_in_flight_unconfirmed(session), expected_busy);
+        };
+
+        // The first reliable read establishes a baseline. Only a later reply completes the send.
+        let prior = json!({"role": "user", "content": "prior prompt"});
+        fs::write(&transcript, format!("{prior}\n")).unwrap();
+        send_now(true);
+        let reply = json!({"role": "assistant", "content": "done"});
+        fs::write(&transcript, format!("{prior}\n{reply}\n")).unwrap();
+        send_now(false);
+    }
+
+    #[test]
     fn codex_prompt_completion_exact_steer_releases_generic_busy_tail() {
         use crate::prompt_completion::{Completion, Submission, test_turn};
         use std::io::Write;
