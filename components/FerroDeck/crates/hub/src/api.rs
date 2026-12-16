@@ -4185,6 +4185,46 @@ impl PromptDiscovery {
         Arc::new(Self { sessions, routes })
     }
 
+    // Only a unique native ID can identify a legacy marker without a pin.
+    // Count owners before session summaries deduplicate IDs.
+    pub(crate) fn unique_native_id(&self, persona: &str, canonical_id: &str) -> bool {
+        self.routes.entries.iter().all(|(name, other)| {
+            name == persona
+                || crate::discovery::route_session_id(name, &other.route) != canonical_id
+        })
+    }
+
+    // Resolve a qualified lifecycle name through its own vendor's registration.
+    // Discovery deduplicates native IDs for display, so check the full route
+    // table before letting one of those IDs authorize a lifecycle operation.
+    fn decommission_target(self: &Arc<Self>, raw: &str) -> Result<PromptTarget, LifecycleError> {
+        let mut selected = self.target(raw);
+        if let Some((vendor, persona)) = lifecycle::split_vendor_id(raw)
+            && let Some(entry) = self.routes.get(persona)
+            && crate::session_actions::route_vendor(&entry.route) == vendor
+            && let Some((_, native)) = route_identity(&entry.route)
+        {
+            if selected.route.is_some() && selected.canonical != native {
+                return Err(LifecycleError::Conflict(
+                    "Ambiguous session registration.".into(),
+                ));
+            }
+            selected = self.target(native);
+            if selected.canonical != native
+                || selected.route.as_deref() != Some(&entry.route)
+                || !selected
+                    .persona
+                    .as_ref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(persona))
+            {
+                return Err(LifecycleError::Conflict(
+                    "Ambiguous session registration.".into(),
+                ));
+            }
+        }
+        Ok(selected)
+    }
+
     // Bind cleanup to a single session in the pre-teardown view. Lifecycle
     // supplies the bare persona key only when it is safe to clear it. A
     // webhook or legacy queue has no other evidence tying it to a vendor.
@@ -5179,11 +5219,7 @@ fn handle_post_session_interrupt(
     };
     let persona = entry.persona.as_str();
     let canonical_id = crate::discovery::route_session_id(persona, &entry.route);
-    // Only a unique native ID can identify a legacy marker without a pin.
-    // Count owners in this view before session summaries deduplicate IDs.
-    let unique = view.routes.entries.iter().all(|(name, other)| {
-        name == persona || crate::discovery::route_session_id(name, &other.route) != canonical_id
-    });
+    let unique = view.unique_native_id(persona, &canonical_id);
     let target = PromptTarget {
         canonical: canonical_id.clone(),
         persona: Some(persona.to_owned()),
@@ -5539,9 +5575,15 @@ fn handle_post_session_decommission(
         files.merged(),
     );
     let discovery = Arc::new(PromptDiscovery { sessions, routes });
-    let selected = discovery.target(session_id);
-    let discovered = (selected.canonical.clone(), selected.persona.clone());
-    let discovered_id = discovered.0.clone();
+    let selected = match discovery.decommission_target(session_id) {
+        Ok(selected) => selected,
+        Err(e) => return lifecycle_error_response(&e),
+    };
+    let discovered_id = selected.canonical.clone();
+    let discovered = selected
+        .discovery
+        .as_ref()
+        .map(|_| (discovered_id.clone(), selected.persona.clone()));
     // Read-only discovery of what the session's transcript and brain reference; it opens the
     // store itself, so it runs before the guard below. Nothing is archived until the teardown
     // gate has passed.
@@ -5551,7 +5593,7 @@ fn handle_post_session_decommission(
         Vec::new()
     };
     let by = authority.actor_name();
-    let Ok(store) = open_store_response(state) else {
+    let Ok(mut store) = open_store_response(state) else {
         return store_open_failure();
     };
     let vendor = selected
@@ -5559,22 +5601,30 @@ fn handle_post_session_decommission(
         .as_deref()
         .filter(|route| route_identity(route).is_some())
         .map(crate::session_actions::route_vendor);
-    let target =
-        match SessionTarget::resolve_with_vendor(&*store, session_id, Some(discovered), vendor) {
-            Ok(target) => target,
-            Err(e) => return lifecycle_error_response(&e),
-        };
+    let target = match SessionTarget::resolve_with_vendor(&*store, session_id, discovered, vendor) {
+        Ok(target) => target,
+        Err(e) => return lifecycle_error_response(&e),
+    };
     let caller = caller_of(authority);
     let result = match mode {
         DecommissionMode::Prepare => {
-            let route = discovery
-                .routes
-                .get(&target.persona)
-                .map(|entry| &entry.route);
-            let prepared =
-                lifecycle::prepare_decommission_pinned(&*store, &target, route, by, caller);
+            let prepared = match lifecycle::prepare_decommission_pinned(
+                &*store,
+                &target,
+                &discovery.routes,
+                by,
+                caller,
+            ) {
+                Ok(prepared) => prepared,
+                Err(e) => return lifecycle_error_response(&e),
+            };
             drop(store);
-            prepared.map(|prepared| prepared.dispatch(&env, by))
+            let dispatched = prepared.dispatch(&env, by);
+            store = match open_store_response(state) {
+                Ok(store) => store,
+                Err(_) => return store_open_failure(),
+            };
+            prepared.finish(&*store, &env, dispatched)
         }
         DecommissionMode::Teardown => {
             let native = discovery.teardown_target(&target);
@@ -5615,27 +5665,15 @@ fn handle_post_session_decommission(
     if let (DecommissionMode::Prepare, false, Some(prompt)) =
         (mode, out.handshake_dispatched, out.prompt.as_ref())
     {
-        // Teardown could have completed while the transport was outside
-        // the store guard. Serialize the fallback enqueue with cleanup.
-        let Ok(store) = open_store_response(state) else {
-            return store_open_failure();
+        let mut pending = if selected
+            .route
+            .as_deref()
+            .is_some_and(|route| target.matches_route(route) && route_identity(route).is_some())
+        {
+            selected
+        } else {
+            PromptTarget::unresolved(&target.session_id)
         };
-        match lifecycle::find_hosted_session(&*store, &[&target.session_id]) {
-            Ok(Some(record))
-                if record.session_id == target.session_id
-                    && record.persona == target.persona
-                    && record.status == lifecycle::STATUS_DECOMMISSIONING => {}
-            Ok(_) => {
-                return lifecycle_error_response(&LifecycleError::Conflict(
-                    "Session changed during prepare. Refresh before retrying.".into(),
-                ));
-            }
-            Err(e) => return lifecycle_error_response(&e),
-        }
-        let mut pending = discovery.target(&target.session_id);
-        if pending.persona.as_ref() != Some(&target.persona) {
-            pending.route = None;
-        }
         pending.persona = Some(target.persona.clone());
         let (_, snapshot) = state.enqueue_prompt(
             &pending,
@@ -5651,7 +5689,7 @@ fn handle_post_session_decommission(
             "session",
             "queue_updated",
             json!({
-                "session_id": target.session_id,
+                "session_id": pending.canonical,
                 "persona": target.persona,
                 "is_busy": true,
                 "queue": snapshot.queue,
@@ -5660,6 +5698,7 @@ fn handle_post_session_decommission(
     }
     let data = serde_json::to_value(&out).unwrap_or_default();
     state.broadcast("sessions", "session.decommission", data.clone());
+    drop(store);
     HttpResponse::json(200, data)
 }
 

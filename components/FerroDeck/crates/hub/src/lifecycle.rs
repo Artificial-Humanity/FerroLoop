@@ -6,6 +6,7 @@
 //! concerns (the in-memory operator prompt queue) reach this module through caller closures or the
 //! returned `handshake_dispatched` flag.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -313,6 +314,42 @@ pub struct HostedSessionRecord {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub decommission_prepared_at_ms: Option<u64>,
+    // Older records have no run evidence. Upgrade them on the first lifecycle
+    // transition, never by guessing from the audit timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<SessionRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SessionRun {
+    id: String,
+    native_id: Option<String>,
+    preparation: Option<Preparation>,
+    runtime_stopped: Option<bool>,
+}
+
+impl SessionRun {
+    fn new() -> Self {
+        Self {
+            id: uuid::Uuid::now_v7().to_string(),
+            native_id: None,
+            preparation: None,
+            runtime_stopped: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Preparation {
+    id: String,
+    // Never copy a route's credentials into hosted-session state.
+    registration: Option<String>,
+}
+
+fn registration(route: &VendorRoute) -> Result<String, LifecycleError> {
+    serde_json::to_string(route)
+        .map(|json| crate::sha256_hex(&json))
+        .map_err(|e| LifecycleError::Store(e.to_string()))
 }
 
 /// Slug of the runtime entry for `session_id` (`:` is not a slug character).
@@ -358,7 +395,7 @@ pub fn list_hosted_sessions<S: StateStore>(
 }
 
 /// Vendor and persona of a `vendor:persona` session id, when the vendor is a known one.
-fn split_vendor_id(id: &str) -> Option<(String, &str)> {
+pub(crate) fn split_vendor_id(id: &str) -> Option<(String, &str)> {
     let (vendor, persona) = id.trim().split_once(':')?;
     let vendor = vendor.to_ascii_lowercase();
     SPIN_UP_VENDORS
@@ -384,6 +421,13 @@ pub fn find_hosted_session<S: StateStore>(
     keys: &[&str],
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
     let records = list_hosted_sessions(store)?;
+    Ok(hosted_match(&records, keys).cloned())
+}
+
+fn hosted_match<'a>(
+    records: &'a [HostedSessionRecord],
+    keys: &[&str],
+) -> Option<&'a HostedSessionRecord> {
     let exact = records
         .iter()
         .find(|r| keys.iter().any(|k| r.session_id == k.trim()));
@@ -399,7 +443,7 @@ pub fn find_hosted_session<S: StateStore>(
             .or_else(|| matches.find(|r| is_live_hosted(r)))
             .or(first)
     };
-    Ok(exact.or_else(by_persona).cloned())
+    exact.or_else(by_persona)
 }
 
 /// Record `model` on the hosted-session record that `keys` name (same lookup as
@@ -678,9 +722,7 @@ fn send_prompt(route: &VendorRoute, by: &str, prompt: &str) -> bool {
 /// selects one registration and passive discovery can refresh its timestamp.
 pub(crate) struct RouteFiles {
     sources: Vec<(PathBuf, RouteTable)>,
-    standalone: bool,
-    // What passive discovery would publish without any saved registration.
-    passive: RouteTable,
+    private_home: Option<PathBuf>,
 }
 
 impl RouteFiles {
@@ -705,14 +747,10 @@ impl RouteFiles {
                 && fs::canonicalize(home)
                     .is_ok_and(|dir| shared != Some(dir.join(".cache/agent-bus/routes.json")))
         });
-        let mut files = Self::from_paths(paths, standalone);
-        if standalone {
-            files.passive.discover_routes(home, stamp::now());
-        }
-        files
+        Self::from_paths(paths, home.filter(|_| standalone).map(Path::to_owned))
     }
 
-    fn from_paths(paths: Vec<PathBuf>, standalone: bool) -> Self {
+    fn from_paths(paths: Vec<PathBuf>, private_home: Option<PathBuf>) -> Self {
         let sources = paths
             .into_iter()
             .map(|path| {
@@ -722,8 +760,7 @@ impl RouteFiles {
             .collect();
         Self {
             sources,
-            standalone,
-            passive: RouteTable::default(),
+            private_home,
         }
     }
 
@@ -761,7 +798,37 @@ thread_local! {
 }
 
 fn registration_changed() -> LifecycleError {
-    LifecycleError::Conflict("Session registration changed during teardown.".into())
+    LifecycleError::Conflict(
+        "Session registration or lifecycle changed. Refresh before retrying.".into(),
+    )
+}
+
+// Discovery deduplicates native IDs for display. Lifecycle effects require
+// one unique registration, including after reloading the private table.
+fn checked_registration<'a>(
+    routes: &'a RouteTable,
+    persona: &str,
+) -> Result<Option<&'a VendorRoute>, LifecycleError> {
+    let Some(entry) = routes.get(persona) else {
+        return Ok(None);
+    };
+    if !entry.persona.eq_ignore_ascii_case(persona) {
+        return Err(registration_changed());
+    }
+    if let Some((_, native)) = route_identity(&entry.route)
+        && (native.trim().is_empty()
+            || routes
+                .entries
+                .values()
+                .filter(|other| route_identity(&other.route).is_some_and(|(_, id)| id == native))
+                .count()
+                != 1)
+    {
+        return Err(LifecycleError::Conflict(
+            "Ambiguous native session registration.".into(),
+        ));
+    }
+    Ok(Some(&entry.route))
 }
 
 /// Lock a stable sibling, since Wire publishes routes.json by rename.
@@ -788,18 +855,78 @@ fn lock_standalone_routes(path: &Path) -> io::Result<File> {
     }
 }
 
-fn read_standalone_routes(path: &Path) -> io::Result<RouteTable> {
-    // RouteTable::load silently treats unreadable data as an empty table.
-    // Never rewrite an unrecognized or lossy representation.
+// Wire reads a wrapped table, a flat RouteEntry map or a legacy agent-bus
+// object. Edit only the selected member, retaining even unknown JSON values.
+type RawRoutes = BTreeMap<String, Box<serde_json::value::RawValue>>;
+
+struct PrivateRoutes {
+    table: RouteTable,
+    document: RawRoutes,
+    wrapped: bool,
+}
+
+fn read_standalone_routes(path: &Path) -> io::Result<PrivateRoutes> {
     let raw = match fs::read(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RouteTable::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => b"{}".to_vec(),
         result => result?,
     };
-    let table: RouteTable = serde_json::from_slice(&raw)?;
-    if serde_json::to_value(&table)? != serde_json::from_slice::<serde_json::Value>(&raw)? {
-        return Err(io::Error::other("Unrecognized standalone route table"));
+    let document = serde_json::from_slice(&raw)?;
+    let (table, wrapped) = if let Ok(table) = serde_json::from_slice::<RouteTable>(&raw) {
+        (table, true)
+    } else if let Ok(entries) = serde_json::from_slice::<BTreeMap<String, RouteEntry>>(&raw) {
+        (RouteTable { entries }, false)
+    } else {
+        // Use Wire's legacy parser. It also returns an empty table for
+        // unrecognized files, which must never authorize cleanup.
+        let table = RouteTable::load(Some(path));
+        if table.entries.is_empty() {
+            return Err(io::Error::other("Unrecognized standalone route table"));
+        }
+        (table, false)
+    };
+    Ok(PrivateRoutes {
+        table,
+        document,
+        wrapped,
+    })
+}
+
+impl PrivateRoutes {
+    fn remove(&mut self, persona: &str) -> io::Result<()> {
+        let remove_key = |entries: &mut RawRoutes| {
+            let mut keys = entries.keys().filter(|key| {
+                fl_wire::identity::normalize_persona(key).as_deref() == Some(persona)
+            });
+            let Some(key) = keys.next().cloned().filter(|_| keys.next().is_none()) else {
+                return Err(io::Error::other("Missing or ambiguous route key"));
+            };
+            entries.remove(&key);
+            Ok(())
+        };
+        if self.wrapped {
+            let mut entries = serde_json::from_str(self.document["entries"].get())?;
+            remove_key(&mut entries)?;
+            self.document
+                .insert("entries".into(), serde_json::value::to_raw_value(&entries)?);
+        } else {
+            remove_key(&mut self.document)?;
+        }
+        self.table.entries.remove(persona);
+        Ok(())
     }
-    Ok(table)
+
+    fn publish(&self, path: &Path) -> io::Result<()> {
+        // Keep Wire's private permissions and atomic replacement. Verify its
+        // reader still sees exactly the surviving registrations before rename.
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        serde_json::to_writer(&mut tmp, &self.document)?;
+        tmp.as_file().sync_all()?;
+        if RouteTable::load(Some(tmp.path())).entries != self.table.entries {
+            return Err(io::Error::other("Ambiguous route table after removal"));
+        }
+        tmp.persist(path)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -828,7 +955,7 @@ impl TeardownTarget<'_> {
         // Wire af85c42's daemon and CLI have no conditional unregister.
         // A local lock cannot fence a shared table's publishers.
         let keep_agent = shared || registered || self.selected.is_some();
-        if !self.files.standalone {
+        let Some(home) = &self.files.private_home else {
             if needs_removal {
                 return Err(LifecycleError::Conflict(format!(
                     "Cannot safely unregister `{persona}` from shared Wire routes. Stop the session and unregister its route in Wire, then retry teardown."
@@ -838,13 +965,7 @@ impl TeardownTarget<'_> {
                 keep_agent,
                 _guard: None,
             });
-        }
-        let passive = self.files.passive.get(persona);
-        if needs_removal && passive.is_some_and(owns) {
-            return Err(LifecycleError::Conflict(format!(
-                "Passive discovery would restore `{persona}`. Stop advertising the session in the vendor's session index, then retry teardown."
-            )));
-        }
+        };
         #[cfg(test)]
         if let Some(replace) = BEFORE_ROUTE_WRITE.with(|slot| slot.take()) {
             replace();
@@ -856,7 +977,14 @@ impl TeardownTarget<'_> {
         let mut latest = read_standalone_routes(path).map_err(|e| {
             LifecycleError::Conflict(format!("Cannot read standalone route table: {e}"))
         })?;
-        if latest.get(persona) != original.get(persona) {
+        if latest.table.get(persona) != original.get(persona) {
+            return Err(registration_changed());
+        }
+        // Recompute both the current view and what Wire would discover
+        // without this registration while holding the publication lock.
+        let mut effective = latest.table.clone();
+        effective.discover_routes(Some(home), stamp::now());
+        if checked_registration(&effective, persona)? != self.selected.map(|e| &e.route) {
             return Err(registration_changed());
         }
         if !needs_removal {
@@ -871,9 +999,19 @@ impl TeardownTarget<'_> {
         if saved.persona != selected.persona || saved.route != selected.route {
             return Err(registration_changed());
         }
-        latest.entries.remove(persona);
         latest
-            .save(Some(path))
+            .remove(persona)
+            .map_err(|e| LifecycleError::Conflict(e.to_string()))?;
+        let mut remaining = latest.table.clone();
+        remaining.discover_routes(Some(home), stamp::now());
+        let passive = remaining.get(persona);
+        if passive.is_some_and(owns) {
+            return Err(LifecycleError::Conflict(format!(
+                "Passive discovery would restore `{persona}`. Stop advertising the session in the vendor's session index, then retry teardown."
+            )));
+        }
+        latest
+            .publish(path)
             .map_err(|e| LifecycleError::Store(e.to_string()))?;
         Ok(RouteRemoval {
             keep_agent: shared || passive.is_some(),
@@ -950,6 +1088,7 @@ pub fn spin_up<S: AgentRegistry + StateStore>(
         created_at_ms: previous.as_ref().map_or(now, |r| r.created_at_ms),
         updated_at_ms: now,
         decommission_prepared_at_ms: None,
+        run: Some(SessionRun::new()),
     };
     persist_hosted_session(store, &record, by)?;
 
@@ -1026,6 +1165,9 @@ pub struct SessionTarget {
     /// `session_id`; queues and routes may be keyed by it.
     pub discovered_id: String,
     pub hosted: Option<HostedSessionRecord>,
+    // A direct caller can pass the very same resolved target to both
+    // phases, including when there was no record before preparation.
+    preparation_id: String,
 }
 
 impl SessionTarget {
@@ -1046,6 +1188,7 @@ impl SessionTarget {
     ) -> Result<Self, LifecycleError> {
         let raw = raw_id.trim();
         let (disc_id, disc_persona) = discovered.unwrap_or_else(|| (raw.to_string(), None));
+        let known_persona = disc_persona.is_some();
         // `vendor:persona` ids name their persona even when no record exists.
         let derived = raw.rsplit(':').next().unwrap_or(raw).to_ascii_lowercase();
         let persona_guess = disc_persona
@@ -1053,34 +1196,65 @@ impl SessionTarget {
             .unwrap_or(derived);
         // A native registration identifies the vendor even when the requested
         // ID is bare. Never offer a bare key that can match a sibling vendor.
+        let records = list_hosted_sessions(store)?;
         let hosted = if let Some(vendor) = vendor {
             let qualified = format!("{vendor}:{persona_guess}");
-            let records = list_hosted_sessions(store)?;
             // An adopted record can predate vendor evidence. Its exact ID owns
             // its preparation metadata, but a reassignment must not overwrite it.
             let exact = records.iter().find(|r| r.session_id == disc_id);
-            if exact.is_some_and(|r| {
-                r.persona != persona_guess || (r.vendor != "unknown" && r.vendor != vendor)
+            let selected = exact.or_else(|| records.iter().find(|r| r.session_id == qualified));
+            if records.iter().any(|other| {
+                is_live_hosted(other)
+                    && other.persona == persona_guess
+                    && other.vendor == vendor
+                    && selected.is_none_or(|r| r.session_id != other.session_id)
             }) {
-                return Err(LifecycleError::Conflict(
-                    "Native session belongs to a different persona or vendor.".into(),
-                ));
+                return Err(registration_changed());
             }
-            exact
-                .or_else(|| records.iter().find(|r| r.session_id == qualified))
-                .cloned()
+            selected
         } else if split_vendor_id(raw).is_some() {
-            find_hosted_session(store, &[raw, &disc_id])?
+            hosted_match(&records, &[raw, &disc_id])
         } else {
-            find_hosted_session(store, &[raw, &disc_id, &persona_guess])?
+            hosted_match(&records, &[raw, &disc_id, &persona_guess])
         };
+        // A repeat by native ID must survive removal of the route. A
+        // conflicting persona, qualified record or second run is ambiguous.
+        let mut native = records
+            .iter()
+            .filter(|r| r.run.as_ref().and_then(|run| run.native_id.as_deref()) == Some(&disc_id));
+        let pinned = native.next();
+        if native.next().is_some()
+            || hosted
+                .zip(pinned)
+                .is_some_and(|(a, b)| a.session_id != b.session_id)
+        {
+            return Err(registration_changed());
+        }
+        let hosted = hosted.or(pinned).cloned();
+        if hosted.as_ref().is_some_and(|r| {
+            (known_persona && r.persona != persona_guess)
+                || vendor.is_some_and(|v| r.vendor != v && !inferred_vendor(r))
+        }) {
+            return Err(LifecycleError::Conflict(
+                "Native session belongs to a different persona or vendor.".into(),
+            ));
+        }
+        let preparation_id = uuid::Uuid::now_v7().to_string();
         Ok(match hosted {
             Some(rec) => Self {
                 raw_id: raw.to_string(),
                 session_id: rec.session_id.clone(),
                 persona: rec.persona.clone(),
-                discovered_id: disc_id,
+                discovered_id: if disc_id == raw
+                    && split_vendor_id(raw).is_some()
+                    && split_vendor_id(&rec.session_id).is_none()
+                {
+                    rec.session_id.clone()
+                } else {
+                    disc_id
+                },
                 hosted: Some(rec),
+                preparation_id,
             },
             None => {
                 // Reject a guess no agent can have, before anything looks it up or acts on it.
@@ -1095,6 +1269,7 @@ impl SessionTarget {
                     persona: persona_guess,
                     discovered_id: disc_id,
                     hosted: None,
+                    preparation_id,
                 }
             }
         })
@@ -1113,8 +1288,10 @@ impl SessionTarget {
             if self.session_id == self.discovered_id {
                 return true;
             }
+        } else if self.session_id != self.discovered_id {
+            return false;
         }
-        route_identity(route).is_some_and(|(_, id)| id == self.discovered_id)
+        route_identity(route).is_some_and(|(_, id)| !id.is_empty() && id == self.discovered_id)
     }
 
     /// Distinct ids that can key this session in a queue or route table.
@@ -1154,12 +1331,40 @@ impl SessionTarget {
     fn owns_route(&self, route: &VendorRoute, shared: bool) -> bool {
         self.matches_route(route) && !(shared && matches!(route, VendorRoute::Webhook { .. }))
     }
+
+    fn prepared_by(&self, record: &HostedSessionRecord) -> bool {
+        record.session_id == self.session_id
+            && record.persona == self.persona
+            && record.run.as_ref().is_some_and(|run| {
+                self.hosted
+                    .as_ref()
+                    .and_then(|old| old.run.as_ref())
+                    .is_none_or(|old| old.id == run.id)
+                    && run
+                        .preparation
+                        .as_ref()
+                        .is_some_and(|p| p.id == self.preparation_id)
+            })
+    }
 }
 
 /// Vendor named by the leading segment of a session id (`claude:ada`, `muse-<uuid>`), if known.
 fn vendor_of_session_id(session_id: &str) -> Option<&'static str> {
     let head = session_id.split([':', '-']).next().unwrap_or_default();
     SPIN_UP_VENDORS.iter().copied().find(|v| *v == head)
+}
+
+// Only the old adoption writer inferred a vendor from an opaque native
+// prefix. Never reinterpret an explicit vendor or a lifecycle-owned runtime.
+fn inferred_vendor(record: &HostedSessionRecord) -> bool {
+    !record.hosted
+        && !record.runtime_spawned
+        && record.tmux_target.is_none()
+        && record.restart_policy == "never"
+        && split_vendor_id(&record.session_id).is_none()
+        && (record.vendor == "unknown"
+            || (record.run.is_none()
+                && vendor_of_session_id(&record.session_id) == Some(record.vendor.as_str())))
 }
 
 /// Project and role for a session: its hosted record, else its agent registration.
@@ -1179,18 +1384,40 @@ fn project_and_role<S: AgentRegistry>(
 fn record_for_target<S: AgentRegistry>(
     store: &S,
     target: &SessionTarget,
+    current: Option<&HostedSessionRecord>,
     route: Option<&VendorRoute>,
 ) -> Result<HostedSessionRecord, LifecycleError> {
     // Native IDs are opaque. A Muse session can be named "codex-one".
     let vendor = route
         .filter(|route| route_identity(route).is_some() && target.matches_route(route))
         .map(crate::session_actions::route_vendor);
-    if let Some(rec) = &target.hosted {
+    if let Some((requested, _)) = split_vendor_id(&target.raw_id)
+        && vendor.is_some_and(|vendor| vendor != requested)
+    {
+        return Err(registration_changed());
+    }
+    if let Some(rec) = current {
         let mut record = rec.clone();
-        if record.vendor == "unknown"
-            && let Some(vendor) = vendor
+        if let Some(vendor) = vendor
+            && record.vendor != vendor
         {
+            if !inferred_vendor(&record)
+                || record.persona != target.persona
+                || !route
+                    .and_then(route_identity)
+                    .is_some_and(|(_, id)| !id.is_empty() && id == record.session_id)
+            {
+                return Err(registration_changed());
+            }
             record.vendor = vendor.into();
+        }
+        if let Some(prepared) = record.run.as_ref().and_then(|run| run.preparation.as_ref())
+            && let Some(route) = route
+            && (target.matches_route(route)
+                || crate::session_actions::route_vendor(route) == record.vendor)
+            && prepared.registration.as_ref() != Some(&registration(route)?)
+        {
+            return Err(registration_changed());
         }
         return Ok(record);
     }
@@ -1220,6 +1447,7 @@ fn record_for_target<S: AgentRegistry>(
         created_at_ms: now,
         updated_at_ms: now,
         decommission_prepared_at_ms: None,
+        run: Some(SessionRun::new()),
     })
 }
 
@@ -1234,16 +1462,16 @@ pub fn prepare_decommission<S: AgentRegistry + StateStore>(
     by: &str,
     caller: Caller,
 ) -> Result<DecommissionResponse, LifecycleError> {
-    // Select the persona's candidate. Prepare checks vendor, native ID and
-    // shared ownership before it pins the registration for dispatch.
-    let route = discover_route(
-        env.home_override,
-        Some(&target.persona),
-        &target.session_id,
-        false,
-    );
-    let prepared = prepare_decommission_pinned(store, target, route.as_ref(), by, caller)?;
-    Ok(prepared.dispatch(env, by))
+    let routes = decommission_routes(env);
+    let prepared = prepare_decommission_pinned(store, target, &routes, by, caller)?;
+    let dispatched = prepared.dispatch(env, by);
+    prepared.finish(store, env, dispatched)
+}
+
+fn decommission_routes(env: &LifecycleEnv<'_>) -> RouteTable {
+    let mut routes = RouteFiles::load(env.home_override).merged();
+    routes.discover_routes(env.home_override, stamp::now());
+    routes
 }
 
 /// Keep vendor transport outside the Hub's store guard. A fresh lookup may
@@ -1251,19 +1479,42 @@ pub fn prepare_decommission<S: AgentRegistry + StateStore>(
 pub(crate) struct PreparedDecommission<'a> {
     target: &'a SessionTarget,
     route: Option<&'a VendorRoute>,
+    observed: Option<&'a VendorRoute>,
+    run: SessionRun,
     prompt: String,
 }
 
 impl PreparedDecommission<'_> {
-    pub(crate) fn dispatch(self, env: &LifecycleEnv<'_>, by: &str) -> DecommissionResponse {
-        let target = self.target;
-        let handshake_dispatched = self.route.is_some_and(|route| {
-            // A hosted record and the route it owns can have different IDs.
-            let native = crate::discovery::route_session_id(&target.persona, route);
-            find_route(env.home_override, Some(&target.persona), &native).as_ref() == Some(route)
+    pub(crate) fn dispatch(&self, env: &LifecycleEnv<'_>, by: &str) -> bool {
+        self.route.is_some_and(|route| {
+            checked_registration(&decommission_routes(env), &self.target.persona)
+                .is_ok_and(|current| current == Some(route))
                 && send_prompt(route, by, &self.prompt)
-        });
-        DecommissionResponse {
+        })
+    }
+
+    /// The Hub holds the store guard from this check through both enqueue
+    /// and publication, regardless of the transport outcome.
+    pub(crate) fn finish<S: StateStore>(
+        self,
+        store: &S,
+        env: &LifecycleEnv<'_>,
+        handshake_dispatched: bool,
+    ) -> Result<DecommissionResponse, LifecycleError> {
+        let target = self.target;
+        let current = find_hosted_session(store, &[&target.session_id])?;
+        if !current.is_some_and(|r| {
+            r.session_id == target.session_id
+                && r.persona == target.persona
+                && r.status == STATUS_DECOMMISSIONING
+                && r.run.as_ref() == Some(&self.run)
+        }) || checked_registration(&decommission_routes(env), &target.persona)? != self.observed
+        {
+            return Err(LifecycleError::Conflict(
+                "Session changed during prepare. Refresh before retrying.".into(),
+            ));
+        }
+        Ok(DecommissionResponse {
             session_id: target.session_id.clone(),
             persona: Some(target.persona.clone()),
             mode: DecommissionMode::Prepare,
@@ -1272,14 +1523,14 @@ impl PreparedDecommission<'_> {
             unregistered: false,
             runtime_stopped: false,
             prompt: Some(self.prompt),
-        }
+        })
     }
 }
 
 pub(crate) fn prepare_decommission_pinned<'a, S: AgentRegistry + StateStore>(
     store: &S,
     target: &'a SessionTarget,
-    route: Option<&'a VendorRoute>,
+    routes: &'a RouteTable,
     by: &str,
     caller: Caller,
 ) -> Result<PreparedDecommission<'a>, LifecycleError> {
@@ -1310,16 +1561,31 @@ pub(crate) fn prepare_decommission_pinned<'a, S: AgentRegistry + StateStore>(
         &project,
         &reforge_role_label(&agent_role_from_label(&role)),
     );
-    let shared = list_hosted_sessions(store)?.iter().any(|other| {
+    let records = list_hosted_sessions(store)?;
+    let current = records.iter().find(|r| r.session_id == target.session_id);
+    if current != target.hosted.as_ref() {
+        return Err(registration_changed());
+    }
+    let shared = records.iter().any(|other| {
         other.session_id != target.session_id
             && other.persona == target.persona
             && is_live_hosted(other)
     });
-    target.ensure_unambiguous(shared, route)?;
-    let route = route.filter(|route| target.owns_route(route, shared));
+    let observed = checked_registration(routes, &target.persona)?;
+    target.ensure_unambiguous(shared, observed)?;
+    let route = observed.filter(|route| target.owns_route(route, shared));
 
     let now = now_ms();
-    let mut record = record_for_target(store, target, route)?;
+    let mut record = record_for_target(store, target, current, route)?;
+    let run = record.run.get_or_insert_with(SessionRun::new);
+    if let Some((_, native)) = route.and_then(route_identity) {
+        run.native_id = Some(native.to_owned());
+    }
+    run.preparation = Some(Preparation {
+        id: target.preparation_id.clone(),
+        registration: route.map(registration).transpose()?,
+    });
+    let run = run.clone();
     record.status = STATUS_DECOMMISSIONING.to_string();
     record.decommission_prepared_at_ms = Some(now);
     record.updated_at_ms = now;
@@ -1328,6 +1594,8 @@ pub(crate) fn prepare_decommission_pinned<'a, S: AgentRegistry + StateStore>(
     Ok(PreparedDecommission {
         target,
         route,
+        observed,
+        run,
         prompt,
     })
 }
@@ -1473,6 +1741,14 @@ pub(crate) fn teardown_session_pinned<S: AgentRegistry + StateStore>(
     // Direct callers can reuse the very same SessionTarget. The durable
     // record, not a newly discovered route for its name, closes a generation.
     if let Some(done) = current.filter(|r| is_decommissioned(r)) {
+        let old_run = target.hosted.as_ref().and_then(|r| r.run.as_ref());
+        if let Some(run) = &done.run
+            && !target.prepared_by(done)
+            && (old_run.is_some_and(|old| old.id != run.id)
+                || old_run.and_then(|old| old.preparation.as_ref()) != run.preparation.as_ref())
+        {
+            return Err(registration_changed());
+        }
         require_owner_for_unmanaged(
             store,
             caller,
@@ -1500,25 +1776,25 @@ pub(crate) fn teardown_session_pinned<S: AgentRegistry + StateStore>(
             status: done.status.clone(),
             handshake_dispatched: false,
             unregistered: !active && !registered,
-            runtime_stopped: !done.runtime_spawned,
+            runtime_stopped: done
+                .run
+                .as_ref()
+                .and_then(|run| run.runtime_stopped)
+                .unwrap_or(!done.runtime_spawned),
             prompt: None,
         });
     }
-    let mut record = record_for_target(store, target, pinned.selected.map(|entry| &entry.route))?;
-    if current != target.hosted.as_ref() {
-        // The public two-phase caller can pass the original target twice.
-        // Carry forward prepare's metadata, but never adopt a new live run.
-        let Some(prepared) = current.filter(|r| {
-            r.status == STATUS_DECOMMISSIONING
-                && r.persona == target.persona
-                && target.hosted.as_ref().map_or(!r.hosted, |old| {
-                    is_live_hosted(old) && old.created_at_ms == r.created_at_ms
-                })
-        }) else {
-            return Err(registration_changed());
-        };
-        record = prepared.clone();
+    if current != target.hosted.as_ref()
+        && !current.is_some_and(|r| r.status == STATUS_DECOMMISSIONING && target.prepared_by(r))
+    {
+        return Err(registration_changed());
     }
+    let mut record = record_for_target(
+        store,
+        target,
+        current,
+        pinned.selected.map(|entry| &entry.route),
+    )?;
     // The tmux session name is the capitalised persona, so `claude:ada` and `codex:ada` share
     // session `Ada`. Killing it would end the other, still-live session.
     let others: Vec<_> = records
@@ -1527,6 +1803,14 @@ pub(crate) fn teardown_session_pinned<S: AgentRegistry + StateStore>(
         .collect();
     let shared_persona = others.iter().any(|r| r.persona == target.persona);
     target.ensure_unambiguous(shared_persona, pinned.selected.map(|entry| &entry.route))?;
+    let run = record.run.get_or_insert_with(SessionRun::new);
+    if let Some((_, id)) = pinned
+        .selected
+        .filter(|e| target.owns_route(&e.route, shared_persona))
+        .and_then(|e| route_identity(&e.route))
+    {
+        run.native_id = Some(id.to_owned());
+    }
     let sharing: Vec<HostedSessionRecord> = match record.tmux_target.as_deref() {
         Some(tmux_target) => others
             .into_iter()
@@ -1594,6 +1878,7 @@ pub(crate) fn teardown_session_pinned<S: AgentRegistry + StateStore>(
     }
 
     record.status = STATUS_DECOMMISSIONED.to_string();
+    run.runtime_stopped = Some(runtime_stopped);
     record.updated_at_ms = record.updated_at_ms.max(now_ms());
     persist_hosted_session(store, &record, by)?;
 
@@ -1643,6 +1928,7 @@ pub fn restart_hosted_session<S: StateStore>(
         deliver_prompt(env, &record.persona, &record.session_id, by, &prompt);
     record.restart_count += 1;
     record.status = STATUS_RUNNING.to_string();
+    record.run = Some(SessionRun::new());
     record.decommission_prepared_at_ms = None;
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
@@ -2252,7 +2538,7 @@ mod tests {
         table.save(Some(&path)).unwrap();
         let before = fs::read(&path).unwrap();
         let target = SessionTarget::resolve(&store, "codex:ada", None).unwrap();
-        let files = RouteFiles::from_paths(vec![path.clone()], false);
+        let files = RouteFiles::from_paths(vec![path.clone()], None);
         let err = teardown_session_pinned(
             &store,
             &env,
@@ -2274,6 +2560,59 @@ mod tests {
             AgentStatus::Active
         );
         assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn teardown_preserves_private_wire_formats_and_unrelated_fields() {
+        use serde_json::{Value, json};
+
+        let mut routes = RouteTable::default();
+        for (persona, id) in [("ada", "one"), ("bob", "two")] {
+            routes.upsert(
+                persona,
+                VendorRoute::Codex {
+                    thread_id: id.into(),
+                    cwd: None,
+                },
+                At::from_unix_millis(1),
+            );
+        }
+        let mut flat = json!(routes.entries);
+        flat["bob"]["future"] = json!({"enabled": false});
+        flat["bob"]["route"]["extra"] = json!([null, 23]);
+        let wrapped = json!({"entries": flat, "metadata": {"version": 17}});
+        let legacy = json!({
+            "Ada": {"vendor":"codex", "session_id":"one"},
+            "bob": {"vendor":"codex", "thread_id":"two", "extra":[null, 23]},
+            "other": {"unrecognized":true}
+        });
+        for (mut raw, key) in [(flat, "ada"), (legacy, "Ada"), (wrapped, "ada")] {
+            let home = TempDir::new().unwrap();
+            let path = home.path().join(".cache/agent-bus/routes.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, raw.to_string()).unwrap();
+            let original = RouteTable::load(Some(&path));
+            assert!(original.get("ada").is_some());
+            let store = MemStore::default();
+            let target = SessionTarget::resolve(&store, "codex:ada", None).unwrap();
+            let out =
+                teardown_session(&store, &env(&home), &target, "owner", Caller::Owner, |_| {})
+                    .unwrap();
+            assert!(out.unregistered);
+            let map = if raw.get("entries").is_some() {
+                &mut raw["entries"]
+            } else {
+                &mut raw
+            };
+            map.as_object_mut().unwrap().remove(key).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+                raw
+            );
+            let after = RouteTable::load(Some(&path));
+            assert_eq!(after.get("bob"), original.get("bob"));
+            assert!(after.get("ada").is_none());
+        }
     }
 
     #[test]
@@ -2420,6 +2759,66 @@ mod tests {
     }
 
     #[test]
+    fn teardown_only_accepts_the_public_target_that_prepared_an_adoption() {
+        let home = TempDir::new().unwrap();
+        let store = MemStore::default();
+        let env = env(&home);
+        register_spun_up_agent(
+            &store,
+            &req("ada", "assistant", "muse").validate().unwrap(),
+            "owner",
+        )
+        .unwrap();
+        let resolve = || {
+            SessionTarget::resolve(&store, "one", Some(("one".into(), Some("ada".into())))).unwrap()
+        };
+        let stale = resolve();
+        let target = resolve();
+        prepare_decommission(&store, &env, &target, "owner", Caller::Owner).unwrap();
+        let reassigned =
+            SessionTarget::resolve(&store, "one", Some(("one".into(), Some("bob".into()))))
+                .unwrap_err();
+        assert_eq!(reassigned.status(), 409);
+        let err = teardown_session(&store, &env, &stale, "owner", Caller::Owner, |_| {
+            panic!("cleared another preparation")
+        })
+        .unwrap_err();
+        assert_eq!(err.status(), 409);
+        teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
+    }
+
+    #[test]
+    fn teardown_rejects_a_public_target_from_an_earlier_preparation_of_the_same_run() {
+        let home = TempDir::new().unwrap();
+        let store = MemStore::default();
+        let env = env(&home);
+        spin_up(
+            &store,
+            &env,
+            &req("ada", "assistant", "muse"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let resolve = || SessionTarget::resolve(&store, "muse:ada", None).unwrap();
+        let first = resolve();
+        prepare_decommission(&store, &env, &first, "owner", Caller::Owner).unwrap();
+        let second = resolve();
+        prepare_decommission(&store, &env, &second, "owner", Caller::Owner).unwrap();
+        let err = teardown_session(&store, &env, &first, "owner", Caller::Owner, |_| {
+            panic!("cleared new preparation")
+        })
+        .unwrap_err();
+        assert_eq!(err.status(), 409);
+        teardown_session(&store, &env, &second, "owner", Caller::Owner, |_| {}).unwrap();
+        let err = teardown_session(&store, &env, &first, "owner", Caller::Owner, |_| {
+            panic!("repeated cleanup")
+        })
+        .unwrap_err();
+        assert_eq!(err.status(), 409);
+    }
+
+    #[test]
     fn teardown_repeating_an_old_qualified_target_never_adopts_a_replacement() {
         let home = TempDir::new().unwrap();
         let store = MemStore::default();
@@ -2489,6 +2888,25 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.status(), 409);
+        let replacement = SessionTarget::resolve(&store, "codex:ada", None).unwrap();
+        crate::api::stub_prompt_transport(Ok(()));
+        prepare_decommission(&store, &env, &replacement, "owner", Caller::Owner).unwrap();
+        let prepared = find_hosted_session(&store, &["codex:ada"]).unwrap();
+        let err = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+            panic!("cleared prepared replacement")
+        })
+        .unwrap_err();
+        assert_eq!(err.status(), 409);
+        assert_eq!(
+            prepare_decommission(&store, &env, &target, "owner", Caller::Owner)
+                .unwrap_err()
+                .status(),
+            409
+        );
+        assert_eq!(
+            find_hosted_session(&store, &["codex:ada"]).unwrap(),
+            prepared
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
@@ -2513,7 +2931,7 @@ mod tests {
         );
         let store = MemStore::default();
         let target = SessionTarget::resolve(&store, "codex:ada", None).unwrap();
-        let files = RouteFiles::from_paths(vec![current.clone(), legacy.clone()], false);
+        let files = RouteFiles::from_paths(vec![current.clone(), legacy.clone()], None);
         let merged = files.merged();
         let torn = teardown_session_pinned(
             &store,
@@ -3202,6 +3620,7 @@ mod tests {
             persona: "ada".into(),
             discovered_id: "claude:ada".into(),
             hosted: None,
+            preparation_id: String::new(),
         };
         assert_eq!(target.keys(), vec!["claude:ada", "ada"]);
     }
@@ -3239,6 +3658,7 @@ mod tests {
             persona: "bad name".into(),
             discovered_id: "claude:Bad Name".into(),
             hosted: None,
+            preparation_id: String::new(),
         };
         let mut cleared = Vec::new();
         let err = teardown_session(&store, &env, &target, "owner", Caller::Owner, |k| {
@@ -3355,6 +3775,11 @@ mod tests {
         assert!(!out.runtime_stopped, "the shared session is still running");
         // Ownership moved to the surviving session, which stops it in its turn.
         assert!(!spawned("claude:ada") && spawned("codex:ada"));
+        let repeated = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+            panic!("repeated cleanup")
+        })
+        .unwrap();
+        assert!(!repeated.runtime_stopped);
         assert_eq!(
             find_hosted_session(&store, &["codex:ada"])
                 .unwrap()
@@ -3474,6 +3899,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             decommission_prepared_at_ms: None,
+            run: None,
         }
     }
 

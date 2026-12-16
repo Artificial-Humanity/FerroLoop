@@ -518,6 +518,16 @@ struct AcceptedPrompt {
     dispatched_at_ms: i64,
 }
 
+impl AcceptedPrompt {
+    fn matches_registration(&self, target: &PromptTarget, allow_unpinned: bool) -> bool {
+        self.registration
+            .as_ref()
+            .map_or(allow_unpinned, |(persona, route)| {
+                target.persona.as_ref() == Some(persona) && target.route.as_ref() == Some(route)
+            })
+    }
+}
+
 #[derive(Debug, Default)]
 struct PromptQueueState {
     active_sends: BTreeSet<String>,
@@ -777,13 +787,7 @@ impl HubState {
         guard.in_flight.retain(|key, marker| {
             if key.matches(target)
                 && let Some(accepted) = &marker.accepted
-                && accepted
-                    .registration
-                    .as_ref()
-                    .map_or(unique, |(persona, route)| {
-                        target.persona.as_ref() == Some(persona)
-                            && target.route.as_ref() == Some(route)
-                    })
+                && accepted.matches_registration(target, unique)
             {
                 marker.accepted = None;
             }
@@ -969,7 +973,7 @@ impl HubState {
     }
 
     fn clear_prompt_queue(&self, target: &PromptTarget) {
-        self.clear_pending_prompts(|row| target.includes(row), |key| key.matches(target));
+        self.clear_pending_prompts(|row| target.includes(row), |key, _| key.matches(target));
     }
 
     // A replacement can reuse a native ID, including on a different pane.
@@ -981,7 +985,9 @@ impl HubState {
                     && (row.admitted_as.is_none()
                         || (row.persona == target.persona && row.route == target.route))
             },
-            |key| key.matches(target),
+            |key, accepted| {
+                key.matches(target) && accepted.matches_registration(target, !key.resolved)
+            },
         );
     }
 
@@ -990,14 +996,16 @@ impl HubState {
     fn clear_legacy_prompt_queue(&self, persona: &str) {
         self.clear_pending_prompts(
             |row| row.admitted_as.is_none() && row.session_id == persona,
-            |key| !key.resolved && key.session_id == persona,
+            |key, accepted| {
+                !key.resolved && accepted.registration.is_none() && key.session_id == persona
+            },
         );
     }
 
     fn clear_pending_prompts(
         &self,
         includes: impl Fn(&QueuedOperatorPrompt) -> bool,
-        matches: impl Fn(&InFlightKey) -> bool,
+        matches: impl Fn(&InFlightKey, &AcceptedPrompt) -> bool,
     ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         for queue in guard.queues.values_mut() {
@@ -1005,7 +1013,11 @@ impl HubState {
                 .retain(|row| row.delivery_state != QueuedDeliveryState::Pending || !includes(row));
         }
         guard.in_flight.retain(|key, marker| {
-            if !matches(key) {
+            if !marker
+                .accepted
+                .as_ref()
+                .is_some_and(|accepted| matches(key, accepted))
+            {
                 return true;
             }
             marker.accepted = None;
@@ -1125,7 +1137,17 @@ impl HubState {
 
     /// Record an in-flight prompt from turns already read. Does not touch the store.
     pub fn mark_session_in_flight_from_turns(&self, session_key: &str, turns: &[TranscriptTurn]) {
-        self.record_prompt_dispatch(&PromptTarget::unresolved(session_key), turns, false);
+        // Keep this public helper's physical key for clear_session_in_flight,
+        // but remember the registration that accepted the turn.
+        let mut target = api::resolve_prompt_target(self, &Default::default(), session_key);
+        if let (Some(view), Some(persona)) = (&target.discovery, &target.persona)
+            && !view.unique_native_id(persona, &target.canonical)
+        {
+            target.route = None;
+        }
+        target.canonical = session_key.into();
+        target.discovery = None;
+        self.record_prompt_dispatch(&target, turns, false);
     }
 
     fn record_prompt_dispatch(
@@ -3459,6 +3481,9 @@ mod tests {
                 .is_none()
         );
         assert!(lifecycle::find_route(Some(tmp.path()), Some("ada"), "one").is_none());
+        // With the route gone, a repeat by native ID must still report this run.
+        let repeated = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(repeated.json_value().unwrap(), out);
         let path = tmp.path().join(".cache/agent-bus/routes.json");
         assert!(
             fl_wire::identity::RouteTable::load(Some(&path))
@@ -3545,6 +3570,215 @@ mod tests {
             assert_eq!(record.vendor, "muse");
             assert!(record.decommission_prepared_at_ms.is_some());
         }
+    }
+
+    #[test]
+    fn queue_teardown_qualifies_one_adopted_native_registration() {
+        for (prepare, teardown) in [("one", "muse:ada"), ("muse:ada", "one")] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            register_resident(
+                &state,
+                "ada",
+                fl_core::agent::AgentRole::Assistant,
+                "FerroLoop",
+            );
+            install_route(tmp.path(), "ada", muse_route("one", None));
+            api::stub_prompt_transport(Ok(()));
+            let prepared = decommission_as(&state, OWNER, prepare, "prepare");
+            assert_eq!(prepared.status, 200);
+            queue_fixture(&state, "one");
+            let torn = decommission_as(&state, OWNER, teardown, "teardown");
+            assert_eq!(torn.status, 200, "{}", error_text(&torn));
+            assert_eq!(torn.json_value().unwrap()["session_id"], "one");
+            assert!(state.session_queue("one").is_empty());
+            assert!(lifecycle::find_route(Some(tmp.path()), Some("ada"), "one").is_none());
+            assert_eq!(
+                lifecycle::list_hosted_sessions(&*state.open_store().unwrap())
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn queue_teardown_never_breaks_a_native_registration_tie_by_order() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        for name in ["ada", "bob"] {
+            install_route(tmp.path(), name, muse_route("one", Some(name)));
+        }
+        let path = tmp.path().join(".cache/agent-bus/routes.json");
+        let before = fs::read(&path).unwrap();
+        for id in ["one", "muse:ada"] {
+            assert_eq!(decommission_as(&state, OWNER, id, "teardown").status, 409);
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn queue_teardown_reconciles_only_the_inferred_vendor_of_a_legacy_adoption() {
+        for (vendor, hosted, key, expected) in [
+            ("codex", false, "codex-one", 200),
+            ("codex", false, "muse:ada", 200),
+            ("codex", false, "codex:ada", 409),
+            ("claude", false, "codex-one", 409),
+            ("codex", true, "codex-one", 409),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            install_route(tmp.path(), "ada", muse_route("codex-one", None));
+            let record = serde_json::from_value(json!({
+                "session_id": "codex-one", "persona": "ada", "project":"FerroLoop",
+                "role":"assistant", "vendor":vendor, "node_id":"ai-lab-0", "hosted":hosted,
+                "status":"decommissioning", "restart_policy":"never", "restart_count":0,
+                "hydration_dispatched":false, "runtime_spawned":false,
+                "created_at_ms":1, "updated_at_ms":2, "decommission_prepared_at_ms":2
+            }))
+            .unwrap();
+            lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &record, "owner")
+                .unwrap();
+            let pending = queue_fixture(&state, "codex-one");
+            let torn = decommission_as(&state, OWNER, key, "teardown");
+            assert_eq!(torn.status, expected, "{}", error_text(&torn));
+            let after =
+                lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["codex-one"])
+                    .unwrap()
+                    .unwrap();
+            if expected == 200 {
+                assert_eq!(after.vendor, "muse");
+                assert_eq!(after.decommission_prepared_at_ms, Some(2));
+                assert!(state.session_queue("codex-one").is_empty());
+            } else {
+                assert_eq!(after, record);
+                assert_eq!(state.session_queue("codex-one"), [pending]);
+            }
+        }
+    }
+
+    #[test]
+    fn queue_teardown_publishes_and_removes_fallback_on_the_prepared_native_id() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!("muse");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        install_route(tmp.path(), "ada", muse_route("one", Some("pane")));
+        let mut frames = state.subscribe();
+        api::stub_prompt_transport(Err("offline".into()));
+        let prepared = decommission_as(&state, OWNER, "muse:ada", "prepare");
+        assert_eq!(prepared.status, 200);
+        let pending = state.session_queue("one");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].route.as_deref(),
+            Some(&muse_route("one", Some("pane")))
+        );
+        let event = frames.try_recv().unwrap();
+        assert_eq!(event.event, "queue_updated");
+        assert_eq!(event.data["session_id"], "one");
+        assert_eq!(
+            decommission_as(&state, OWNER, "one", "teardown").status,
+            200
+        );
+        assert!(state.session_queue("one").is_empty());
+    }
+
+    #[test]
+    fn queue_teardown_cannot_follow_a_new_registration_between_phases() {
+        for successor in ["one", "two"] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut body = spin_up_body("ada");
+            body["vendor"] = json!("muse");
+            assert_eq!(spin_up(&state, &body).status, 200);
+            install_route(tmp.path(), "ada", muse_route("one", Some("old")));
+            api::stub_prompt_transport(Ok(()));
+            assert_eq!(decommission_as(&state, OWNER, "one", "prepare").status, 200);
+            install_route(tmp.path(), "ada", muse_route(successor, Some("new")));
+            let pending = queue_fixture(&state, "ada");
+            let torn = decommission_as(&state, OWNER, "muse:ada", "teardown");
+            assert_eq!(torn.status, 409);
+            assert_eq!(state.session_queue(successor), [pending]);
+            assert_eq!(
+                lifecycle::find_route(Some(tmp.path()), Some("ada"), successor),
+                Some(muse_route(successor, Some("new")))
+            );
+        }
+    }
+
+    #[test]
+    fn queue_teardown_late_prepare_never_publishes_for_another_generation() {
+        for (success, respin) in [(true, false), (false, true), (true, true)] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+            install_route(
+                tmp.path(),
+                "ada",
+                webhook_route(&tmp.path().join("ada.sock")),
+            );
+            let mut frames = state.subscribe();
+            let hub = state.clone();
+            api::stub_prompt_transport_with(move || {
+                assert!(hub.store_lock.try_lock().is_ok());
+                assert_eq!(
+                    decommission_as(&hub, OWNER, "claude:ada", "teardown").status,
+                    200
+                );
+                if respin {
+                    assert_eq!(spin_up(&hub, &spin_up_body("ada")).status, 200);
+                    assert_eq!(
+                        decommission_as(&hub, OWNER, "claude:ada", "prepare").status,
+                        200
+                    );
+                }
+                if success {
+                    Ok(())
+                } else {
+                    Err("transport closed".into())
+                }
+            });
+            let late = decommission_as(&state, OWNER, "claude:ada", "prepare");
+            let mut publications = Vec::new();
+            while let Ok(frame) = frames.try_recv() {
+                if frame.event == "session.decommission" || frame.event == "queue_updated" {
+                    publications.push(frame.event);
+                }
+            }
+            assert_eq!(
+                publications.len(),
+                if respin { 3 } else { 1 },
+                "{publications:?}"
+            );
+            assert_eq!(state.session_queue("claude:ada").len(), usize::from(respin));
+            assert_eq!(late.status, 409);
+        }
+    }
+
+    #[test]
+    fn queue_teardown_same_run_reprepare_supersedes_a_late_failure() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        install_route(
+            tmp.path(),
+            "ada",
+            webhook_route(&tmp.path().join("ada.sock")),
+        );
+        let hub = state.clone();
+        api::stub_prompt_transport_with(move || {
+            api::stub_prompt_transport(Ok(()));
+            assert_eq!(
+                decommission_as(&hub, OWNER, "claude:ada", "prepare").status,
+                200
+            );
+            Err("transport closed".into())
+        });
+        let late = decommission_as(&state, OWNER, "claude:ada", "prepare");
+        assert_eq!(late.status, 409);
+        assert!(state.session_queue("claude:ada").is_empty());
     }
 
     #[test]
@@ -3759,6 +3993,39 @@ mod tests {
     }
 
     #[test]
+    fn queue_teardown_rechecks_passive_discovery_after_lock_acquisition() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "one".into(),
+                cwd: None,
+            },
+        );
+        let pending = queue_fixture(&state, "one");
+        let path = tmp.path().join(".cache/agent-bus/routes.json");
+        let before = fs::read(&path).unwrap();
+        let dir = tmp.path().join(".codex");
+        lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(
+                    dir.join("session_index.jsonl"),
+                    r#"{"id":"one","persona":"ada","updated_at":"2026-10-29T01:39:41Z"}"#,
+                )
+                .unwrap();
+            })));
+        });
+        let torn = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(torn.status, 409);
+        assert!(error_text(&torn).contains("discovery"));
+        assert_eq!(state.session_queue("one"), [pending]);
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
     fn queue_teardown_preserves_wire_publication_after_validation() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -3800,6 +4067,9 @@ mod tests {
             slot.replace(Some(Box::new(move || {
                 install_route(&home, "ada", muse_route("one", Some("new-pane")));
                 queue_fixture(&concurrent, "ada");
+                let replacement =
+                    api::resolve_prompt_target(&concurrent, &Default::default(), "ada");
+                concurrent.record_prompt_dispatch(&replacement, &[], false);
                 install_route(&home, "ada", muse_route("one", Some("old-pane")));
             })));
         });
@@ -3807,6 +4077,7 @@ mod tests {
         assert_eq!(torn.status, 200, "{}", error_text(&torn));
         let pending = state.session_queue("one");
         assert_eq!(pending.len(), 1);
+        assert!(state.is_session_busy_from_turns("one", &[]));
         assert_eq!(
             pending[0].route.as_deref(),
             Some(&muse_route("one", Some("new-pane")))
