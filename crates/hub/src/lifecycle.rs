@@ -149,10 +149,11 @@ const MAX_FIELD_LEN: usize = 128;
 pub const STATUS_RUNNING: &str = "running";
 pub const STATUS_DECOMMISSIONING: &str = "decommissioning";
 pub const STATUS_DECOMMISSIONED: &str = "decommissioned";
-/// The tmux window was confirmed gone twice, with no route of this vendor.
-/// Not decommissioned: the agent stays, and nothing is tombstoned or killed.
+/// No confirmed live runtime. The agent stays, and nothing is tombstoned or killed.
 pub const STATUS_STOPPED: &str = "stopped";
 
+/// Keep probing an inconclusive restart without admitting an automatic launch.
+const STOP_REASON_RESTART_UNCONFIRMED: &str = "restart_unconfirmed";
 pub const STOP_REASON_RUNTIME_GONE: &str = "runtime_gone";
 pub const STOP_REASON_CLEAN_EXIT: &str = "clean_exit";
 pub const STOP_REASON_STARTUP_BLOCKED: &str = "startup_blocked";
@@ -894,6 +895,10 @@ pub trait SessionRuntime: std::fmt::Debug {
     /// `true` when `unit` runs and is the one `hosted_id` started: for a window unit, a window of
     /// that name carrying the mark `hosted_id`; for a session unit, as [`Self::exists`].
     fn owns(&self, unit: &str, hosted_id: &str) -> bool;
+    /// A failed Muse mark lookup cannot revoke an earlier spawn on restart.
+    fn muse_window_ownership(&self, unit: &str, hosted_id: &str) -> Option<bool> {
+        Some(self.owns(unit, hosted_id))
+    }
     /// Root OS PID recorded by the runtime for `unit` (when known).
     fn recorded_pid(&self, _unit: &str, _hosted_id: &str) -> Option<u32> {
         None
@@ -3240,6 +3245,13 @@ impl SessionRuntime for HostRuntime {
             })
     }
 
+    fn muse_window_ownership(&self, unit: &str, hosted_id: &str) -> Option<bool> {
+        if use_legacy_tmux_fallback() {
+            return TmuxRuntime.muse_window_ownership(unit, hosted_id);
+        }
+        Some(self.owns(unit, hosted_id))
+    }
+
     fn recorded_pid(&self, unit: &str, hosted_id: &str) -> Option<u32> {
         if use_legacy_tmux_fallback() {
             return TmuxRuntime.recorded_pid(unit, hosted_id);
@@ -3444,6 +3456,23 @@ impl SessionRuntime for TmuxRuntime {
 
     fn owns(&self, unit: &str, hosted_id: &str) -> bool {
         tmux_unit_owned(unit, hosted_id)
+    }
+
+    fn muse_window_ownership(&self, unit: &str, hosted_id: &str) -> Option<bool> {
+        let (session, window) = unit.split_once(':')?;
+        // Query the marks directly. A failed has-session is also inconclusive.
+        let out = list_window_marks(session)?;
+        let mut owned = None;
+        for line in out.lines() {
+            let listed = parse_window_line(line)?;
+            if listed.name == window {
+                if owned.is_some() || !is_window_id(&listed.id) {
+                    return None;
+                }
+                owned = Some(!hosted_id.is_empty() && listed.mark == hosted_id);
+            }
+        }
+        owned
     }
 
     fn recorded_pid(&self, unit: &str, hosted_id: &str) -> Option<u32> {
@@ -4904,7 +4933,7 @@ pub struct HostedSessionRecord {
     pub node_id: String,
     pub hosted: bool,
     /// `running`, `decommissioning`, `decommissioned`, or `stopped`.
-    /// `stopped` means the tmux window was confirmed gone; the agent stays.
+    /// `stopped` includes an unconfirmed restart pending another runtime probe.
     pub status: String,
     /// A live seat awaiting operator action or overdue startup hydration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6731,7 +6760,7 @@ fn spawn_tmux_runtime(
     record_identity: bool,
 ) -> Option<RuntimeSpawn> {
     if session == MUSE_SESSION {
-        return spawn_muse_window(window, cwd, launch, hosted_id, record_identity);
+        return spawn_muse_window(window, cwd, launch, hosted_id);
     }
     let mut args = tmux_new_session_args_with_hosted_id(session, window, cwd, launch, hosted_id);
     if !record_identity {
@@ -6802,16 +6831,15 @@ fn rollback_tmux_window(
 /// belongs to whoever started it, such as `muse-sessions`; it is left alone) or when tmux does
 /// not answer about the windows.
 ///
-/// The new window's id is read back (`-P -F '#{window_id}'`) and the window is marked
+/// The new window's ID and pane PID are read back together and the window is marked
 /// ([`HOSTED_MARK`]) with `hosted_id` at once, by that id: the mark is what later tells our
-/// window from one of the same name that someone else opens. A failed mark removes
-/// the new window by ID. A missing ID prevents safe cleanup.
+/// window from one of the same name that someone else opens. Before the mark is set,
+/// only the original single pane process can authorize rollback.
 fn spawn_muse_window(
     window: &str,
     cwd: Option<&str>,
     launch: Option<&LaunchSpec>,
     hosted_id: &str,
-    record_identity: bool,
 ) -> Option<RuntimeSpawn> {
     if hosted_id.is_empty() {
         return None;
@@ -6820,27 +6848,27 @@ fn spawn_muse_window(
     if session_runs && listed_window_count(MUSE_SESSION, window) != Some(0) {
         return None;
     }
-    let output_format = if record_identity {
-        TMUX_SPAWN_FORMAT
-    } else {
-        "#{window_id}"
-    };
     let args = tmux_muse_spawn_args_with_hosted_id(
         session_runs,
         window,
         cwd,
         launch,
         hosted_id,
-        output_format,
+        TMUX_SPAWN_FORMAT,
     );
     let out = tmux_stdout(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     let spawn = tmux_spawn_identity(&out);
     // Without a window ID the window cannot be marked or removed safely.
     let id = spawn.window_id.as_deref()?;
+    let leader = spawn
+        .leader_pid
+        .and_then(launch_versions::ProcessIdentity::capture);
     if tmux_ok(&["set-option", "-w", "-t", id, HOSTED_MARK, hosted_id]) {
         return Some(spawn);
     }
-    let _ = tmux_ok(&["kill-window", "-t", id]);
+    if let Some(leader) = leader {
+        rollback_tmux_window(id, &leader, None);
+    }
     None
 }
 
@@ -7142,14 +7170,18 @@ fn marked_windows(session: &str) -> Option<Vec<TmuxWindow>> {
     if !tmux_session_exists(session) {
         return Some(Vec::new());
     }
-    let out = tmux_stdout(&[
+    let out = list_window_marks(session)?;
+    Some(out.lines().filter_map(parse_window_line).collect())
+}
+
+fn list_window_marks(session: &str) -> Option<String> {
+    tmux_stdout(&[
         "list-windows",
         "-t",
         &format!("={session}"),
         "-F",
         &format!("#{{window_id}}\t#{{window_name}}\t#{{{HOSTED_MARK}}}"),
-    ])?;
-    Some(out.lines().filter_map(parse_window_line).collect())
+    ])
 }
 
 /// `<id>\t<name>\t<mark>`: the id has no tab and neither has the mark (a session id), so a tab
@@ -10321,7 +10353,8 @@ fn observe_hosted_recovery_health<S: StateStore>(
         return Ok(());
     }
     let before = state.clone();
-    recovery::observe_health(state, alive, current_respawn_clock_ms());
+    let verified = alive && record.stop_reason.as_deref() != Some(STOP_REASON_RESTART_UNCONFIRMED);
+    recovery::observe_health(state, verified, current_respawn_clock_ms());
     if before.recovery_started_at_ms.is_some() && state.recovery_started_at_ms.is_none() {
         save_cleared_hosted_incident(store, &record.session_id, state, by)?;
     } else if *state != before {
@@ -10336,8 +10369,8 @@ fn observe_hosted_recovery_health<S: StateStore>(
 /// Called by hub reconciliation and `GET /api/v1/sessions` before discovery.
 /// Prepare/remodel do not invoke a global sweep while holding their transaction.
 ///
-/// A hosted record is considered only when its status is `running` and
-/// `vendor_has_runtime` is true. HTTP API vendors are never marked `stopped` for
+/// Probe running sessions and unconfirmed restarts of runtime vendors.
+/// HTTP API vendors are never marked `stopped` for
 /// lack of tmux.
 ///
 /// The route is present when the route table has a route for that persona whose
@@ -10355,7 +10388,7 @@ fn observe_hosted_recovery_health<S: StateStore>(
 ///
 /// The streak is process-local, not a record field. The first consecutive
 /// observation of gone with no route increments the streak and leaves status
-/// `running`. The second (spaced at least [`DEAD_STREAK_MIN_SPACING_MS`] after the
+/// unchanged. The second (spaced at least [`DEAD_STREAK_MIN_SPACING_MS`] after the
 /// first in production) sets status to [`STATUS_STOPPED`] (`"stopped"`) and clears
 /// the streak. Alive, or a route of this vendor, resets the streak to 0. A hub
 /// restart resets the streak. When `spawn_runtime` is false the runtime is not
@@ -10436,7 +10469,12 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
     mut record: HostedSessionRecord,
     by: &str,
 ) -> Result<(), LifecycleError> {
-    if !record.status.eq_ignore_ascii_case(STATUS_RUNNING) || !vendor_has_runtime(&record.vendor) {
+    let unconfirmed = record.hosted
+        && record.status == STATUS_STOPPED
+        && record.stop_reason.as_deref() == Some(STOP_REASON_RESTART_UNCONFIRMED);
+    if !(unconfirmed || record.status.eq_ignore_ascii_case(STATUS_RUNNING))
+        || !vendor_has_runtime(&record.vendor)
+    {
         return Ok(());
     }
     let mut respawn_state = load_hosted_respawn_state(store, &record.session_id)?;
@@ -10459,6 +10497,21 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
         env.home_override.map(Path::to_path_buf),
         record.session_id.clone(),
     );
+    let target = record
+        .tmux_target
+        .clone()
+        .unwrap_or_else(|| hosted_tmux_target(&record.vendor, &record.persona));
+    // A route can suppress a death observation, but only the runtime can
+    // confirm a restart. Reuse this probe below if the route is absent.
+    let recheck = (unconfirmed && env.spawn_runtime).then(|| env.runtime.presence(&target));
+    if recheck == Some(RuntimePresence::Alive)
+        && restart_ownership(env.runtime, &respawn_state, &record, &target) == Some(true)
+    {
+        record.status = STATUS_RUNNING.into();
+        record.stop_reason = None;
+        record.updated_at_ms = now_ms();
+        persist_hosted_session(store, &record, by)?;
+    }
     if vendor_route_live_for_record(env.route_files(), &record) {
         if env.spawn_runtime
             && let Err(err) =
@@ -10499,11 +10552,7 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
     if !env.spawn_runtime {
         return Ok(());
     }
-    let target = record
-        .tmux_target
-        .clone()
-        .unwrap_or_else(|| hosted_tmux_target(&record.vendor, &record.persona));
-    let presence = env.runtime.presence(&target);
+    let presence = recheck.unwrap_or_else(|| env.runtime.presence(&target));
     if let Err(err) = observe_hosted_recovery_health(
         store,
         &record,
@@ -11301,6 +11350,23 @@ fn restart_registration(
     .then(|| (generation.to_owned(), native.to_owned()))
 }
 
+fn restart_ownership(
+    runtime: &dyn SessionRuntime,
+    state: &HostedRespawnState,
+    record: &HostedSessionRecord,
+    target: &str,
+) -> Option<bool> {
+    if let Some(stream) = state.exit_evidence.bound_stream(record) {
+        return Some(runtime.owns_host_stream(stream, &record.session_id));
+    }
+    let unit = runtime.unit(target);
+    if is_muse_window_target(target) {
+        runtime.muse_window_ownership(unit, &record.session_id)
+    } else {
+        Some(runtime.owns(unit, &record.session_id))
+    }
+}
+
 fn restart_hosted_session_fenced<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
@@ -11428,6 +11494,7 @@ where
         save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
     }
     let prior_stop_reason = record.stop_reason.clone();
+    let prepared = (record.status == STATUS_DECOMMISSIONING).then(|| record.clone());
     let retry_prerequisite = prerequisite_retry_allowed(by, prior_stop_reason.as_deref());
     let mut outgoing = record.clone();
     // Derive the same config home and working directory used by the hosted child. On an
@@ -11571,15 +11638,6 @@ where
         }
     }
     record.host_session_id = host_session_id_for_target(record.tmux_target.as_deref());
-    if record.hosted
-        && !adopted_old_session
-        && record.runtime_spawned
-        && muse_window_not_ours(env, &record.vendor, &unit, &record.session_id)
-    {
-        // Our window (the one carrying our mark) is gone. A window of the name that exists after
-        // this point is someone else's.
-        record.runtime_spawned = false;
-    }
     // A shared tmux session can outlive the requested vendor window.
     let already_live =
         adopted_old_session || (env.spawn_runtime && env.runtime.exists(&want_target));
@@ -11880,6 +11938,23 @@ where
         exit_evidence::SpawnOutcome::Refused
     };
     let raw_spawned = spawn.spawned();
+    if will_spawn
+        && !raw_spawned
+        && let Some(prepared) = prepared
+    {
+        // A missed existence lookup can race an occupied slot. The generation
+        // reserved for a refused launch must never authorize the next retry.
+        persist_hosted_session(store, &prepared, by)?;
+        if respawn_state != before_reservation {
+            save_hosted_respawn_state(store, &prepared.session_id, &before_reservation, by)?;
+        }
+        return Ok(RestartResponse {
+            record: prepared,
+            prompt,
+            warnings,
+            runtime_live: false,
+        });
+    }
     let _reopened_guard;
     let store: &S = if is_claude_resume {
         let hydration_generation = hydration_generation.expect("a resume has a generation");
@@ -12202,19 +12277,18 @@ where
         &want_target
     };
     let check_runtime = env.spawn_runtime && restart_runtime_live && !launch_died;
-    let runtime_owned = check_runtime
-        && respawn_state
-            .exit_evidence
-            .bound_stream(&record)
-            .map_or_else(
-                || {
-                    env.runtime
-                        .owns(env.runtime.unit(live_target), &record.session_id)
-                },
-                |stream| env.runtime.owns_host_stream(stream, &record.session_id),
-            );
-    let final_presence = check_runtime.then(|| env.runtime.presence(live_target));
-    let runtime_live = runtime_owned && final_presence == Some(RuntimePresence::Alive);
+    let (ownership, final_presence) = if check_runtime {
+        (
+            restart_ownership(env.runtime, &respawn_state, &record, live_target),
+            Some(env.runtime.presence(live_target)),
+        )
+    } else {
+        (None, None)
+    };
+    let runtime_live = ownership == Some(true) && final_presence == Some(RuntimePresence::Alive);
+    if is_muse_window_target(live_target) && ownership == Some(false) {
+        record.runtime_spawned = false;
+    }
     let hydration = if !runtime_live {
         HydrationOutcome::from_launch(false)
     } else if resumed_existing {
@@ -12266,14 +12340,19 @@ where
         let _ = promote_confirmed_hydration(store, &mut record);
         record.status = STATUS_RUNNING.to_string();
         record.stop_reason = None;
-    } else if final_presence == Some(RuntimePresence::Unknown) {
+    } else if final_presence == Some(RuntimePresence::Unknown)
+        || (final_presence == Some(RuntimePresence::Alive) && ownership.is_none())
+    {
         // An inconclusive probe cannot confirm restart or revoke cleanup authority.
         // Keep the last PID evidence and any pending recovery deadline and reason.
         warnings.push(format!(
             "restart unconfirmed: could not verify runtime `{live_target}`"
         ));
         record.status = STATUS_STOPPED.into();
-        record.stop_reason = prior_stop_reason;
+        record.stop_reason = prior_stop_reason.or_else(|| {
+            (raw_spawned || outgoing.status.eq_ignore_ascii_case(STATUS_RUNNING))
+                .then(|| STOP_REASON_RESTART_UNCONFIRMED.into())
+        });
         record.launch_prerequisite_detail = prior_prerequisite_detail;
     } else {
         if launch_died {
@@ -12289,7 +12368,9 @@ where
             )?;
         }
         record.status = STATUS_STOPPED.into();
-        record.stop_reason = prior_stop_reason.or_else(|| Some(STOP_REASON_RUNTIME_GONE.into()));
+        record.stop_reason = prior_stop_reason
+            .filter(|reason| reason != STOP_REASON_RESTART_UNCONFIRMED)
+            .or_else(|| Some(STOP_REASON_RUNTIME_GONE.into()));
         record.runtime_spawned = false;
         record.pid = None;
         record.runtime_leader_pid = None;
@@ -19035,6 +19116,56 @@ mod tests {
                 prepared
             );
             assert!(runtime.calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn restart_prepared_refusal_preserves_the_original_generation_guard_on_retry() {
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let store = MemStore::default();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        let mut request = req("ada", "assistant", "codex");
+        request.cwd = Some(home.path().display().to_string());
+        let started = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+        let id = &started.session_id;
+        let target = SessionTarget::resolve(&store, id, None).unwrap();
+        prepare_decommission(&store, &env, &target, "owner", Caller::Owner).unwrap();
+        let prepared = get_hosted_session_by_id(&store, id).unwrap().unwrap();
+        let saved = load_hosted_respawn_state(&store, id).unwrap();
+        assert!(prepared.hydration_generation.is_none());
+        assert!(saved.prepared_generation.is_some());
+
+        for state in [HostedRespawnState::default(), saved] {
+            save_hosted_respawn_state(&store, id, &state, "owner").unwrap();
+            // A failed window lookup hides the window, but the live session refuses spawn.
+            runtime.session_windows.borrow_mut().clear();
+            runtime.calls.borrow_mut().clear();
+            let refused = restart_hosted_session(&store, &env, id, "owner").unwrap();
+            assert!(!refused.runtime_live);
+            assert_eq!(&*runtime.calls.borrow(), &["spawn Ada:codex"]);
+            assert_eq!(refused.record, prepared);
+            assert_eq!(
+                get_hosted_session_by_id(&store, id).unwrap().unwrap(),
+                prepared
+            );
+            assert_eq!(load_hosted_respawn_state(&store, id).unwrap(), state);
+
+            runtime.add_session_windows(&[("Ada", "codex")]);
+            let retry = restart_hosted_session(&store, &env, id, "owner");
+            if let Some(generation) = state.prepared_generation {
+                let recovered = retry.unwrap();
+                assert!(recovered.runtime_live);
+                assert_eq!(recovered.record.hydration_generation, Some(generation));
+            } else {
+                assert!(matches!(retry, Err(LifecycleError::Conflict(_))));
+                assert_eq!(
+                    get_hosted_session_by_id(&store, id).unwrap().unwrap(),
+                    prepared
+                );
+            }
+            assert_eq!(runtime.launches.borrow().len(), 1);
         }
     }
 
@@ -31788,6 +31919,63 @@ mod tests {
     }
 
     #[test]
+    fn restart_unknown_on_running_record_waits_for_two_gone_probes_before_respawn() {
+        let home = TempDir::new().unwrap();
+        let store = MemStore::default();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        let started = spin_up(
+            &store,
+            &env,
+            &req("ada", "assistant", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let id = &started.session_id;
+        runtime
+            .presence_of
+            .borrow_mut()
+            .insert("Ada:claude".into(), RuntimePresence::Unknown);
+        let out = restart_hosted_session(&store, &env, id, "owner").unwrap();
+        assert!(!out.runtime_live);
+        assert_eq!(out.record.status, STATUS_STOPPED);
+        assert_eq!(out.record.restart_policy, "on-failure");
+        assert_eq!(
+            out.record.stop_reason.as_deref(),
+            Some(STOP_REASON_RESTART_UNCONFIRMED)
+        );
+        assert!(
+            reconcile_and_respawn_hosted_sessions(&store, &env)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(hosted_status(&store, id), STATUS_STOPPED);
+        runtime.live.borrow_mut().clear();
+        runtime
+            .presence_of
+            .borrow_mut()
+            .insert("Ada:claude".into(), RuntimePresence::Gone);
+        assert!(
+            reconcile_and_respawn_hosted_sessions(&store, &env)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(runtime.launches.borrow().len(), 1);
+        assert!(
+            load_hosted_respawn_state(&store, id)
+                .unwrap()
+                .respawn_timestamps_ms
+                .is_empty()
+        );
+        let recovered = reconcile_and_respawn_hosted_sessions(&store, &env).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].runtime_live);
+        assert_eq!(recovered[0].record.status, STATUS_RUNNING);
+        assert_eq!(runtime.launches.borrow().len(), 2);
+    }
+
+    #[test]
     fn restart_unknown_keeps_owned_window_and_retry_state_until_recovery_and_teardown() {
         let home = TempDir::new().unwrap();
         let store = MemStore::default();
@@ -31886,7 +32074,10 @@ mod tests {
         assert!(!out.runtime_live);
         assert_eq!(out.record.status, STATUS_STOPPED);
         assert!(out.record.runtime_spawned);
-        assert!(out.record.stop_reason.is_none());
+        assert_eq!(
+            out.record.stop_reason.as_deref(),
+            Some(STOP_REASON_RESTART_UNCONFIRMED)
+        );
         assert!(!out.record.hydration_dispatched);
         assert!(out.record.hydration_generation.is_some());
         runtime

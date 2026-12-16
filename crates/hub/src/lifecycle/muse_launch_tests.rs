@@ -1601,7 +1601,7 @@ fn the_tmux_runtime_adds_a_window_to_a_running_muse_session() {
         [
             "has-session -t =muse",
             "list-windows -t =muse -F #{window_name}",
-            "new-window -d -P -F #{window_id} -t =muse: -n ada -e AGENT_PERSONA=ada \
+            "new-window -d -P -F #{window_id}\t#{pane_pid} -t =muse: -n ada -e AGENT_PERSONA=ada \
              -e FL_HOSTED_ID=muse:ada -- /bin/muse --model muse-wonder-full-1.0 hi",
             "set-option -w -t @99 @fl_hosted muse:ada",
         ]
@@ -1618,7 +1618,7 @@ fn the_tmux_runtime_creates_the_muse_session_when_it_does_not_run() {
         tmux.calls(),
         [
             "has-session -t =muse",
-            "new-session -d -P -F #{window_id} -s muse -n ada -e AGENT_PERSONA=ada \
+            "new-session -d -P -F #{window_id}\t#{pane_pid} -s muse -n ada -e AGENT_PERSONA=ada \
              -e FL_HOSTED_ID=muse:ada -- /bin/muse --model muse-wonder-full-1.0 hi",
             "set-option -w -t @99 @fl_hosted muse:ada",
         ]
@@ -1725,30 +1725,44 @@ fn the_tmux_runtime_owns_only_a_window_carrying_the_mark() {
 }
 
 #[test]
-fn a_failed_mark_removes_the_window_the_spawn_just_made_by_its_id_and_fails() {
-    let dir = TempDir::new().unwrap();
+#[cfg(target_os = "linux")]
+fn a_failed_mark_rolls_back_only_the_original_single_pane() {
     let spec = muse_spec("hi");
-    {
-        let tmux =
-            TmuxLog::install_failing(dir.path(), true, &["mira=muse:mira"], "@7", &["set-option"]);
-        assert!(!TmuxRuntime.spawn("muse", "ada", None, Some(&spec), "muse:ada"));
-        let mutations = tmux.mutations();
-        assert_eq!(mutations.len(), 3, "{mutations:?}");
-        assert!(mutations[0].starts_with("new-window "), "{mutations:?}");
-        assert_eq!(
-            mutations[1..],
-            [
-                "set-option -w -t @7 @fl_hosted muse:ada",
-                "kill-window -t @7"
-            ]
-        );
+    let pid = std::process::id();
+    let pane = format!("@7\t{pid}");
+    for (created, observed, verified) in [
+        ("@7", pane.clone(), false),
+        (&pane, "@7\t4294967295".into(), false),
+        (&pane, format!("{pane}\n@7\t1"), false),
+        (&pane, pane.clone(), true),
+    ] {
+        for session_runs in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let tmux = TmuxLog::install_script(
+                dir.path(),
+                &format!(
+                    r#"
+case "$1" in
+    has-session) exit {} ;;
+    list-windows) echo mira ;;
+    new-window|new-session) echo '{created}' ;;
+    set-option) exit 1 ;;
+    list-panes) [ "$3" = @7 ] && echo '{observed}' ;;
+esac
+"#,
+                    i32::from(!session_runs)
+                ),
+            );
+            assert!(!TmuxRuntime.spawn("muse", "ada", None, Some(&spec), "muse:ada"));
+            let mutations = tmux.mutations();
+            assert_eq!(mutations[1], "set-option -w -t @7 @fl_hosted muse:ada");
+            if verified {
+                assert_eq!(mutations[2..], ["kill-window -t @7"]);
+            } else {
+                assert_eq!(mutations.len(), 2, "{created:?} -> {observed:?}");
+            }
+        }
     }
-
-    // The same through the new-session branch.
-    let dir = TempDir::new().unwrap();
-    let tmux = TmuxLog::install_failing(dir.path(), false, &[], "@3", &["set-option"]);
-    assert!(!TmuxRuntime.spawn("muse", "ada", None, Some(&spec), "muse:ada"));
-    assert_eq!(tmux.mutations().last().unwrap(), "kill-window -t @3");
 }
 
 #[test]
@@ -2245,6 +2259,63 @@ fn a_spawn_marks_its_muse_window_with_the_hosted_session_id_and_a_blank_session_
     assert!(fake.owns("muse:ada", "muse:ada"));
     assert!(!fake.owns("muse:ada", "muse:bob"));
     assert!(fake.owns("Ada", "claude:ada"), "a session needs no mark");
+}
+
+#[test]
+fn restart_unknown_muse_mark_preserves_ownership_until_a_verified_retry() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let mut env = fake.env(home.path());
+    spin(&store, &env, "ada", "muse");
+    let owned = record_of(&store);
+    assert!(owned.runtime_spawned);
+    env.runtime = &TmuxRuntime;
+    let ready = home.path().join("ready");
+    let tmux = TmuxLog::install_script(
+        home.path(),
+        &format!(
+            r#"
+case "$1" in
+    has-session) [ ! -f '{0}.closed' ] ;;
+    list-windows)
+        case "$*" in
+            *'@fl_hosted'*) [ -f '{0}' ] || exit 1; printf '@7\tada\tmuse:ada\n' ;;
+            *'-a'*) printf 'muse\tada\n' ;;
+            *) echo ada ;;
+        esac ;;
+    list-panes) [ -f '{0}.alive' ] || exit 1; printf '0\t123\n' ;;
+    kill-window) touch '{0}.closed' ;;
+esac
+"#,
+            ready.display()
+        ),
+    );
+    let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(!out.runtime_live);
+    assert!(!out.record.hydration_dispatched);
+    assert_eq!(out.record.status, STATUS_STOPPED);
+    assert!(out.record.runtime_spawned);
+    assert_eq!(record_of(&store), out.record);
+    std::fs::write(ready.with_extension("alive"), "").unwrap();
+    // A live pane alone does not establish whose window it is.
+    let retry = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(!retry.runtime_live && retry.record.runtime_spawned);
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(record_of(&store).status, STATUS_STOPPED);
+    assert!(record_of(&store).runtime_spawned);
+    std::fs::write(ready, "").unwrap();
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(record_of(&store).status, STATUS_RUNNING);
+    let recovered = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(recovered.runtime_live && recovered.record.runtime_spawned);
+    assert_eq!(
+        recovered.record.hydration_generation,
+        owned.hydration_generation
+    );
+    assert!(tmux.mutations().is_empty());
+    assert!(teardown(&store, &env, "muse:ada").runtime_stopped);
+    assert_eq!(tmux.mutations(), ["kill-window -t @7"]);
 }
 
 #[test]
