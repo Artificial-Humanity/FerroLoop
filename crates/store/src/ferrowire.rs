@@ -135,6 +135,18 @@ impl DaemonMarker {
                     }))
                 .then(|| local.clone())
             }
+            WireGroupChange::Confirm(pending) => {
+                let Self::Group(group) = current? else {
+                    return None;
+                };
+                (group.stage == WireGroupStage::Local
+                    && !pending.is_empty()
+                    && pending.iter().all(|(id, name)| {
+                        group.recipients.get(id) == Some(name)
+                            || group.claimed.get(id) == Some(name)
+                    }))
+                .then_some(group)
+            }
             WireGroupChange::Claim(receipt) => {
                 let Self::Group(mut group) = current? else {
                     return None;

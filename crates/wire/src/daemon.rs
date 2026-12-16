@@ -1603,14 +1603,26 @@ struct AwaitingDaemonEntry {
 
 struct ConnectedPeer {
     group_routes: Option<BTreeSet<String>>,
-    in_flight_groups: BTreeSet<MessageId>,
+    advertised: BTreeSet<String>,
+    // Pending names in the offer, so an unrelated route change does not
+    // cause another handoff while the first one is awaiting acceptance.
+    in_flight_groups: BTreeMap<MessageId, BTreeSet<String>>,
     label: String,
     tx: Sender<PeerFrame>,
     sync: Option<PeerSyncProgress>,
 }
 
 impl ConnectedPeer {
+    fn journal(&self) -> Option<(String, [u8; 16])> {
+        self.sync
+            .as_ref()
+            .map(|s| (s.node_id.clone(), s.incarnation.0))
+    }
+
     fn node(&self) -> &str {
+        if let Some(sync) = &self.sync {
+            return &sync.node_id;
+        }
         self.label
             .split_once('@')
             .map_or(&self.label, |(node, _)| node)
@@ -1740,7 +1752,8 @@ where
             id,
             ConnectedPeer {
                 group_routes: None,
-                in_flight_groups: BTreeSet::new(),
+                advertised: BTreeSet::new(),
+                in_flight_groups: BTreeMap::new(),
                 label,
                 tx,
                 sync,
@@ -1939,6 +1952,9 @@ where
                         // A timed replay can only consume a still-unclaimed
                         // exact local tail. Never repeat an uncertain submit.
                         let _order = lock(&self.enqueue_gate);
+                        if msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at()) {
+                            return Ok(false);
+                        }
                         return match self
                             .store
                             .change_wire_group_admission(&msg.id, WireGroupChange::Claim(&receipt))
@@ -2509,7 +2525,10 @@ where
         let admitted_recipient = std::cell::RefCell::new(None);
         let group_claim = msg.to.is_legacy_group() && report.required_receipt_id.is_some();
         let claim_group = |receipt: &DeliveryReceipt| {
-            if !receipt.is_unattempted() {
+            if !receipt.is_unattempted()
+                || msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at())
+            {
+                direct.skipped.set(true);
                 return DirectAdmission::Skip;
             }
             if *direct.authorization.borrow() == DirectDispatch::Claimed {
@@ -6343,34 +6362,6 @@ where
         }
     }
 
-    // Compare the shared journal's current projection with the original
-    // delivery algorithm in the cross-batch regression.
-    #[cfg(test)]
-    fn project_historical_tree_receipts(snapshot: &mut fl_core::store::WireReceiptSnapshot) {
-        // The sender's receipt cursor counts slots, even when several slots
-        // describe the same key. Use only the final receipt in this snapshot
-        // so a chunk boundary cannot expose an already resolved delivery.
-        let replacements = {
-            let mut last_by_key = BTreeMap::new();
-            let mut replacements = Vec::new();
-            for (index, (_, receipt)) in snapshot.rows.iter().enumerate().rev() {
-                if !snapshot.tree_messages.contains(&receipt.message_id) {
-                    continue;
-                }
-                let last = *last_by_key
-                    .entry((&receipt.message_id, &receipt.recipient_id))
-                    .or_insert(index);
-                if last != index && receipt != &snapshot.rows[last].1 {
-                    replacements.push((index, last));
-                }
-            }
-            replacements
-        };
-        for (index, last) in replacements {
-            snapshot.rows[index].1 = snapshot.rows[last].1.clone();
-        }
-    }
-
     #[cfg(test)]
     fn register_peer_with_catchup(
         &self,
@@ -6384,7 +6375,7 @@ where
         &self,
         hs: crate::peer::PeerHandshakeOutcome,
         sync: Option<PeerSyncProgress>,
-        group_routes: Option<BTreeSet<String>>,
+        group_routes: Option<(BTreeSet<String>, BTreeSet<String>)>,
     ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
         let positioned = sync.is_some();
         let after = if positioned {
@@ -6404,8 +6395,11 @@ where
         let (tx, rx) = mpsc::channel::<PeerFrame>();
         let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
         let peer_id = self.register_peer(peer_label, tx, sync);
-        if let Some(peer) = lock(&self.peers).get_mut(&peer_id) {
-            peer.group_routes = group_routes;
+        if let Some((remote, local)) = group_routes
+            && let Some(peer) = lock(&self.peers).get_mut(&peer_id)
+        {
+            peer.group_routes = Some(remote);
+            peer.advertised = local;
         }
         drop(order);
         // into_batches projects the final tree receipts across the whole
@@ -6436,7 +6430,7 @@ where
         // Exchange bounded snapshots only after mutual authentication, and
         // before selection can observe this link. Legacy v2 has no route proof.
         let mut advertised = group_handoff.then(|| self.group_routes_frame());
-        let routes = if let Some(snapshot) = &advertised {
+        let routes = if let Some(snapshot @ PeerFrame::GroupRoutes { names: local }) = &advertised {
             ws.set_read_timeout(Some(crate::peer::HANDSHAKE_TIMEOUT))?;
             ws.send_json(snapshot)?;
             let PeerFrame::GroupRoutes { names } = ws.recv_json()? else {
@@ -6449,7 +6443,7 @@ where
             {
                 return Err(WsError::Protocol("invalid group routes".into()));
             }
-            Some(names)
+            Some((names, local.clone()))
         } else {
             None
         };
@@ -6503,6 +6497,11 @@ where
                     if advertised.as_ref() == Some(&routes) {
                         Ok(None)
                     } else {
+                        if let PeerFrame::GroupRoutes { names } = &routes
+                            && let Some(peer) = lock(&self.peers).get_mut(&peer_id)
+                        {
+                            peer.advertised.clone_from(names);
+                        }
                         advertised = Some(routes.clone());
                         ws.prepare_peer_json(&routes).map(Some)
                     }
@@ -6702,30 +6701,47 @@ where
         })
     }
 
-    /// Missing or saturated route snapshots cannot rule out another owner.
-    /// A node's parallel connections must agree before its evidence counts.
-    fn group_peer_owners(&self) -> Option<BTreeMap<String, BTreeSet<String>>> {
-        let peers = lock(&self.peers);
+    // A durable pin names a node. While two journals for that node are
+    // connected, neither is safe to select, even for a retry of an old pin.
+    fn ambiguous_group_nodes(peers: &BTreeMap<u64, ConnectedPeer>) -> BTreeSet<String> {
         let mut snapshots = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
         for peer in peers.values() {
-            let names = peer.group_routes.as_ref()?;
             let node = peer.node();
-            if node.is_empty() || node == self.config.node_id || names.len() >= MAX_GROUP_ROUTES {
-                return None;
-            }
-            if let Some((label, previous)) = snapshots.insert(node, (&peer.label, names))
-                && (label != &peer.label || previous != names)
+            let snapshot = (
+                peer.sync.as_ref().map(|sync| sync.incarnation),
+                &peer.group_routes,
+            );
+            if snapshot.0.is_none()
+                || snapshots
+                    .insert(node, snapshot)
+                    .is_some_and(|previous| previous != snapshot)
             {
-                return None;
+                ambiguous.insert(node.to_owned());
             }
         }
-        let mut owners = BTreeMap::<String, BTreeSet<String>>::new();
-        for (node, (_, names)) in snapshots {
+        ambiguous
+    }
+
+    /// A missing or saturated snapshot cannot exclude another owner. For
+    /// complete snapshots a conflicting name excludes only that recipient.
+    fn group_peer_owners(&self) -> Option<BTreeMap<String, Option<String>>> {
+        let peers = lock(&self.peers);
+        let ambiguous = Self::ambiguous_group_nodes(&peers);
+        let mut owners = BTreeMap::<String, Option<String>>::new();
+        for peer in peers.values() {
+            let names = peer.group_routes.as_ref()?;
+            let node = &peer.sync.as_ref()?.node_id;
+            if node.is_empty() || node == &self.config.node_id || names.len() >= MAX_GROUP_ROUTES {
+                return None;
+            }
             for name in names {
-                owners
+                let owner = owners
                     .entry(name.clone())
-                    .or_default()
-                    .insert(node.to_owned());
+                    .or_insert_with(|| Some(node.clone()));
+                if ambiguous.contains(node) || owner.as_ref() != Some(node) {
+                    *owner = None;
+                }
             }
         }
         Some(owners)
@@ -6762,8 +6778,7 @@ where
                             .insert(row.recipient_id.clone(), name.clone());
                         local.push(row.clone());
                     }
-                    (None, Some(nodes)) if nodes.len() == 1 => {
-                        let owner = nodes.first().expect("one group owner");
+                    (None, Some(Some(owner))) => {
                         reservation
                             .remote
                             .insert(row.recipient_id.clone(), (name.clone(), owner.clone()));
@@ -6785,7 +6800,7 @@ where
         Ok(local)
     }
 
-    /// Retry only on a fresh link to the same durable owner. A disconnected
+    /// Retry only to the same durable owner. A disconnected
     /// writer may already have handed its frame to the receiver.
     fn relay_group(
         &self,
@@ -6797,48 +6812,68 @@ where
     ) {
         let mut peers = lock(&self.peers);
         let mut seen = BTreeSet::new();
-        if let Some(source) = from.and_then(|id| peers.get(&id)) {
-            seen.insert(source.node().to_owned());
-        }
+        seen.extend(
+            from.and_then(|id| peers.get(&id))
+                .and_then(ConnectedPeer::journal),
+        );
         let mut selected = BTreeMap::<String, BTreeSet<Iri>>::new();
-        if let Some(group) = group {
-            for row in receipts {
-                if let Some((name, node)) = group.remote.get(&row.recipient_id)
-                    && name == &row.recipient_name
-                {
-                    selected
-                        .entry(node.clone())
-                        .or_default()
-                        .insert(row.recipient_id.clone());
-                }
+        if let Some(group) = group
+            && !message
+                .deadline_at
+                .as_ref()
+                .is_some_and(|end| end <= &now_at())
+        {
+            for (id, (_, node)) in &group.remote {
+                selected.entry(node.clone()).or_default().insert(id.clone());
             }
         }
+        let ambiguous = Self::ambiguous_group_nodes(&peers);
+        let rows: BTreeMap<_, _> = receipts
+            .iter()
+            .map(|row| (&row.recipient_id, row))
+            .collect();
         // A parallel connection must never receive a second live offer.
         for peer in peers.values() {
-            if peer.in_flight_groups.contains(&message.id) {
-                seen.insert(peer.node().to_owned());
+            if peer.in_flight_groups.contains_key(&message.id) {
+                seen.extend(peer.journal());
             }
         }
-        peers.retain(|_, peer| {
+        peers.retain(|&id, peer| {
             let node = peer.node().to_owned();
-            if seen.contains(&node) || node == self.config.node_id {
+            let journal = peer.journal();
+            if from == Some(id)
+                || journal.as_ref().is_some_and(|key| seen.contains(key))
+                || node == self.config.node_id
+            {
                 return true;
             }
             // A reconnect can precede registration. Keep the destination
-            // pinned until this link advertises its entire reserved subset.
-            let ready = selected.get(&node).filter(|ids| {
-                peer.group_routes.as_ref().is_some_and(|names| {
-                    names.len() < MAX_GROUP_ROUTES
-                        && receipts.iter().all(|row| {
-                            !ids.contains(&row.recipient_id) || names.contains(&row.recipient_name)
-                        })
-                })
+            // pinned. An acknowledged member no longer needs a route, but
+            // missing or renamed rows cannot silently shrink the handoff.
+            let ready = selected.get(&node).and_then(|ids| {
+                let routes = peer.group_routes.as_ref()?;
+                if ambiguous.contains(&node) || routes.len() >= MAX_GROUP_ROUTES {
+                    return None;
+                }
+                let reserved = &group?.remote;
+                let mut pending = BTreeSet::new();
+                for id in ids {
+                    let row = rows.get(id)?;
+                    let (name, _) = reserved.get(id)?;
+                    if name != &row.recipient_name {
+                        return None;
+                    }
+                    if row.status == DeliveryStatus::Pending {
+                        pending.insert(name.clone());
+                    }
+                }
+                pending.is_subset(routes).then_some((ids, pending))
             });
-            let frame = if let Some(ids) = ready {
+            let frame = if let Some((ids, _)) = &ready {
                 PeerFrame::GroupOffer {
                     message: message.clone(),
                     receipts: receipts.to_vec(),
-                    recipients: ids.clone(),
+                    recipients: (*ids).clone(),
                 }
             } else if history {
                 PeerFrame::Publish {
@@ -6853,10 +6888,10 @@ where
             if peer.tx.send(frame).is_err() {
                 return false;
             }
-            if ready.is_some() {
-                peer.in_flight_groups.insert(message.id.clone());
+            if let Some((_, pending)) = ready {
+                peer.in_flight_groups.insert(message.id.clone(), pending);
             }
-            seen.insert(node);
+            seen.extend(journal);
             true
         });
     }
@@ -6883,8 +6918,33 @@ where
             ));
         }
         let order = lock(&self.enqueue_gate);
+        let advertised = lock(&self.peers)
+            .get(&from)
+            .filter(|p| p.sync.is_some() && p.group_routes.is_some())
+            .map(|p| p.advertised.clone())
+            .ok_or_else(|| StoreError::InvalidState("group handoff was not negotiated".into()))?;
+        let previous = match self.store.list_wire_receipts(&message.id) {
+            Ok(rows) => rows,
+            Err(StoreError::MessageNotFound(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let saved: BTreeMap<_, _> = previous.iter().map(|r| (&r.recipient_id, r)).collect();
+        // A later Pending(0) timestamp must never convert conflicting history
+        // into exact evidence, including on a second delivery of this offer.
+        let conflicts = |row: &DeliveryReceipt| {
+            saved
+                .get(&row.recipient_id)
+                .is_some_and(|prior| *prior != row)
+        };
+        let history: Vec<_> = receipts
+            .iter()
+            .filter(|row| {
+                !row.is_unattempted() || !recipients.contains(&row.recipient_id) || !conflicts(row)
+            })
+            .cloned()
+            .collect();
         let report =
-            self.import_peer_deliveries(std::slice::from_ref(&message), &receipts, &[], &now)?;
+            self.import_peer_deliveries(std::slice::from_ref(&message), &history, &[], &now)?;
         if report.rejects(&message.id) {
             return Err(StoreError::InvalidState("rejected group offer".into()));
         }
@@ -6892,18 +6952,45 @@ where
         if report.new_legacy.contains(&message.id) {
             self.announce_imported_legacy_message(from, &message, &committed);
         }
-        let routes = self.routes_for_status();
+        // Only explicit terminal or delivered rows discharge an owner without
+        // a reservation. A missing, renamed or conflicting row never does.
+        let current: BTreeMap<_, _> = committed.iter().map(|r| (&r.recipient_id, r)).collect();
+        let mut pending = BTreeMap::new();
+        let mut unattempted = 0;
+        for id in &recipients {
+            let Some(row) = current.get(id) else {
+                return Ok(());
+            };
+            if row.recipient_name != evidence[id].recipient_name {
+                return Ok(());
+            }
+            if row.status == DeliveryStatus::Pending {
+                pending.insert(id.clone(), row.recipient_name.clone());
+                if row.is_unattempted() {
+                    if *row != evidence[id] || conflicts(row) {
+                        return Ok(());
+                    }
+                    unattempted += 1;
+                }
+            }
+        }
+        let PeerFrame::GroupRoutes { names: routes } = self.group_routes_frame() else {
+            unreachable!()
+        };
         let local: Vec<_> = Self::eligible_group_rows(&message, &committed)
             .filter(|r| {
                 recipients.contains(&r.recipient_id)
                     && evidence.get(&r.recipient_id) == Some(r)
-                    && routes.get(&r.recipient_name).is_some()
+                    && advertised.len() < MAX_GROUP_ROUTES
+                    && advertised.contains(&r.recipient_name)
+                    && routes.contains(&r.recipient_name)
             })
             .cloned()
             .collect();
         let mut reservation = WireGroupAdmission::pending(&message, &local, WireGroupStage::Local);
         reservation.queued_at = now.clone();
         let reserved = !local.is_empty()
+            && local.len() == unattempted
             && self.store.change_wire_group_admission(
                 &message.id,
                 WireGroupChange::Reserve {
@@ -6911,7 +6998,14 @@ where
                     local: &reservation,
                 },
             )?;
-        if let Some(peer) = lock(&self.peers).get(&from) {
+        // A failed CAS is not an acknowledgment. Check the durable marker,
+        // including consumed claims which no longer appear in the drain.
+        let accepted = pending.is_empty()
+            || (reserved && local.len() == pending.len())
+            || self
+                .store
+                .change_wire_group_admission(&message.id, WireGroupChange::Confirm(&pending))?;
+        if accepted && let Some(peer) = lock(&self.peers).get(&from) {
             let _ = peer.tx.send(PeerFrame::GroupAccepted {
                 message_id: message.id.clone(),
             });
@@ -7449,6 +7543,7 @@ where
                 }
             }
             PeerFrame::GroupRoutes { names } => {
+                let _order = lock(&self.enqueue_gate);
                 if names.len() > MAX_GROUP_ROUTES
                     || names
                         .iter()
@@ -7456,7 +7551,18 @@ where
                 {
                     return Err(StoreError::InvalidState("invalid group routes".into()));
                 }
-                if let Some(peer) = lock(&self.peers).get_mut(&from_peer_id) {
+                let mut peers = lock(&self.peers);
+                let peer = peers
+                    .get_mut(&from_peer_id)
+                    .filter(|p| p.sync.is_some() && p.group_routes.is_some())
+                    .ok_or_else(|| {
+                        StoreError::InvalidState("group handoff was not negotiated".into())
+                    })?;
+                if peer.group_routes.as_ref() != Some(&names) {
+                    // A withdrawal can race the offer. Retry only the durable
+                    // pin when this node has a complete snapshot again.
+                    peer.in_flight_groups
+                        .retain(|_, pending| pending.is_subset(&names));
                     peer.group_routes = Some(names);
                 }
             }
@@ -7471,7 +7577,7 @@ where
                 let _order = lock(&self.enqueue_gate);
                 let owner = lock(&self.peers)
                     .get_mut(&from_peer_id)
-                    .filter(|peer| peer.in_flight_groups.contains(&message_id))
+                    .filter(|peer| peer.in_flight_groups.contains_key(&message_id))
                     .map(|peer| peer.node().to_owned());
                 if let Some(owner) = owner {
                     self.store.change_wire_group_admission(
@@ -7698,6 +7804,19 @@ where
             if msg.to.is_legacy_group() {
                 let mut first_holds = Vec::new();
                 let order = lock(&self.enqueue_gate);
+                if let Some(group) = marker.group.as_ref()
+                    && msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at())
+                {
+                    if self
+                        .store
+                        .change_wire_group_admission(mid, WireGroupChange::Expire(group))?
+                    {
+                        for peer in lock(&self.peers).values_mut() {
+                            peer.in_flight_groups.remove(mid);
+                        }
+                    }
+                    continue;
+                }
                 let local = match marker.group.as_ref() {
                     Some(group) if group.stage == WireGroupStage::Local => {
                         if !group.remote.is_empty() {
@@ -8306,6 +8425,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod group_handoff;
+
     use fl_store::registry_authority::RegistryAuthorityError;
 
     use super::*;
@@ -8357,6 +8478,7 @@ mod tests {
         _tmp: TempDir,
         inner: Arc<DaemonInner<RedbStore>>,
         sender: u64,
+        replies: Receiver<PeerFrame>,
         observed: Receiver<PeerFrame>,
         source: RedbStore,
     }
@@ -8657,18 +8779,16 @@ mod tests {
         let test = Arc::get_mut(&mut inner).unwrap();
         test.hosted_codex_lookup = hosted_codex_assistant_binding;
         test.hosted_codex_delivery_lookup = hosted_codex_delivery_binding;
-        let (tx, _unused) = mpsc::channel();
+        let (tx, replies) = mpsc::channel();
         let sender = inner.register_peer("peer-a".into(), tx, None);
         let (tx, observed) = mpsc::channel();
         inner.register_peer("observer".into(), tx, None);
-        for peer in lock(&inner.peers).values_mut() {
-            peer.group_routes = Some(BTreeSet::new());
-        }
         take_warnings();
         Rig {
             _tmp: tmp,
             inner,
             sender,
+            replies,
             observed,
             source,
         }
@@ -13614,6 +13734,14 @@ mod tests {
         assert!(saved.get("other-persona").is_none());
     }
 
+    fn group_rig() -> Rig {
+        let mut rig = rig();
+        lock(&rig.inner.peers).clear();
+        (rig.sender, rig.replies) = group_handoff::connect(&rig.inner, "peer-a", 42, &[]);
+        (_, rig.observed) = group_handoff::connect(&rig.inner, "observer", 42, &[]);
+        rig
+    }
+
     fn group_member(name: &str) -> RegisterAgentArgs {
         RegisterAgentArgs {
             display_name: name.into(),
@@ -13687,7 +13815,7 @@ mod tests {
                 false,
             ),
         ] {
-            let node = rig();
+            let node = group_rig();
             let inner = &node.inner;
             inner.store.register_agent(group_member("held")).unwrap();
             let socket = node._tmp.path().join("composer.sock");
@@ -13738,7 +13866,7 @@ mod tests {
 
     #[test]
     fn group_deferred_admission_declines_stale_hosted_generation() {
-        let node = rig();
+        let node = group_rig();
         let inner = &node.inner;
         inner.store.register_agent(group_member("held")).unwrap();
         lock(&inner.routes).upsert_explicit_with_meta(
@@ -13802,7 +13930,7 @@ mod tests {
 
     #[test]
     fn group_conflicting_local_and_peer_routes_are_history_only() {
-        let node = rig();
+        let node = group_rig();
         let inner = &node.inner;
         inner.store.register_agent(group_member("shared")).unwrap();
         let socket = node._tmp.path().join("shared.sock");
@@ -13880,8 +14008,7 @@ mod tests {
             );
             let mut links = Vec::new();
             for (label, advert) in [("owner", Some(true)), (second_label, advert)] {
-                let (tx, rx) = mpsc::channel();
-                let id = inner.register_peer(label.into(), tx, None);
+                let (id, rx) = group_handoff::connect(inner, label, 1, &[]);
                 if let Some(owns) = advert {
                     let mut names = BTreeSet::from(["local".to_owned()]);
                     if owns {
@@ -13890,6 +14017,8 @@ mod tests {
                     inner
                         .process_incoming_peer_frame(id, PeerFrame::GroupRoutes { names })
                         .unwrap();
+                } else {
+                    lock(&inner.peers).get_mut(&id).unwrap().group_routes = None;
                 }
                 links.push(rx);
             }
@@ -13914,8 +14043,8 @@ mod tests {
     #[test]
     fn group_star_routes_each_recipient_once_after_parallel_history() {
         let origin = rig();
-        let left = rig();
-        let right = rig();
+        let left = group_rig();
+        let right = group_rig();
         lock(&origin.inner.peers).clear();
         let mut links = Vec::new();
         for (node, name, label) in [(&left, "alice", "a"), (&right, "zoe", "z")] {
@@ -13945,9 +14074,9 @@ mod tests {
                     .0,
                 LocalResponse::RouteRegistered
             ));
+            group_handoff::advertise(&node.inner, node.sender);
             let connect = || {
-                let (tx, rx) = mpsc::channel();
-                let id = origin.inner.register_peer(label.into(), tx, None);
+                let (id, rx) = group_handoff::connect(&origin.inner, label, 1, &[]);
                 origin
                     .inner
                     .process_incoming_peer_frame(id, node.inner.group_routes_frame())
@@ -13991,6 +14120,14 @@ mod tests {
                     .unwrap();
                 wait_on_recovery(|| Arc::strong_count(&node.inner) == 1);
             }
+            assert_eq!(
+                node.replies
+                    .try_iter()
+                    .filter(|frame| matches!(frame,
+                PeerFrame::GroupAccepted { message_id } if *message_id == message.id))
+                    .count(),
+                2
+            );
             let rows = node.inner.store.list_wire_receipts(&message.id).unwrap();
             assert_eq!(rows.len(), receipts.len());
             for row in rows {
@@ -14075,8 +14212,7 @@ mod tests {
             drop(store);
 
             let inner = rig_inner(&tmp, open(), hosted_reference::<AnyStore>, |_, _, _| {});
-            let (tx, rx) = mpsc::channel();
-            let peer = inner.register_peer("remote".into(), tx, None);
+            let (peer, rx) = group_handoff::connect(&inner, "remote", 1, &[]);
             inner
                 .process_incoming_peer_frame(
                     peer,
@@ -14133,8 +14269,7 @@ mod tests {
             // owner even if another node now also advertises this route.
             drop(inner);
             let inner = rig_inner(&tmp, open(), hosted_reference::<AnyStore>, |_, _, _| {});
-            let (tx, other) = mpsc::channel();
-            let id = inner.register_peer("earlier".into(), tx, None);
+            let (id, other) = group_handoff::connect(&inner, "earlier", 1, &[]);
             let routes = PeerFrame::GroupRoutes {
                 names: BTreeSet::from(["exact".into()]),
             };
@@ -14143,8 +14278,7 @@ mod tests {
                 .unwrap();
             inner.drain_awaiting_daemon_messages_inner(true).unwrap();
             assert!(other.try_recv().is_err());
-            let (tx, rx) = mpsc::channel();
-            let peer = inner.register_peer("remote".into(), tx, None);
+            let (peer, rx) = group_handoff::connect(&inner, "remote", 2, &[]);
             inner
                 .process_incoming_peer_frame(
                     peer,
@@ -14198,8 +14332,6 @@ mod tests {
                 )
             };
             let receive = |inner: &Arc<DaemonInner<AnyStore>>| {
-                let (tx, rx) = mpsc::channel();
-                let id = inner.register_peer("source".into(), tx, None);
                 lock(&inner.routes).upsert_explicit(
                     "exact",
                     VendorRoute::Webhook {
@@ -14211,6 +14343,7 @@ mod tests {
                     .entry("exact".into())
                     .or_default()
                     .worker_active = true;
+                let (id, rx) = group_handoff::connect(inner, "source", 1, &[]);
                 inner
                     .process_incoming_peer_frame(id, offer.clone())
                     .unwrap();
@@ -14245,8 +14378,8 @@ mod tests {
 
     #[test]
     fn group_offer_has_one_owner_before_the_first_worker_can_submit() {
-        let origin = rig();
-        let relay = rig();
+        let origin = group_rig();
+        let relay = group_rig();
         let downstream = rig();
         let listener =
             crate::test_isolation::bind_unix_fixture(origin._tmp.path().join("shared.sock"))
@@ -14274,8 +14407,8 @@ mod tests {
         let mut args = mail("shared", "one live offer");
         args.to = WireAddress::All;
         args.at = now_at();
-        let (tx, second) = mpsc::channel();
-        let id = origin.inner.register_peer("z-node".into(), tx, None);
+        group_handoff::advertise(&relay.inner, relay.sender);
+        let (id, second) = group_handoff::connect(&origin.inner, "z-node", 1, &[]);
         origin
             .inner
             .process_incoming_peer_frame(id, relay.inner.group_routes_frame())
@@ -14499,7 +14632,7 @@ mod tests {
 
     #[test]
     fn overlapping_all_routes_hold_uncertain_mail_but_dispatch_the_other_recipient() {
-        let rig = rig();
+        let rig = group_rig();
         let mut args = mail("shared", "group evidence");
         args.to = WireAddress::All;
         let mut receipts = Vec::new();
@@ -14561,6 +14694,7 @@ mod tests {
             }
             receipts.push(receipt);
         }
+        group_handoff::advertise(&rig.inner, rig.sender);
         rig.inner
             .process_incoming_peer_frame(
                 rig.sender,
@@ -20769,9 +20903,6 @@ printf '%s\n' "$3" >> '{}'
                 .collect::<Vec<_>>()
         };
         assert_eq!(raw_receipts(), journal);
-        let mut projected = upstream.inner.store.wire_receipt_snapshot_after(1).unwrap();
-        DaemonInner::<RedbStore>::project_historical_tree_receipts(&mut projected);
-        assert_eq!(projected.rows[MAX_SYNC_BATCH_ITEMS - 1].1, acked);
 
         let (peer, catchup, live) = upstream
             .inner
@@ -20787,6 +20918,12 @@ printf '%s\n' "$3" >> '{}'
             )
             .unwrap();
         let [first, second]: [PeerFrame; 2] = catchup.try_into().unwrap();
+        // Check the final-tree projection on the actual positioned frame
+        // produced by PeerSyncJournal::into_batches, before receiver import.
+        assert!(
+            matches!(&first, PeerFrame::PositionedSyncBatch { batch, .. }
+            if batch.receipts.last() == Some(&acked))
+        );
         let consume = |frame: PeerFrame| {
             downstream
                 .inner

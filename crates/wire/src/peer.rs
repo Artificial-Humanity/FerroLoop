@@ -398,6 +398,9 @@ fn handshake_with_mode(
         psk,
         &build_auth_mac_input(local_role, &remote_challenge, &local_challenge, requested),
     );
+    // Only the positioned transcript authenticates the remote node and journal.
+    let group_handoff =
+        group_handoff && local_journal.is_some() && hello.journal_incarnation.is_some();
     ws.send_json(&PeerAuth {
         group_handoff,
         frame: PeerFrame::Auth {

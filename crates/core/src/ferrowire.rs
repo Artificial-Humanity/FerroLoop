@@ -635,6 +635,8 @@ pub enum WireGroupChange<'a> {
         local: &'a WireGroupAdmission,
     },
     Claim(&'a DeliveryReceipt),
+    /// A replay can acknowledge pending recipients already reserved or consumed.
+    Confirm(&'a BTreeMap<Iri, String>),
     /// The worker proved it sent no keys and committed this exact Pending(0) row.
     RestoreZero(&'a DeliveryReceipt),
     /// The destination has committed its entire subset, even if it already claimed it.
@@ -1074,6 +1076,7 @@ impl WireImportReport {
 enum ReceiptTarget {
     Missing,
     Legacy,
+    Group,
     Tree,
 }
 
@@ -1118,8 +1121,14 @@ impl WireImportBatch {
             self.targets.insert(message.id.clone(), ReceiptTarget::Tree);
         } else {
             self.report.new_legacy.insert(message.id.clone());
-            self.targets
-                .insert(message.id.clone(), ReceiptTarget::Legacy);
+            self.targets.insert(
+                message.id.clone(),
+                if message.to.is_group() {
+                    ReceiptTarget::Group
+                } else {
+                    ReceiptTarget::Legacy
+                },
+            );
         }
     }
 
@@ -1143,6 +1152,7 @@ impl WireImportBatch {
                     );
                     ReceiptTarget::Tree
                 }
+                Some(message) if message.to.is_group() => ReceiptTarget::Group,
                 Some(_) => ReceiptTarget::Legacy,
                 None => ReceiptTarget::Missing,
             }),
@@ -1185,6 +1195,19 @@ impl WireImportBatch {
                 WireImportRejectReason::MismatchedReceipt,
                 "receipt does not match the exact stored Inbox identity",
             );
+            return None;
+        }
+        // A group offer must match the first pending snapshot exactly. A
+        // journal replay must not advance its timestamp or rewrite its name
+        // into apparent agreement. Attempts and status changes still merge.
+        if matches!(
+            self.targets.get(&incoming.message_id),
+            Some(ReceiptTarget::Group)
+        ) && incoming.is_unattempted()
+            && previous
+                .as_ref()
+                .is_some_and(DeliveryReceipt::is_unattempted)
+        {
             return None;
         }
         let merged = previous
