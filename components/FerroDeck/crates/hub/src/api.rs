@@ -5179,12 +5179,22 @@ fn handle_post_session_interrupt(
     };
     let persona = entry.persona.as_str();
     let canonical_id = crate::discovery::route_session_id(persona, &entry.route);
+    // Only a unique native ID can identify a legacy marker without a pin.
+    // Count owners in this view before session summaries deduplicate IDs.
+    let unique = view.routes.entries.iter().all(|(name, other)| {
+        name == persona || crate::discovery::route_session_id(name, &other.route) != canonical_id
+    });
     let target = PromptTarget {
         canonical: canonical_id.clone(),
         persona: Some(persona.to_owned()),
         route: Some(PromptRoute(Arc::new(entry.route.clone()))),
         requested: session_id.to_owned(),
         discovery: Some(Arc::clone(&view)),
+    };
+    // Reserve the same aliases as a prompt through admission, invocation and
+    // marker cleanup. The reservation does not hold the queue lock over I/O.
+    let Ok(Some(_claim)) = state.claim_direct_prompt(&target, true) else {
+        return HttpResponse::json(409, json!({"error":"session dispatch already in progress"}));
     };
     let route = match vendor_route_for_session(state, Some(persona), &canonical_id) {
         Ok(route) if lifecycle::same_registration(&entry.route, &route) => route,
@@ -5206,9 +5216,7 @@ fn handle_post_session_interrupt(
             Ok(method) => method,
             Err(e) => return HttpResponse::json(502, json!({ "error": e })),
         };
-    // Whatever prompt was in flight is no longer running, so the session stops reading as busy.
-    // Queued prompts stay queued and drain as usual once the session is idle.
-    state.clear_interrupted(&target);
+    state.clear_interrupted(&target, unique);
     let data = json!({
         "session_id": canonical_id,
         "interrupted": true,

@@ -105,20 +105,31 @@ pub fn interrupt_route(
     tmux_fallback: Option<&str>,
 ) -> Result<&'static str, String> {
     let mut plan = plan_interrupt(route, tmux_fallback)?;
-    // Pinned Wire tries Muse's window first and Grok's window after the pane.
-    // A reused window cannot stand in for a registered pane, even if the pane died.
-    if let VendorRoute::Muse {
-        tmux_pane: Some(pane),
-        ..
-    }
-    | VendorRoute::Grok {
-        tmux_pane: Some(pane),
-        ..
-    } = route
-        && !pane.trim().is_empty()
-        && let InterruptPlan::TmuxKey { targets, .. } = &mut plan
-    {
-        targets.retain(|target| target == pane.trim());
+    // Wire can also try a reusable window. Stop needs the selected pane
+    // even when the window is still live or the pane has disappeared.
+    if let InterruptPlan::TmuxKey { targets, .. } = &mut plan {
+        let pane = match route {
+            VendorRoute::Muse {
+                tmux_pane,
+                tmux_target,
+                ..
+            }
+            | VendorRoute::Grok {
+                tmux_pane,
+                tmux_target,
+                ..
+            } => tmux_pane.as_deref().or(tmux_target.as_deref()),
+            _ => tmux_fallback,
+        };
+        let pane = pane
+            .map(str::trim)
+            .filter(|value| {
+                value.strip_prefix('%').is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })
+            .ok_or_else(|| "no registered tmux pane for the session".to_string())?;
+        targets.retain(|target| target == pane);
     }
     if !env.spawn_runtime {
         return Ok(METHOD_NOOP_TEST);

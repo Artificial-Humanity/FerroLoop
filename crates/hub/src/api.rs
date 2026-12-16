@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use ferrohost_antigravity_route_evidence::brain_root as antigravity_brain_root;
+use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_codex_route_evidence as codex_route;
 
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RoleError, RoleRecord};
@@ -6510,7 +6511,7 @@ fn queue_route(
     mut claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
 ) -> crate::QueueRoute {
     if let Some((vendor, persona)) = &qualified
-        && vendor == "claude"
+        && vendor == claude_route::VENDOR_ID
     {
         let primary = state.route_files().primary();
         claude_binding = claude_binding.or_else(|| {
@@ -9168,8 +9169,9 @@ fn handle_post_session_prompt(
         input.registration.clone(),
         claude_binding.clone(),
     );
-    if let Some((vendor, _)) = &peer_identity
-        && vendor == "claude"
+    if !authority.is_owner()
+        && let Some((vendor, _)) = &queue_route.qualified
+        && vendor == claude_route::VENDOR_ID
     {
         // Check the discovery pin against the receipt's primary evidence after
         // transcript I/O but before the busy check can update in-flight state.

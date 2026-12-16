@@ -1234,7 +1234,14 @@ pub fn prepare_decommission<S: AgentRegistry + StateStore>(
     by: &str,
     caller: Caller,
 ) -> Result<DecommissionResponse, LifecycleError> {
-    let route = find_route(env.home_override, Some(&target.persona), &target.session_id);
+    // Select the persona's candidate. Prepare checks vendor, native ID and
+    // shared ownership before it pins the registration for dispatch.
+    let route = discover_route(
+        env.home_override,
+        Some(&target.persona),
+        &target.session_id,
+        false,
+    );
     let prepared = prepare_decommission_pinned(store, target, route.as_ref(), by, caller)?;
     Ok(prepared.dispatch(env, by))
 }
@@ -1251,8 +1258,9 @@ impl PreparedDecommission<'_> {
     pub(crate) fn dispatch(self, env: &LifecycleEnv<'_>, by: &str) -> DecommissionResponse {
         let target = self.target;
         let handshake_dispatched = self.route.is_some_and(|route| {
-            find_route(env.home_override, Some(&target.persona), &target.session_id).as_ref()
-                == Some(route)
+            // A hosted record and the route it owns can have different IDs.
+            let native = crate::discovery::route_session_id(&target.persona, route);
+            find_route(env.home_override, Some(&target.persona), &native).as_ref() == Some(route)
                 && send_prompt(route, by, &self.prompt)
         });
         DecommissionResponse {

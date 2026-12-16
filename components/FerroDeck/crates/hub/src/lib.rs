@@ -512,6 +512,7 @@ struct InFlightPrompt {
 
 #[derive(Debug)]
 struct AcceptedPrompt {
+    registration: Option<(String, PromptRoute)>,
     baseline_turn_count: usize,
     baseline_busy: bool,
     dispatched_at_ms: i64,
@@ -763,15 +764,32 @@ impl HubState {
         sessions
     }
 
-    /// Forget the in-flight marker for `session_key`, so the session no longer reads as busy
-    /// because of a prompt the operator just interrupted. Queued prompts stay queued.
+    /// Explicitly forget all in-flight evidence under this exact key.
     pub fn clear_session_in_flight(&self, session_key: &str) {
-        self.clear_interrupted(&PromptTarget::unresolved(session_key));
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .retain(|key, _| key.session_id != session_key);
     }
 
-    fn clear_interrupted(&self, target: &PromptTarget) {
+    fn clear_interrupted(&self, target: &PromptTarget, unique: bool) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight.retain(|key, _| !key.matches(target));
+        guard.in_flight.retain(|key, marker| {
+            if key.matches(target)
+                && let Some(accepted) = &marker.accepted
+                && accepted
+                    .registration
+                    .as_ref()
+                    .map_or(unique, |(persona, route)| {
+                        target.persona.as_ref() == Some(persona)
+                            && target.route.as_ref() == Some(route)
+                    })
+            {
+                marker.accepted = None;
+            }
+            // A successful Stop gives no receipt for an uncertain submission.
+            marker.accepted.is_some() || !marker.unconfirmed.is_empty()
+        });
     }
 
     pub fn session_queue(&self, session_key: &str) -> Vec<QueuedOperatorPrompt> {
@@ -1128,6 +1146,7 @@ impl HubState {
             marker.unconfirmed.push(recovery_id());
         } else {
             marker.accepted = Some(AcceptedPrompt {
+                registration: target.persona.clone().zip(target.route.clone()),
                 baseline_turn_count: turns.len(),
                 baseline_busy,
                 dispatched_at_ms: now_ms,
@@ -3209,7 +3228,7 @@ mod tests {
         assert_eq!(direct["delivery_stage"], "unconfirmed");
         let first = recovery_items(&state).remove(0);
         install_route(tmp.path(), "ada", muse_route("two", None));
-        install_route(tmp.path(), "one", muse_route("three", Some("muse:one")));
+        install_route(tmp.path(), "one", muse_pane("three", "%3"));
         let url = "/api/v1/sessions/one/queue";
         let read = call(&state, "GET", url, OWNER, &json!({}))
             .json_value()
@@ -7124,6 +7143,15 @@ mod tests {
         }
     }
 
+    fn muse_pane(session_id: &str, pane: &str) -> VendorRoute {
+        VendorRoute::Muse {
+            session_id: session_id.into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: Some(pane.into()),
+        }
+    }
+
     fn webhook_route(socket: &std::path::Path) -> fl_wire::identity::VendorRoute {
         fl_wire::identity::VendorRoute::Webhook {
             socket_path: socket.to_path_buf(),
@@ -7190,13 +7218,78 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_endpoint_keeps_other_registrations_and_unconfirmed_receipts() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let stop = |name| {
+            call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/{name}/interrupt"),
+                OWNER,
+                &json!({}),
+            )
+        };
+        install_route(tmp.path(), "ada", muse_pane("shared", "%11"));
+        let body = json!({"prompt":"first", "send_now":true});
+        api::stub_prompt_transport(Ok(()));
+        let sent = post_prompt(&state, "ada", OWNER, None, &body);
+        assert_eq!(sent["delivered"], true, "{sent}");
+        install_route(tmp.path(), "bob", muse_pane("shared", "%12"));
+        assert_eq!(stop("bob").status, 200);
+        assert!(state.is_session_busy_from_turns("shared", &[]));
+        install_route(tmp.path(), "ada", muse_pane("shared", "%13"));
+        assert_eq!(stop("ada").status, 200);
+        assert!(state.is_session_busy_from_turns("shared", &[]));
+        install_route(tmp.path(), "ada", muse_pane("shared", "%11"));
+        api::stub_prompt_transport(Err("lost receipt".into()));
+        let uncertain = post_prompt(&state, "ada", OWNER, None, &body);
+        assert_eq!(uncertain["delivery_stage"], "unconfirmed", "{uncertain}");
+        let marker = recovery_items(&state).remove(0);
+        assert_eq!(stop("ada").status, 200);
+        assert_eq!(recovery_items(&state), std::slice::from_ref(&marker));
+        assert!((200..300).contains(&dismiss(&state, &marker, OWNER)));
+        assert!(!state.is_session_busy_from_turns("shared", &[]));
+
+        state.mark_session_in_flight_from_turns("shared", &[]);
+        assert_eq!(stop("bob").status, 200);
+        assert!(state.is_session_busy_from_turns("shared", &[]));
+    }
+
+    #[test]
+    fn interrupt_endpoint_refuses_window_only_routes_and_concurrent_sends() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let stop = || {
+            call(
+                &state,
+                "POST",
+                "/api/v1/sessions/ada/interrupt",
+                OWNER,
+                &json!({}),
+            )
+        };
+        state.mark_session_in_flight_from_turns("native", &[]);
+        install_route(tmp.path(), "ada", muse_route("native", Some("muse:ada")));
+        assert_eq!(stop().status, 502);
+        install_route(tmp.path(), "ada", muse_pane("native", "%11"));
+        let target = api::resolve_prompt_target(&state, &Default::default(), "native");
+        let claim = state.claim_direct_prompt(&target, true).unwrap().unwrap();
+        assert_eq!(stop().status, 409);
+        assert!(state.is_session_busy_from_turns("native", &[]));
+        drop(claim);
+        assert_eq!(stop().status, 200);
+        assert!(!state.is_session_busy_from_turns("native", &[]));
+    }
+
+    #[test]
     fn interrupt_endpoint_gates_resolves_and_reports_the_method() {
         // The route names a tmux pane; holding the fake keeps any pane call out of other tests.
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
         let tmux = FakeTmux::install(tmp.path());
-        install_route(tmp.path(), "ada", muse_route("ms-ada", Some("muse:ada")));
+        install_route(tmp.path(), "ada", muse_pane("ms-ada", "%11"));
         let url = "/api/v1/sessions/ada/interrupt";
 
         let unauth = handle_http_request(
@@ -7275,7 +7368,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
         let tmux = FakeTmux::install(tmp.path());
-        install_route(tmp.path(), "ada", muse_route("ms-ada", Some("muse:ada")));
+        install_route(
+            tmp.path(),
+            "ada",
+            VendorRoute::Muse {
+                session_id: "ms-ada".into(),
+                cwd: None,
+                tmux_target: Some("muse:ada".into()),
+                tmux_pane: Some("%11".into()),
+            },
+        );
         // A busy session, so an accepted interrupt would visibly clear the flag.
         state.mark_session_in_flight_from_turns("ms-ada", &[]);
         let mut frames = state.subscribe();
