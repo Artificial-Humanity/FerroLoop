@@ -5326,25 +5326,107 @@ fn handle_post_session_interrupt(
     HttpResponse::json(200, data)
 }
 
+#[derive(PartialEq, Eq)]
+struct ModelFileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+// An offline scan can hide a live Claude registration behind a dead PID,
+// and Wire only consults XDG_DATA_HOME for Muse during host discovery.
+// Compare the individual inputs without reading or storing transcript text.
+fn model_session_files(
+    home: &Path,
+    xdg_data_home: Option<&Path>,
+) -> std::io::Result<BTreeMap<PathBuf, ModelFileStamp>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let mut dirs = vec![(home.join(".claude/sessions"), "json")];
+    if let Some(data) = xdg_data_home
+        && data != home.join(".local/share")
+    {
+        dirs.push((data.join("muse/sessions"), "jsonl"));
+    }
+    let mut files = BTreeMap::new();
+    for (dir, extension) in dirs {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != extension)
+                || (extension == "json" && stem.parse::<u32>().is_err())
+            {
+                continue;
+            }
+            let meta = fs::metadata(&path)?;
+            if !meta.is_file() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            files.insert(
+                path,
+                ModelFileStamp {
+                    len: meta.len(),
+                    modified: meta.modified()?,
+                    #[cfg(unix)]
+                    device: meta.dev(),
+                    #[cfg(unix)]
+                    inode: meta.ino(),
+                    #[cfg(unix)]
+                    changed: (meta.ctime(), meta.ctime_nsec()),
+                },
+            );
+        }
+    }
+    Ok(files)
+}
+
 // With an explicit home Wire reads files without probing loopback ports.
 // Keep this baseline across retries, including the timestamp Wire assigns
 // to synthetic entries, so a rescan can compare the two tables directly.
 struct ModelFileSnapshot<'a> {
     home: &'a Path,
+    xdg_data_home: Option<&'a Path>,
+    files: BTreeMap<PathBuf, ModelFileStamp>,
     at: fl_core::At,
     routes: RouteTable,
 }
 
 impl<'a> ModelFileSnapshot<'a> {
-    fn capture(home: &'a Path, mut routes: RouteTable) -> Self {
+    fn capture(
+        home: &'a Path,
+        xdg_data_home: Option<&'a Path>,
+        mut routes: RouteTable,
+    ) -> std::io::Result<Self> {
+        let files = model_session_files(home, xdg_data_home)?;
         let at = stamp::now();
         routes.discover_routes(Some(home), at.clone());
-        Self { home, at, routes }
+        Ok(Self {
+            home,
+            xdg_data_home,
+            files,
+            at,
+            routes,
+        })
     }
 
     fn unchanged(&self, mut routes: RouteTable) -> bool {
         routes.discover_routes(Some(self.home), self.at.clone());
         self.routes.entries == routes.entries
+            && model_session_files(self.home, self.xdg_data_home)
+                .is_ok_and(|files| files == self.files)
     }
 }
 
@@ -5434,6 +5516,7 @@ fn handle_post_session_model(
         session_id,
         req,
         shared_home.as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
         |routes| {
             routes.discover_routes(None, stamp::now());
         },
@@ -5446,6 +5529,7 @@ pub(crate) fn handle_post_session_model_with(
     session_id: &str,
     req: &HttpRequest,
     shared_home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
     discover_host: impl Fn(&mut RouteTable),
 ) -> HttpResponse {
     if !authority.is_owner() {
@@ -5492,14 +5576,6 @@ pub(crate) fn handle_post_session_model_with(
         (snapshot_discovery_store(&store), records)
     };
     let saved = state.saved_model_routes();
-    let files = shared_home.map(|home| ModelFileSnapshot::capture(home, saved.clone()));
-    let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
-        &snap,
-        state.config.home_override.as_deref(),
-        false,
-        saved.clone(),
-    );
-    let view = PromptDiscovery { sessions, routes };
     let trimmed = session_id.trim();
     let unknown = || {
         HttpResponse::json(
@@ -5507,6 +5583,19 @@ pub(crate) fn handle_post_session_model_with(
             json!({ "error": format!("unknown session `{trimmed}`") }),
         )
     };
+    let Ok(files) = shared_home
+        .map(|home| ModelFileSnapshot::capture(home, xdg_data_home, saved.clone()))
+        .transpose()
+    else {
+        return unknown();
+    };
+    let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
+        &snap,
+        state.config.home_override.as_deref(),
+        false,
+        saved.clone(),
+    );
+    let view = PromptDiscovery { sessions, routes };
     // An exact ID wins even if a namesake persona sorts first. Only fold persona names.
     let matched = if let Some(exact) = view.sessions.iter().find(|s| s.id == trimmed) {
         Some(exact)

@@ -9239,8 +9239,15 @@ mod tests {
             };
             let req = HttpRequest::new("POST", "/api/v1/sessions/one/model")
                 .with_json_body(&json!({"model":"chosen"}));
-            let response =
-                api::handle_post_session_model_with(&state, &owner, "one", &req, Some(&home), scan);
+            let response = api::handle_post_session_model_with(
+                &state,
+                &owner,
+                "one",
+                &req,
+                Some(&home),
+                None,
+                scan,
+            );
             assert_eq!(scans.get(), if change == "contended" { 2 } else { 1 });
             let accepted = change == "none";
             assert_eq!(
@@ -9253,6 +9260,117 @@ mod tests {
                 accepted,
                 "{change}"
             );
+        }
+    }
+
+    // The fixture's explicit home contains only the files visible to the live
+    // scan. The shared home is the input to the independent offline check.
+    fn shared_model_change(
+        state: &HubState,
+        target: &str,
+        home: &Path,
+        data_home: Option<&Path>,
+    ) -> HttpResponse {
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let req = HttpRequest::new("POST", format!("/api/v1/sessions/{target}/model"))
+            .with_json_body(&json!({"model":"chosen"}));
+        api::handle_post_session_model_with(
+            state,
+            &owner,
+            target,
+            &req,
+            Some(home),
+            data_home,
+            |routes| {
+                routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
+            },
+        )
+    }
+
+    #[test]
+    fn model_endpoint_rechecks_shared_claude_files_in_either_order() {
+        for masked in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let home = tmp.path().join("host");
+            let sessions = home.join(".claude/sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let entry = |id: &str| {
+                json!({"name":"ada","sessionId":id,"messagingSocketPath":"ada.sock"}).to_string()
+            };
+            let pids = [u32::MAX, u32::MAX - 1];
+            for pid in pids {
+                fs::write(sessions.join(format!("{pid}.json")), entry("one")).unwrap();
+            }
+            // read_dir has no guaranteed order. Choose which PID the simulated
+            // host sees based on the winner of Wire's actual offline scan.
+            let offline = || {
+                let mut routes = RouteTable::default();
+                routes.discover_routes(Some(&home), fl_core::At::from_unix_millis(1));
+                routes.entries
+            };
+            let before = offline();
+            let VendorRoute::Claude { pid: winner, .. } = before["ada"].route else {
+                panic!("missing Claude route");
+            };
+            let live = if masked {
+                pids.into_iter().find(|pid| *pid != winner).unwrap()
+            } else {
+                winner
+            };
+            let file = sessions.join(format!("{live}.json"));
+            let visible = tmp.path().join(".claude/sessions");
+            fs::create_dir_all(&visible).unwrap();
+            fs::hard_link(&file, visible.join(format!("{live}.json"))).unwrap();
+            api::BEFORE_MODEL_UPDATE.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    fs::write(file, entry("replacement")).unwrap();
+                })));
+            });
+            let response = shared_model_change(&state, "one", &home, None);
+            assert_eq!(before == offline(), masked);
+            assert_eq!(response.status, 404, "masked={masked}");
+            assert!(state.session_model_override("one").is_none());
+        }
+    }
+
+    #[test]
+    fn model_endpoint_rechecks_shared_muse_files_in_custom_data_home() {
+        for replace in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut body = spin_up_body("ada");
+            body["vendor"] = json!("muse");
+            assert_eq!(spin_up(&state, &body).status, 200);
+            let home = tmp.path().join("host");
+            let data = tmp.path().join(".local/share");
+            let sessions = data.join("muse/sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let file = sessions.join("session.jsonl");
+            let entry = |id: &str| json!({"agentName":"ada","session_id":id}).to_string();
+            fs::write(&file, entry("one")).unwrap();
+            if replace {
+                api::BEFORE_MODEL_UPDATE.with(|slot| {
+                    slot.replace(Some(Box::new(move || {
+                        let next = file.with_extension("tmp");
+                        // On Unix, even a replacement with the same length and
+                        // modification time must be detected by file identity.
+                        let id = if cfg!(unix) { "two" } else { "replacement" };
+                        fs::write(&next, entry(id)).unwrap();
+                        let stamp = file.metadata().unwrap().modified().unwrap();
+                        fs::File::open(&next).unwrap().set_modified(stamp).unwrap();
+                        fs::rename(next, file).unwrap();
+                    })));
+                });
+            }
+            // A hosted ID never dispatches a command to the Muse CLI.
+            let response = shared_model_change(&state, "muse:ada", &home, Some(&data));
+            assert_eq!(response.status, if replace { 404 } else { 200 });
+            assert_eq!(state.session_model_override("ada").is_some(), !replace);
+            let records = lifecycle::list_hosted_sessions(&*state.open_store().unwrap()).unwrap();
+            assert_eq!(records[0].model.is_some(), !replace);
         }
     }
 
