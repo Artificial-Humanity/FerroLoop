@@ -1,7 +1,7 @@
 use std::{
     env, fs,
-    io::{self, BufRead, BufReader},
-    os::unix::net::UnixListener,
+    io::{self, BufRead, BufReader, Read},
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -20,11 +20,11 @@ use fl_core::{
 use fl_store::RedbStore;
 use fl_wire::{
     daemon::{DaemonConfig, DaemonHandle, LocalClient, LocalRequest, LocalResponse, spawn_daemon},
-    identity::VendorRoute,
+    identity::{RouteTable, VendorRoute},
 };
 
 const RECIPIENT: &str = "fixture-recipient";
-const MAILBOX_ONLY: &str = "fixture-mailbox";
+const SECOND_RECIPIENT: &str = "fixture-mailbox";
 const PSK: &[u8] = b"private-loopback-group-fixture-key";
 const POLL: Duration = Duration::from_millis(10);
 
@@ -72,7 +72,7 @@ fn start_daemon(
     store: &Arc<RedbStore>,
     work: &Path,
     node: &str,
-    listen: bool,
+    listen_addr: Option<&str>,
     peers: Vec<String>,
 ) -> DaemonHandle {
     spawn_daemon(
@@ -83,7 +83,7 @@ fn start_daemon(
             socket_path: work.join("wire.sock"),
             routes_path: Some(work.join("routes.json")),
             home_override: Some(work.into()),
-            listen_addr: listen.then(|| "127.0.0.1:0".into()),
+            listen_addr: listen_addr.map(str::to_owned),
             peers,
             psk: PSK.to_vec(),
         },
@@ -118,7 +118,7 @@ fn connected(daemon: &DaemonHandle, expected: &[String]) -> bool {
 fn seed_registry(store: &RedbStore, shared: &Path, node: &str) {
     let path = shared.join("registry.json");
     if node == "owner0" {
-        for name in [RECIPIENT, MAILBOX_ONLY] {
+        for name in [RECIPIENT, SECOND_RECIPIENT] {
             store
                 .register_agent(RegisterAgentArgs {
                     display_name: name.into(),
@@ -191,23 +191,29 @@ fn check_receipts(
             );
             complete &= actual.status == DeliveryStatus::Acked && actual.attempts == 1;
         } else {
-            assert_eq!(actual, pending, "mailbox-only recipient changed");
+            assert_eq!(actual, pending, "unexpected receipt change");
         }
     }
     complete
 }
 
-fn take_webhook(listener: &UnixListener) -> Option<WireMessage> {
+fn accept_webhook(listener: &UnixListener) -> Option<UnixStream> {
     match listener.accept() {
         Ok((stream, _)) => {
             stream.set_read_timeout(Some(timeout())).unwrap();
-            let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).unwrap();
-            Some(serde_json::from_str(&line).unwrap())
+            Some(stream)
         }
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
         Err(error) => panic!("webhook accept failed: {error}"),
     }
+}
+
+fn take_webhook(listener: &UnixListener) -> Option<WireMessage> {
+    let mut line = String::new();
+    BufReader::new(accept_webhook(listener)?)
+        .read_line(&mut line)
+        .unwrap();
+    Some(serde_json::from_str(&line).unwrap())
 }
 
 fn wait_for_unread_codex(store: &RedbStore, message: &WireMessage) {
@@ -234,36 +240,61 @@ fn wait_for_unread_codex(store: &RedbStore, message: &WireMessage) {
     assert!(receipt.acked_at.is_none());
 }
 
+fn register_route(daemon: &DaemonHandle, persona: &str, route: VendorRoute) {
+    #[cfg(integrated)]
+    let register = LocalRequest::register(persona, route, true);
+    #[cfg(not(integrated))]
+    let register = LocalRequest::RegisterRoute {
+        persona: persona.into(),
+        route,
+    };
+    assert!(matches!(
+        local_request(daemon, &register),
+        LocalResponse::RouteRegistered
+    ));
+}
+
 fn receive(shared: &Path, node: &str, links: usize, case: &str) {
     let codex = case == "codex";
-    let handoff = case == "handoff" || codex;
+    let retry = case == "retry";
+    let handoff = case == "handoff" || codex || retry;
     let work = shared.join(node);
     let store = open_store(&work);
     seed_registry(&store, shared, node);
     let socket_path = work.join("webhook.sock");
-    let webhook = UnixListener::bind(&socket_path).unwrap();
-    webhook.set_nonblocking(true).unwrap();
+    let listener = |path: &Path| {
+        let socket = UnixListener::bind(path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    let webhook = listener(&socket_path);
 
-    let daemon = start_daemon(&store, &work, node, true, vec![]);
+    let mut daemon = start_daemon(&store, &work, node, Some("127.0.0.1:0"), vec![]);
     let route = if codex {
         VendorRoute::Codex {
             thread_id: "fixture-thread".into(),
             cwd: None,
         }
     } else {
-        VendorRoute::Webhook { socket_path }
+        VendorRoute::Webhook {
+            socket_path: socket_path.clone(),
+        }
     };
-    #[cfg(integrated)]
-    let register = LocalRequest::register(RECIPIENT, route, true);
-    #[cfg(not(integrated))]
-    let register = LocalRequest::RegisterRoute {
-        persona: RECIPIENT.into(),
-        route,
+    register_route(&daemon, RECIPIENT, route);
+    let initial = if retry {
+        // Keep the route advertised, but refuse the initial connection.
+        drop(webhook);
+        let socket_path = work.join("partial.sock");
+        let partial = listener(&socket_path);
+        register_route(
+            &daemon,
+            SECOND_RECIPIENT,
+            VendorRoute::Webhook { socket_path },
+        );
+        partial
+    } else {
+        webhook
     };
-    assert!(matches!(
-        local_request(&daemon, &register),
-        LocalResponse::RouteRegistered
-    ));
 
     // The route is registered before any peer can dial. Status includes a link after
     // mutual authentication and the initial route exchange on a negotiated link.
@@ -275,8 +306,55 @@ fn receive(shared: &Path, node: &str, links: usize, case: &str) {
 
     let expectation = shared.join("envelope.json");
     wait("origin's committed envelope", || expectation.is_file());
-    let (message, receipts): (WireMessage, Vec<DeliveryReceipt>) =
+    let (message, mut receipts): (WireMessage, Vec<DeliveryReceipt>) =
         serde_json::from_slice(&fs::read(expectation).unwrap()).unwrap();
+    let (webhook, uncertain) = if retry {
+        // Close after one byte of a body larger than the socket buffer.
+        wait("partial webhook write", || {
+            let Some(mut stream) = accept_webhook(&initial) else {
+                return false;
+            };
+            stream.read_exact(&mut [0]).unwrap();
+            true
+        });
+        let observed = shared.join("uncertain.json");
+        wait("origin sees uncertain write", || observed.is_file());
+        receipts = serde_json::from_slice(&fs::read(observed).unwrap()).unwrap();
+        assert_eq!(
+            sorted(store.list_wire_receipts(&message.id).unwrap()),
+            receipts
+        );
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        let group = admissions[0].group.as_ref().unwrap();
+        for row in &receipts {
+            if row.is_unattempted() {
+                assert!(group.matches(row));
+            } else {
+                assert_eq!(
+                    group.claimed.get(&row.recipient_id),
+                    Some(&row.recipient_name)
+                );
+            }
+        }
+
+        // Reconnect the same owner with only the refused route. Leave the
+        // first listener open so a duplicate submission would be visible.
+        let address = daemon.listen_addr().unwrap().to_owned();
+        drop(daemon);
+        let path = work.join("routes.json");
+        let mut routes = RouteTable::load(Some(&path));
+        assert!(routes.entries.remove(SECOND_RECIPIENT).is_some());
+        routes.save(Some(&path)).unwrap();
+        fs::remove_file(&socket_path).unwrap();
+        let retry_socket = listener(&socket_path);
+        daemon = start_daemon(&store, &work, node, Some(&address), vec![]);
+        wait("owner reconnect", || {
+            connected(&daemon, &["origin@origin".into()])
+        });
+        (retry_socket, Some(initial))
+    } else {
+        (initial, None)
+    };
     if codex {
         wait_for_unread_codex(&store, &message);
         wait("origin sees unread delivery", || {
@@ -312,6 +390,12 @@ fn receive(shared: &Path, node: &str, links: usize, case: &str) {
 
     let deadline = Instant::now() + quiet_window();
     loop {
+        if let Some(listener) = &uncertain {
+            assert!(
+                accept_webhook(listener).is_none(),
+                "uncertain write repeated"
+            );
+        }
         assert!(
             take_webhook(&webhook).is_none(),
             "unexpected extra webhook submission"
@@ -413,7 +497,13 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
         .collect();
 
     let downgrade = case == "downgrade";
-    let daemon = start_daemon(&store, &work, "origin", downgrade, peers);
+    let daemon = start_daemon(
+        &store,
+        &work,
+        "origin",
+        downgrade.then_some("127.0.0.1:0"),
+        peers,
+    );
     #[cfg(not(integrated))]
     let mut legacy = downgrade.then(|| legacy_connect(&daemon));
     if downgrade {
@@ -424,15 +514,19 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
     wait("authenticated peers, routes and registry catch-up", || {
         owners.iter().all(|owner| owner.join("connected").is_file())
             && connected(&daemon, &expected_peers)
-            && [RECIPIENT, MAILBOX_ONLY]
+            && [RECIPIENT, SECOND_RECIPIENT]
                 .iter()
                 .all(|name| store.agent_by_name(name).unwrap().is_some())
     });
 
+    let mut args = group();
+    if case == "retry" {
+        args.body = "\u{1}".repeat(256 * 1024);
+    }
     let LocalResponse::Sent {
         message,
         receipts: response_receipts,
-    } = local_request(&daemon, &LocalRequest::Send { args: group() })
+    } = local_request(&daemon, &LocalRequest::Send { args })
     else {
         panic!("unexpected response to group send");
     };
@@ -440,8 +534,8 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
     // The receiver can report a native attempt before the origin returns Sent.
     // Reconstruct the staged rows independently so mailbox-only rows still have
     // to match the original receipt in both the response and the final store.
-    let receipts = sorted(
-        [RECIPIENT, MAILBOX_ONLY]
+    let mut receipts = sorted(
+        [RECIPIENT, SECOND_RECIPIENT]
             .into_iter()
             .map(|name| DeliveryReceipt {
                 message_id: message.id.clone(),
@@ -454,7 +548,7 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
             })
             .collect(),
     );
-    let handoff = matches!(case, "handoff" | "codex");
+    let handoff = matches!(case, "handoff" | "codex" | "retry");
     assert_eq!(response_receipts.len(), receipts.len());
     check_receipts(response_receipts, &receipts, handoff);
     write_atomic(
@@ -470,6 +564,32 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
         wait_for_unread_codex(&store, &message);
         write_atomic(&shared.join("unread"), []);
     }
+    if case == "retry" {
+        let index = receipts
+            .iter()
+            .position(|r| r.recipient_name == SECOND_RECIPIENT)
+            .unwrap();
+        wait("uncertain write and refused connect", || {
+            let rows = sorted(store.list_wire_receipts(&message.id).unwrap());
+            let row = &rows[index];
+            if row.is_unattempted() {
+                return false;
+            }
+            receipts[index] = receipts[index].with_status_update(
+                DeliveryStatus::Pending,
+                true,
+                row.updated_at.clone(),
+            );
+            assert_eq!(rows, receipts);
+            true
+        });
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        assert_eq!(admissions[0].group.as_ref().unwrap().remote.len(), 2);
+        write_atomic(
+            &shared.join("uncertain.json"),
+            serde_json::to_vec(&receipts).unwrap(),
+        );
+    }
     wait(
         "recipient observations and origin receipt convergence",
         || {
@@ -478,6 +598,7 @@ fn send(shared: &Path, case: &str, links: Vec<usize>) {
                 &receipts,
                 handoff,
             ) && owners.iter().all(|owner| owner.join("done").is_file())
+                && (case != "retry" || store.list_wire_delivery_admissions().unwrap().is_empty())
         },
     );
 }

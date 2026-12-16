@@ -935,6 +935,60 @@ fn exact_history_can_reserve_once_but_pending_mismatch_survives_replay() {
 }
 
 #[test]
+fn reconnect_after_uncertain_write_keeps_the_full_pin_but_needs_only_the_unattempted_route() {
+    let origin = rig();
+    let inner = &origin.inner;
+    lock(&inner.peers).clear();
+    for name in ["alice", "bob"] {
+        inner.store.register_agent(group_member(name)).unwrap();
+    }
+    let (peer, frames) = connect(inner, "dest", 1, &["alice", "bob"]);
+    let (message, receipts) = send(inner);
+    assert_eq!(frames.try_recv().unwrap(), offer(&message, &receipts));
+    inner.unregister_peer(peer);
+
+    let alice = receipts
+        .iter()
+        .find(|r| r.recipient_name == "alice")
+        .unwrap();
+    let uncertain = alice.with_status_update(DeliveryStatus::Pending, true, now_at());
+    inner.store.import_wire_batch(&[], &[uncertain]).unwrap();
+    let (peer, frames) = connect(inner, "dest", 1, &[]);
+    inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+    assert!(frames.try_recv().is_err(), "Bob still needs a route");
+    inner
+        .process_incoming_peer_frame(
+            peer,
+            PeerFrame::GroupRoutes {
+                names: BTreeSet::from(["bob".into()]),
+            },
+        )
+        .unwrap();
+
+    // A withdrawn route does not excuse a missing or renamed receipt.
+    let admissions = inner.store.list_wire_delivery_admissions().unwrap();
+    let pin = admissions[0].group.as_ref().unwrap();
+    let rows = inner.store.list_wire_receipts(&message.id).unwrap();
+    let mut invalid = rows.clone();
+    let index = invalid
+        .iter()
+        .position(|r| r.recipient_name == "alice")
+        .unwrap();
+    invalid[index].recipient_name = "renamed".into();
+    inner.relay_group(&message, &invalid, None, Some(pin), false);
+    invalid.remove(index);
+    inner.relay_group(&message, &invalid, None, Some(pin), false);
+    assert!(frames.try_recv().is_err());
+
+    inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+    assert_eq!(frames.try_recv().unwrap(), offer(&message, &rows));
+    assert_eq!(
+        lock(&inner.peers)[&peer].in_flight_groups[&message.id].required_routes,
+        BTreeSet::from(["bob".into()])
+    );
+}
+
+#[test]
 fn replay_after_one_ack_needs_only_the_pending_route() {
     let origin = rig();
     let inner = &origin.inner;

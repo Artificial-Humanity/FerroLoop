@@ -139,6 +139,7 @@ def main():
         standalone = build_fixture(directory, "standalone")
         cases = [
             ("integrated-to-standalone", integrated, [(standalone, 1)], "handoff"),
+            ("mixed-retry", integrated, [(standalone, 1)], "retry"),
             ("codex-unread", integrated, [(standalone, 1)], "codex"),
             ("standalone-to-integrated-parallel", standalone, [(integrated, 2)], "handoff"),
             ("missing-capability", standalone, [(integrated, 1)], "downgrade"),

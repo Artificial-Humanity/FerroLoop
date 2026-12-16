@@ -1615,7 +1615,7 @@ const GROUP_OFFER_DELAY: Duration = if cfg!(test) {
 };
 
 struct GroupFlight {
-    pending: BTreeSet<String>,
+    required_routes: BTreeSet<String>,
     retry_at: Instant,
     retries: u32,
 }
@@ -1623,7 +1623,7 @@ struct GroupFlight {
 struct ConnectedPeer {
     group_routes: Option<BTreeSet<String>>,
     advertised: BTreeSet<String>,
-    // Pending names in the offer, so an unrelated route change does not
+    // Track only routes needed by the offer, so an unrelated change does not
     // cause another handoff while the first one is awaiting acceptance.
     in_flight_groups: BTreeMap<MessageId, GroupFlight>,
     label: String,
@@ -7079,27 +7079,28 @@ where
             {
                 return true;
             }
-            // A reconnect can precede registration. Keep the destination
-            // pinned. An acknowledged member no longer needs a route, but
-            // missing or renamed rows cannot silently shrink the handoff.
+            // Validate the entire pin, including consumed claims. A Pending
+            // receipt after an uncertain write needs no route for replay.
             let ready = selected.get(&node).and_then(|ids| {
                 let routes = peer.group_routes.as_ref()?;
                 if ambiguous.contains(&node) || routes.len() >= MAX_GROUP_ROUTES {
                     return None;
                 }
                 let reserved = &group?.remote;
-                let mut pending = BTreeSet::new();
+                let mut required_routes = BTreeSet::new();
                 for id in ids {
                     let row = rows.get(id)?;
                     let (name, _) = reserved.get(id)?;
                     if name != &row.recipient_name {
                         return None;
                     }
-                    if row.status == DeliveryStatus::Pending {
-                        pending.insert(name.clone());
+                    if row.is_unattempted() {
+                        required_routes.insert(name.clone());
                     }
                 }
-                pending.is_subset(routes).then_some((ids, pending))
+                required_routes
+                    .is_subset(routes)
+                    .then_some((ids, required_routes))
             });
             let frame = if let Some((ids, _)) = &ready {
                 PeerFrame::GroupOffer {
@@ -7120,12 +7121,12 @@ where
             if peer.tx.send(frame).is_err() {
                 return false;
             }
-            if let Some((_, pending)) = ready {
+            if let Some((_, required_routes)) = ready {
                 let retries = flight.map_or(0, |f| f.retries + 1);
                 peer.in_flight_groups.insert(
                     message.id.clone(),
                     GroupFlight {
-                        pending,
+                        required_routes,
                         retry_at: now + GROUP_OFFER_DELAY * (1 << retries),
                         retries,
                     },
@@ -7880,7 +7881,7 @@ where
                     // A withdrawal can race the offer. Retry only the durable
                     // pin when this node has a complete snapshot again.
                     peer.in_flight_groups
-                        .retain(|_, flight| flight.pending.is_subset(&names));
+                        .retain(|_, flight| flight.required_routes.is_subset(&names));
                     peer.group_routes = Some(names);
                 }
             }
