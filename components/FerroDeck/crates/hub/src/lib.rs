@@ -551,6 +551,8 @@ pub struct HubServerConfig {
     pub trust_tailscale_headers: bool,
     pub enable_terminal: bool,
     pub session_ttl_secs: u64,
+    /// Private standalone home. Concurrent route writers must lock
+    /// routes.json.deck-lock across load and save. Use None for shared Wire.
     pub home_override: Option<PathBuf>,
 }
 
@@ -950,6 +952,19 @@ impl HubState {
 
     fn clear_prompt_queue(&self, target: &PromptTarget) {
         self.clear_pending_prompts(|row| target.includes(row), |key| key.matches(target));
+    }
+
+    // A replacement can reuse a native ID, including on a different pane.
+    // Only unresolved rows may use aliases without registration evidence.
+    fn clear_teardown_prompt_queue(&self, target: &PromptTarget) {
+        self.clear_pending_prompts(
+            |row| {
+                target.includes(row)
+                    && (row.admitted_as.is_none()
+                        || (row.persona == target.persona && row.route == target.route))
+            },
+            |key| key.matches(target),
+        );
     }
 
     // A bare persona without a route cannot own a previously resolved native
@@ -3370,7 +3385,7 @@ mod tests {
         for mode in ["prepare", "teardown"] {
             assert_eq!(decommission_as(&state, OWNER, "ada", mode).status, 409);
         }
-        install_standalone_route(
+        install_route(
             tmp.path(),
             "ada",
             VendorRoute::Codex {
@@ -3390,6 +3405,16 @@ mod tests {
         let prepared = decommission_as(&state, OWNER, "one", "prepare");
         assert_eq!(prepared.status, 200);
         assert_eq!(prepared.json_value().unwrap()["session_id"], "codex:ada");
+        // Removing only the saved route would let the index restore it on the next scan.
+        let refused = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(refused.status, 409);
+        assert!(error_text(&refused).contains("discovery"));
+        assert_eq!(state.session_queue("one").len(), 1);
+        assert_eq!(
+            api::resolve_prompt_target(&state, &Default::default(), "ada").canonical,
+            "one"
+        );
+        fs::remove_file(tmp.path().join(".codex/session_index.jsonl")).unwrap();
         let torn = decommission_as(&state, OWNER, "one", "teardown");
         assert_eq!(torn.status, 200);
         let out = torn.json_value().unwrap();
@@ -3408,6 +3433,13 @@ mod tests {
             .unwrap();
         assert!(selected.decommission_prepared_at_ms.is_some());
         assert_eq!(selected.status, "decommissioned");
+        drop(store);
+        assert!(
+            api::resolve_prompt_target(&state, &Default::default(), "one")
+                .route
+                .is_none()
+        );
+        assert!(lifecycle::find_route(Some(tmp.path()), Some("ada"), "one").is_none());
         let path = tmp.path().join(".cache/agent-bus/routes.json");
         assert!(
             fl_wire::identity::RouteTable::load(Some(&path))
@@ -3450,8 +3482,12 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let prepared = record();
-        assert_eq!(prepared.vendor, "unknown");
+        let mut prepared = record();
+        assert_eq!(prepared.vendor, "muse");
+        // The old writer stored "unknown" on adopted bare IDs.
+        prepared.vendor = "unknown".into();
+        lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &prepared, "owner")
+            .unwrap();
         assert!(prepared.decommission_prepared_at_ms.is_some());
         let torn = decommission_as(&state, OWNER, "one", "teardown");
         assert_eq!(torn.status, 200);
@@ -3462,6 +3498,138 @@ mod tests {
             prepared.decommission_prepared_at_ms
         );
         assert_eq!(after.created_at_ms, prepared.created_at_ms);
+    }
+
+    #[test]
+    fn queue_teardown_native_vendor_comes_from_registration_even_with_a_foreign_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        register_resident(
+            &state,
+            "ada",
+            fl_core::agent::AgentRole::Assistant,
+            "FerroLoop",
+        );
+        install_route(tmp.path(), "ada", muse_route("codex-one", None));
+        let hub = state.clone();
+        api::stub_prompt_transport_with(move || {
+            assert!(hub.store_lock.try_lock().is_ok());
+            Ok(())
+        });
+        for mode in ["prepare", "teardown"] {
+            let response = decommission_as(&state, OWNER, "codex-one", mode);
+            assert_eq!(response.status, 200, "{}", error_text(&response));
+            let record =
+                lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["codex-one"])
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(record.vendor, "muse");
+            assert!(record.decommission_prepared_at_ms.is_some());
+        }
+    }
+
+    #[test]
+    fn queue_teardown_during_prepare_does_not_requeue_a_late_handshake() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        install_route(
+            tmp.path(),
+            "ada",
+            webhook_route(&tmp.path().join("ada.sock")),
+        );
+        let hub = state.clone();
+        api::stub_prompt_transport_with(move || {
+            assert!(hub.store_lock.try_lock().is_ok());
+            let torn = decommission_as(&hub, OWNER, "claude:ada", "teardown");
+            assert_eq!(torn.status, 200);
+            Err("transport closed".into())
+        });
+        let prepared = decommission_as(&state, OWNER, "claude:ada", "prepare");
+        assert!(state.session_queue("claude:ada").is_empty());
+        assert_eq!(prepared.status, 409);
+    }
+
+    #[test]
+    fn queue_teardown_private_webhook_clears_the_sole_sessions_pending_prompts() {
+        use fl_core::store::AgentRegistry;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        queue_fixture(&state, "ada");
+        install_route(
+            tmp.path(),
+            "ada",
+            webhook_route(&tmp.path().join("ada.sock")),
+        );
+        let row = queue_fixture(&state, "ada");
+        assert_eq!(row.session_id, "webhook-ada");
+        let torn = decommission_as(&state, OWNER, "claude:ada", "teardown");
+        assert_eq!(torn.status, 200, "{}", error_text(&torn));
+        assert!(state.session_queue("webhook-ada").is_empty());
+        assert!(state.session_queue("ada").is_empty());
+        assert_eq!(torn.json_value().unwrap()["unregistered"], true);
+        assert!(lifecycle::find_route(Some(tmp.path()), Some("ada"), "ada").is_none());
+        assert_eq!(
+            state
+                .open_store()
+                .unwrap()
+                .agent_by_name("ada")
+                .unwrap()
+                .unwrap()
+                .status,
+            fl_core::agent::AgentStatus::Retired
+        );
+        api::stub_prompt_transport_with(|| panic!("torn-down webhook drained"));
+        drain_ready_session_queues(&state);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn queue_teardown_shared_webhook_refuses_without_cleanup_or_archival() {
+        use fl_core::store::AgentRegistry;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let worktree = tmp.path().join("wt-ada");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("report.md"), "# report").unwrap();
+        let mut body = spin_up_body("ada");
+        teardown_body(&mut body, &worktree);
+        assert_eq!(spin_up(&state, &body).status, 200);
+        seed_artifact(&tmp, &worktree.join("report.md"), "claude:ada");
+        install_route(
+            tmp.path(),
+            "ada",
+            webhook_route(&tmp.path().join("ada.sock")),
+        );
+        // The override points at a table owned outside its private cache.
+        let path = tmp.path().join(".cache/agent-bus/routes.json");
+        let external = tmp.path().join("shared.json");
+        fs::rename(&path, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &path).unwrap();
+        let before = fs::read(&external).unwrap();
+        let pending = queue_fixture(&state, "ada");
+        let torn = decommission_as(&state, OWNER, "claude:ada", "teardown");
+        assert_eq!(torn.status, 409);
+        assert!(error_text(&torn).contains("unregister"));
+        assert!(managed_files(&tmp).is_empty());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read(&external).unwrap(), before);
+        assert_eq!(state.session_queue("webhook-ada"), [pending]);
+        let store = state.open_store().unwrap();
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().status,
+            fl_core::agent::AgentStatus::Active
+        );
+        assert_eq!(
+            lifecycle::find_hosted_session(&*store, &["claude:ada"])
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
     }
 
     #[test]
@@ -3546,13 +3714,13 @@ mod tests {
         let mut body = spin_up_body("ada");
         body["vendor"] = json!("muse");
         assert_eq!(spin_up(&state, &body).status, 200);
-        install_standalone_route(tmp.path(), "ada", muse_route("one", None));
+        install_route(tmp.path(), "ada", muse_route("one", None));
         let pending = queue_fixture(&state, "one");
         let home = tmp.path().to_owned();
         lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
             slot.replace(Some(Box::new(move || {
-                install_standalone_route(&home, "ada", muse_route("two", None));
-                install_standalone_route(&home, "bob", muse_route("three", None));
+                install_route(&home, "ada", muse_route("two", None));
+                install_route(&home, "bob", muse_route("three", None));
             })));
         });
         let torn = decommission_as(&state, OWNER, "muse:ada", "teardown");
@@ -3575,12 +3743,12 @@ mod tests {
     fn queue_teardown_preserves_wire_publication_after_validation() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
-        install_route(tmp.path(), "ada", muse_route("one", None));
+        install_route(tmp.path(), "ada", muse_route("one", Some("old-pane")));
         let home = tmp.path().to_owned();
         let concurrent = state.clone();
         lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
             slot.replace(Some(Box::new(move || {
-                install_route(&home, "ada", muse_route("two", None));
+                install_route(&home, "ada", muse_route("one", Some("new-pane")));
                 install_route(&home, "bob", muse_route("three", None));
                 queue_fixture(&concurrent, "ada");
             })));
@@ -3591,25 +3759,50 @@ mod tests {
         ));
         assert_eq!(
             routes.get("ada").map(|e| &e.route),
-            Some(&muse_route("two", None))
+            Some(&muse_route("one", Some("new-pane")))
         );
         assert_eq!(
             routes.get("bob").map(|e| &e.route),
             Some(&muse_route("three", None))
         );
-        assert_eq!(state.session_queue("two").len(), 1);
-        assert_eq!(torn.json_value().unwrap()["unregistered"], false);
+        assert_eq!(state.session_queue("one").len(), 1);
+        assert_eq!(torn.status, 409);
+    }
+
+    #[test]
+    fn queue_teardown_only_clears_rows_admitted_on_the_pinned_registration() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("one", Some("old-pane")));
+        queue_fixture(&state, "ada");
+        let home = tmp.path().to_owned();
+        let concurrent = state.clone();
+        api::BEFORE_TEARDOWN.with(|slot| {
+            slot.replace(Some(Box::new(move || {
+                install_route(&home, "ada", muse_route("one", Some("new-pane")));
+                queue_fixture(&concurrent, "ada");
+                install_route(&home, "ada", muse_route("one", Some("old-pane")));
+            })));
+        });
+        let torn = decommission_as(&state, OWNER, "one", "teardown");
+        assert_eq!(torn.status, 200, "{}", error_text(&torn));
+        let pending = state.session_queue("one");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].route.as_deref(),
+            Some(&muse_route("one", Some("new-pane")))
+        );
     }
 
     #[test]
     fn queue_teardown_standalone_keeps_an_unrelated_late_registration() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
-        install_standalone_route(tmp.path(), "ada", muse_route("one", None));
+        install_route(tmp.path(), "ada", muse_route("one", None));
         let home = tmp.path().to_owned();
         lifecycle::BEFORE_ROUTE_WRITE.with(|slot| {
             slot.replace(Some(Box::new(move || {
-                install_standalone_route(&home, "bob", muse_route("two", None));
+                install_route(&home, "bob", muse_route("two", None));
             })));
         });
         let torn = decommission_as(&state, OWNER, "one", "teardown");
@@ -4708,7 +4901,7 @@ mod tests {
     }
 
     fn install_webhook_route(home: &std::path::Path, persona: &str, socket: &std::path::Path) {
-        install_standalone_route(
+        install_route(
             home,
             persona,
             VendorRoute::Webhook {
@@ -6920,16 +7113,6 @@ mod tests {
         let mut routes = RouteTable::load(Some(&path));
         routes.upsert(persona, route, At::from_unix_millis(1));
         routes.save(Some(&path)).unwrap();
-    }
-
-    fn install_standalone_route(home: &std::path::Path, persona: &str, route: VendorRoute) {
-        lifecycle::register_standalone_route(
-            home,
-            persona,
-            route,
-            fl_core::at::At::from_unix_millis(1),
-        )
-        .unwrap();
     }
 
     fn muse_route(session_id: &str, tmux_target: Option<&str>) -> fl_wire::identity::VendorRoute {

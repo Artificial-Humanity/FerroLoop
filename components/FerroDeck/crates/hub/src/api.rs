@@ -5571,7 +5571,14 @@ fn handle_post_session_decommission(
     let caller = caller_of(authority);
     let result = match mode {
         DecommissionMode::Prepare => {
-            lifecycle::prepare_decommission(&*store, &env, &target, by, caller)
+            let route = discovery
+                .routes
+                .get(&target.persona)
+                .map(|entry| &entry.route);
+            let prepared =
+                lifecycle::prepare_decommission_pinned(&*store, &target, route, by, caller);
+            drop(store);
+            prepared.map(|prepared| prepared.dispatch(&env, by))
         }
         DecommissionMode::Teardown => {
             let native = discovery.teardown_target(&target);
@@ -5589,13 +5596,13 @@ fn handle_post_session_decommission(
                 || archive_session_artifacts(state, &target, &discovered_id, artifact_candidates),
                 |key| {
                     if key == target.session_id {
-                        state.clear_prompt_queue(&PromptTarget::unresolved(key));
+                        state.clear_legacy_prompt_queue(key);
                     }
                     if let Some((owner_key, prompt_target)) = &native
                         && key == *owner_key
                     {
                         if prompt_target.discovery.is_some() {
-                            state.clear_prompt_queue(prompt_target);
+                            state.clear_teardown_prompt_queue(prompt_target);
                         } else {
                             state.clear_legacy_prompt_queue(key);
                         }
@@ -5612,13 +5619,36 @@ fn handle_post_session_decommission(
     if let (DecommissionMode::Prepare, false, Some(prompt)) =
         (mode, out.handshake_dispatched, out.prompt.as_ref())
     {
-        // No live route took the handshake: leave it on the session queue for the next idle turn.
-        let (_, queue) = state.enqueue_session_prompt(
-            &target.session_id,
-            Some(target.persona.clone()),
+        // Teardown could have completed while the transport was outside
+        // the store guard. Serialize the fallback enqueue with cleanup.
+        let Ok(store) = open_store_response(state) else {
+            return store_open_failure();
+        };
+        match lifecycle::find_hosted_session(&*store, &[&target.session_id]) {
+            Ok(Some(record))
+                if record.session_id == target.session_id
+                    && record.persona == target.persona
+                    && record.status == lifecycle::STATUS_DECOMMISSIONING => {}
+            Ok(_) => {
+                return lifecycle_error_response(&LifecycleError::Conflict(
+                    "Session changed during prepare. Refresh before retrying.".into(),
+                ));
+            }
+            Err(e) => return lifecycle_error_response(&e),
+        }
+        let mut pending = discovery.target(&target.session_id);
+        if pending.persona.as_ref() != Some(&target.persona) {
+            pending.route = None;
+        }
+        pending.persona = Some(target.persona.clone());
+        let (_, snapshot) = state.enqueue_prompt(
+            &pending,
             prompt.clone(),
             prompt.clone(),
-            by.to_string(),
+            crate::PromptSender {
+                label: by.to_string(),
+                verified_submitter: None,
+            },
             Vec::new(),
         );
         state.broadcast(
@@ -5628,7 +5658,7 @@ fn handle_post_session_decommission(
                 "session_id": target.session_id,
                 "persona": target.persona,
                 "is_busy": true,
-                "queue": queue,
+                "queue": snapshot.queue,
             }),
         );
     }
