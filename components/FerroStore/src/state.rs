@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use fl_core::agent::{
-    AgentRecord, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs, RegistryEvent,
-    RegistryEventKind, validate_agent_identity,
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
+    RegistryEvent, RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
+use fl_core::authority::{DIRECTOR_SETTING_SLUG, director_setting_from_entry};
 use fl_core::ids::{AgentId, Kind, RevisionId, StateId};
 use fl_core::iri::Iri;
 use fl_core::state::{
@@ -15,12 +16,15 @@ use fl_core::state::{
     compute_append_merge, compute_last_writer_merge, is_ancestor_in_dag,
     lowest_common_ancestor_in_dag, sorted_parents, validate_slug,
 };
-use fl_core::store::{AgentRegistry, StateStore, StoreError};
+use fl_core::store::{
+    AgentRegistry, RegistryImportDeferrals, RegistryImportReport, StateStore, StoreError,
+    check_state_revision_key, check_state_revision_relocation_source,
+};
 use redb::{ReadableTable, TableDefinition};
 
 use crate::{
     ALIASES, FORMAT_WITH_STATE, HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend,
-    decode, index_new, locate_in, mint, raise_format,
+    decode, index_new, json_at, locate_in, mint, raise_format,
 };
 
 pub(crate) const STATE_ENTRIES: TableDefinition<&str, &str> = TableDefinition::new("state_entries");
@@ -44,16 +48,38 @@ pub(crate) const AGENT_EVENT_IDS: TableDefinition<&str, u64> =
 const NEXT_STATE_REV: &str = "next_state_rev";
 const NEXT_AGENT_EVENT: &str = "next_agent_event";
 
+#[derive(Clone, Copy)]
+pub(crate) enum RegistryImportMode {
+    Trusted,
+    Ordinary,
+}
+
 impl RedbStore {
+    /// Resolve a known ID only if its primary has the expected kind.
+    fn resolve_typed_id(
+        &self,
+        tx: &redb::WriteTransaction,
+        id: &Iri,
+        expected: Kind,
+    ) -> Result<Iri, StoreError> {
+        match self.locate_for_write(tx, id) {
+            Ok((_, found)) if found != expected => Err(StoreError::WrongKind {
+                id: id.clone(),
+                expected,
+                found,
+            }),
+            Ok((primary, _)) => Ok(primary),
+            Err(StoreError::NotOwned { .. }) => Ok(id.clone()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn resolve_in_wtx(
         &self,
         tx: &redb::WriteTransaction,
         id: &Iri,
     ) -> Result<Iri, StoreError> {
-        let ids = tx.open_table(IDS).map_err(backend)?;
-        match locate_in(&self.label, id, &ids, || {
-            tx.open_table(ALIASES).map_err(backend)
-        }) {
+        match self.locate_for_write(tx, id) {
             Ok((primary, _)) => Ok(primary),
             Err(StoreError::NotOwned { .. }) => Ok(id.clone()),
             Err(e) => Err(e),
@@ -182,7 +208,8 @@ impl RedbStore {
                 .map_err(backend)?
                 .map(|g| g.value())
                 .unwrap_or(0)
-                + 1;
+                .checked_add(1)
+                .ok_or_else(|| backend(format!("counter `{NEXT_AGENT_EVENT}` overflow")))?;
             meta.insert(NEXT_AGENT_EVENT, next).map_err(backend)?;
             next
         };
@@ -246,7 +273,7 @@ impl RedbStore {
     fn apply_imported_state_revision_in(
         &self,
         tx: &redb::WriteTransaction,
-        rev: StateRevision,
+        mut rev: StateRevision,
         merge_at: At,
     ) -> Result<(), StoreError> {
         rev.payload
@@ -291,6 +318,17 @@ impl RedbStore {
             }
         }
 
+        let resolved_entry_id =
+            StateId(self.resolve_typed_id(tx, rev.entry_id.iri(), Kind::State)?);
+        rev.entry_id = resolved_entry_id.clone();
+        let mut existing_entry: Option<StateEntry> = json_at(
+            &tx.open_table(STATE_ENTRIES).map_err(backend)?,
+            resolved_entry_id.iri(),
+        )?;
+        if let Some(existing) = &existing_entry {
+            check_state_revision_key(&rev, existing)?;
+        }
+
         let scope_wire = rev.scope.as_wire();
         let concern_wire = rev.concern.as_wire();
         let slug = rev.slug.clone();
@@ -305,6 +343,16 @@ impl RedbStore {
         if let Some(existing_id_str) = existing_key_id {
             let existing_id = StateId(Iri::parse(&existing_id_str).map_err(decode)?);
             if existing_id != rev.entry_id {
+                let primary = self.resolve_typed_id(tx, existing_id.iri(), Kind::State)?;
+                let mut local_entry = check_state_revision_relocation_source(
+                    &rev,
+                    &existing_id,
+                    &primary,
+                    json_at(
+                        &tx.open_table(STATE_ENTRIES).map_err(backend)?,
+                        existing_id.iri(),
+                    )?,
+                )?;
                 self.alias_unpublished_id_in(
                     tx,
                     Kind::State,
@@ -313,19 +361,13 @@ impl RedbStore {
                 )?;
                 {
                     let mut entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-                    let removed = entries
-                        .remove(existing_id.as_str())
-                        .map_err(backend)?
-                        .map(|g| g.value().to_owned());
-                    if let Some(json) = removed {
-                        let mut local_entry: StateEntry =
-                            serde_json::from_str(&json).map_err(decode)?;
-                        local_entry.id = rev.entry_id.clone();
-                        let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
-                        entries
-                            .insert(rev.entry_id.as_str(), updated_json.as_str())
-                            .map_err(backend)?;
-                    }
+                    entries.remove(existing_id.as_str()).map_err(backend)?;
+                    local_entry.id = rev.entry_id.clone();
+                    let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
+                    entries
+                        .insert(rev.entry_id.as_str(), updated_json.as_str())
+                        .map_err(backend)?;
+                    existing_entry = Some(local_entry);
                 }
                 {
                     let mut conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
@@ -373,35 +415,7 @@ impl RedbStore {
             }
         }
 
-        let resolved_entry_id = StateId(self.resolve_in_wtx(tx, rev.entry_id.iri())?);
-        let mut rev = rev;
-        rev.entry_id = resolved_entry_id.clone();
         self.index_imported_in(tx, Kind::State, rev.entry_id.iri())?;
-
-        let existing_entry: Option<StateEntry> = {
-            let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-            let raw = entries
-                .get(resolved_entry_id.as_str())
-                .map_err(backend)?
-                .map(|g| g.value().to_owned());
-            match raw {
-                Some(json) => Some(serde_json::from_str(&json).map_err(decode)?),
-                None => None,
-            }
-        };
-
-        if let Some(ref existing) = existing_entry
-            && (existing.scope != rev.scope
-                || existing.concern != rev.concern
-                || existing.slug != rev.slug)
-        {
-            return Err(StoreError::Tampered {
-                id: resolved_entry_id.0,
-                detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                    .into(),
-            });
-        }
-
         self.append_state_revision_in(tx, &rev)?;
 
         let Some(existing) = existing_entry else {
@@ -623,7 +637,39 @@ impl AgentRegistry for RedbStore {
         Ok(out)
     }
 
+    fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError> {
+        let key = validate_slug(area_key).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+        let tx = self.db.begin_write().map_err(backend)?;
+        let removed = tx
+            .open_table(AREAS)
+            .map_err(backend)?
+            .remove(key.as_str())
+            .map_err(backend)?
+            .is_some();
+        if !removed {
+            return Ok(false);
+        }
+        raise_format(&tx, FORMAT_WITH_STATE)?;
+        let ev = RegistryEvent {
+            event_id: mint()?,
+            at,
+            by: by.to_owned(),
+            kind: RegistryEventKind::AreaDelete { area_key: key },
+        };
+        self.append_registry_event_in(&tx, &ev)?;
+        tx.commit().map_err(backend)?;
+        Ok(true)
+    }
+
     fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError> {
+        self.register_agent_with_policy(args, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn register_agent_with_policy(
+        &self,
+        args: RegisterAgentArgs,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let (name_key, display_name, email) =
             validate_agent_identity(&args.display_name, args.email.as_deref())
                 .map_err(StoreError::InvalidState)?;
@@ -640,6 +686,12 @@ impl AgentRegistry for RedbStore {
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_STATE)?;
 
+        let existing_by_name = match Self::registry_agent_id_by_name_in(&tx, &name_key)? {
+            Some(id) => Self::registry_agent_in(&tx, &id)?,
+            None => None,
+        };
+        policy.check(&args, existing_by_name.as_ref())?;
+
         let mut pending_area_events = Vec::new();
         {
             let mut areas = tx.open_table(AREAS).map_err(backend)?;
@@ -651,6 +703,7 @@ impl AgentRegistry for RedbStore {
                             area_key: area_key.clone(),
                             name: area_key.clone(),
                             path: None,
+                            parent: None,
                             purpose: format!("Registered area {area_key}"),
                             updated_at: args.at.clone(),
                             by: args.by.clone(),
@@ -675,27 +728,6 @@ impl AgentRegistry for RedbStore {
             self.append_registry_event_in(&tx, &ev)?;
         }
 
-        let existing_by_name: Option<AgentRecord> = {
-            let by_name = tx.open_table(AGENT_BY_NAME).map_err(backend)?;
-            let agents = tx.open_table(AGENTS).map_err(backend)?;
-            let id_opt = by_name
-                .get(name_key.as_str())
-                .map_err(backend)?
-                .map(|g| g.value().to_owned());
-            match id_opt {
-                Some(id_str) => {
-                    let raw = agents
-                        .get(id_str.as_str())
-                        .map_err(backend)?
-                        .map(|g| g.value().to_owned());
-                    match raw {
-                        Some(json) => Some(serde_json::from_str(&json).map_err(decode)?),
-                        None => None,
-                    }
-                }
-                None => None,
-            }
-        };
         if let Some(ref existing) = existing_by_name
             && !args.replace
         {
@@ -793,6 +825,16 @@ impl AgentRegistry for RedbStore {
     }
 
     fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError> {
+        self.retire_agent_with_policy(id, at, by, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn retire_agent_with_policy(
+        &self,
+        id: &AgentId,
+        at: At,
+        by: &str,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_STATE)?;
         let (resolved_iri, kind) = self.locate_for_write(&tx, id.iri())?;
@@ -811,6 +853,7 @@ impl AgentRegistry for RedbStore {
             };
             serde_json::from_str(raw.value()).map_err(decode)?
         };
+        policy.check_retirement(&rec)?;
         rec.status = AgentStatus::Retired;
         rec.updated_at = at.clone();
         rec.by = by.trim().to_string();
@@ -916,8 +959,95 @@ impl AgentRegistry for RedbStore {
     }
 
     fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
+        self.import_registry_events_in_transaction(events, RegistryImportMode::Trusted)
+            .map(|_| ())
+    }
+
+    fn import_ordinary_registry_events(
+        &self,
+        events: &[RegistryEvent],
+    ) -> Result<RegistryImportReport, StoreError> {
+        self.import_registry_events_in_transaction(events, RegistryImportMode::Ordinary)
+    }
+}
+
+impl RedbStore {
+    fn authority_state_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        slug: &str,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let by_key = tx.open_table(STATE_KEYS).map_err(backend)?;
+        let workspace = StateScope::Workspace.as_wire();
+        let key = (workspace.as_str(), StateConcern::Runtime.as_wire(), slug);
+        let Some(id) = by_key.get(key).map_err(backend)? else {
+            return Ok(None);
+        };
+        let id = Iri::parse(id.value()).map_err(decode)?;
+        let (primary, kind) = self.locate_for_write(tx, &id)?;
+        if kind != Kind::State {
+            return Ok(None);
+        }
+        json_at(&tx.open_table(STATE_ENTRIES).map_err(backend)?, &primary)
+    }
+
+    fn registry_agent_in(
+        tx: &redb::WriteTransaction,
+        id: &Iri,
+    ) -> Result<Option<AgentRecord>, StoreError> {
+        json_at(&tx.open_table(AGENTS).map_err(backend)?, id)
+    }
+
+    fn registry_agent_id_by_name_in(
+        tx: &redb::WriteTransaction,
+        name: &str,
+    ) -> Result<Option<Iri>, StoreError> {
+        let by_name = tx.open_table(AGENT_BY_NAME).map_err(backend)?;
+        let raw = by_name.get(name).map_err(backend)?;
+        raw.map(|raw| Iri::parse(raw.value()).map_err(decode))
+            .transpose()
+    }
+
+    fn defer_registry_area_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        deferrals: &mut RegistryImportDeferrals<'_>,
+        event_id: &Iri,
+        key: &str,
+        next: Option<&AreaRecord>,
+    ) -> Result<bool, StoreError> {
+        let areas = tx.open_table(AREAS).map_err(backend)?;
+        let current = areas
+            .get(key)
+            .map_err(backend)?
+            .map(|raw| serde_json::from_str(raw.value()).map_err(decode))
+            .transpose()?;
+        deferrals.defer_area(event_id, key, current.as_ref(), next, || {
+            let setting =
+                director_setting_from_entry(self.authority_state_in(tx, DIRECTOR_SETTING_SLUG)?)?;
+            if setting.workspace_node.as_deref() == Some(key) {
+                return Ok(true);
+            }
+            for row in areas.iter().map_err(backend)? {
+                let (_, raw) = row.map_err(backend)?;
+                let area: AreaRecord = serde_json::from_str(raw.value()).map_err(decode)?;
+                if area.parent.as_deref() == Some(key) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    fn import_registry_events_in_transaction(
+        &self,
+        events: &[RegistryEvent],
+        mode: RegistryImportMode,
+    ) -> Result<RegistryImportReport, StoreError> {
+        let ordinary = matches!(mode, RegistryImportMode::Ordinary);
         let tx = self.db.begin_write().map_err(backend)?;
-        raise_format(&tx, FORMAT_WITH_STATE)?;
+        let mut deferrals = RegistryImportDeferrals::default();
+        let mut accepted = false;
         for ev in events {
             let existing_seq = {
                 let by_id = tx.open_table(AGENT_EVENT_IDS).map_err(backend)?;
@@ -942,11 +1072,25 @@ impl AgentRegistry for RedbStore {
                 continue;
             }
 
+            if ordinary && deferrals.is_pending_replay(ev)? {
+                continue;
+            }
             match &ev.kind {
                 RegistryEventKind::AreaUpsert(area) => {
                     let norm = area
                         .normalized()
                         .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                    if ordinary
+                        && self.defer_registry_area_in(
+                            &tx,
+                            &mut deferrals,
+                            &ev.event_id,
+                            &norm.area_key,
+                            Some(&norm),
+                        )?
+                    {
+                        continue;
+                    }
                     let json = serde_json::to_string(&norm).map_err(backend)?;
                     tx.open_table(AREAS)
                         .map_err(backend)?
@@ -954,27 +1098,40 @@ impl AgentRegistry for RedbStore {
                         .map_err(backend)?;
                 }
                 RegistryEventKind::AgentUpsert(rec) => {
-                    let existing_id_opt = {
-                        let by_name = tx.open_table(AGENT_BY_NAME).map_err(backend)?;
-                        by_name
-                            .get(rec.name_key.as_str())
-                            .map_err(backend)?
-                            .map(|g| g.value().to_owned())
-                    };
-                    if let Some(existing_id_str) = existing_id_opt {
-                        let existing_id = AgentId(Iri::parse(&existing_id_str).map_err(decode)?);
-                        if existing_id != rec.id {
-                            self.alias_unpublished_id_in(
-                                &tx,
-                                Kind::Agent,
-                                existing_id.iri(),
-                                rec.id.iri(),
-                            )?;
-                            tx.open_table(AGENTS)
-                                .map_err(backend)?
-                                .remove(existing_id.as_str())
-                                .map_err(backend)?;
+                    if ordinary
+                        && deferrals.defer_agent_upsert(
+                            &ev.event_id,
+                            rec,
+                            |name| Self::registry_agent_id_by_name_in(&tx, name),
+                            |id| self.resolve_in_wtx(&tx, id),
+                            |id| {
+                                Ok(Self::registry_agent_in(&tx, id)?
+                                    .is_some_and(|rec| rec.role.requires_registry_authority()))
+                            },
+                        )?
+                    {
+                        continue;
+                    }
+                    if ordinary {
+                        self.resolve_typed_id(&tx, rec.id.iri(), Kind::Agent)?;
+                    }
+                    if let Some(existing_id) =
+                        Self::registry_agent_id_by_name_in(&tx, &rec.name_key)?.map(AgentId)
+                        && existing_id != rec.id
+                    {
+                        if ordinary {
+                            self.resolve_typed_id(&tx, existing_id.iri(), Kind::Agent)?;
                         }
+                        self.alias_unpublished_id_in(
+                            &tx,
+                            Kind::Agent,
+                            existing_id.iri(),
+                            rec.id.iri(),
+                        )?;
+                        tx.open_table(AGENTS)
+                            .map_err(backend)?
+                            .remove(existing_id.as_str())
+                            .map_err(backend)?;
                     }
                     if rec.role == AgentRole::Lead && rec.status == AgentStatus::Active {
                         let mut agents = tx.open_table(AGENTS).map_err(backend)?;
@@ -1012,34 +1169,116 @@ impl AgentRegistry for RedbStore {
                         .insert(rec.id.as_str(), json.as_str())
                         .map_err(backend)?;
                 }
+                RegistryEventKind::AreaDelete { area_key } => {
+                    // Apply the canonical key, but keep the original event for exact replay.
+                    let area_key = validate_slug(area_key.trim())
+                        .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                    let area_key = area_key.as_str();
+                    if ordinary
+                        && self.defer_registry_area_in(
+                            &tx,
+                            &mut deferrals,
+                            &ev.event_id,
+                            area_key,
+                            None,
+                        )?
+                    {
+                        continue;
+                    }
+                    tx.open_table(AREAS)
+                        .map_err(backend)?
+                        .remove(area_key)
+                        .map_err(backend)?;
+                }
                 RegistryEventKind::AgentRetire { id } => {
                     let resolved = AgentId(self.resolve_in_wtx(&tx, id.iri())?);
-                    let mut agents = tx.open_table(AGENTS).map_err(backend)?;
-                    let raw = agents
-                        .get(resolved.as_str())
-                        .map_err(backend)?
-                        .map(|g| g.value().to_owned());
-                    if let Some(json) = raw {
-                        let mut rec: AgentRecord = serde_json::from_str(&json).map_err(decode)?;
+                    let current = Self::registry_agent_in(&tx, resolved.iri())?;
+                    if ordinary
+                        && deferrals.defer_agent_retirement(
+                            &ev.event_id,
+                            id,
+                            &resolved,
+                            current.as_ref(),
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(mut rec) = current {
                         rec.status = AgentStatus::Retired;
                         rec.updated_at = ev.at.clone();
                         rec.by = ev.by.clone();
                         let updated_json = serde_json::to_string(&rec).map_err(backend)?;
-                        agents
+                        tx.open_table(AGENTS)
+                            .map_err(backend)?
                             .insert(resolved.as_str(), updated_json.as_str())
                             .map_err(backend)?;
                     }
                 }
             }
+            if !accepted {
+                raise_format(&tx, FORMAT_WITH_STATE)?;
+                accepted = true;
+            }
             self.append_registry_event_in(&tx, ev)?;
         }
-        tx.commit().map_err(backend)?;
-        Ok(())
+        if accepted {
+            tx.commit().map_err(backend)?;
+        }
+        Ok(deferrals.into_report())
     }
 }
 
-impl StateStore for RedbStore {
-    fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError> {
+impl RedbStore {
+    /// Delete a state key, when `expected` is set only while its head revision agrees.
+    /// The check and the delete run in one write transaction.
+    fn delete_state_when(
+        &self,
+        scope: &StateScope,
+        concern: StateConcern,
+        slug: &str,
+        expected: Option<&RevisionId>,
+    ) -> Result<bool, StoreError> {
+        let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+        let scope_wire = scope.as_wire();
+        let key = (scope_wire.as_str(), concern.as_wire(), slug.as_str());
+        let tx = self.db.begin_write().map_err(backend)?;
+        {
+            let mut keys = tx.open_table(STATE_KEYS).map_err(backend)?;
+            let id = {
+                let Some(raw) = keys.get(key).map_err(backend)? else {
+                    return Ok(false);
+                };
+                Iri::parse(raw.value()).map_err(decode)?
+            };
+            let target = self.resolve_typed_id(&tx, &id, Kind::State)?;
+            let mut entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
+            if let Some(expected) = expected
+                && json_at::<StateEntry>(&entries, &target)?
+                    .as_ref()
+                    .map(|entry| &entry.head_revision)
+                    != Some(expected)
+            {
+                return Ok(false);
+            }
+            raise_format(&tx, FORMAT_WITH_STATE)?;
+            keys.remove(key).map_err(backend)?;
+            let mut conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
+            entries.remove(id.as_str()).map_err(backend)?;
+            conflicts.remove(id.as_str()).map_err(backend)?;
+            if id != target {
+                entries.remove(target.as_str()).map_err(backend)?;
+                conflicts.remove(target.as_str()).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(true)
+    }
+
+    fn upsert_state_when(
+        &self,
+        args: UpsertStateArgs,
+        expected: Option<Option<&RevisionId>>,
+    ) -> Result<Option<StateEntry>, StoreError> {
         let slug =
             validate_slug(&args.slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
         let concern = args.payload.concern();
@@ -1071,6 +1310,11 @@ impl StateStore for RedbStore {
             }
         };
 
+        if let Some(expected) = expected
+            && existing.as_ref().map(|entry| &entry.head_revision) != expected
+        {
+            return Ok(None);
+        }
         if let Some(ref ex) = existing {
             let conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
             if let Some(raw_c) = conflicts.get(ex.id.as_str()).map_err(backend)? {
@@ -1179,7 +1423,22 @@ impl StateStore for RedbStore {
             )
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
-        Ok(entry)
+        Ok(Some(entry))
+    }
+}
+
+impl StateStore for RedbStore {
+    fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError> {
+        self.upsert_state_when(args, None)
+            .map(|entry| entry.expect("unconditional state upsert always writes"))
+    }
+
+    fn upsert_state_if_current(
+        &self,
+        args: UpsertStateArgs,
+        expected: Option<&RevisionId>,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        self.upsert_state_when(args, Some(expected))
     }
 
     fn retire_memory(
@@ -1249,15 +1508,33 @@ impl StateStore for RedbStore {
             return Ok(None);
         };
         let id_iri = Iri::parse(id_guard.value()).map_err(decode)?;
-        drop(id_guard);
-        drop(by_key);
-        drop(tx);
-        let (target, kind) = self.locate(&id_iri)?;
+        let ids = tx.open_table(IDS).map_err(backend)?;
+        let (target, kind) = locate_in(&self.label, &id_iri, &ids, || {
+            tx.open_table(ALIASES).map_err(backend)
+        })?;
         if kind != Kind::State {
             return Ok(None);
         }
-        let tx = self.db.begin_read().map_err(backend)?;
         additive(&tx, STATE_ENTRIES, &target)
+    }
+
+    fn delete_state_by_key(
+        &self,
+        scope: &StateScope,
+        concern: StateConcern,
+        slug: &str,
+    ) -> Result<bool, StoreError> {
+        self.delete_state_when(scope, concern, slug, None)
+    }
+
+    fn delete_state_if_current(
+        &self,
+        scope: &StateScope,
+        concern: StateConcern,
+        slug: &str,
+        expected: &RevisionId,
+    ) -> Result<bool, StoreError> {
+        self.delete_state_when(scope, concern, slug, Some(expected))
     }
 
     fn list_state(
@@ -1523,5 +1800,53 @@ impl StateStore for RedbStore {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_event_append_rolls_back_area_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&dir.path().join("store.redb")).unwrap();
+        let at = At::from_unix_millis(1);
+        let area = AreaRecord::new("kept", None, "purpose", at.clone(), "owner").unwrap();
+        store.upsert_area(area.clone()).unwrap();
+        let log = store.registry_events_after(0).unwrap();
+        let tx = store.db.begin_write().unwrap();
+        tx.open_table(META)
+            .unwrap()
+            .insert(NEXT_AGENT_EVENT, u64::MAX)
+            .unwrap();
+        tx.commit().unwrap();
+
+        assert!(matches!(
+            store.delete_area("kept", at, "owner"),
+            Err(StoreError::Backend(_))
+        ));
+        assert_eq!(store.get_area("kept").unwrap(), Some(area));
+        assert_eq!(store.registry_events_after(0).unwrap(), log);
+    }
+
+    #[test]
+    fn state_revision_import_rejects_stale_collision_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&dir.path().join("state.redb")).unwrap();
+        fl_core::conformance::state_revision_import_rejects_stale_collision_source(
+            &store,
+            |scope, concern, slug, id| {
+                let tx = store.db.begin_write().unwrap();
+                tx.open_table(STATE_KEYS)
+                    .unwrap()
+                    .insert(
+                        (scope.as_wire().as_str(), concern.as_wire(), slug),
+                        id.as_str(),
+                    )
+                    .unwrap();
+                tx.commit().unwrap();
+            },
+        );
     }
 }
