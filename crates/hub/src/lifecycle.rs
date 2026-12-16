@@ -7469,7 +7469,7 @@ pub(crate) enum RouteDispatchError {
 pub(crate) fn dispatch_with_rediscovery_typed<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
-    send: impl FnMut(&RouteEntry) -> Result<T, PushError>,
+    send: impl FnMut(&RouteEntry, &LifecycleEnv<'_>) -> Result<T, PushError>,
 ) -> Option<Result<T, RouteDispatchError>> {
     dispatch_with_route_scan(files, query, RouteScan::Persist, send)
 }
@@ -7478,7 +7478,7 @@ fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
-    mut send: impl FnMut(&RouteEntry) -> Result<T, PushError>,
+    mut send: impl FnMut(&RouteEntry, &LifecycleEnv<'_>) -> Result<T, PushError>,
 ) -> Option<Result<T, RouteDispatchError>> {
     let (selected, from_saved) = lookup_route_with_scan(files, query, scan)?;
     let exact = query.session_id.is_some();
@@ -7490,7 +7490,10 @@ fn dispatch_with_route_scan<T>(
     };
     let mut admit = |entry: &RouteEntry| {
         if !exact {
-            return Some(send(entry).map_err(RouteDispatchError::Push));
+            return Some(
+                send(entry, &LifecycleEnv::new(files.home_override))
+                    .map_err(RouteDispatchError::Push),
+            );
         }
         // External rebind and hosted lifecycle operations take this same
         // persona fence. The sidecars serialize the final read with Wire
@@ -7499,8 +7502,8 @@ fn dispatch_with_route_scan<T>(
             &LifecycleEnv::new(files.home_override),
             &entry.persona,
             "operator-dispatch",
-            |_| {
-                let live = files
+            |fenced| {
+                let (live, _) = files
                     .locked_snapshot()
                     .map_err(|e| LifecycleError::Store(e.to_string()))?;
                 Ok(query
@@ -7509,7 +7512,7 @@ fn dispatch_with_route_scan<T>(
                         current.persona == entry.persona
                             && entry.same_registration_identity(current)
                     })
-                    .map(|current| send(current).map_err(RouteDispatchError::Push)))
+                    .map(|current| send(current, fenced).map_err(RouteDispatchError::Push)))
             },
         )
         .unwrap_or_else(|error| Some(Err(RouteDispatchError::Admission(error))))
@@ -7537,7 +7540,7 @@ pub(crate) fn dispatch_with_rediscovery<T>(
     query: RouteQuery<'_>,
     mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, String>> {
-    dispatch_with_rediscovery_typed(files, query, |entry| send(&entry.route))
+    dispatch_with_rediscovery_typed(files, query, |entry, _| send(&entry.route))
         .map(|result| result.map_err(|error| error.to_string()))
 }
 
@@ -7622,7 +7625,7 @@ fn deliver_prompt_matching(
         env.route_files(),
         RouteQuery::persona(persona, session_id),
         scan,
-        |entry| {
+        |entry, _| {
             let route = &entry.route;
             if !accepts(route) {
                 return Err(PushError::NotConnected(
@@ -14879,7 +14882,7 @@ mod tests {
             let result = dispatch_with_rediscovery_typed(
                 RouteFiles::for_home(Some(home.path())),
                 RouteQuery::persona("ada", "claude:ada"),
-                |_| {
+                |_, _| {
                     sends += 1;
                     delivery.clone()
                 },

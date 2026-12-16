@@ -316,7 +316,9 @@ pub(crate) fn interrupt_hosted_codex(
                 ));
             }
         }
-        let _registration = admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?;
+        // The persona fence protects the pane. Release the global writer locks
+        // before waiting for tmux.
+        drop(admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?);
         Ok(interrupt_route(env, route, hosted.tmux_target.as_deref()))
     })
     .map_err(|err| err.to_string())?

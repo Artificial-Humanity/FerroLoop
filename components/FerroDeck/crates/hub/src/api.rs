@@ -4318,10 +4318,6 @@ pub(crate) fn stub_prompt_transport(result: Result<(), String>) {
     stub_prompt_transport_with(move || result);
 }
 
-fn same_registration(saved: &VendorRoute, found: &VendorRoute) -> bool {
-    saved == found
-}
-
 fn dispatch_operator_prompt_for_session(
     state: &HubState,
     admitted: Option<&VendorRoute>,
@@ -4341,7 +4337,8 @@ fn dispatch_operator_prompt_for_session(
     };
     let route = vendor_route_for_session(state, persona, fallback_session_id)
         .map_err(PromptDeliveryError::Refused)?;
-    if !same_registration(saved, &route) {
+    // Both routes already include discovery's Antigravity CLI path, if available.
+    if saved != &route {
         return Err(PromptDeliveryError::Refused(
             "Session registration changed since admission.".into(),
         ));
@@ -4480,12 +4477,9 @@ fn dispatch_claimed_prompt(
     let accepted_at = stamp::now().to_string();
     let result = dispatch_operator_prompt_for_session(
         state,
-        item.route.as_deref().filter(|saved| {
-            target
-                .route
-                .as_deref()
-                .is_some_and(|found| same_registration(saved, found))
-        }),
+        item.route
+            .as_deref()
+            .filter(|saved| target.route.as_deref() == Some(*saved)),
         persona,
         &target.canonical,
         &item.by,

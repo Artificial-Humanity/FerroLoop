@@ -6104,14 +6104,6 @@ fn handle_dynamic_api_routes(
         }
         let session_id = percent_decode(segments[3]);
         let prompt_id = percent_decode(segments[5]);
-        // Resolving a peer's qualified read URL must never turn its display
-        // name into proof of queue ownership.
-        if !authority.is_owner() && fl_wire::identity::parse_hosted_identity(&session_id).is_ok() {
-            return HttpResponse::json(
-                403,
-                json!({"error": "only the owner may change this queued prompt"}),
-            );
-        }
         if segments.len() == 7 && segments[6] == "send-now" && method == "POST" {
             return handle_post_queued_prompt_send_now(state, authority, &session_id, &prompt_id);
         }
@@ -6849,6 +6841,35 @@ impl<'a> CodexDispatchEvidence<'a> {
         }
     }
 
+    /// Record delivery before releasing the dispatch claim. Only generic transport
+    /// success identifies a turn that Stop may clear without transcript evidence.
+    fn mark_released(
+        self,
+        state: &HubState,
+        session: &str,
+        body: &str,
+        result: &Result<OperatorPromptOutcome, OperatorPromptError>,
+    ) {
+        if self.mark_accepted(state, session, body, result) {
+            return;
+        }
+        match result {
+            Err(
+                OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
+                | OperatorPromptError::CodexQueueUnconfirmed(_),
+            ) => {
+                state.mark_codex_dispatch_unconfirmed(session);
+            }
+            Err(OperatorPromptError::ClaudeUnconfirmed) => {
+                state.mark_generic_dispatch(session, None, false);
+            }
+            Ok(_) | Err(OperatorPromptError::Push(PushError::Failed(_))) => {
+                state.mark_generic_dispatch_released(session, result.is_ok());
+            }
+            _ => {}
+        }
+    }
+
     fn mark_accepted(
         self,
         state: &HubState,
@@ -7089,8 +7110,10 @@ fn dispatch_operator_prompt_with_intent_for_session(
         native.as_deref().unwrap_or(session_id),
     );
     query.registration = registration.as_ref();
-    let result =
-        crate::lifecycle::dispatch_with_rediscovery_typed(state.route_files(), query, |entry| {
+    let result = crate::lifecycle::dispatch_with_rediscovery_typed(
+        state.route_files(),
+        query,
+        |entry, _| {
             let route = &entry.route;
             match state.prompt_queue_target(session_id) {
                 Ok(Some(target)) => {
@@ -7238,7 +7261,8 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     terminal_error = Some(error);
                     PushError::Failed(message)
                 })
-        });
+        },
+    );
     let result = match result {
         Some(Err(lifecycle::RouteDispatchError::Admission(error))) => {
             return Err(OperatorPromptError::AdmissionRefused(error));
@@ -7585,6 +7609,98 @@ fn dispatch_operator_prompt_for_session(
     result
 }
 
+/// Wire bridges deliver immediately as peer input. Reserve the same session keys as
+/// the composer until the receipt is recorded, without granting terminal or steer authority.
+fn dispatch_bridge_prompt(
+    state: &HubState,
+    persona: &str,
+    sender: &str,
+    body: &str,
+) -> (String, Result<OperatorPromptOutcome, OperatorPromptError>) {
+    let snap = load_discovery_snapshot(state);
+    let routes = crate::discovery::discovered_route_table(state.route_files());
+    let sessions = crate::discovery::discover_sessions_from_routes(
+        &snap,
+        state.config.home_override.as_deref(),
+        false,
+        &routes,
+        Some(persona),
+    );
+    let Some(session) = sessions
+        .iter()
+        .find(|s| s.persona.as_deref() == Some(persona))
+    else {
+        return (
+            persona.to_owned(),
+            Err(OperatorPromptError::Push(PushError::NotConnected(
+                no_route_error(Some(persona), persona),
+            ))),
+        );
+    };
+    let id = &session.id;
+    let registration = session_route_query(Some(persona), id).registration(&routes);
+    let thread = (session.adapter == codex_route::VENDOR_ID).then_some(id.as_str());
+    let legacy = exact_codex_legacy_queue_key(state, &sessions, id).filter(|key| {
+        crate::discovery::lookup_one_route_session_in(&snap, state.route_files(), key, &routes)
+            .is_none_or(|s| s.id == *id && s.adapter == codex_route::VENDOR_ID)
+    });
+    let input = crate::DirectPromptInput {
+        queue_target: crate::PromptQueueTarget::observed(session, persona, registration.as_ref()),
+        registration,
+        claude_terminal: false,
+        claude_binding: None,
+        intended_vendor: None,
+        intended_codex_thread_id: thread.map(str::to_owned),
+        persona: Some(persona.to_owned()),
+        prompt: body.to_owned(),
+        effective_body: body.to_owned(),
+        by: crate::PromptSender {
+            label: sender.to_owned(),
+            verified_submitter: None,
+        },
+        attachments: Vec::new(),
+    };
+    let crate::DirectPromptDecision::Dispatch(mut claim) = state
+        .admit_direct_prompt_with_codex_alias(
+            id,
+            persona,
+            legacy.as_deref(),
+            true,
+            crate::DirectPromptActivity::Idle,
+            input,
+        )
+    else {
+        return (
+            id.clone(),
+            Err(OperatorPromptError::AdmissionRefused(
+                lifecycle::LifecycleError::Conflict("Session dispatch is busy or fenced".into()),
+            )),
+        );
+    };
+    let mut evidence =
+        CodexDispatchEvidence::new(id, crate::discovery::codex_rollout_path(id, &sessions));
+    let result = dispatch_operator_prompt_with_intent_for_session(
+        state,
+        Some(persona),
+        id,
+        sender,
+        body,
+        OperatorPromptIntent::Ordinary,
+        thread,
+        false,
+        None,
+        None,
+        None,
+        &mut evidence,
+        Some(&mut claim),
+        #[cfg(test)]
+        false,
+    );
+    evidence.mark_released(state, id, body, &result);
+    claim.finish();
+    (id.clone(), result)
+}
+
 fn dispatch_claimed_queue_item(
     state: &HubState,
     item: &QueuedOperatorPrompt,
@@ -7869,15 +7985,15 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 codex_legacy,
                 &prompt_id,
                 true,
-                crate::QueueActor::SYSTEM,
-                &crate::QueueRoute {
+                crate::QueueRoute {
                     qualified: None,
                     registration: session_route_query(
                         head.as_ref().and_then(|item| item.persona.as_deref()),
                         &canonical_id,
                     )
                     .registration(&routes),
-                },
+                }
+                .for_actor(crate::QueueActor::SYSTEM),
             )
         {
             let accepted_at = stamp::now().to_string();
@@ -8104,8 +8220,7 @@ fn handle_post_queued_prompt_send_now(
         codex_legacy.as_deref(),
         prompt_id,
         false,
-        authority.into(),
-        &route,
+        route.for_actor(authority.into()),
     );
     let Some((item, mut claim)) = claimed else {
         let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
@@ -8166,8 +8281,7 @@ fn handle_post_queued_prompt_send_now(
     if !refused && state.is_composer_held_prompt(&queue_key, prompt_id) {
         state.reset_composer_hold_probe(prompt_id, stamp::now().unix_millis() as i64);
     }
-    if !codex_evidence.mark_accepted(state, &canonical_id, &item.effective_body, &delivery_res)
-        && !refused
+    if !refused
         && !state.is_composer_held_prompt(&queue_key, prompt_id)
         && !matches!(
             delivery_res,
@@ -8176,18 +8290,7 @@ fn handle_post_queued_prompt_send_now(
                 | OperatorPromptError::Push(PushError::NotConnected(_)))
         )
     {
-        match delivery_res {
-            Err(
-                OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
-                | OperatorPromptError::CodexQueueUnconfirmed(_),
-            ) => {
-                state.mark_codex_dispatch_unconfirmed(&canonical_id);
-            }
-            Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                state.mark_generic_dispatch(&canonical_id, None, false);
-            }
-            _ => state.mark_generic_dispatch_released(&canonical_id, delivery_res.is_ok()),
-        }
+        codex_evidence.mark_released(state, &canonical_id, &item.effective_body, &delivery_res);
         if delivery_res.is_err() {
             state.associate_unconfirmed_queue(&canonical_id, &queue_key, prompt_id);
         }
@@ -8276,7 +8379,12 @@ fn handle_patch_queued_prompt(
         return HttpResponse::json(400, json!({ "error": "prompt must not be empty" }));
     }
     let updated = queued_item.map_or(Ok(None), |item| {
-        state.update_queued_prompt(authority.into(), &item.session_id, prompt_id, trimmed, &route)
+        state.update_queued_prompt(
+            route.for_actor(authority.into()),
+            &item.session_id,
+            prompt_id,
+            trimmed,
+        )
     });
     let Ok(updated) = updated else {
         return oversized_queued_prompt_refusal(&canonical_id);
@@ -8343,7 +8451,11 @@ fn handle_delete_queued_prompt(
     let removed = archived.map(|item| (item, None)).or_else(|| {
         queued_item
             .and_then(|item| {
-                state.remove_queued_prompt_as(authority.into(), &item.session_id, prompt_id, &route)
+                state.remove_queued_prompt_as(
+                    route.for_actor(authority.into()),
+                    &item.session_id,
+                    prompt_id,
+                )
             })
             .map(|(item, queue)| (item, Some(queue)))
     });
@@ -8737,32 +8849,39 @@ fn handle_post_session_prompt(
         .open_store()
         .map(|store| snapshot_discovery_names(&store))
         .unwrap_or_default();
-    // A vendor-qualified peer target is classified by the adapter registry, but
-    // existing discovery indexes it by persona. Keep the vendor constraint through
-    // dispatch so this lookup cannot retarget another adapter.
-    let peer_identity = (!authority.is_owner())
-        .then(|| fl_wire::identity::parse_hosted_identity(session_id).ok())
-        .flatten();
-    let lookup_target = peer_identity
-        .as_ref()
-        .map_or(session_id, |(_, name)| name.as_str());
+    // A qualified address selects its registration before native-ID deduplication.
+    // Owner Claude terminal delivery already has its own verified binding.
     let routes = if claude_binding.is_none() {
         crate::discovery::discovered_route_table(state.route_files())
     } else {
         RouteTable::default()
     };
+    let qualified = fl_wire::identity::parse_hosted_identity(session_id)
+        .ok()
+        // Preserve the owner's opaque offline queue key until a route exists.
+        .filter(|(_, name)| !authority.is_owner() || routes.get(name).is_some());
+    let lookup_target = qualified
+        .as_ref()
+        .map_or(session_id, |(_, name)| name.as_str());
     let (snap, sessions, one_route) = if claude_binding.is_some() {
         // Transcript lookup can use the pinned native UUID directly. Do not merge
         // passive/legacy route discoveries into this authority path.
         (names, Vec::new(), false)
+    } else if let Some((_, name)) = &qualified {
+        let sessions = crate::discovery::discover_sessions_from_routes(
+            &names,
+            home,
+            false,
+            &routes,
+            Some(name),
+        );
+        (names, sessions, true)
     } else if let Some(session) = crate::discovery::lookup_one_route_session_in(
         &names,
         state.route_files(),
         lookup_target,
         &routes,
-    )
-    .filter(|session| peer_identity.is_none() || session.persona.as_deref() == Some(lookup_target))
-    {
+    ) {
         (names, vec![session], true)
     } else {
         let snap = load_discovery_snapshot(state);
@@ -8770,7 +8889,7 @@ fn handle_post_session_prompt(
             crate::discovery::discover_sessions_from_routes(&snap, home, false, &routes, None);
         (snap, sessions, false)
     };
-    let observed_target = match &peer_identity {
+    let observed_target = match &qualified {
         Some((vendor, name)) => qualified_operator_session(&sessions, &routes, vendor, name),
         None => operator_session_target(&sessions, &routes, lookup_target),
     };
@@ -8812,7 +8931,7 @@ fn handle_post_session_prompt(
     } else {
         None
     };
-    if peer_identity.is_some() && observed_target.is_none() && retained_target.is_none() {
+    if qualified.is_some() && observed_target.is_none() && retained_target.is_none() {
         cleanup_undelivered_attachments();
         return refuse(&"No matching registration for the requested vendor and persona");
     }
@@ -9533,17 +9652,22 @@ fn handle_post_session_interrupt(
     // Pin provenance and native identity from the same discovery snapshot.
     let snap = load_discovery_snapshot(state);
     let routes = crate::discovery::discovered_route_table(state.route_files());
+    let qualified = fl_wire::identity::parse_hosted_identity(session_id).ok();
     let sessions = crate::discovery::discover_sessions_from_routes(
         &snap,
         state.config.home_override.as_deref(),
         false,
         &routes,
-        None,
+        qualified.as_ref().map(|(_, name)| name.as_str()),
     );
-    let target = operator_session_target(&sessions, &routes, session_id);
-    let (canonical_id, persona) = target
-        .map(|s| (s.id.clone(), s.persona.clone()))
-        .unwrap_or_else(|| resolve_session_target_in(&sessions, session_id));
+    let target = match &qualified {
+        Some((vendor, name)) => qualified_operator_session(&sessions, &routes, vendor, name),
+        None => operator_session_target(&sessions, &routes, session_id),
+    };
+    let Some(target) = target.filter(|session| session.source == "route") else {
+        return HttpResponse::json(404, json!({"error": no_route_error(None, session_id)}));
+    };
+    let (canonical_id, persona) = (target.id.clone(), target.persona.clone());
     let mut query = session_route_query(persona.as_deref(), &canonical_id);
     let Some(registration) = query.registration(&routes) else {
         return HttpResponse::json(
@@ -9552,19 +9676,25 @@ fn handle_post_session_interrupt(
         );
     };
     query.registration = Some(&registration);
-    let codex = target
-        .is_some_and(|s| s.adapter == codex_route::VENDOR_ID);
+    let codex = target.adapter == codex_route::VENDOR_ID;
     let hosted = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref());
     let hosted_codex = hosted.as_ref().filter(|record| {
         record.hosted
             && record.vendor == codex_route::VENDOR_ID
             && lifecycle::is_live_hosted(record)
     });
-    let selected = persona
-        .as_deref()
-        .filter(|_| codex)
-        .and_then(|name| routes.get(name));
-    let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
+    let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id).filter(|key| {
+        qualified.is_none()
+            || crate::discovery::lookup_one_route_session_in(
+                &snap,
+                state.route_files(),
+                key,
+                &routes,
+            )
+            .is_none_or(|session| {
+                session.id == canonical_id && session.adapter == codex_route::VENDOR_ID
+            })
+    });
     // A prefixed request is an alias only if the queue lookup verified it. Another
     // vendor can own that spelling even when native discovery resolves the UUID.
     let requested = session_id.trim();
@@ -9579,9 +9709,10 @@ fn handle_post_session_interrupt(
             json!({ "error": "session dispatch already in progress" }),
         );
     };
-    let env = lifecycle_env(state);
+    // Use the entry and persona fence that passed final route admission.
     let interrupted =
-        dispatch_to_session_route(state, query, |route| {
+        lifecycle::dispatch_with_rediscovery_typed(state.route_files(), query, |entry, env| {
+            let route = &entry.route;
             if codex || route.codex_binding().is_some() {
                 if !codex || route.codex_binding().map(|b| b.raw_thread_id()) != Some(&canonical_id)
                 {
@@ -9590,7 +9721,7 @@ fn handle_post_session_interrupt(
                     ));
                 }
                 if let Some(record) = hosted_codex {
-                    if selected.is_some_and(|entry| entry.external_codex_thread_id().is_some()) {
+                    if entry.external_codex_thread_id().is_some() {
                         let receipt = fl_core::TurnDeliveryOutcome::Rejected {
                             reason: "external Codex registration conflicts with hosted Stop target"
                                 .into(),
@@ -9599,8 +9730,8 @@ fn handle_post_session_interrupt(
                     }
                     return session_actions::interrupt_hosted_codex(
                         state,
-                        &env,
-                        selected,
+                        env,
+                        Some(entry),
                         route,
                         record,
                         &canonical_id,
@@ -9610,35 +9741,42 @@ fn handle_post_session_interrupt(
                 }
                 let receipt = session_actions::interrupt_external_codex(
                     state,
-                    &env,
-                    selected,
+                    env,
+                    Some(entry),
                     route,
                     &canonical_id,
                 );
                 return Ok(("codex-app-server", route_vendor(route), Some(receipt)));
             }
-        let current = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref());
-        if hosted != current
-            || current.as_ref().is_some_and(|record| {
-                route.matches_hosted_vendor(&record.vendor) && !registration.matches_host(record)
-            })
-        {
-            return Err(PushError::NotConnected(
-                "hosted session changed before interrupt".into(),
-            ));
-        }
-        let pane = current
-            .filter(|record| route.matches_hosted_vendor(&record.vendor))
-            .and_then(|record| record.tmux_target)
-            .or_else(|| fl_wire::dispatcher::claude_route_live_pane(route));
-        session_actions::interrupt_route(&env, route, pane.as_deref())
-            .map(|method| (method, route_vendor(route), None))
-            .map_err(PushError::Failed)
-    });
+            let current =
+                hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref());
+            if hosted != current
+                || current.as_ref().is_some_and(|record| {
+                    route.matches_hosted_vendor(&record.vendor)
+                        && !registration.matches_host(record)
+                })
+            {
+                return Err(PushError::NotConnected(
+                    "hosted session changed before interrupt".into(),
+                ));
+            }
+            let pane = current
+                .filter(|record| route.matches_hosted_vendor(&record.vendor))
+                .and_then(|record| record.tmux_target)
+                .or_else(|| fl_wire::dispatcher::claude_route_live_pane(route));
+            session_actions::interrupt_route(env, route, pane.as_deref())
+                .map(|method| (method, route_vendor(route), None))
+                .map_err(PushError::Failed)
+        });
     let (method, vendor, receipt) = match interrupted {
-        Ok(Ok(done)) => done,
-        Ok(Err(e)) => return HttpResponse::json(502, json!({ "error": e })),
-        Err(e) => return HttpResponse::json(404, json!({ "error": e })),
+        Some(Ok(done)) => done,
+        Some(Err(e)) => return HttpResponse::json(502, json!({ "error": e.to_string() })),
+        None => {
+            return HttpResponse::json(
+                404,
+                json!({ "error": no_route_error(persona.as_deref(), &canonical_id) }),
+            );
+        }
     };
     let mut data = receipt.as_ref().map_or_else(|| json!({}), |out| json!(out));
     data["session_id"] = json!(canonical_id);
@@ -12273,22 +12411,17 @@ fn handle_post_gate_bridge_webhook(
 
     match &plan.target {
         BridgeTarget::WireAgent { persona } => {
-            let (canonical_id, target_persona) = resolve_session_target(state, persona);
             let sender_label =
                 bridge_prompt_sender(event.sender_name.as_deref().unwrap_or(&event.sender_id));
-            let delivery_res = dispatch_operator_prompt_for_session(
-                state,
-                target_persona.as_deref(),
-                &canonical_id,
-                &sender_label,
-                &plan.prompt_body,
-            );
-            state.mark_generic_dispatch_released(&canonical_id, delivery_res.is_ok());
+            let (canonical_id, delivery_res) =
+                dispatch_bridge_prompt(state, persona, &sender_label, &plan.prompt_body);
+            let receipt = with_operator_delivery(json!({}), &delivery_res);
             HttpResponse::json(
                 200,
                 json!({
                     "status": "dispatched",
-                    "delivered": delivery_res.is_ok(),
+                    "delivered": receipt["delivered"],
+                    "delivery_stage": receipt["delivery_stage"],
                     "session_id": canonical_id,
                     "plan": plan,
                 }),
@@ -18077,7 +18210,8 @@ mod claude_registration_binding_tests {
 
         let draft = format!("queue/{}", drafts[0]);
         let mut events = state.subscribe();
-        assert_eq!(call(&peer, "DELETE", &draft).status, 404);
+        // Shared peers are refused before looking up the archived row.
+        assert_eq!(call(&peer, "DELETE", &draft).status, 403);
         let removed = call(&owner, "DELETE", &draft);
         assert_eq!(removed.status, 200, "{:?}", removed.json_value());
         let body = removed.json_value().unwrap();
