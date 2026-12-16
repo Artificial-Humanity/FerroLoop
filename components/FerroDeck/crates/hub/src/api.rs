@@ -5326,23 +5326,54 @@ fn handle_post_session_interrupt(
     HttpResponse::json(200, data)
 }
 
+// With an explicit home Wire reads files without probing loopback ports.
+// Keep this baseline across retries, including the timestamp Wire assigns
+// to synthetic entries, so a rescan can compare the two tables directly.
+struct ModelFileSnapshot<'a> {
+    home: &'a Path,
+    at: fl_core::At,
+    routes: RouteTable,
+}
+
+impl<'a> ModelFileSnapshot<'a> {
+    fn capture(home: &'a Path, mut routes: RouteTable) -> Self {
+        let at = stamp::now();
+        routes.discover_routes(Some(home), at.clone());
+        Self { home, at, routes }
+    }
+
+    fn unchanged(&self, mut routes: RouteTable) -> bool {
+        routes.discover_routes(Some(self.home), self.at.clone());
+        self.routes.entries == routes.entries
+    }
+}
+
 // A hosted-only choice depends on the absence of a route, just as a live choice
 // depends on its exact registration. Recheck both before publishing either one.
 fn model_registration_is_current(
     state: &HubState,
     view: &PromptDiscovery,
     original: &RouteTable,
+    host: Option<(&ModelFileSnapshot<'_>, RouteTable)>,
     name: &str,
     native: Option<&str>,
 ) -> bool {
-    // Rebuild the effective view under the update guards. A writer can replace
-    // a Claude session file and release the store without changing saved routes.
+    // A writer can replace a Claude session file without changing saved routes.
     let saved = original.get(name);
     let mut routes = state.saved_model_routes();
     if routes.get(name) != saved {
         return false;
     }
-    routes.discover_routes(state.config.home_override.as_deref(), stamp::now());
+    if let Some((files, live)) = host {
+        if !files.unchanged(routes) {
+            return false;
+        }
+        // Offline discovery cannot filter dead PIDs or supply live process
+        // metadata. Only the host scan can tell us which registration won.
+        routes = live;
+    } else if let Some(home) = state.config.home_override.as_deref() {
+        routes.discover_routes(Some(home), stamp::now());
+    }
     // A session file can also mask a replacement in the saved table.
     let current = state.saved_model_routes();
     if current.get(name) != saved {
@@ -5390,6 +5421,33 @@ fn handle_post_session_model(
     session_id: &str,
     req: &HttpRequest,
 ) -> HttpResponse {
+    let shared_home = if state.config.home_override.is_none()
+        && std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1")
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else {
+        None
+    };
+    handle_post_session_model_with(
+        state,
+        authority,
+        session_id,
+        req,
+        shared_home.as_deref(),
+        |routes| {
+            routes.discover_routes(None, stamp::now());
+        },
+    )
+}
+
+pub(crate) fn handle_post_session_model_with(
+    state: &HubState,
+    authority: &HubAuthority,
+    session_id: &str,
+    req: &HttpRequest,
+    shared_home: Option<&Path>,
+    discover_host: impl Fn(&mut RouteTable),
+) -> HttpResponse {
     if !authority.is_owner() {
         return HttpResponse::json(
             403,
@@ -5434,6 +5492,7 @@ fn handle_post_session_model(
         (snapshot_discovery_store(&store), records)
     };
     let saved = state.saved_model_routes();
+    let files = shared_home.map(|home| ModelFileSnapshot::capture(home, saved.clone()));
     let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
         &snap,
         state.config.home_override.as_deref(),
@@ -5503,11 +5562,22 @@ fn handle_post_session_model(
     {
         return unknown();
     }
-    // Wait for each lock separately on contention, then try the pair once more.
+    // Discard live evidence on contention. Wait for each lock separately
+    // before repeating host discovery with neither guard held.
     let mut waited = false;
-    let (store, mut overrides) = loop {
-        if let Some(guards) = state.try_model_update() {
-            break guards;
+    let (store, mut overrides, host) = loop {
+        let host = if let (Some(files), Some(name)) = (&files, persona) {
+            let mut routes = state.saved_model_routes();
+            if routes.get(name) != saved.get(name) {
+                return unknown();
+            }
+            discover_host(&mut routes);
+            Some((files, routes))
+        } else {
+            None
+        };
+        if let Some((store, overrides)) = state.try_model_update() {
+            break (store, overrides, host);
         }
         if waited {
             return HttpResponse::json(
@@ -5549,7 +5619,7 @@ fn handle_post_session_model(
     }
 
     if let Some(name) = persona
-        && !model_registration_is_current(state, &view, &saved, name, native)
+        && !model_registration_is_current(state, &view, &saved, host, name, native)
     {
         return unknown();
     }

@@ -9173,6 +9173,90 @@ mod tests {
     }
 
     #[test]
+    fn model_endpoint_keeps_host_probes_outside_guards_and_rechecks_file_evidence() {
+        for change in [
+            "none",
+            "during scan",
+            "before lock",
+            "contended",
+            "saved",
+            "live",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            install_route(tmp.path(), "ada", agy_model_route("one", 1));
+            // Simulate a shared home where only the offline scan sees a dead
+            // Claude process. The live registration remains Antigravity.
+            let home = tmp.path().join("host");
+            let sessions = home.join(".claude/sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let publish = move |id: &str| {
+                fs::write(
+                    sessions.join(format!("{}.json", u32::MAX)),
+                    json!({"name":"ada","sessionId":id,"messagingSocketPath":"dead.sock"})
+                        .to_string(),
+                )
+                .unwrap();
+            };
+            publish("stale");
+            let path = state.config.store_path.clone();
+            let saved_home = tmp.path().to_owned();
+            let replace = publish.clone();
+            api::BEFORE_MODEL_UPDATE.with(|slot| {
+                slot.replace(Some(Box::new(move || match change {
+                    "before lock" => replace("replacement"),
+                    // The dead file masks this replacement in both offline scans.
+                    "saved" => install_route(&saved_home, "ada", agy_model_route("one", 2)),
+                    "contended" => {
+                        let store = RedbStore::open(&path).unwrap();
+                        api::ON_MODEL_STORE_CONTENTION.with(|slot| {
+                            slot.replace(Some(Box::new(move || {
+                                replace("replacement");
+                                drop(store);
+                            })));
+                        });
+                    }
+                    _ => {}
+                })));
+            });
+            let scans = std::cell::Cell::new(0);
+            let scan = |routes: &mut RouteTable| {
+                assert!(state.store_lock.try_lock().is_ok(), "host scan holds store");
+                assert!(
+                    state.model_overrides.try_lock().is_ok(),
+                    "host scan holds overrides"
+                );
+                scans.set(scans.get() + 1);
+                if change == "during scan" {
+                    publish("replacement");
+                } else if change == "live" {
+                    routes.upsert("ada", agy_model_route("one", 2), stamp::now());
+                }
+                routes.discover_routes(Some(tmp.path()), stamp::now());
+            };
+            let owner = HubAuthority::Owner {
+                login: "owner".into(),
+            };
+            let req = HttpRequest::new("POST", "/api/v1/sessions/one/model")
+                .with_json_body(&json!({"model":"chosen"}));
+            let response =
+                api::handle_post_session_model_with(&state, &owner, "one", &req, Some(&home), scan);
+            assert_eq!(scans.get(), if change == "contended" { 2 } else { 1 });
+            let accepted = change == "none";
+            assert_eq!(
+                response.status,
+                if accepted { 200 } else { 404 },
+                "{change}"
+            );
+            assert_eq!(
+                state.session_model_override("one").is_some(),
+                accepted,
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
     fn model_endpoint_rejects_a_claude_file_replaced_before_first_store_try() {
         use std::os::unix::net::UnixListener;
 
