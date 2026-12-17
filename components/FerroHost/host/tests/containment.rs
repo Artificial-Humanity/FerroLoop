@@ -879,6 +879,70 @@ fn linux_known_and_adopted_exits_report_exact_status_once() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_descendant_exit_history_stays_bounded_and_retains_cleanup_exit() {
+    const CHURN_EXITS: u64 = 80;
+
+    let (_dir, endpoint) = harness();
+    let host = open_host(&endpoint);
+    let session = host
+        .spawn(&spec("churn", &["orphan-exit-churn"]))
+        .expect("spawn");
+    let output = session
+        .read_stdout_until(b" END", Duration::from_secs(5))
+        .expect("lingering child");
+    let survivor = child_pid(&String::from_utf8_lossy(&output));
+    let start = process_identity(survivor).expect("survivor identity").start;
+    let leader = session.wait_leader(Duration::from_secs(5)).expect("leader");
+    assert_eq!(leader.code, Some(0));
+    assert_eq!(
+        process_identity(survivor).expect("adopted survivor").ppid,
+        session.supervisor_pid()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let history = loop {
+        let history = session.descendant_exit_history();
+        assert!(history.exits.len() <= fl_host::MAX_DESCENDANT_EXITS);
+        if history.exits.len() as u64 + history.truncated >= CHURN_EXITS {
+            break history;
+        }
+        assert!(Instant::now() < deadline, "churn exits: {history:?}");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(history.exits.len(), fl_host::MAX_DESCENDANT_EXITS);
+    assert_eq!(
+        history.truncated,
+        CHURN_EXITS - fl_host::MAX_DESCENDANT_EXITS as u64
+    );
+    assert_eq!(session.descendants(), history.exits);
+    assert!(history.exits.iter().all(|exit| exit.adopted
+        && exit.pid != session.vendor_pid()
+        && exit.code == Some(3)
+        && exit.signal.is_none()));
+
+    session.request_cleanup().expect("request cleanup");
+    assert!(
+        session
+            .wait_cleanup(CLEANUP_DEADLINE + Duration::from_secs(2))
+            .expect("cleanup")
+            .complete
+    );
+    assert!(wait_gone(survivor, start, Duration::from_secs(2)));
+    let cleaned = session.descendant_exit_history();
+    assert_eq!(cleaned.exits.len(), fl_host::MAX_DESCENDANT_EXITS);
+    assert_eq!(cleaned.truncated, history.truncated + 1);
+    let last = cleaned.exits.last().expect("cleanup exit");
+    assert!(last.adopted);
+    assert_eq!(last.pid, survivor);
+    assert!(matches!(last.signal, Some(libc::SIGTERM | libc::SIGKILL)));
+    assert_eq!(
+        &cleaned.exits[..cleaned.exits.len() - 1],
+        &history.exits[1..]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn term_ignoring_child_is_killed_within_deadline() {
@@ -1663,25 +1727,7 @@ fn delayed_supervisor_status(relay: StatusRelay) {
         if reaper_unavailable {
             // Keep the supervisor from consuming a stray Go. The exported
             // control reader will observe any bytes Host writes after Spawn.
-            supervisor.signal(libc::SIGSTOP);
-            let supervisor_pid = i32::try_from(supervisor_pid).unwrap();
-            let mut stopped = 0;
-            loop {
-                let result = unsafe {
-                    libc::waitpid(
-                        supervisor_pid,
-                        &mut stopped,
-                        libc::WUNTRACED | libc::WNOHANG,
-                    )
-                };
-                if result == supervisor_pid {
-                    assert!(libc::WIFSTOPPED(stopped));
-                    break;
-                }
-                assert_eq!(result, 0, "waiting for supervisor stop");
-                assert!(Instant::now() < deadline, "supervisor did not stop");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            supervisor.stop_and_wait(supervisor_pid, deadline);
         }
         status
             .write_all(identity_line.as_bytes())
@@ -2561,6 +2607,86 @@ fn dead_supervisor_with_live_pipe_survivor_does_not_block_shutdown() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn stopped_supervisor_does_not_block_shutdown_and_is_reaped_after_resume() {
+    let (_dir, endpoint) = harness();
+    let host = open_host(&endpoint);
+    let session = host
+        .spawn(&spec("stopped-supervisor", &["stall"]))
+        .expect("spawn standby fixture");
+    session
+        .read_stdout_until(b"READY", Duration::from_secs(3))
+        .expect("standby readiness");
+    let record = read_registry(&endpoint)
+        .expect("registry")
+        .sessions
+        .into_iter()
+        .next()
+        .expect("survivor record");
+    let _vendor = PinFixture::new(record.vendor_pid);
+    let supervisor = PinFixture::new(record.supervisor_pid);
+    supervisor.stop_and_wait(
+        record.supervisor_pid,
+        Instant::now() + Duration::from_secs(3),
+    );
+
+    let (done, result) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let _ = done.send(host.shutdown());
+    });
+    result
+        .recv_timeout(CLEANUP_DEADLINE + Duration::from_secs(3))
+        .expect("shutdown waited on a live supervisor")
+        .expect("shutdown");
+    assert!(started.elapsed() >= CLEANUP_DEADLINE);
+    assert_eq!(
+        session
+            .wait_cleanup(Duration::ZERO)
+            .expect("cleanup status"),
+        CleanupReport { complete: false }
+    );
+    let retained = read_registry(&endpoint).expect("retained registry");
+    assert_eq!(retained.sessions.as_slice(), std::slice::from_ref(&record));
+    assert!(
+        retained
+            .alerts
+            .iter()
+            .any(|alert| alert == "cleanup unresolved")
+    );
+    assert!(executing(record.vendor_pid, record.vendor_start));
+    assert!(executing(record.supervisor_pid, record.supervisor_start));
+
+    // The embedded Host is gone. Its exact child still has a reaper, and
+    // supervision can complete through the control EOF after it resumes.
+    supervisor.signal(libc::SIGCONT);
+    assert!(wait_gone(
+        record.vendor_pid,
+        record.vendor_start,
+        CLEANUP_DEADLINE
+    ));
+    assert!(wait_gone(
+        record.supervisor_pid,
+        record.supervisor_start,
+        CLEANUP_DEADLINE
+    ));
+    assert_eq!(
+        read_registry(&endpoint)
+            .expect("registry before reopen")
+            .sessions,
+        [record]
+    );
+    let reopened = open_host(&endpoint);
+    assert!(
+        read_registry(&endpoint)
+            .expect("recovered registry")
+            .sessions
+            .is_empty()
+    );
+    reopened.shutdown().expect("shutdown reopened host");
+}
+
+#[cfg(target_os = "linux")]
 struct PinFixture(std::os::fd::OwnedFd);
 #[cfg(target_os = "linux")]
 impl PinFixture {
@@ -2584,6 +2710,24 @@ impl PinFixture {
     }
     fn kill(&self) {
         self.signal(libc::SIGKILL);
+    }
+
+    fn stop_and_wait(&self, pid: u32, deadline: Instant) {
+        self.signal(libc::SIGSTOP);
+        let pid = i32::try_from(pid).expect("fixture pid");
+        let mut status = 0;
+        loop {
+            // SAFETY: the caller owns the supervisor; WUNTRACED observes its stop.
+            let result =
+                unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+            if result == pid {
+                assert!(libc::WIFSTOPPED(status));
+                break;
+            }
+            assert_eq!(result, 0, "waiting for supervisor stop");
+            assert!(Instant::now() < deadline, "supervisor did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 #[cfg(target_os = "linux")]

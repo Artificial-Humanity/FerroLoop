@@ -5,8 +5,11 @@ import {
   AgentSettingsModal,
   type AgentSettingsModalProps,
 } from "../components/AgentSettingsModal";
-import { ChatPane, getVendorModelOptions, resolveSessionVendor } from "../components/ChatPane";
-import type { HubApiClient } from "../api/client";
+import { ChatPane, resolveSessionVendor } from "../components/ChatPane";
+import { HubApiClient } from "../api/client";
+import { mockOperatorCatalogs } from "./fixtures/operatorCatalogs";
+
+mockOperatorCatalogs();
 
 function modalProps(overrides: Partial<AgentSettingsModalProps> = {}): AgentSettingsModalProps {
   return {
@@ -34,7 +37,7 @@ function modalProps(overrides: Partial<AgentSettingsModalProps> = {}): AgentSett
 }
 
 function clientWith(getSessions: unknown): HubApiClient {
-  return { getSessions } as unknown as HubApiClient;
+  return Object.assign(new HubApiClient(), { getSessions });
 }
 
 function session(overrides: Record<string, unknown> = {}) {
@@ -87,7 +90,6 @@ describe("AgentSettingsModal refreshes the session on every open", () => {
         {...modalProps({ apiClient, contextEstimate: { usedTokens: 5, maxTokens: 10, percent: 50 } })}
       />,
     );
-    rerender(<AgentSettingsModal {...modalProps({ apiClient: clientWith(getSessions) })} />);
     expect(getSessions).toHaveBeenCalledTimes(1);
     expect(badge()).toHaveTextContent("claude-sonnet-5-5 (low)");
   });
@@ -241,6 +243,7 @@ describe("AgentSettingsModal latches an operator choice over a fetched session v
 
     // The operator picks a model while both requests are still in flight, and the parent
     // passes the choice back as the prop.
+    await waitFor(() => expect(modelSelect()).toBeEnabled());
     fireEvent.change(modelSelect(), { target: { value: "claude-opus-5-5" } });
     rerender(
       <AgentSettingsModal {...modalProps({ apiClient, selectedModel: "claude-opus-5-5" })} />,
@@ -360,6 +363,7 @@ describe("AgentSettingsModal latches an operator choice over a fetched session v
     );
     await waitFor(() => expect(modelSelect().value).toBe("claude-sonnet-5-5"));
 
+    await waitFor(() => expect(modelSelect()).toBeEnabled());
     fireEvent.change(modelSelect(), { target: { value: "claude-haiku-4-5" } });
     expect(onChange).toHaveBeenCalledWith("claude-haiku-4-5", "medium");
     // The parent's setSelectedModel is a no-op here, so the prop never changes.
@@ -379,6 +383,7 @@ describe("AgentSettingsModal latches an operator choice over a fetched session v
     );
     await waitFor(() => expect(thinkingSelect().value).toBe("low"));
 
+    await waitFor(() => expect(thinkingSelect()).toBeEnabled());
     fireEvent.change(thinkingSelect(), { target: { value: "medium" } });
     expect(onChange).toHaveBeenCalledWith("claude-haiku-4-5", "medium");
     expect(badge()).toHaveTextContent("(medium)");
@@ -393,6 +398,7 @@ describe("AgentSettingsModal latches an operator choice over a fetched session v
     const apiClient = clientWith(getSessions);
     const { rerender } = render(<AgentSettingsModal {...modalProps({ apiClient })} />);
     await waitFor(() => expect(modelSelect().value).toBe("claude-sonnet-5-5"));
+    await waitFor(() => expect(modelSelect()).toBeEnabled());
     fireEvent.change(modelSelect(), { target: { value: "claude-haiku-4-5" } });
     expect(modelSelect().value).toBe("claude-haiku-4-5");
 
@@ -411,6 +417,7 @@ describe("AgentSettingsModal latches an operator choice over a fetched session v
     const apiClient = clientWith(getSessions);
     const { rerender } = render(<AgentSettingsModal {...modalProps({ apiClient })} />);
     await waitFor(() => expect(modelSelect().value).toBe("claude-sonnet-5-5"));
+    await waitFor(() => expect(modelSelect()).toBeEnabled());
     fireEvent.change(modelSelect(), { target: { value: "claude-haiku-4-5" } });
     expect(modelSelect().value).toBe("claude-haiku-4-5");
 
@@ -470,15 +477,15 @@ describe("AgentSettingsModal latches an operator choice over a fetched session v
 describe("AgentSettingsModal trusts the session adapter over the model id", () => {
   const antigravityModels = ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-oss-120b-medium"];
 
-  it.each(antigravityModels)("keeps an antigravity session on %s as Antigravity", (model) => {
+  it.each(antigravityModels)("keeps an antigravity session on %s as Antigravity", async (model) => {
     render(
       <AgentSettingsModal
         {...modalProps({ adapter: "antigravity", selectedModel: model })}
       />,
     );
     expect(badge()).toHaveTextContent(`antigravity · ${model}`);
+    await waitFor(() => expect(modelSelectOptions()).toContain("gemini-4-argon"));
     const options = modelSelectOptions();
-    expect(options).toContain("gemini-4-argon");
     expect(options).not.toContain("claude-haiku-4-5");
     expect(options).not.toContain("gpt-5.4");
   });
@@ -497,7 +504,7 @@ describe("AgentSettingsModal trusts the session adapter over the model id", () =
       />,
     );
     await waitFor(() => expect(badge()).toHaveTextContent("antigravity · claude-opus-5-5"));
-    expect(modelSelectOptions()).toContain("gemini-4-argon");
+    await waitFor(() => expect(modelSelectOptions()).toContain("gemini-4-argon"));
   });
 
   it.each([
@@ -519,17 +526,9 @@ describe("vendor resolution outside the modal", () => {
     expect(resolveSessionVendor(null, "mystery")).toBe("");
   });
 
-  it("offers the Antigravity model list for Antigravity sessions holding Claude or GPT-OSS ids", () => {
-    for (const model of ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-oss-120b-high"]) {
-      const options = getVendorModelOptions("antigravity", model);
-      expect(options).toContain("gemini-4-argon");
-      expect(options).not.toContain("claude-haiku-4-5");
-    }
-    expect(getVendorModelOptions("", "claude-sonnet-5-5")).toContain("claude-haiku-4-5");
-    expect(getVendorModelOptions("unknown", "claude-sonnet-5-5")).toContain("claude-haiku-4-5");
-  });
 
-  it("ChatPane shows an antigravity session with a Claude or GPT-OSS model as Antigravity", () => {
+
+  it("ChatPane shows an antigravity session with a Claude or GPT-OSS model as Antigravity", async () => {
     for (const model of ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-oss-120b-medium"]) {
       const { unmount } = render(
         <ChatPane
@@ -544,7 +543,7 @@ describe("vendor resolution outside the modal", () => {
         />,
       );
       expect(badge()).toHaveTextContent(`antigravity · ${model}`);
-      expect(modelSelectOptions()).toContain("gemini-4-argon");
+      await waitFor(() => expect(modelSelectOptions()).toContain("gemini-4-argon"));
       expect(modelSelectOptions()).not.toContain("claude-haiku-4-5");
       unmount();
     }
@@ -566,12 +565,5 @@ describe("resolveSessionVendor adapter precedence", () => {
     expect(resolveSessionVendor(adapter, model)).toBe(expected);
   });
 
-  it("offers the options of the known adapter, not of a conflicting model id", () => {
-    expect(getVendorModelOptions("antigravity", "claude-sonnet-5-5")).toContain("gemini-4-argon");
-    expect(getVendorModelOptions("antigravity", "claude-sonnet-5-5")).not.toContain("claude-haiku-4-5");
-    expect(getVendorModelOptions("claude", "gpt-oss-120b")).toContain("claude-haiku-4-5");
-    expect(getVendorModelOptions("claude", "gpt-oss-120b")).not.toContain("gemini-4-argon");
-    expect(getVendorModelOptions("unknown", "claude-sonnet-5-5")).toContain("claude-haiku-4-5");
-    expect(getVendorModelOptions("", "claude-sonnet-5-5")).toContain("claude-haiku-4-5");
-  });
+
 });

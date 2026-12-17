@@ -10,8 +10,9 @@ use crate::ferrowire::{
     WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
     WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
     WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
-    WireQueueGuardQuery, check_group_address, check_local_wire_address, resolve_recipients,
-    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
+    WireQueueGuardQuery, check_group_address, check_local_wire_address, group_offer_receipts,
+    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
+    wire_import_hosted_recipient,
 };
 use crate::finding::{Finding, FindingState};
 use crate::ids::{
@@ -2516,6 +2517,7 @@ impl MessageStore for MemStore {
                 message_id: id.clone(),
                 queued_at: at.clone(),
                 hosted: None,
+                group: None,
             })
             .chain(
                 s.wire_awaiting_hosted
@@ -2524,6 +2526,7 @@ impl MessageStore for MemStore {
                         message_id: id.clone(),
                         queued_at: proof.queued_at.clone(),
                         hosted: Some(proof.clone()),
+                        group: None,
                     }),
             )
             .collect();
@@ -2536,18 +2539,35 @@ impl MessageStore for MemStore {
         messages: &[&MessageId],
     ) -> Result<Vec<DeliveryReceipt>, StoreError> {
         let s = self.inner.borrow();
-        Ok(messages
+        let mut proved: BTreeMap<_, _> = messages
             .iter()
-            .filter(|id| !s.wire_peer_inbox_only.contains(**id))
+            .copied()
+            .filter(|id| !s.wire_peer_inbox_only.contains(*id))
             .filter_map(|id| {
-                let proof = s.wire_awaiting_hosted.get(*id)?;
-                let key = (proof.recipient_id.clone(), (*id).clone());
+                let proof = s.wire_awaiting_hosted.get(id)?;
+                let key = (proof.recipient_id.clone(), id.clone());
                 if s.wire_queue_guard.contains(&key) {
                     return None;
                 }
                 let receipt = s.wire_inbox.get(&key)?;
-                (proof.matches(receipt) && receipt.is_unattempted()).then(|| receipt.clone())
+                (proof.matches(receipt) && receipt.is_unattempted()).then_some((id, receipt))
             })
+            .collect();
+        for (key, receipt) in &s.wire_inbox {
+            if proved.is_empty() {
+                break;
+            }
+            let (_, message_id) = key;
+            if let Some(proof) = proved.get(message_id)
+                && receipt.competes_with_direct_proof(proof)
+                && (!receipt.is_unattempted() || s.wire_queue_guard.contains(key))
+            {
+                proved.remove(message_id);
+            }
+        }
+        Ok(messages
+            .iter()
+            .filter_map(|id| proved.get(*id).copied().cloned())
             .collect())
     }
 
@@ -2841,6 +2861,35 @@ impl MessageStore for MemStore {
         Ok(s.update_wire_receipt_at_key(key, status, increment_attempts, at))
     }
 
+    fn claim_wire_group_deliveries(
+        &self,
+        message: &WireMessage,
+        offered: &[DeliveryReceipt],
+        at: &At,
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        let mut s = self.inner.borrow_mut();
+        if s.wire_messages.get(&message.id) != Some(message) {
+            return Ok(Vec::new());
+        }
+        let receipts: Vec<_> = s
+            .wire_inbox
+            .values()
+            .filter(|receipt| receipt.message_id == message.id)
+            .cloned()
+            .collect();
+        Ok(group_offer_receipts(message, &receipts, offered, at)
+            .into_iter()
+            .filter_map(|receipt| {
+                s.update_wire_receipt_at_key(
+                    (receipt.recipient_id.clone(), message.id.clone()),
+                    DeliveryStatus::Pending,
+                    true,
+                    at.clone(),
+                )
+            })
+            .collect())
+    }
+
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError> {
         let s = self.inner.borrow();
         let mut out = Vec::new();
@@ -2923,6 +2972,11 @@ impl MessageStore for MemStore {
             s.append_wire_message(msg.clone());
             batch.record_new_message(msg);
 
+            // Peer group membership comes from the sender's receipt journal,
+            // which may arrive in a later batch. Never mint local alternatives.
+            if queued_at.is_some() && msg.to.is_legacy_group() {
+                continue;
+            }
             let resolved = resolve_recipients(
                 &msg.to,
                 msg.sender_id.as_ref(),

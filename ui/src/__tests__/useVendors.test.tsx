@@ -325,6 +325,20 @@ describe("cache identity", () => {
     ]);
   });
 
+  it("does not share a cookie catalog across clients at the same Hub", async () => {
+    const baseUrl = "http://hub-cookies.test";
+    const old = hub(() => ({ status: 200, body: source("owner-view") }), { baseUrl });
+    const replacement = hub(() => ({ status: 200, body: source("peer-view") }), { baseUrl });
+    const { result, rerender } = renderHook(({ client }) => useVendorCatalog("quillmoor", client), {
+      initialProps: { client: old.client },
+    });
+    await waitFor(() => expect(result.current.catalog?.models_source.source).toBe("owner-view"));
+    rerender({ client: replacement.client });
+    expect(result.current.catalog).toBeNull();
+    await waitFor(() => expect(result.current.catalog?.models_source.source).toBe("peer-view"));
+    expect(replacement.auths()).toEqual([null]);
+  });
+
   it("shares the canonical entry with a padded, mixed-case id", async () => {
     const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
     const first = renderHook(() => useVendorCatalog("quillmoor", client));

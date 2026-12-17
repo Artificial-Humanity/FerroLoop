@@ -906,7 +906,7 @@ fn a_muse_session_that_is_not_hosted_here_is_hydrated_by_delivery() {
 }
 
 #[test]
-fn a_custom_cli_opens_blank_and_is_hydrated_by_delivery() {
+fn a_custom_cli_opens_blank_and_needs_a_bound_route_for_reforge() {
     let vendor = super::vendor_registry_tests::custom_cli("freya-custom-cli");
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
@@ -920,9 +920,10 @@ fn a_custom_cli_opens_blank_and_is_hydrated_by_delivery() {
     fake.clear();
     let restarted =
         restart_hosted_session(&store, &fake.env(home.path()), &out.session_id, "owner").unwrap();
-    assert!(restarted.record.runtime_spawned && restarted.record.hydration_dispatched);
+    assert!(restarted.record.runtime_spawned);
+    assert!(!restarted.record.hydration_dispatched);
     assert_eq!(fake.launches.borrow()[1].1, None);
-    assert!(delivered(&listener));
+    assert!(!delivered(&listener));
 }
 
 #[test]
@@ -940,18 +941,19 @@ fn restart_of_a_launched_muse_does_not_deliver_the_prompt_again() {
 }
 
 #[test]
-fn restart_of_a_muse_whose_window_exists_delivers_the_prompt() {
+fn restart_of_a_live_muse_never_reforges_through_an_unbound_webhook() {
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
     let fake = FakeRuntime::default();
     let env = fake.env(home.path());
     spin(&store, &env, "ada", "muse");
-    // The window still exists: no launch, so the reforge prompt must be delivered.
+    // The owned window proves liveness. The webhook identifies no native session.
     let listener = webhook_listener(home.path(), "ada");
     let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
     assert_eq!(fake.launches.borrow().len(), 1);
-    assert!(out.record.hydration_dispatched);
-    assert!(delivered(&listener));
+    assert!(out.runtime_live);
+    assert!(!out.record.hydration_dispatched);
+    assert!(!delivered(&listener));
 }
 
 #[test]
@@ -1393,12 +1395,6 @@ impl TmuxLog {
         new_window_out: &str,
         failing: &[&str],
     ) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
-        let lock = crate::TMUX_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let log = dir.join("tmux-calls");
         let mut names = String::new();
         let mut full = String::new();
         for (i, w) in windows.iter().enumerate() {
@@ -1414,11 +1410,26 @@ impl TmuxLog {
             .map(|cmd| format!("  {cmd}) exit 1;;\n"))
             .collect();
         let has_session = i32::from(!session_runs);
+        Self::install_script(
+            dir,
+            &format!(
+                "case \"$1\" in\n{fail_cases}  has-session) exit {has_session};;\n  new-window|new-session) echo '{new_window_out}'; exit 0;;\n  list-windows)\n    case \"$*\" in\n    *'#{{window_id}}'*)\n{full}      exit 0;;\n    *)\n{names}      exit 0;;\n    esac;;\n  *) exit 0;;\nesac\n"
+            ),
+        )
+    }
+
+    fn install_script(dir: &Path, script: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lock = crate::TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let log = dir.join("tmux-calls");
         let bin = dir.join("fake-tmux-log.sh");
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\n[ \"$1\" = \"{EXEC_PROBE}\" ] && exit 0\n[ \"$1\" = \"-S\" ] && shift 2\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n{fail_cases}  has-session) exit {has_session};;\n  new-window|new-session) echo '{new_window_out}'; exit 0;;\n  list-windows)\n    case \"$*\" in\n    *'#{{window_id}}'*)\n{full}      exit 0;;\n    *)\n{names}      exit 0;;\n    esac;;\n  *) exit 0;;\nesac\n",
+                "#!/bin/sh\n[ \"$1\" = \"{EXEC_PROBE}\" ] && exit 0\n[ \"$1\" = \"-S\" ] && shift 2\nprintf '%s\\n' \"$*\" >> '{}'\n{script}",
                 log.display()
             ),
         )
@@ -1590,7 +1601,7 @@ fn the_tmux_runtime_adds_a_window_to_a_running_muse_session() {
         [
             "has-session -t =muse",
             "list-windows -t =muse -F #{window_name}",
-            "new-window -d -P -F #{window_id} -t =muse: -n ada -e AGENT_PERSONA=ada \
+            "new-window -d -P -F #{window_id}\t#{pane_pid} -t =muse: -n ada -e AGENT_PERSONA=ada \
              -e FL_HOSTED_ID=muse:ada -- /bin/muse --model muse-wonder-full-1.0 hi",
             "set-option -w -t @99 @fl_hosted muse:ada",
         ]
@@ -1607,7 +1618,7 @@ fn the_tmux_runtime_creates_the_muse_session_when_it_does_not_run() {
         tmux.calls(),
         [
             "has-session -t =muse",
-            "new-session -d -P -F #{window_id} -s muse -n ada -e AGENT_PERSONA=ada \
+            "new-session -d -P -F #{window_id}\t#{pane_pid} -s muse -n ada -e AGENT_PERSONA=ada \
              -e FL_HOSTED_ID=muse:ada -- /bin/muse --model muse-wonder-full-1.0 hi",
             "set-option -w -t @99 @fl_hosted muse:ada",
         ]
@@ -1714,30 +1725,44 @@ fn the_tmux_runtime_owns_only_a_window_carrying_the_mark() {
 }
 
 #[test]
-fn a_failed_mark_removes_the_window_the_spawn_just_made_by_its_id_and_fails() {
-    let dir = TempDir::new().unwrap();
+#[cfg(target_os = "linux")]
+fn a_failed_mark_rolls_back_only_the_original_single_pane() {
     let spec = muse_spec("hi");
-    {
-        let tmux =
-            TmuxLog::install_failing(dir.path(), true, &["mira=muse:mira"], "@7", &["set-option"]);
-        assert!(!TmuxRuntime.spawn("muse", "ada", None, Some(&spec), "muse:ada"));
-        let mutations = tmux.mutations();
-        assert_eq!(mutations.len(), 3, "{mutations:?}");
-        assert!(mutations[0].starts_with("new-window "), "{mutations:?}");
-        assert_eq!(
-            mutations[1..],
-            [
-                "set-option -w -t @7 @fl_hosted muse:ada",
-                "kill-window -t @7"
-            ]
-        );
+    let pid = std::process::id();
+    let pane = format!("@7\t{pid}");
+    for (created, observed, verified) in [
+        ("@7", pane.clone(), false),
+        (&pane, "@7\t4294967295".into(), false),
+        (&pane, format!("{pane}\n@7\t1"), false),
+        (&pane, pane.clone(), true),
+    ] {
+        for session_runs in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let tmux = TmuxLog::install_script(
+                dir.path(),
+                &format!(
+                    r#"
+case "$1" in
+    has-session) exit {} ;;
+    list-windows) echo mira ;;
+    new-window|new-session) echo '{created}' ;;
+    set-option) exit 1 ;;
+    list-panes) [ "$3" = @7 ] && echo '{observed}' ;;
+esac
+"#,
+                    i32::from(!session_runs)
+                ),
+            );
+            assert!(!TmuxRuntime.spawn("muse", "ada", None, Some(&spec), "muse:ada"));
+            let mutations = tmux.mutations();
+            assert_eq!(mutations[1], "set-option -w -t @7 @fl_hosted muse:ada");
+            if verified {
+                assert_eq!(mutations[2..], ["kill-window -t @7"]);
+            } else {
+                assert_eq!(mutations.len(), 2, "{created:?} -> {observed:?}");
+            }
+        }
     }
-
-    // The same through the new-session branch.
-    let dir = TempDir::new().unwrap();
-    let tmux = TmuxLog::install_failing(dir.path(), false, &[], "@3", &["set-option"]);
-    assert!(!TmuxRuntime.spawn("muse", "ada", None, Some(&spec), "muse:ada"));
-    assert_eq!(tmux.mutations().last().unwrap(), "kill-window -t @3");
 }
 
 #[test]
@@ -1753,6 +1778,136 @@ fn a_spawn_that_cannot_read_the_window_id_marks_and_kills_nothing() {
         let mutations = tmux.mutations();
         assert_eq!(mutations.len(), 1, "{out:?}: {mutations:?}");
         assert!(mutations[0].starts_with("new-window "));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn legacy_spawn_rollback_targets_only_the_verified_window_when_a_sibling_appears() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let mut env = fake.env(home.path());
+    let started = spin(&store, &env, "ada", "claude");
+    let record = get_hosted_session_by_id(&store, &started.session_id)
+        .unwrap()
+        .unwrap();
+    env.runtime = &TmuxRuntime;
+    let pid = std::process::id();
+    for (created, observed, verified) in [
+        (format!("@99\t{pid}"), format!("@99\t{pid}"), true),
+        (format!("@99\t{pid}"), format!("@77\t{pid}"), false),
+        (format!("@99\t{pid}"), "@99\t4294967295".into(), false),
+        (format!("@99\t{pid}"), format!("@99\t{pid}\n@99\t1"), false),
+        (pid.to_string(), format!("@99\t{pid}"), false),
+        ("@99".into(), format!("@99\t{pid}"), false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let windows = dir.path().join("windows");
+        let tmux = TmuxLog::install_script(
+            dir.path(),
+            &format!(
+                r#"
+windows='{}'
+case "$1" in
+    new-session)
+        echo claude > "$windows"
+        case "$*" in
+            *'#{{window_id}}'*) echo '{created}' ;;
+            *) echo '{pid}' ;;
+        esac ;;
+    has-session) exit 0 ;;
+    list-windows)
+        if [ "$2" = -a ]; then printf 'Ada\tclaude\n'; else echo claude; fi ;;
+    list-panes)
+        if [ "$3" = @99 ]; then echo '{observed}'; else echo '{pid}'; fi ;;
+    kill-*)
+        # The sibling opens after the last inventory read, before the kill takes effect.
+        echo codex >> "$windows"
+        case "$*" in
+            'kill-window -t @99') echo codex > "$windows" ;;
+            kill-session*) : > "$windows" ;;
+        esac ;;
+esac
+"#,
+                windows.display()
+            ),
+        );
+        let spawn = exit_evidence::spawn_and_remember_admitted(
+            &store,
+            &env,
+            &mut HostedRespawnState::default(),
+            &record,
+            None,
+            None,
+            "owner",
+            NativeSpawnAdmission::RuntimeDefault,
+        )
+        .unwrap();
+        assert!(spawn.spawned());
+        spawn.rollback(env.runtime, "Ada:claude", &record.session_id);
+        let calls = tmux.calls();
+        assert_eq!(
+            std::fs::read_to_string(&windows).unwrap().trim(),
+            if verified { "codex" } else { "claude" },
+            "{calls:?}"
+        );
+        assert_eq!(
+            tmux.mutations().len(),
+            if verified { 2 } else { 1 },
+            "{calls:?}"
+        );
+        if verified {
+            assert_eq!(tmux.mutations()[1], "kill-window -t @99");
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn legacy_spawn_rollback_checks_the_mark_on_the_exact_shared_window() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let mut env = fake.env(home.path());
+    spin(&store, &env, "ada", "muse");
+    let record = record_of(&store);
+    env.runtime = &TmuxRuntime;
+    let pid = std::process::id();
+    for mark in ["muse:ada", "muse:mira", ""] {
+        let dir = TempDir::new().unwrap();
+        let tmux = TmuxLog::install_script(
+            dir.path(),
+            &format!(
+                r#"
+case "$1" in
+    new-window) printf '@99\t{pid}\n' ;;
+    list-windows) echo mira ;;
+    list-panes) printf '@99\t{pid}\t{mark}\n' ;;
+esac
+"#
+            ),
+        );
+        let spawn = exit_evidence::spawn_and_remember_admitted(
+            &store,
+            &env,
+            &mut HostedRespawnState::default(),
+            &record,
+            None,
+            None,
+            "owner",
+            NativeSpawnAdmission::RuntimeDefault,
+        )
+        .unwrap();
+        assert!(spawn.spawned());
+        spawn.rollback(env.runtime, "muse:ada", &record.session_id);
+        let mutations = tmux.mutations();
+        assert_eq!(mutations[1], "set-option -w -t @99 @fl_hosted muse:ada");
+        if mark == "muse:ada" {
+            assert_eq!(mutations[2..], ["kill-window -t @99"]);
+        } else {
+            assert_eq!(mutations.len(), 2);
+        }
     }
 }
 
@@ -2033,7 +2188,7 @@ fn a_restart_of_a_stale_display_record_with_a_live_old_session_opens_no_second_m
     record.tmux_target = Some("Ada:muse".into());
     record.runtime_spawned = true;
     persist_hosted_session(&store, &record, "owner").unwrap();
-    fake.live.borrow_mut().insert("Ada".to_string());
+    fake.add_session_windows(&[("Ada", "muse")]);
     fake.close_window("muse:ada");
     fake.calls.borrow_mut().clear();
     fake.launches.borrow_mut().clear();
@@ -2049,8 +2204,8 @@ fn a_restart_of_a_stale_display_record_with_a_live_old_session_opens_no_second_m
     );
     assert!(fake.launches.borrow().is_empty());
     assert!(!fake.is_live("muse:ada"));
-    assert!(out.record.hydration_dispatched);
-    assert!(delivered(&listener), "the prompt goes to the existing Muse");
+    assert!(!out.record.hydration_dispatched);
+    assert!(!delivered(&listener));
 }
 
 #[test]
@@ -2106,6 +2261,306 @@ fn a_spawn_marks_its_muse_window_with_the_hosted_session_id_and_a_blank_session_
     assert!(fake.owns("Ada", "claude:ada"), "a session needs no mark");
 }
 
+enum MuseHostPhase {
+    DisconnectAfterInventory,
+    ReconcileWithoutOwnerSupport { bound: bool },
+}
+
+fn muse_restart_host(
+    endpoint: fl_host_proto::HostEndpoint,
+    stream: fl_host_proto::StreamId,
+    phase: MuseHostPhase,
+) -> std::thread::JoinHandle<()> {
+    use fl_host_proto::{
+        ChildRecord, ChildState, ExtensionRequest, ExtensionResponse, HostConfig, HostConn,
+        HostListener, HostRequest, HostResponse, InputState, SessionMode, SessionSummary,
+        SpawnKind,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listener = rt
+        .block_on(HostListener::bind(HostConfig::new(endpoint)))
+        .unwrap();
+    std::thread::spawn(move || {
+        let capabilities = async |conn: &mut HostConn, features| {
+            let HostRequest::Extended {
+                id,
+                request: ExtensionRequest::Capabilities,
+            } = conn.recv().await.unwrap()
+            else {
+                panic!("expected capabilities")
+            };
+            conn.respond(&HostResponse::Extended {
+                id,
+                response: ExtensionResponse::Capabilities {
+                    host: stream.host.clone(),
+                    limits: Default::default(),
+                    features,
+                },
+            })
+            .await
+            .unwrap();
+        };
+        let inventory = async |conn: &mut HostConn| {
+            let HostRequest::Extended {
+                id,
+                request: ExtensionRequest::ListSessions,
+            } = conn.recv().await.unwrap()
+            else {
+                panic!("expected inventory")
+            };
+            let summary = SessionSummary {
+                state: ChildState::Running(ChildRecord {
+                    pid: 123,
+                    session: stream.session.clone(),
+                    session_epoch: stream.epoch,
+                    kind: SpawnKind::Pty,
+                    input: InputState::Writable,
+                    started_at_ms: 1,
+                    exit: None,
+                    consumer_stalled: false,
+                }),
+                stream: stream.clone(),
+                mode: SessionMode::Pty,
+                acked: 0,
+                latest: 0,
+                input: InputState::Writable,
+            };
+            conn.respond(&HostResponse::Extended {
+                id,
+                response: ExtensionResponse::Sessions {
+                    records: vec![summary],
+                },
+            })
+            .await
+            .unwrap();
+        };
+        let serve = async {
+            let mut conn = listener.accept().await.unwrap();
+            match phase {
+                MuseHostPhase::DisconnectAfterInventory => {
+                    capabilities(&mut conn, fl_host_proto::SESSION_OWNER_FEATURE).await;
+                    let mut conn = listener.accept().await.unwrap();
+                    // Disconnect before restart can verify ownership or final presence.
+                    drop(listener);
+                    inventory(&mut conn).await;
+                }
+                MuseHostPhase::ReconcileWithoutOwnerSupport { bound } => {
+                    inventory(&mut conn).await;
+                    let mut conn = listener.accept().await.unwrap();
+                    if !bound {
+                        inventory(&mut conn).await;
+                    }
+                    capabilities(&mut conn, fl_host_proto::RELIABLE_FEATURE).await;
+                    assert!(conn.recv().await.is_err(), "unexpected ownership request");
+                }
+            }
+        };
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), serve)
+                .await
+                .unwrap()
+        })
+    })
+}
+
+#[test]
+fn restart_unknown_muse_host_keeps_ownership_until_reconciliation() {
+    use fl_host_proto::{
+        ChildExit, HostEndpoint, HostInstance, HostedExitEvidence, SessionEpoch, StreamId,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreTmuxBin(Option<std::ffi::OsString>);
+    impl Drop for RestoreTmuxBin {
+        fn drop(&mut self) {
+            if let Some(bin) = self.0.take() {
+                // SAFETY: the guard drops before TMUX_ENV_LOCK is released.
+                unsafe { std::env::set_var("FL_WIRE_TMUX_BIN", bin) };
+            }
+        }
+    }
+
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreTmuxBin(std::env::var_os("FL_WIRE_TMUX_BIN"));
+    // SAFETY: hold TMUX_ENV_LOCK and restore on drop. Avoid the fallback connection probe.
+    unsafe { std::env::remove_var("FL_WIRE_TMUX_BIN") };
+    for bound in [true, false] {
+        let home = TempDir::new().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let stream = StreamId {
+            host: HostInstance::new([1; 16]),
+            session: exact_host_unit("muse:ada", "muse:ada").unwrap(),
+            epoch: SessionEpoch(1),
+        };
+        if bound {
+            *fake.hosted_exit_fixture.borrow_mut() = Some(HostedExitEvidence {
+                stream: StreamId {
+                    epoch: SessionEpoch(0),
+                    ..stream.clone()
+                },
+                exit: ChildExit {
+                    code: None,
+                    signal: None,
+                },
+                started_at_ms: 1,
+                captured_at_ms: 2,
+                terminal_tail: String::new(),
+            });
+        }
+        spin(&store, &env, "ada", "muse");
+        let owned = record_of(&store);
+        let state = load_hosted_respawn_state(&store, &owned.session_id).unwrap();
+        assert_eq!(
+            state.exit_evidence.bound_stream(&owned),
+            bound.then_some(&stream)
+        );
+        assert!(owned.runtime_spawned);
+
+        let socket = home.path().join("test-lifecycle-host.sock");
+        let _fixture = fl_host_proto::register_hub_test_host_fixture(&socket).unwrap();
+        let endpoint = HostEndpoint::unix(&socket).unwrap();
+        let server = muse_restart_host(
+            endpoint.clone(),
+            stream.clone(),
+            MuseHostPhase::DisconnectAfterInventory,
+        );
+        let native = LifecycleEnv {
+            runtime: &HostRuntime,
+            ..env
+        };
+        let out = restart_hosted_session(&store, &native, "muse:ada", "owner").unwrap();
+        server.join().unwrap();
+        assert_eq!(out.record.status, STATUS_STOPPED);
+        assert!(!out.runtime_live && !out.record.hydration_dispatched);
+        assert_eq!(
+            out.record.stop_reason.as_deref(),
+            Some(STOP_REASON_RESTART_UNCONFIRMED)
+        );
+        assert!(out.record.runtime_spawned, "bound stream: {bound}");
+        assert_eq!(record_of(&store), out.record);
+        assert_eq!(
+            load_hosted_respawn_state(&store, &owned.session_id).unwrap(),
+            state
+        );
+
+        // An older Host sees the live session but cannot confirm or deny ownership.
+        let server = muse_restart_host(
+            endpoint,
+            stream,
+            MuseHostPhase::ReconcileWithoutOwnerSupport { bound },
+        );
+        reconcile_dead_hosted_sessions(&store, &native, "owner").unwrap();
+        server.join().unwrap();
+        assert_eq!(record_of(&store), out.record, "bound stream: {bound}");
+
+        reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+        let recovered = record_of(&store);
+        assert_eq!(recovered.status, STATUS_RUNNING);
+        assert!(recovered.runtime_spawned && recovered.stop_reason.is_none());
+        assert_eq!(recovered.hydration_generation, owned.hydration_generation);
+        assert_eq!(fake.launches.borrow().len(), 1);
+        assert!(teardown(&store, &env, "muse:ada").runtime_stopped);
+    }
+}
+
+#[test]
+fn restart_unknown_muse_reconciliation_drops_ownership_of_a_foreign_window() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(home.path());
+    spin(&store, &env, "ada", "muse");
+    fake.presence_of
+        .borrow_mut()
+        .insert("muse:ada".into(), RuntimePresence::Unknown);
+    let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(!out.runtime_live && out.record.runtime_spawned);
+    assert_eq!(
+        out.record.stop_reason.as_deref(),
+        Some(STOP_REASON_RESTART_UNCONFIRMED)
+    );
+
+    fake.close_window("muse:ada");
+    fake.open_foreign_window("muse:ada");
+    fake.presence_of.borrow_mut().clear();
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    let foreign = record_of(&store);
+    assert_eq!(foreign.status, STATUS_STOPPED);
+    assert_eq!(foreign.stop_reason, out.record.stop_reason);
+    assert!(!foreign.runtime_spawned);
+    assert!(!foreign.hydration_dispatched);
+    assert_eq!(fake.launches.borrow().len(), 1);
+    assert!(!teardown(&store, &env, "muse:ada").runtime_stopped);
+    assert!(killed(&fake).is_empty());
+    assert!(fake.is_live("muse:ada"));
+}
+
+#[test]
+fn restart_unknown_muse_mark_preserves_ownership_until_a_verified_retry() {
+    let home = TempDir::new().unwrap();
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let mut env = fake.env(home.path());
+    spin(&store, &env, "ada", "muse");
+    let owned = record_of(&store);
+    assert!(owned.runtime_spawned);
+    env.runtime = &TmuxRuntime;
+    let ready = home.path().join("ready");
+    let tmux = TmuxLog::install_script(
+        home.path(),
+        &format!(
+            r#"
+case "$1" in
+    has-session) [ ! -f '{0}.closed' ] ;;
+    list-windows)
+        case "$*" in
+            *'@fl_hosted'*) [ -f '{0}' ] || exit 1; printf '@7\tada\tmuse:ada\n' ;;
+            *'-a'*) printf 'muse\tada\n' ;;
+            *) echo ada ;;
+        esac ;;
+    list-panes) [ -f '{0}.alive' ] || exit 1; printf '0\t123\n' ;;
+    kill-window) touch '{0}.closed' ;;
+esac
+"#,
+            ready.display()
+        ),
+    );
+    let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(!out.runtime_live);
+    assert!(!out.record.hydration_dispatched);
+    assert_eq!(out.record.status, STATUS_STOPPED);
+    assert!(out.record.runtime_spawned);
+    assert_eq!(record_of(&store), out.record);
+    std::fs::write(ready.with_extension("alive"), "").unwrap();
+    // A live pane alone does not establish whose window it is.
+    let retry = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(!retry.runtime_live && retry.record.runtime_spawned);
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(record_of(&store).status, STATUS_STOPPED);
+    assert!(record_of(&store).runtime_spawned);
+    std::fs::write(ready, "").unwrap();
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(record_of(&store).status, STATUS_RUNNING);
+    let recovered = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
+    assert!(recovered.runtime_live && recovered.record.runtime_spawned);
+    assert_eq!(
+        recovered.record.hydration_generation,
+        owned.hydration_generation
+    );
+    assert!(tmux.mutations().is_empty());
+    assert!(teardown(&store, &env, "muse:ada").runtime_stopped);
+    assert_eq!(tmux.mutations(), ["kill-window -t @7"]);
+}
+
 #[test]
 fn a_restart_does_not_claim_or_kill_a_foreign_window_that_took_the_name_of_a_dead_one() {
     let store = MemStore::default();
@@ -2118,9 +2573,10 @@ fn a_restart_does_not_claim_or_kill_a_foreign_window_that_took_the_name_of_a_dea
     // The name exists, so a name check keeps the flag; the mark does not.
     let out = restart_hosted_session(&store, &env, "muse:ada", "owner").unwrap();
     assert!(!out.record.runtime_spawned, "the window is not ours");
+    assert!(!out.runtime_live);
     assert_eq!(fake.launches.borrow().len(), 1, "nothing new was opened");
-    assert!(out.record.hydration_dispatched);
-    assert!(delivered(&listener), "the prompt goes through delivery");
+    assert!(!out.record.hydration_dispatched);
+    assert!(!delivered(&listener));
 
     let stopped = teardown(&store, &env, "muse:ada");
     assert!(!stopped.runtime_stopped);

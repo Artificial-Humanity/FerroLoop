@@ -41,6 +41,268 @@ fn executable(path: &Path, body: &str) {
 }
 
 #[test]
+fn host_cli_dispatch_uses_registered_prompt_policy_and_records_receipts() {
+    run_host_cli_fixture("host_cli_prompt_fixture");
+}
+
+#[test]
+fn host_cli_session_only_routes_deliver_mail_and_operator_prompts() {
+    run_host_cli_fixture("host_cli_session_fixture");
+}
+
+fn run_host_cli_fixture(name: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("FL_WIRE_DISABLE_HOST_DISCOVERY", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn install_fake_tmux(home: &Path) {
+    let tmux = home.join("fake-tmux");
+    executable(
+        &tmux,
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$1" in
+  display-message) [ "$4" != "%99" ] || exit 1; echo "$4" ;;
+  capture-pane)
+    if [ -f "$HOME/busy-$5" ]; then
+      printf '❯ 1. Allow once\n  2. Deny\n'
+    else
+      printf '────────────────────────\n❯ \n────────────────────────\n'
+    fi ;;
+  load-buffer) cat >> "$HOME/input" ;;
+esac
+"#,
+    );
+    // Each subprocess runs just one fixture, with an empty inherited environment.
+    unsafe {
+        std::env::set_var("HOME", home);
+        std::env::set_var("FL_WIRE_TMUX_BIN", &tmux);
+    }
+}
+
+#[test]
+#[ignore = "only run in the explicitly isolated fixture subprocess"]
+fn host_cli_session_fixture() {
+    use fl_wire::dispatcher::{dispatch_operator_prompt_to_route, probe_route_composer_ready};
+
+    let fixture = TempDir::new().unwrap();
+    let home = fixture.path();
+    install_fake_tmux(home);
+    let store = MemStore::default();
+    for (vendor, session_id) in [("muse", "%17"), ("grok", "%18")] {
+        let route = |id: &str| VendorRoute::HostCli {
+            vendor: vendor.into(),
+            session_id: id.into(),
+            cwd: Some(home.into()),
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "diagnostic-recipient",
+            route(session_id),
+            At::from_unix_millis(10),
+        );
+        let msg = fixture_mail(&store);
+        let receipts = dispatch_message_for_store(
+            &store,
+            &mut routes,
+            Some(home),
+            &msg,
+            At::from_unix_millis(20),
+        );
+        assert_eq!(receipts[0].status, DeliveryStatus::Acked, "{vendor}");
+        assert_eq!(store.list_wire_receipts(&msg.id).unwrap(), receipts);
+        assert_eq!(probe_route_composer_ready(&route(session_id)), Some(true));
+        dispatch_operator_prompt_to_route(&route(session_id), "owner", "hello").unwrap();
+        let log = fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(
+            log.matches(&format!("send-keys -t {session_id} Enter"))
+                .count(),
+            2,
+            "{log}"
+        );
+        let err = dispatch_operator_prompt_to_route(&route("%99"), "owner", "hello").unwrap_err();
+        assert!(err.contains("not live"), "{err}");
+        assert_eq!(probe_route_composer_ready(&route("%99")), None);
+    }
+}
+
+#[test]
+#[ignore = "only run in the explicitly isolated fixture subprocess"]
+fn host_cli_prompt_fixture() {
+    use ferrohost_contracts::{
+        Adapter, RouteEnvelope, TerminalPromptFallback, TerminalPromptMode, TerminalPromptPlan,
+        TerminalPromptRoute, TerminalPromptSubmission,
+    };
+    use fl_wire::dispatcher::{
+        OperatorPromptError, OperatorPromptIntent, PushError, dispatch_operator_prompt_to_route,
+        format_push_message, probe_route_composer_ready, push_operator_prompt_to_route,
+        push_operator_prompt_with_intent, push_operator_prompt_with_receipt,
+    };
+    use fl_wire::vendor_adapter::HostVendorAdapterRegistry;
+
+    #[derive(Debug)]
+    struct Fixture;
+
+    impl Adapter for Fixture {
+        fn vendor_id(&self) -> &'static str {
+            "quill"
+        }
+    }
+
+    impl TerminalPromptRoute for Fixture {
+        fn plan_prompt(
+            &self,
+            route: &RouteEnvelope<serde_json::Value>,
+            mode: TerminalPromptMode,
+            terminal_override_set: bool,
+            _: Option<&std::ffi::OsStr>,
+        ) -> Result<TerminalPromptPlan, String> {
+            assert_eq!(route.vendor, self.vendor_id());
+            assert_eq!(mode, TerminalPromptMode::LiveOnly);
+            assert!(terminal_override_set);
+            assert_eq!(route.payload["tmux_pane"], "%14");
+            let targets = match route.native_id.as_deref() {
+                // Both hints are live. Only the named target is permitted.
+                Some("native-id") => {
+                    vec![route.payload["tmux_target"].as_str().unwrap().to_owned()]
+                }
+                // No fallback paste is permitted, even when the session itself is live.
+                Some("%16") => Vec::new(),
+                _ => return Err("fixture refused this binding".into()),
+            };
+            Ok(TerminalPromptPlan {
+                targets,
+                submission: TerminalPromptSubmission::TargetDefault,
+                fallback: TerminalPromptFallback::Refuse("fixture terminal unavailable"),
+            })
+        }
+    }
+
+    let fixture = TempDir::new().unwrap();
+    let home = fixture.path();
+    install_fake_tmux(home);
+    let input = home.join("input");
+    let calls = home.join("calls");
+    HostVendorAdapterRegistry::install_global(
+        HostVendorAdapterRegistry::default()
+            .with_terminal_prompt_routes([Arc::new(Fixture) as Arc<dyn TerminalPromptRoute>]),
+    )
+    .unwrap();
+    let route = |vendor: &str, id: &str| VendorRoute::HostCli {
+        vendor: vendor.into(),
+        session_id: id.into(),
+        cwd: Some(home.into()),
+        tmux_target: Some("%12".into()),
+        tmux_pane: Some("%14".into()),
+    };
+    let store = MemStore::default();
+    for (id, expected, refusal) in [
+        (
+            "refused",
+            DeliveryStatus::Pending,
+            Some("fixture refused this binding"),
+        ),
+        (
+            "%16",
+            DeliveryStatus::Pending,
+            Some("fixture terminal unavailable"),
+        ),
+        ("native-id", DeliveryStatus::Acked, None),
+    ] {
+        let mut routes = RouteTable::default();
+        let admitted = route("Quill", id);
+        routes.upsert_explicit(
+            "diagnostic-recipient",
+            admitted.clone(),
+            At::from_unix_millis(10),
+        );
+        let msg = fixture_mail(&store);
+        let receipts = dispatch_message_for_store(
+            &store,
+            &mut routes,
+            Some(home),
+            &msg,
+            At::from_unix_millis(20),
+        );
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].attempts, 1);
+        assert_eq!(receipts[0].status, expected);
+        assert_eq!(store.list_wire_receipts(&msg.id).unwrap(), receipts);
+        if let Some(reason) = refusal {
+            let error = push_operator_prompt_to_route(&admitted, "owner", "hello").unwrap_err();
+            assert_eq!(error, PushError::PlanRefused(reason.into()));
+            let expected = OperatorPromptError::Push(error);
+            for intent in [
+                OperatorPromptIntent::Ordinary,
+                OperatorPromptIntent::OwnerSendNow,
+            ] {
+                assert_eq!(
+                    push_operator_prompt_with_intent(&admitted, "owner", "hello", intent)
+                        .unwrap_err(),
+                    expected
+                );
+                assert_eq!(
+                    push_operator_prompt_with_receipt(&admitted, "owner", "hello", intent)
+                        .unwrap_err(),
+                    expected
+                );
+            }
+            assert_eq!(
+                dispatch_operator_prompt_to_route(&admitted, "owner", "hello").unwrap_err(),
+                reason
+            );
+            assert_eq!(probe_route_composer_ready(&admitted), None);
+            assert!(!input.exists());
+        } else {
+            assert_eq!(
+                fs::read_to_string(&input).unwrap(),
+                format!("{}\n", format_push_message(&msg))
+            );
+            dispatch_operator_prompt_to_route(&admitted, "owner", "hello").unwrap();
+            assert!(
+                fs::read_to_string(&input)
+                    .unwrap()
+                    .ends_with("[Operator Prompt via FerroDeck — from owner]\n\nhello\n")
+            );
+        }
+    }
+    let log = fs::read_to_string(&calls).unwrap();
+    assert_eq!(log.matches("send-keys -t %12 Enter").count(), 2, "{log}");
+    assert!(!log.contains("send-keys -t %14"), "{log}");
+
+    // A legacy terminal without prompt policy retains the original pane-first path.
+    dispatch_operator_prompt_to_route(&route("unplanned", "native-id"), "owner", "legacy").unwrap();
+    assert!(
+        fs::read_to_string(calls)
+            .unwrap()
+            .contains("send-keys -t %14 Enter")
+    );
+
+    let planned = route("Quill", "native-id");
+    fs::write(home.join("busy-%14"), "").unwrap();
+    assert_eq!(probe_route_composer_ready(&planned), Some(true));
+    assert_eq!(
+        probe_route_composer_ready(&route("unplanned", "native-id")),
+        Some(false)
+    );
+    fs::rename(home.join("busy-%14"), home.join("busy-%12")).unwrap();
+    assert_eq!(probe_route_composer_ready(&planned), Some(false));
+}
+
+#[test]
 fn fake_transport_route_refresh_preserves_legacy_dispatch_decisions() {
     for changed in [true, false] {
         let output = Command::new(std::env::current_exe().unwrap())
@@ -121,25 +383,7 @@ fn fake_transport_fixture() {
         std::env::set_var("FL_WIRE_DISABLE_HOST_DISCOVERY", "1");
     }
     let store = MemStore::default();
-    let (msg, initial) = store
-        .send_wire(SendWireArgs {
-            id: None,
-            sender_id: None,
-            sender_name: "synthetic-sender".into(),
-            sender_host: None,
-            to: WireAddress::AgentName("diagnostic-recipient".into()),
-            kind: MessageKind::Mail,
-            urgency: MessageUrgency::Normal,
-            durable: false,
-            subject: "fixture".into(),
-            body: "fixture body".into(),
-            reply_to: None,
-            thread_id: None,
-            deadline_at: None,
-            at: At::from_unix_millis(10),
-        })
-        .unwrap();
-    assert_eq!(initial.len(), 1);
+    let msg = fixture_mail(&store);
     let mut routes = RouteTable::default();
     let updated = dispatch_message_for_store(
         &store,
@@ -172,6 +416,29 @@ fn fake_transport_fixture() {
             "before\n"
         }
     );
+}
+
+fn fixture_mail(store: &MemStore) -> WireMessage {
+    let (msg, initial) = store
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "synthetic-sender".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("diagnostic-recipient".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: false,
+            subject: "fixture".into(),
+            body: "fixture body".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: At::from_unix_millis(10),
+        })
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    msg
 }
 
 use fl_core::agent::{AgentRecord, AreaRecord, RegisterAgentArgs, RegistryEvent};

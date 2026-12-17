@@ -106,6 +106,27 @@ pub struct WsStream {
     last_rx: Instant,
 }
 
+pub(crate) struct PeerWrite {
+    bytes: Vec<u8>,
+    offset: usize,
+    last_progress: Instant,
+}
+
+fn write_nonblocking(result: io::Result<usize>) -> io::Result<usize> {
+    match result {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(0)
+        }
+        result => result,
+    }
+}
+
 impl WsStream {
     /// `true` when this end opened the connection (and so masks the frames it sends).
     pub fn is_client(&self) -> bool {
@@ -123,6 +144,13 @@ impl WsStream {
         match &self.transport {
             Transport::Plain(s) => s.set_write_timeout(dur),
             Transport::Tls(s) => s.get_ref().set_write_timeout(dur),
+        }
+    }
+
+    pub(crate) fn enter_peer_mode(&self) -> io::Result<()> {
+        match &self.transport {
+            Transport::Plain(socket) => socket.set_nonblocking(true),
+            Transport::Tls(stream) => stream.get_ref().set_nonblocking(true),
         }
     }
 
@@ -282,6 +310,32 @@ impl WsStream {
     /// Read one frame. A read timeout or `WouldBlock` can surface part-way through a frame; the
     /// bytes already read are kept, and calling `read_frame` again resumes the same frame.
     pub fn read_frame(&mut self) -> Result<WsFrame, WsError> {
+        self.read_frame_with(Transport::read)
+    }
+
+    pub(crate) fn read_peer_frame(&mut self) -> Result<WsFrame, WsError> {
+        self.read_frame_with(|transport, buf| match transport {
+            Transport::Plain(socket) => socket.read(buf),
+            // StreamOwned::read tries to flush queued output first. In peer mode inbound
+            // TLS records must remain readable while the socket cannot accept writes.
+            Transport::Tls(stream) => loop {
+                match stream.conn.reader().read(buf) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    result => break result,
+                }
+                stream.conn.read_tls(&mut stream.sock)?;
+                stream
+                    .conn
+                    .process_new_packets()
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            },
+        })
+    }
+
+    fn read_frame_with(
+        &mut self,
+        read: impl Fn(&mut Transport, &mut [u8]) -> io::Result<usize>,
+    ) -> Result<WsFrame, WsError> {
         loop {
             if let Some((frame, used)) = parse_frame(&self.rbuf, self.is_client)? {
                 self.rbuf.drain(..used);
@@ -289,7 +343,7 @@ impl WsStream {
                 return Ok(frame);
             }
             let mut chunk = [0u8; 8192];
-            let n = match self.transport.read(&mut chunk) {
+            let n = match read(&mut self.transport, &mut chunk) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(WsError::Io(e)),
@@ -306,6 +360,13 @@ impl WsStream {
     }
 
     pub fn write_frame(&mut self, opcode: WsOpcode, payload: &[u8]) -> Result<(), WsError> {
+        let bytes = self.encode_frame(opcode, payload)?;
+        self.transport.write_all(&bytes)?;
+        self.transport.flush()?;
+        Ok(())
+    }
+
+    fn encode_frame(&self, opcode: WsOpcode, payload: &[u8]) -> Result<Vec<u8>, WsError> {
         if payload.len() > MAX_FRAME_PAYLOAD {
             return Err(WsError::Protocol(format!(
                 "frame payload {} exceeds maximum ({MAX_FRAME_PAYLOAD})",
@@ -336,9 +397,68 @@ impl WsStream {
         } else {
             buf.extend_from_slice(payload);
         }
-        self.transport.write_all(&buf)?;
-        self.transport.flush()?;
-        Ok(())
+        Ok(buf)
+    }
+
+    pub(crate) fn prepare_peer_write(
+        &self,
+        opcode: WsOpcode,
+        payload: &[u8],
+    ) -> Result<PeerWrite, WsError> {
+        Ok(PeerWrite {
+            bytes: self.encode_frame(opcode, payload)?,
+            offset: 0,
+            last_progress: Instant::now(),
+        })
+    }
+
+    pub(crate) fn prepare_peer_json<T: Serialize>(&self, value: &T) -> Result<PeerWrite, WsError> {
+        self.prepare_peer_write(WsOpcode::Text, &serde_json::to_vec(value)?)
+    }
+
+    /// Advance one encoded frame without discarding accepted bytes when a socket fills.
+    /// TLS must also drain its encrypted bytes before the next WebSocket frame starts.
+    pub(crate) fn advance_peer_write(
+        &mut self,
+        pending: &mut Option<PeerWrite>,
+        timeout: Duration,
+    ) -> Result<bool, WsError> {
+        let bytes = pending
+            .as_ref()
+            .map_or(&[][..], |out| &out.bytes[out.offset..]);
+        let (accepted, sent, flushed) = match &mut self.transport {
+            Transport::Plain(socket) if !bytes.is_empty() => {
+                (write_nonblocking(socket.write(bytes))?, 0, true)
+            }
+            Transport::Plain(_) => (0, 0, true),
+            Transport::Tls(stream) => {
+                let accepted = if !bytes.is_empty() && !stream.conn.wants_write() {
+                    // Feed one TLS record at a time so the pump can alternate with reads.
+                    let chunk = &bytes[..bytes.len().min(16 * 1024)];
+                    write_nonblocking(stream.conn.writer().write(chunk))?
+                } else {
+                    0
+                };
+                let sent = if stream.conn.wants_write() {
+                    write_nonblocking(stream.conn.write_tls(&mut stream.sock))?
+                } else {
+                    0
+                };
+                (accepted, sent, !stream.conn.wants_write())
+            }
+        };
+        let progressed = accepted != 0 || sent != 0;
+        if let Some(out) = pending {
+            out.offset += accepted;
+            if out.offset == out.bytes.len() && flushed {
+                *pending = None;
+            } else if progressed {
+                out.last_progress = Instant::now();
+            } else if out.last_progress.elapsed() >= timeout {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "peer write stalled").into());
+            }
+        }
+        Ok(progressed)
     }
 
     pub fn send_json<T: Serialize>(&mut self, value: &T) -> Result<(), WsError> {

@@ -25,17 +25,23 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
+use fl_core::agent::{AgentRecord, AgentRole, AgentStatus};
 use fl_core::at::At;
+use fl_core::ferrowire::peer_sync::{
+    MAX_SYNC_BATCH_ITEMS, PeerJournalIncarnation, PeerJournalPositions, PeerSyncBatch,
+    PeerSyncCursors, PeerSyncJournal, PeerSyncPosition, PeerSyncProgress,
+    positioned_terminal_warning, sanitize_for_warning,
+};
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryClaim,
-    WireDeliveryClaimGuard, WireDeliveryRuntime, WireFilter, WireImportRejectReason,
-    WireImportReport, WireInboxItem, WireMessage, hosted_codex_runtime_slug,
+    WireDeliveryClaimGuard, WireDeliveryRuntime, WireFilter, WireGroupAdmission, WireGroupChange,
+    WireGroupSelection, WireGroupStage, WireImportRejectReason, WireImportReport, WireInboxItem,
+    WireMessage, hosted_codex_runtime_slug,
 };
 use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
-use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError, WireReceiptSnapshot};
+use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError};
 use fl_store::AnyStore;
 use fl_store::registry_authority::{RegistryAuthorityGuard, RegistryAuthorityIdentity};
 use serde::{Deserialize, Serialize};
@@ -61,8 +67,10 @@ use crate::identity::{
     HostedCodexAssistantBinding, LockedRouteSnapshot, RouteEntry, RouteTable, VendorRoute,
     hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
 };
-use crate::peer::{DirectDeliveryProof, PeerFrame, handshake_peer_with_cursors};
-use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsOpcode, WsStream};
+use crate::peer::{
+    DirectDeliveryProof, PeerFrame, negotiate_peer_sync, new_peer_journal_incarnation,
+};
+use crate::ws::{WsError, WsOpcode, WsStream};
 
 #[cfg(test)]
 mod dependent_delivery;
@@ -96,30 +104,8 @@ fn warn(line: &str) {
     eprintln!("fl-wire: warning: {line}");
 }
 
-/// The longest a peer-supplied string may be in a warning line, in characters.
-const WARN_FIELD_MAX_CHARS: usize = 80;
-
-/// How many skipped items one warning line lists before it says "and N more".
+/// How many skipped items one legacy warning line lists before it says "and N more".
 const WARN_MAX_LISTED_SKIPS: usize = 10;
-
-/// Render a peer-controlled string for a warning line: control characters are escaped, so a peer
-/// cannot inject terminal escapes or new lines, and the text is cut to `WARN_FIELD_MAX_CHARS`
-/// characters with an ellipsis, so a peer cannot make one line unbounded.
-fn sanitize_for_warning(text: &str) -> String {
-    let mut out = String::new();
-    for (count, c) in text.chars().enumerate() {
-        if count == WARN_FIELD_MAX_CHARS {
-            out.push('\u{2026}');
-            break;
-        }
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
 
 /// The warning for one peer import that skipped something or failed, or `None` for a clean one.
 /// Lists message ids and the reason for each skip, never a message body or its validation text.
@@ -262,7 +248,11 @@ pub fn resolve_socket_path(
     default_socket_path()
 }
 
-fn now_at() -> At {
+pub(crate) fn now_at() -> At {
+    #[cfg(test)]
+    if let Some(now) = tests::CLOCK_MS.get() {
+        return At::from_unix_millis(now);
+    }
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1095,128 +1085,9 @@ enum MessageAudience {
 }
 
 const MAX_SUBSCRIBER_BUFFER: usize = 256;
-const MAX_SYNC_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SYNC_BATCH_ITEMS: usize = 256;
+const MAX_GROUP_ROUTES: usize = 256;
 const MAX_REGISTER_ROUTE_ATTEMPTS: usize = 8;
 const REGISTER_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
-
-fn build_sync_batches(
-    registry_events: Vec<RegistryEvent>,
-    messages: Vec<WireMessage>,
-    receipts: Vec<DeliveryReceipt>,
-    direct_delivery_proofs: Vec<DeliveryReceipt>,
-) -> Vec<PeerFrame> {
-    if registry_events.is_empty() && messages.is_empty() && receipts.is_empty() {
-        return vec![PeerFrame::SyncBatch {
-            registry_events: Vec::new(),
-            messages: Vec::new(),
-            receipts: Vec::new(),
-            direct_delivery_proofs: Some(Vec::new()),
-        }];
-    }
-    let byte_limit = MAX_SYNC_BATCH_BYTES.min(MAX_FRAME_PAYLOAD.saturating_sub(64 * 1024));
-    let mut batches = Vec::new();
-    let mut cur_events = Vec::new();
-    let mut cur_msgs = Vec::new();
-    let mut cur_rcpts = Vec::new();
-    let mut cur_proofs = Vec::new();
-    let mut proofs: BTreeMap<_, _> = direct_delivery_proofs
-        .into_iter()
-        .map(|proof| (proof.message_id.clone(), proof))
-        .collect();
-    let mut cur_bytes = 64usize;
-    let mut cur_items = 0usize;
-
-    let flush = |batches: &mut Vec<PeerFrame>,
-                 cur_events: &mut Vec<RegistryEvent>,
-                 cur_msgs: &mut Vec<WireMessage>,
-                 cur_rcpts: &mut Vec<DeliveryReceipt>,
-                 cur_proofs: &mut Vec<DeliveryReceipt>,
-                 cur_bytes: &mut usize,
-                 cur_items: &mut usize| {
-        if !cur_events.is_empty() || !cur_msgs.is_empty() || !cur_rcpts.is_empty() {
-            batches.push(PeerFrame::SyncBatch {
-                registry_events: std::mem::take(cur_events),
-                messages: std::mem::take(cur_msgs),
-                receipts: std::mem::take(cur_rcpts),
-                direct_delivery_proofs: Some(std::mem::take(cur_proofs)),
-            });
-            *cur_bytes = 64;
-            *cur_items = 0;
-        }
-    };
-
-    for ev in registry_events {
-        let sz = serde_json::to_vec(&ev).map(|v| v.len() + 2).unwrap_or(256);
-        if cur_items > 0 && (cur_items >= MAX_SYNC_BATCH_ITEMS || cur_bytes + sz > byte_limit) {
-            flush(
-                &mut batches,
-                &mut cur_events,
-                &mut cur_msgs,
-                &mut cur_rcpts,
-                &mut cur_proofs,
-                &mut cur_bytes,
-                &mut cur_items,
-            );
-        }
-        cur_bytes += sz;
-        cur_items += 1;
-        cur_events.push(ev);
-    }
-    for msg in messages {
-        let proof = proofs.remove(&msg.id).filter(|_| msg.to.is_direct());
-        let proof_bytes = proof.as_ref().map_or(0, |receipt| {
-            serde_json::to_vec(receipt)
-                .map(|v| v.len() + 2)
-                .unwrap_or(256)
-        });
-        let sz = serde_json::to_vec(&msg).map(|v| v.len() + 2).unwrap_or(512) + proof_bytes;
-        if cur_items > 0 && (cur_items >= MAX_SYNC_BATCH_ITEMS || cur_bytes + sz > byte_limit) {
-            flush(
-                &mut batches,
-                &mut cur_events,
-                &mut cur_msgs,
-                &mut cur_rcpts,
-                &mut cur_proofs,
-                &mut cur_bytes,
-                &mut cur_items,
-            );
-        }
-        cur_bytes += sz;
-        cur_items += 1;
-        cur_msgs.push(msg);
-        cur_proofs.extend(proof);
-    }
-    for rcpt in receipts {
-        let sz = serde_json::to_vec(&rcpt)
-            .map(|v| v.len() + 2)
-            .unwrap_or(256);
-        if cur_items > 0 && (cur_items >= MAX_SYNC_BATCH_ITEMS || cur_bytes + sz > byte_limit) {
-            flush(
-                &mut batches,
-                &mut cur_events,
-                &mut cur_msgs,
-                &mut cur_rcpts,
-                &mut cur_proofs,
-                &mut cur_bytes,
-                &mut cur_items,
-            );
-        }
-        cur_bytes += sz;
-        cur_items += 1;
-        cur_rcpts.push(rcpt);
-    }
-    flush(
-        &mut batches,
-        &mut cur_events,
-        &mut cur_msgs,
-        &mut cur_rcpts,
-        &mut cur_proofs,
-        &mut cur_bytes,
-        &mut cur_items,
-    );
-    batches
-}
 
 /// Limits keep a stuck vendor from causing unbounded threads or queued metadata. Messages beyond
 /// a recipient's metadata bound remain persisted in the inbox for manual recovery.
@@ -1734,11 +1605,53 @@ struct AwaitingDaemonEntry {
     unscheduled_recipients: BTreeSet<String>,
 }
 
+// An owner can briefly lose its route between advertisements. Retry on
+// the same live link with backoff, leaving the durable pin for reconnect.
+const GROUP_OFFER_RETRIES: u32 = 4;
+const GROUP_OFFER_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(250)
+} else {
+    Duration::from_secs(5)
+};
+
+struct GroupFlight {
+    required_routes: BTreeSet<String>,
+    retry_at: Instant,
+    retries: u32,
+}
+
 struct ConnectedPeer {
+    group_routes: Option<BTreeSet<String>>,
+    advertised: BTreeSet<String>,
+    // Track only routes needed by the offer, so an unrelated change does not
+    // cause another handoff while the first one is awaiting acceptance.
+    in_flight_groups: BTreeMap<MessageId, GroupFlight>,
     label: String,
     tx: Sender<PeerFrame>,
-    /// The advertised starting cursor plus receipt rows committed on this link.
-    receipt_sync_position: u64,
+    sync: Option<PeerSyncProgress>,
+}
+
+impl ConnectedPeer {
+    fn journal(&self) -> Option<(String, [u8; 16])> {
+        self.sync
+            .as_ref()
+            .map(|s| (s.node_id.clone(), s.incarnation.0))
+    }
+
+    fn node(&self) -> &str {
+        if let Some(sync) = &self.sync {
+            return &sync.node_id;
+        }
+        self.label
+            .split_once('@')
+            .map_or(&self.label, |(node, _)| node)
+    }
+}
+
+#[derive(Default)]
+struct FenceAdmissions {
+    guarded_direct: BTreeSet<MessageId>,
+    local_groups: BTreeMap<MessageId, WireGroupAdmission>,
 }
 
 struct StartupGuardSnapshot {
@@ -1799,6 +1712,9 @@ struct DaemonInner<S> {
     pending_by_recipient: Mutex<BTreeMap<String, BTreeMap<MessageId, At>>>,
     awaiting_daemon_state: Mutex<BTreeMap<MessageId, AwaitingDaemonEntry>>,
     awaiting_daemon_drain: Mutex<()>,
+    // Bounded publication snapshots, used only to suppress redundant group
+    // receipt events. A cold cache always favors relaying a pending write.
+    group_relayed: Mutex<VecDeque<DeliveryReceipt>>,
     // Daemon-lifetime only: in-memory reprobe state, lost on restart (which re-arms the
     // budget). An exhausted entry is reset only by a new message, a read/ack, or restart.
     composer_occupied_reprobes: Mutex<BTreeMap<String, ComposerOccupiedReprobeEntry>>,
@@ -1819,7 +1735,8 @@ struct DaemonInner<S> {
     #[cfg(test)]
     registration_probe_hook: Mutex<Option<RegistrationProbeHook>>,
     peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
-    peer_sync_cursors: Mutex<BTreeMap<String, (u64, u64, u64)>>,
+    journal_incarnation: PeerJournalIncarnation,
+    peer_sync_cursors: Mutex<PeerSyncCursors>,
     subscribers: Mutex<Vec<Subscriber>>,
     next_peer_id: Mutex<u64>,
     inbound_peers: AtomicUsize,
@@ -1842,17 +1759,23 @@ where
         &self,
         label: String,
         tx: Sender<PeerFrame>,
-        receipt_sync_position: u64,
+        sync: Option<PeerSyncProgress>,
     ) -> u64 {
         let mut id_guard = lock(&self.next_peer_id);
         *id_guard = id_guard.wrapping_add(1);
         let id = *id_guard;
+        if let Some(progress) = &sync {
+            lock(&self.peer_sync_cursors).track(progress);
+        }
         lock(&self.peers).insert(
             id,
             ConnectedPeer {
+                group_routes: None,
+                advertised: BTreeSet::new(),
+                in_flight_groups: BTreeMap::new(),
                 label,
                 tx,
-                receipt_sync_position,
+                sync,
             },
         );
         id
@@ -2044,6 +1967,30 @@ where
                     if !self.recovery_route_is_current(recipient, entry) {
                         return Err(FenceRecoveryOutcome::RouteChanged);
                     }
+                    if msg.to.is_legacy_group() {
+                        // A timed replay can only consume a still-unclaimed
+                        // exact local tail. Never repeat an uncertain submit.
+                        let _order = lock(&self.enqueue_gate);
+                        if msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at()) {
+                            return Ok(false);
+                        }
+                        let Some((_writer, runtime)) = self.lock_group_route(recipient, entry)
+                        else {
+                            return Err(FenceRecoveryOutcome::RouteChanged);
+                        };
+                        // Registration and runtime lookup can outlast the deadline.
+                        if msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at()) {
+                            return Ok(false);
+                        }
+                        return match self.store.change_wire_group_admission(
+                            &msg.id,
+                            WireGroupChange::Claim(&receipt, runtime.as_ref()),
+                        ) {
+                            Ok(true) => Ok(true),
+                            Ok(false) => Err(FenceRecoveryOutcome::ReplayFailed),
+                            Err(_) => Err(FenceRecoveryOutcome::InboxUnavailable),
+                        };
+                    }
                     if matches!(
                         &*direct.authorization.borrow(),
                         DirectDispatch::FirstClaim { .. }
@@ -2138,12 +2085,41 @@ where
                 *denial = None;
             }
         }
+        // Only the claiming worker can return this exact receipt. The dispatcher
+        // accounts for every route, including a proven no-submit before rediscovery.
+        if msg.to.is_legacy_group()
+            && *direct.authorization.borrow() == DirectDispatch::Claimed
+            && report.omitted_failure_stages == 0
+            && report
+                .failure_stages
+                .iter()
+                .copied()
+                .all(is_transport_failure)
+            && let Some(receipt) = receipt.as_ref()
+            && report.zero_key_composer_receipt.as_ref() == Some(receipt)
+            && report.required_receipt_id.as_ref() == Some(&receipt.recipient_id)
+            && receipt.is_unattempted()
+            && updated.contains(receipt)
+        {
+            let _order = lock(&self.enqueue_gate);
+            match self
+                .store
+                .change_wire_group_admission(&msg.id, WireGroupChange::RestoreZero(receipt))
+            {
+                Ok(true) => {
+                    direct.authorization.replace(DirectDispatch::Existing);
+                    report.group_composer_restored = true;
+                }
+                Ok(false) => (),
+                Err(error) => warn(&format!("cannot restore group composer admission: {error}")),
+            }
+        }
         if direct.legacy_claimed.get()
-            && report.composer_held_without_keys
             && report.route_dispatch_calls == 1
             && report.omitted_failure_stages == 0
             && report.failure_stages == [FailureStage::ComposerOccupiedByNonWireInput]
             && let Some(receipt) = receipt.as_ref()
+            && report.zero_key_composer_receipt.as_ref() == Some(receipt)
             && receipt.is_unattempted()
             && updated.contains(receipt)
             && let DirectDispatch::LegacyPeerExternal(legacy) = &*direct.authorization.borrow()
@@ -2391,17 +2367,136 @@ where
         {
             return None;
         }
+        self.lock_current_registration(
+            &receipt.recipient_name,
+            &retry.route,
+            Instant::now() + REGISTER_ROUTE_DEADLINE,
+        )
+    }
+
+    fn lock_current_registration(
+        &self,
+        recipient: &str,
+        entry: &RouteEntry,
+        deadline: Instant,
+    ) -> Option<LockedRouteSnapshot> {
         let (writer, latest) = RouteTable::lock_snapshot_for_deferred_admission(
             self.config.routes_path.as_deref(),
             #[cfg(test)]
             self.deferred_legacy_routes_path.as_deref(),
-            Instant::now() + REGISTER_ROUTE_DEADLINE,
+            deadline,
         )
         .ok()?;
         let live = self.apply_route_snapshot(latest);
-        live.get(&receipt.recipient_name)
-            .is_some_and(|live| retry.route.same_registration_identity(live))
+        live.get(recipient)
+            .is_some_and(|live| entry.same_registration_identity(live))
             .then_some(writer)
+    }
+
+    // The caller holds enqueue_gate and keeps the registration file locks
+    // through the Store claim. That write also checks the runtime revision.
+    fn lock_group_route(
+        &self,
+        recipient: &str,
+        entry: &RouteEntry,
+    ) -> Option<(LockedRouteSnapshot, Option<WireDeliveryRuntime>)> {
+        let writer = self.lock_current_registration(
+            recipient,
+            entry,
+            Instant::now() + REGISTER_ROUTE_DEADLINE,
+        )?;
+        let (binding, runtime) =
+            (self.hosted_codex_delivery_lookup)(self.store.as_ref(), recipient).ok()?;
+        permits_direct_hosted_route(binding.as_ref(), recipient, Some(entry), false)
+            .then_some((writer, runtime))
+    }
+
+    // Only a persona delivery with a proven zero-input first call can change
+    // routes here. Keep registration and decommission writers out through
+    // publication and the Store recheck, then release before vendor I/O.
+    fn lock_group_rediscovery(
+        &self,
+        recipient: &str,
+        base: &RouteTable,
+        prior: &QueueGuardRetry,
+        fresh: &RouteEntry,
+    ) -> Option<(LockedRouteSnapshot, Vec<fs::File>, WireDeliveryRuntime)> {
+        use ferrohost_claude_route_evidence as claude;
+
+        let target = fresh.route.claude_binding()?;
+        target.session_identity()?;
+        if prior.route.explicit || fresh.explicit || fresh.persona != recipient {
+            return None;
+        }
+        let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
+        let writer = self.lock_current_registration(recipient, &prior.route, deadline)?;
+        // Match Hub handback: registration first, then the ordered sidecars.
+        // Never wait for a sidecar while holding the live or disk table mutex.
+        let (sidecars, banned) = crate::identity::lock_decommissioned_session_ids_until(
+            self.config.home_override.as_deref(),
+            deadline,
+        )
+        .ok()?;
+        // A decommission can leave the named session record intact.
+        if crate::identity::route_is_decommissioned(&fresh.route, &banned) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::pause_group_rediscovery();
+        let (binding, runtime) =
+            (self.hosted_codex_delivery_lookup)(self.store.as_ref(), recipient).ok()?;
+        if runtime != prior.runtime
+            || !permits_direct_hosted_route(binding.as_ref(), recipient, Some(fresh), false)
+        {
+            return None;
+        }
+        let runtime = runtime?;
+        // The scan ran outside the lock. Check the current named session and
+        // endpoint again before publishing it as the winner for this persona.
+        let home = self
+            .config
+            .home_override
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+        let sessions = claude::sessions_root(&home);
+        let record = claude::read_pid_session_record(&sessions, target.raw_pid())?;
+        if (self.config.home_override.is_none()
+            && !crate::identity::pid_proven_live(target.route_pid(), fresh.pid_start_time))
+            || claude::session_name_is_derived(&record)
+            || crate::identity::normalize_claude_session_name(claude::session_name(&record)?)?
+                != recipient
+            || claude::session_id(&record)? != target.raw_session_id()
+            || Path::new(claude::messaging_socket_path(&record)?) != target.socket_path()
+            || claude::resolve_claude_key_path(&sessions, target.raw_pid(), target.socket_path())
+                .as_deref()
+                != target.key_path()
+        {
+            return None;
+        }
+        let mut live = lock(&self.routes);
+        if live.get(recipient) != base.get(recipient)
+            || live.entries.iter().any(|(name, entry)| {
+                name != recipient && entry.route.shares_claude_endpoint(target)
+            })
+        {
+            return None;
+        }
+        let mut candidate = RouteTable::default();
+        candidate
+            .entries
+            .insert(recipient.to_owned(), fresh.clone());
+        let mut merged = live.clone();
+        merged.merge_newer(candidate);
+        if !merged.get(recipient)?.same_registration_identity(fresh) {
+            return None;
+        }
+        self.persist_route_change(live.clone(), &mut merged)
+            .inspect_err(|error| {
+                warn(&format!("cannot save group route discovery: {error}"));
+            })
+            .ok()?;
+        *live = merged;
+        Some((writer, sidecars, runtime))
     }
 
     fn admit_direct_route(
@@ -2581,6 +2676,30 @@ where
         }
         report.rechecking_queue_guard = direct.guard_retry.is_some();
         let admitted_recipient = std::cell::RefCell::new(None);
+        let group_claim = msg.to.is_legacy_group() && report.required_receipt_id.is_some();
+        let claimed_group = RefCell::new(None::<QueueGuardRetry>);
+        let group_rediscovered = Cell::new(false);
+        let claim_group = |receipt: &DeliveryReceipt, change: WireGroupChange<'_>| {
+            if !receipt.is_unattempted()
+                || msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at())
+            {
+                direct.skipped.set(true);
+                return DirectAdmission::Skip;
+            }
+            // The caller holds enqueue_gate. Rediscovery reuses the original
+            // receipt, but an ACK can arrive while the first route fails.
+            match self.store.change_wire_group_admission(&msg.id, change) {
+                Ok(true) => {
+                    direct.authorization.replace(DirectDispatch::Claimed);
+                    DirectAdmission::Permit
+                }
+                Ok(false) => {
+                    direct.skipped.set(true);
+                    DirectAdmission::Skip
+                }
+                Err(_) => DirectAdmission::Wait,
+            }
+        };
         let (updated, attempted) = dispatch(
             self.store.as_ref(),
             &mut working,
@@ -2606,6 +2725,59 @@ where
                     if let Some(hook) = hook {
                         hook();
                     }
+                }
+                if group_claim && let Some(entry) = entry {
+                    let retry = direct.guard_retry.as_ref();
+                    if let Some(retry) = retry
+                        && (may_have_sent_keys
+                            || receipt != &retry.head
+                            || !retry.route.same_registration_identity(entry))
+                    {
+                        return DirectAdmission::DeferQueueGuard;
+                    }
+                    if may_have_sent_keys {
+                        return DirectAdmission::Skip;
+                    }
+                    let _order = lock(&self.enqueue_gate);
+                    if *direct.authorization.borrow() == DirectDispatch::Claimed {
+                        group_rediscovered.set(true);
+                        let Some(prior) = claimed_group.take() else {
+                            return DirectAdmission::Skip;
+                        };
+                        if retry.is_some() || receipt != &prior.head {
+                            return DirectAdmission::Skip;
+                        }
+                        let Some((_writer, _sidecars, runtime)) =
+                            self.lock_group_rediscovery(recipient, &base, &prior, entry)
+                        else {
+                            return DirectAdmission::Skip;
+                        };
+                        let admission =
+                            claim_group(receipt, WireGroupChange::RecheckClaim(receipt, &runtime));
+                        #[cfg(test)]
+                        tests::pause_group_rediscovery();
+                        return admission;
+                    }
+                    let Some((_writer, runtime)) = self.lock_group_route(recipient, entry) else {
+                        return if retry.is_some() {
+                            DirectAdmission::DeferQueueGuard
+                        } else {
+                            DirectAdmission::Wait
+                        };
+                    };
+                    if retry.is_some_and(|retry| retry.runtime != runtime) {
+                        return DirectAdmission::DeferQueueGuard;
+                    }
+                    let result =
+                        claim_group(receipt, WireGroupChange::Claim(receipt, runtime.as_ref()));
+                    if result == DirectAdmission::Permit {
+                        claimed_group.replace(Some(QueueGuardRetry {
+                            head: receipt.clone(),
+                            route: entry.clone(),
+                            runtime,
+                        }));
+                    }
+                    return result;
                 }
                 if let Some(retry) = &direct.guard_retry {
                     if !msg.to.is_direct() {
@@ -2654,6 +2826,11 @@ where
             .as_ref()
             .and_then(|hold| hold.attempted_route.clone())
             .or_else(|| working.get(recipient).cloned());
+        // The retry already published or refused its candidate under the
+        // registration locks. A later merge must not resurrect a refused scan.
+        if group_rediscovered.get() {
+            working = base.clone();
+        }
         let changed = !working.same_routes(&base);
         let (writer, mut live) =
             match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
@@ -3448,8 +3625,8 @@ where
             let mut prefix_overflowed = false;
             let mut held_jobs = VecDeque::new();
             let mut in_flight_ack = None;
-            let is_composer_occupied_hold =
-                evidence.first_reason == FenceReason::ComposerOccupiedByNonWireInput;
+            let is_composer_occupied_hold = report.group_composer_restored
+                || evidence.first_reason == FenceReason::ComposerOccupiedByNonWireInput;
             let recognised_payload = evidence
                 .recognised_composer_payload
                 .as_deref()
@@ -4429,7 +4606,7 @@ where
     fn fence_guarded_messages(
         &self,
         unread: &[WireInboxItem],
-    ) -> Result<BTreeSet<MessageId>, StoreError> {
+    ) -> Result<FenceAdmissions, StoreError> {
         let direct = unread.iter().filter(|item| {
             item.message.to.is_direct() && item.receipt.status == DeliveryStatus::Pending
         });
@@ -4440,7 +4617,23 @@ where
             .collect();
         let mut guarded = self.store.wire_guarded_delivery_messages(&unattempted)?;
         guarded.extend(self.store.wire_peer_inbox_only_messages(&pending)?);
-        Ok(guarded)
+        let mut result = FenceAdmissions {
+            guarded_direct: guarded,
+            ..Default::default()
+        };
+        if unread
+            .iter()
+            .any(|item| item.message.to.is_legacy_group() && item.receipt.is_unattempted())
+        {
+            for row in self.store.list_wire_delivery_admissions()? {
+                if let Some(group) = row.group
+                    && group.stage == WireGroupStage::Local
+                {
+                    result.local_groups.insert(row.message_id, group);
+                }
+            }
+        }
+        Ok(result)
     }
 
     fn queue_guarded_inbox(
@@ -4462,7 +4655,7 @@ where
     fn fence_reschedule_authorization(
         &self,
         item: &WireInboxItem,
-        guarded: &BTreeSet<MessageId>,
+        guarded: &FenceAdmissions,
         queue_guarded: &BTreeSet<(Iri, MessageId)>,
         externally_owned: bool,
         legacy_continuation: Option<&Arc<LegacyPeerDelivery>>,
@@ -4475,10 +4668,19 @@ where
         {
             return None;
         }
-        if !item.message.to.is_direct() {
+        if item.message.to.is_tree() {
             return Some(DirectDispatch::Existing);
         }
-        if !guarded.contains(&item.message.id) {
+        if item.message.to.is_legacy_group() {
+            // Neither a synthesized inbox row nor a historical Pending(0)
+            // establishes that this node owns a first attempt.
+            return guarded
+                .local_groups
+                .get(&item.message.id)
+                .is_some_and(|g| g.matches(&item.receipt))
+                .then_some(DirectDispatch::Existing);
+        }
+        if !guarded.guarded_direct.contains(&item.message.id) {
             // An inbox sweep cannot establish that historical direct mail was
             // never sent. Keep the old external fence replay, with an ownership
             // check at the delivery boundary if ownership changes again.
@@ -4601,7 +4803,11 @@ where
                 message_id: item.message.id.clone(),
                 enqueued_at: release.at.clone(),
                 direct,
-                admitted_recipient_id: None,
+                admitted_recipient_id: item
+                    .message
+                    .to
+                    .is_legacy_group()
+                    .then(|| item.receipt.recipient_id.clone()),
             };
             let receipt = std::slice::from_ref(&item.receipt);
             let result = if item.receipt.attempts > 0 {
@@ -5063,7 +5269,11 @@ where
                         message_id: item.message.id.clone(),
                         enqueued_at: now.clone(),
                         direct,
-                        admitted_recipient_id: None,
+                        admitted_recipient_id: item
+                            .message
+                            .to
+                            .is_legacy_group()
+                            .then(|| item.receipt.recipient_id.clone()),
                     },
                     false,
                     &mut first_holds,
@@ -5466,6 +5676,50 @@ where
         claim.verify(store, pid, route, &home)
     }
 
+    fn relay_receipt(&self, receipt: &DeliveryReceipt) {
+        self.notify_subscribers_receipt(receipt);
+        self.broadcast_to_peers(
+            None,
+            &PeerFrame::ReceiptUpdate {
+                receipt: receipt.clone(),
+            },
+        );
+    }
+
+    // Called under enqueue_gate for both immediate ACKs and the durable drain.
+    // Revisions cover a whole message, including concurrent Hub updates.
+    fn changed_publications(&self, rows: Vec<DeliveryReceipt>) -> Vec<DeliveryReceipt> {
+        if rows.len() < 2 {
+            return rows;
+        }
+        let mut seen = lock(&self.group_relayed);
+        let changed = rows.iter().filter(|r| !seen.contains(r)).cloned().collect();
+        seen.retain(|r| r.message_id != rows[0].message_id);
+        seen.extend(rows);
+        let excess = seen.len().saturating_sub(MAX_SYNC_BATCH_ITEMS);
+        seen.drain(..excess);
+        changed
+    }
+
+    // The caller holds enqueue_gate across the ACK, relay and retirement.
+    // Revisions cover a whole message, so include any other pending writes
+    // before retiring one. A concurrent newer revision survives the clear.
+    fn relay_local_ack(&self, ack: &DeliveryReceipt) {
+        let id = &ack.message_id;
+        if let Ok(updates) = self.store.list_wire_receipt_publications()
+            && let Some((_, revision)) = updates.into_iter().find(|(mid, _)| mid == id)
+            && let Ok(receipts) = self.store.list_wire_receipts(id)
+            && receipts.contains(ack)
+        {
+            for receipt in self.changed_publications(receipts) {
+                self.relay_receipt(&receipt);
+            }
+            let _ = self.store.clear_wire_receipt_publication(id, revision);
+        } else {
+            self.relay_receipt(ack);
+        }
+    }
+
     fn acknowledge_local_receipts(
         self: &Arc<Self>,
         message_ids: Vec<MessageId>,
@@ -5485,13 +5739,7 @@ where
             )? {
                 wake_tail |= self.remember_queue_guard_ack(&receipt);
                 self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
-                self.notify_subscribers_receipt(&receipt);
-                self.broadcast_to_peers(
-                    None,
-                    &PeerFrame::ReceiptUpdate {
-                        receipt: receipt.clone(),
-                    },
-                );
+                self.relay_local_ack(&receipt);
                 out.push(receipt);
             }
         }
@@ -5623,8 +5871,14 @@ where
                     args.sender_host = Some(self.config.host.clone());
                 }
                 let direct = args.to.is_direct();
+                let selection = args
+                    .to
+                    .is_legacy_group()
+                    .then(|| self.group_selection(now.clone()));
                 let stored = if direct {
                     self.store.send_wire_recover_hosted(args, now.clone())
+                } else if let Some(selection) = &selection {
+                    self.store.send_wire_partitioned_group(args, selection)
                 } else {
                     self.store.send_wire(args)
                 };
@@ -5648,17 +5902,24 @@ where
                             self.reset_composer_occupied_reprobe(&rcpt.recipient_name, &now);
                         }
                         self.admit_pending_receipts(&msg, &receipts);
-                        self.notify_subscribers_message(&msg, &receipts);
-                        self.broadcast_to_peers(
-                            None,
-                            &PeerFrame::Publish {
-                                message: msg.clone(),
-                                receipts: receipts.clone(),
-                                direct_delivery_proof: self.direct_publish_proof(&msg),
-                            },
-                        );
+                        let local;
+                        let selected = if let Some(selection) = selection {
+                            // The same immutable snapshot and exact rows were committed together.
+                            let group = selection.partition(&msg, &receipts, None);
+                            self.notify_subscribers_message(&msg, &receipts);
+                            self.relay_group(&msg, &receipts, None, Some(&group), true);
+                            local = receipts
+                                .iter()
+                                .filter(|r| group.matches(r))
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            &local
+                        } else {
+                            self.publish_accepted(&msg, &receipts, self.direct_publish_proof(&msg));
+                            &receipts
+                        };
                         if let Err(message) =
-                            self.schedule_dispatch(&msg, &receipts, now, &mut first_holds)
+                            self.schedule_dispatch(&msg, selected, now, &mut first_holds)
                         {
                             warn(&message);
                         }
@@ -5713,11 +5974,7 @@ where
                             wake_tail |= self.remember_queue_guard_ack(&updated);
                             self.clear_pending_receipt(&updated.recipient_name, &item.message.id);
                             item.receipt = updated.clone();
-                            self.notify_subscribers_receipt(&updated);
-                            self.broadcast_to_peers(
-                                None,
-                                &PeerFrame::ReceiptUpdate { receipt: updated },
-                            );
+                            self.relay_local_ack(&updated);
                         }
                     }
                     drop(_order);
@@ -6299,105 +6556,102 @@ where
         }
     }
 
-    fn project_historical_tree_receipts(snapshot: &mut WireReceiptSnapshot) {
-        // The sender's receipt cursor counts slots, even when several slots
-        // describe the same key. Use only the final receipt in this snapshot
-        // so a chunk boundary cannot expose an already resolved delivery.
-        let replacements = {
-            let mut last_by_key = BTreeMap::new();
-            let mut replacements = Vec::new();
-            for (index, (_, receipt)) in snapshot.rows.iter().enumerate().rev() {
-                if !snapshot.tree_messages.contains(&receipt.message_id) {
-                    continue;
-                }
-                let last = *last_by_key
-                    .entry((&receipt.message_id, &receipt.recipient_id))
-                    .or_insert(index);
-                if last != index && receipt != &snapshot.rows[last].1 {
-                    replacements.push((index, last));
-                }
-            }
-            replacements
-        };
-        for (index, last) in replacements {
-            snapshot.rows[index].1 = snapshot.rows[last].1.clone();
-        }
-    }
-
+    #[cfg(test)]
     fn register_peer_with_catchup(
         &self,
         hs: crate::peer::PeerHandshakeOutcome,
-        advertised_receipt_cursor: u64,
+        sync: Option<PeerSyncProgress>,
     ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
-        let registry_events: Vec<RegistryEvent> = self
-            .store
-            .registry_events_after(hs.remote_last_agent_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, e)| e)
-            .collect();
+        self.register_peer_with_routes(hs, sync, None)
+    }
+
+    fn register_peer_with_routes(
+        &self,
+        hs: crate::peer::PeerHandshakeOutcome,
+        sync: Option<PeerSyncProgress>,
+        group_routes: Option<(BTreeSet<String>, BTreeSet<String>)>,
+    ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
+        let positioned = sync.is_some();
+        let after = if positioned {
+            (
+                hs.remote_last_msg_seq,
+                hs.remote_last_rcpt_seq,
+                hs.remote_last_agent_seq,
+            )
+                .into()
+        } else {
+            // Legacy receivers can advertise offsets from their own journals.
+            PeerJournalPositions::default()
+        };
         // A delivery must fall before both wire snapshots or after live registration.
         let order = lock(&self.enqueue_gate);
-        let messages: Vec<WireMessage> = self
-            .store
-            .wire_messages_after(hs.remote_last_msg_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, m)| m)
-            .collect();
-        let mut receipt_snapshot = self
-            .store
-            .wire_receipt_snapshot_after(hs.remote_last_rcpt_seq)?;
-        let direct_ids: Vec<_> = messages
-            .iter()
-            .filter(|message| message.to.is_direct())
-            .map(|message| &message.id)
-            .collect();
-        let direct_delivery_proofs = if direct_ids.is_empty() {
-            Vec::new()
-        } else {
-            self.store.wire_unattempted_delivery_proofs(&direct_ids)?
-        };
-
+        let journal = PeerSyncJournal::capture(self.store.as_ref(), after)?;
         let (tx, rx) = mpsc::channel::<PeerFrame>();
         let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
-        let peer_id = self.register_peer(peer_label, tx, advertised_receipt_cursor);
+        let peer_id = self.register_peer(peer_label, tx, sync);
+        if let Some((remote, local)) = group_routes
+            && let Some(peer) = lock(&self.peers).get_mut(&peer_id)
+        {
+            peer.group_routes = Some(remote);
+            peer.advertised = local;
+        }
         drop(order);
-        Self::project_historical_tree_receipts(&mut receipt_snapshot);
-        let receipts = receipt_snapshot
-            .rows
+        // into_batches projects the final tree receipts across the whole
+        // snapshot before chunking, preserving every journal position.
+        let catchup = journal
+            .into_batches(after)
             .into_iter()
-            .map(|(_, receipt)| receipt)
+            .map(|(position, batch)| PeerFrame::catch_up(batch, positioned.then_some(position)))
             .collect();
-        Ok((
-            peer_id,
-            build_sync_batches(registry_events, messages, receipts, direct_delivery_proofs),
-            rx,
-        ))
+        Ok((peer_id, catchup, rx))
     }
 
     fn handle_peer_connection(self: &Arc<Self>, mut ws: WsStream) -> Result<(), WsError> {
-        let mut advertised_receipt_cursor = 0;
-        let hs = handshake_peer_with_cursors(
+        let (hs, sync, group_handoff) = negotiate_peer_sync(
             &mut ws,
             &self.config.node_id,
             &self.config.host,
             &self.config.psk,
-            |remote_node_id| {
-                let cursors = lock(&self.peer_sync_cursors)
-                    .get(remote_node_id)
-                    .copied()
-                    .unwrap_or((0, 0, 0));
-                advertised_receipt_cursor = cursors.1;
-                cursors
+            self.journal_incarnation,
+            true,
+            |remote_node_id, incarnation| {
+                lock(&self.peer_sync_cursors)
+                    .position(remote_node_id, incarnation)
+                    .unwrap_or_default()
+                    .into_cursors()
             },
         )?;
+        // Exchange bounded snapshots only after mutual authentication, and
+        // before selection can observe this link. Legacy v2 has no route proof.
+        let mut advertised = group_handoff.then(|| self.group_routes_frame());
+        let routes = if let Some(snapshot @ PeerFrame::GroupRoutes { names: local }) = &advertised {
+            ws.set_read_timeout(Some(crate::peer::HANDSHAKE_TIMEOUT))?;
+            ws.send_json(snapshot)?;
+            let PeerFrame::GroupRoutes { names } = ws.recv_json()? else {
+                return Err(WsError::Protocol("expected group routes".into()));
+            };
+            if names.len() > MAX_GROUP_ROUTES
+                || names
+                    .iter()
+                    .any(|name| normalize_persona(name).as_ref() != Some(name))
+            {
+                return Err(WsError::Protocol("invalid group routes".into()));
+            }
+            Some((names, local.clone()))
+        } else {
+            None
+        };
+        let mut last_routes = Instant::now();
         ws.enter_peer_mode()?;
-        let (peer_id, catchup, rx) = self
-            .register_peer_with_catchup(hs, advertised_receipt_cursor)
-            .map_err(|_| {
-                WsError::Io(io::Error::other("could not read the peer receipt snapshot"))
-            })?;
+        let (peer_id, catchup, rx) =
+            self.register_peer_with_routes(hs, sync, routes)
+                .map_err(|error| {
+                    warn(&format!(
+                        "peer catch-up snapshot failed: {}",
+                        sanitize_for_warning(&error.to_string())
+                    ));
+                    WsError::Io(io::Error::other(error))
+                })?;
         let mut catchup = catchup.into_iter();
         let mut last_ping = Instant::now();
         let mut pending = None;
@@ -6429,6 +6683,22 @@ where
                     ws.prepare_peer_write(WsOpcode::Close, &[]).map(Some)
                 } else if let Some(payload) = pending_pong.take() {
                     ws.prepare_peer_write(WsOpcode::Pong, &payload).map(Some)
+                } else if advertised.is_some()
+                    && last_routes.elapsed() >= AWAITING_DAEMON_POLL_INTERVAL
+                {
+                    last_routes = Instant::now();
+                    let routes = self.group_routes_frame();
+                    if advertised.as_ref() == Some(&routes) {
+                        Ok(None)
+                    } else {
+                        if let PeerFrame::GroupRoutes { names } = &routes
+                            && let Some(peer) = lock(&self.peers).get_mut(&peer_id)
+                        {
+                            peer.advertised.clone_from(names);
+                        }
+                        advertised = Some(routes.clone());
+                        ws.prepare_peer_json(&routes).map(Some)
+                    }
                 } else if last_ping.elapsed() >= crate::peer::PEER_PING_INTERVAL {
                     last_ping = Instant::now();
                     ws.prepare_peer_write(WsOpcode::Ping, b"ka").map(Some)
@@ -6459,6 +6729,18 @@ where
                                     Ok(incoming) => incoming,
                                     Err(error) => break Err(error.into()),
                                 };
+                                if !group_handoff
+                                    && matches!(
+                                        incoming,
+                                        PeerFrame::GroupRoutes { .. }
+                                            | PeerFrame::GroupOffer { .. }
+                                            | PeerFrame::GroupAccepted { .. }
+                                    )
+                                {
+                                    break Err(WsError::Protocol(
+                                        "group handoff was not negotiated".into(),
+                                    ));
+                                }
                                 if self.process_incoming_peer_frame(peer_id, incoming).is_err() {
                                     // Later batches cannot advance the cursor past a failed import.
                                     break Err(WsError::Io(io::Error::other(
@@ -6505,31 +6787,29 @@ where
             .unwrap_or_else(|| format!("peer #{id}"))
     }
 
-    fn advance_peer_sync_cursors(
+    fn verify_peer_sync_position(
         &self,
-        from_peer_id: u64,
-        msg_delta: u64,
-        rcpt_delta: u64,
-        agent_delta: u64,
-    ) {
-        let (node_id, receipt_sync_position) = {
-            let mut peers = lock(&self.peers);
-            let Some(peer) = peers.get_mut(&from_peer_id) else {
-                return;
-            };
-            let node_id = peer.label.split('@').next().unwrap_or(&peer.label);
-            peer.receipt_sync_position = peer.receipt_sync_position.saturating_add(rcpt_delta);
-            (node_id.to_string(), peer.receipt_sync_position)
-        };
-        if node_id.is_empty() {
+        peer_id: u64,
+        position: PeerSyncPosition,
+        batch: &PeerSyncBatch,
+    ) -> Result<(), StoreError> {
+        let peers = lock(&self.peers);
+        let sync = peers
+            .get(&peer_id)
+            .and_then(|peer| peer.sync.as_ref())
+            .ok_or_else(|| {
+                StoreError::InvalidState("peer did not negotiate positioned catch-up".into())
+            })?;
+        position.verify(sync.confirmed, batch)
+    }
+
+    fn confirm_peer_sync_position(&self, peer_id: u64, confirmed: PeerJournalPositions) {
+        let mut peers = lock(&self.peers);
+        let Some(sync) = peers.get_mut(&peer_id).and_then(|peer| peer.sync.as_mut()) else {
             return;
-        }
-        let mut cursors = lock(&self.peer_sync_cursors);
-        let entry = cursors.entry(node_id).or_insert((0, 0, 0));
-        entry.0 = entry.0.saturating_add(msg_delta);
-        // Concurrent links may receive the same catch-up suffix.
-        entry.1 = entry.1.max(receipt_sync_position);
-        entry.2 = entry.2.saturating_add(agent_delta);
+        };
+        sync.confirmed = confirmed;
+        lock(&self.peer_sync_cursors).confirm(sync);
     }
 
     /// Warn about a peer import that skipped an item or failed.
@@ -6545,6 +6825,8 @@ where
         }
     }
 
+    /// Only the origin partitions a group. Imported envelopes (including
+    /// catch-up and unmarked v2 Publish) carry history, never permission.
     fn announce_imported_legacy_message(
         &self,
         from_peer_id: u64,
@@ -6553,26 +6835,486 @@ where
     ) {
         self.admit_pending_receipts(message, receipts);
         self.notify_subscribers_message(message, receipts);
+        if message.to.is_legacy_group() {
+            self.relay_group(message, receipts, Some(from_peer_id), None, true);
+        } else {
+            self.broadcast_to_peers(
+                Some(from_peer_id),
+                &PeerFrame::Publish {
+                    group_offer: false,
+                    message: message.clone(),
+                    receipts: receipts.to_vec(),
+                    direct_delivery_proof: self.direct_publish_proof(message),
+                },
+            );
+        }
+    }
+
+    // Advertise names only, never transport details. A missing, oversized
+    // or incompatible binding cannot establish ownership.
+    fn group_routes_frame(&self) -> PeerFrame {
+        let routes = self.routes_for_status();
+        let names = routes
+            .entries
+            .iter()
+            .filter(|(name, entry)| {
+                normalize_persona(name).as_ref() == Some(*name)
+                    && (self.hosted_codex_lookup)(self.store.as_ref(), name).is_ok_and(|binding| {
+                        binding.is_none_or(|binding| binding.allows_route(name, Some(entry)))
+                    })
+            })
+            .take(MAX_GROUP_ROUTES)
+            .map(|(name, _)| name.clone())
+            .collect();
+        PeerFrame::GroupRoutes { names }
+    }
+
+    fn eligible_group_rows<'a>(
+        message: &WireMessage,
+        receipts: &'a [DeliveryReceipt],
+    ) -> impl Iterator<Item = &'a DeliveryReceipt> {
+        let mut names = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for row in receipts {
+            if let Some(name) = normalize_persona(&row.recipient_name)
+                && !names.insert(name.clone())
+            {
+                ambiguous.insert(name);
+            }
+        }
+        let expired = message
+            .deadline_at
+            .as_ref()
+            .is_some_and(|end| end <= &now_at());
+        receipts.iter().filter(move |r| {
+            !expired
+                && r.is_unattempted()
+                && r.message_id == message.id
+                && normalize_persona(&r.recipient_name).as_ref() == Some(&r.recipient_name)
+                && !ambiguous.contains(&r.recipient_name)
+        })
+    }
+
+    // A durable pin names a node. While two journals for that node are
+    // connected, neither is safe to select, even for a retry of an old pin.
+    fn ambiguous_group_nodes(peers: &BTreeMap<u64, ConnectedPeer>) -> BTreeSet<String> {
+        let mut snapshots = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        for peer in peers.values() {
+            let node = peer.node();
+            let snapshot = (
+                peer.sync.as_ref().map(|sync| sync.incarnation),
+                &peer.group_routes,
+            );
+            if snapshot.0.is_none()
+                || snapshots
+                    .insert(node, snapshot)
+                    .is_some_and(|previous| previous != snapshot)
+            {
+                ambiguous.insert(node.to_owned());
+            }
+        }
+        ambiguous
+    }
+
+    /// A missing or saturated snapshot cannot exclude another owner. For
+    /// complete snapshots a conflicting name excludes only that recipient.
+    fn group_peer_owners(&self) -> Option<BTreeMap<String, Option<String>>> {
+        let peers = lock(&self.peers);
+        let ambiguous = Self::ambiguous_group_nodes(&peers);
+        let mut owners = BTreeMap::<String, Option<String>>::new();
+        for peer in peers.values() {
+            let names = peer.group_routes.as_ref()?;
+            let node = &peer.sync.as_ref()?.node_id;
+            if node.is_empty() || node == &self.config.node_id || names.len() >= MAX_GROUP_ROUTES {
+                return None;
+            }
+            for name in names {
+                let owner = owners
+                    .entry(name.clone())
+                    .or_insert_with(|| Some(node.clone()));
+                if ambiguous.contains(node) || owner.as_ref() != Some(node) {
+                    *owner = None;
+                }
+            }
+        }
+        Some(owners)
+    }
+
+    fn group_selection(&self, queued_at: At) -> WireGroupSelection {
+        let mut selection = WireGroupSelection {
+            queued_at,
+            local: BTreeSet::new(),
+            remote: BTreeMap::new(),
+        };
+        if let Some(owners) = self.group_peer_owners() {
+            let routes = self.routes_for_status();
+            selection.local = routes
+                .entries
+                .keys()
+                .filter(|name| !owners.contains_key(*name))
+                .cloned()
+                .collect();
+            for (name, owner) in owners {
+                if let Some(node) = owner
+                    && routes.get(&name).is_none()
+                {
+                    selection.remote.insert(name, node);
+                }
+            }
+        }
+        selection
+    }
+
+    /// Reserve under enqueue_gate before enqueueing to either a worker or a
+    /// peer. Each node receives one subset, independent of the number of links.
+    fn publish_group(
+        &self,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        durable: Option<&WireGroupAdmission>,
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        let Some(group) = durable else {
+            self.relay_group(message, receipts, None, None, true);
+            return Ok(Vec::new());
+        };
+        if group.stage == WireGroupStage::Local {
+            self.relay_group(message, receipts, None, Some(group), true);
+            return Ok(Vec::new());
+        }
+        if group.stage == WireGroupStage::Selecting {
+            // A previous selector lost its reservation. Close only its exact
+            // marker, leaving any concurrent winner and the Inbox intact.
+            if self
+                .store
+                .change_wire_group_admission(&message.id, WireGroupChange::Expire(group))?
+            {
+                self.relay_group(message, receipts, None, None, true);
+            }
+            return Ok(Vec::new());
+        }
+        // Socket sends already committed their partition. Deferred Daemon and
+        // Hub markers get one look at live routes, even across a failed write
+        // and restart. Keep the original stage for Hub's local exclusion.
+        if !self
+            .store
+            .change_wire_group_admission(&message.id, WireGroupChange::BeginSelection(group))?
+        {
+            return Err(StoreError::InvalidState(
+                "group selection already started".into(),
+            ));
+        }
+        let reservation = self
+            .group_selection(now_at())
+            .partition(message, receipts, Some(group));
+        let selecting = WireGroupAdmission {
+            stage: WireGroupStage::Selecting,
+            ..group.clone()
+        };
+        if !self.store.change_wire_group_admission(
+            &message.id,
+            WireGroupChange::Reserve {
+                expected: Some(&selecting),
+                local: &reservation,
+            },
+        )? {
+            return Err(StoreError::InvalidState("group reservation lost".into()));
+        }
+        self.relay_group(message, receipts, None, Some(&reservation), true);
+        Ok(receipts
+            .iter()
+            .filter(|r| reservation.matches(r))
+            .cloned()
+            .collect())
+    }
+
+    /// Retry only to the same durable owner. A disconnected
+    /// writer may already have handed its frame to the receiver.
+    fn relay_group(
+        &self,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        from: Option<u64>,
+        group: Option<&WireGroupAdmission>,
+        history: bool,
+    ) {
+        let mut peers = lock(&self.peers);
+        let mut seen = BTreeSet::new();
+        seen.extend(
+            from.and_then(|id| peers.get(&id))
+                .and_then(ConnectedPeer::journal),
+        );
+        let mut selected = BTreeMap::<String, BTreeSet<Iri>>::new();
+        if let Some(group) = group
+            && !message
+                .deadline_at
+                .as_ref()
+                .is_some_and(|end| end <= &now_at())
+        {
+            for (id, (_, node)) in &group.remote {
+                selected.entry(node.clone()).or_default().insert(id.clone());
+            }
+        }
+        let ambiguous = Self::ambiguous_group_nodes(&peers);
+        let rows: BTreeMap<_, _> = receipts
+            .iter()
+            .map(|row| (&row.recipient_id, row))
+            .collect();
+        // A parallel connection must never receive a second live offer.
+        let now = Instant::now();
+        for peer in peers.values() {
+            if peer.in_flight_groups.contains_key(&message.id) {
+                seen.extend(peer.journal());
+            }
+        }
+        peers.retain(|&id, peer| {
+            let node = peer.node().to_owned();
+            let journal = peer.journal();
+            let flight = peer.in_flight_groups.get(&message.id);
+            let retry = !history
+                && flight.is_some_and(|f| f.retries < GROUP_OFFER_RETRIES && now >= f.retry_at);
+            if from == Some(id)
+                || (!retry && journal.as_ref().is_some_and(|key| seen.contains(key)))
+                || node == self.config.node_id
+            {
+                return true;
+            }
+            // Validate the entire pin, including consumed claims. A Pending
+            // receipt after an uncertain write needs no route for replay.
+            let ready = selected.get(&node).and_then(|ids| {
+                let routes = peer.group_routes.as_ref()?;
+                if ambiguous.contains(&node) || routes.len() >= MAX_GROUP_ROUTES {
+                    return None;
+                }
+                let reserved = &group?.remote;
+                let mut required_routes = BTreeSet::new();
+                for id in ids {
+                    let row = rows.get(id)?;
+                    let (name, _) = reserved.get(id)?;
+                    if name != &row.recipient_name {
+                        return None;
+                    }
+                    if row.is_unattempted() {
+                        required_routes.insert(name.clone());
+                    }
+                }
+                required_routes
+                    .is_subset(routes)
+                    .then_some((ids, required_routes))
+            });
+            let frame = if let Some((ids, _)) = &ready {
+                PeerFrame::GroupOffer {
+                    message: message.clone(),
+                    receipts: receipts.to_vec(),
+                    recipients: (*ids).clone(),
+                }
+            } else if history {
+                PeerFrame::Publish {
+                    group_offer: false,
+                    message: message.clone(),
+                    receipts: receipts.to_vec(),
+                    direct_delivery_proof: None,
+                }
+            } else {
+                return true;
+            };
+            if peer.tx.send(frame).is_err() {
+                return false;
+            }
+            if let Some((_, required_routes)) = ready {
+                let retries = flight.map_or(0, |f| f.retries + 1);
+                peer.in_flight_groups.insert(
+                    message.id.clone(),
+                    GroupFlight {
+                        required_routes,
+                        retry_at: now + GROUP_OFFER_DELAY * (1 << retries),
+                        retries,
+                    },
+                );
+            }
+            seen.extend(journal);
+            true
+        });
+    }
+
+    /// Import and reserve before acknowledging. A crash before reservation
+    /// leaves history only and no ACK, so the same owner gets another offer.
+    fn accept_group_offer(
+        self: &Arc<Self>,
+        from: u64,
+        message: WireMessage,
+        receipts: Vec<DeliveryReceipt>,
+        recipients: BTreeSet<Iri>,
+        now: At,
+    ) -> Result<(), StoreError> {
+        let evidence: BTreeMap<_, _> = receipts.iter().map(|r| (&r.recipient_id, r)).collect();
+        if !message.to.is_legacy_group()
+            || receipts.iter().any(|r| r.message_id != message.id)
+            || recipients.is_empty()
+            || evidence.len() != receipts.len()
+            || recipients.iter().any(|id| !evidence.contains_key(id))
+        {
+            return Err(StoreError::InvalidState(
+                "invalid group offer envelope".into(),
+            ));
+        }
+        let order = lock(&self.enqueue_gate);
+        let advertised = lock(&self.peers)
+            .get(&from)
+            .filter(|p| p.sync.is_some() && p.group_routes.is_some())
+            .map(|p| p.advertised.clone())
+            .ok_or_else(|| StoreError::InvalidState("group handoff was not negotiated".into()))?;
+        let previous = match self.store.list_wire_receipts(&message.id) {
+            Ok(rows) => rows,
+            Err(StoreError::MessageNotFound(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let saved: BTreeMap<_, _> = previous.iter().map(|r| (&r.recipient_id, r)).collect();
+        // A later Pending(0) timestamp must never convert conflicting history
+        // into exact evidence, including on a second delivery of this offer.
+        let conflicts = |row: &DeliveryReceipt| {
+            saved
+                .get(&row.recipient_id)
+                .is_some_and(|prior| *prior != row)
+        };
+        let history: Vec<_> = receipts
+            .iter()
+            .filter(|row| {
+                !row.is_unattempted() || !recipients.contains(&row.recipient_id) || !conflicts(row)
+            })
+            .cloned()
+            .collect();
+        let report =
+            self.import_peer_deliveries(std::slice::from_ref(&message), &history, &[], &now)?;
+        self.announce_imported_legacy_changes(from, &report, None);
+        if report.rejects(&message.id) {
+            return Err(StoreError::InvalidState("rejected group offer".into()));
+        }
+        let committed = if report.new_legacy.contains(&message.id) {
+            let committed = Self::new_group_receipts(&report, &message.id);
+            self.announce_imported_legacy_message(from, &message, &committed);
+            committed
+        } else {
+            self.store.list_wire_receipts(&message.id)?
+        };
+        // Only explicit terminal or delivered rows discharge an owner without
+        // a reservation. A missing, renamed or conflicting row never does.
+        let current: BTreeMap<_, _> = committed.iter().map(|r| (&r.recipient_id, r)).collect();
+        let mut pending = BTreeMap::new();
+        let mut unattempted = 0;
+        let mut require_original = false;
+        for id in &recipients {
+            let Some(row) = current.get(id) else {
+                return Ok(());
+            };
+            if row.recipient_name != evidence[id].recipient_name {
+                return Ok(());
+            }
+            if row.status == DeliveryStatus::Pending {
+                pending.insert(id.clone(), evidence[id]);
+                if row.is_unattempted() {
+                    if !evidence[id].is_unattempted() {
+                        return Ok(());
+                    }
+                    // A changed timestamp can only confirm the receiver's
+                    // existing proof. Never let it create a new reservation.
+                    require_original |= *row != evidence[id] || conflicts(row);
+                    unattempted += 1;
+                }
+            }
+        }
+        let PeerFrame::GroupRoutes { names: routes } = self.group_routes_frame() else {
+            unreachable!()
+        };
+        let local: Vec<_> = Self::eligible_group_rows(&message, &committed)
+            .filter(|r| {
+                recipients.contains(&r.recipient_id)
+                    && evidence.get(&r.recipient_id) == Some(r)
+                    && advertised.len() < MAX_GROUP_ROUTES
+                    && advertised.contains(&r.recipient_name)
+                    && routes.contains(&r.recipient_name)
+            })
+            .cloned()
+            .collect();
+        let mut reservation = WireGroupAdmission::pending(&message, &local, WireGroupStage::Local);
+        reservation.queued_at = now.clone();
+        reservation.offered_at = local
+            .iter()
+            .map(|row| (row.recipient_id.clone(), row.updated_at.clone()))
+            .collect();
+        let reserved = !require_original
+            && !local.is_empty()
+            && local.len() == unattempted
+            && self.store.change_wire_group_admission(
+                &message.id,
+                WireGroupChange::Reserve {
+                    expected: None,
+                    local: &reservation,
+                },
+            )?;
+        // A failed CAS is not an acknowledgment. Check the durable marker,
+        // including consumed claims which no longer appear in the drain.
+        let accepted = pending.is_empty()
+            || (reserved && local.len() == pending.len())
+            || self.store.change_wire_group_admission(
+                &message.id,
+                WireGroupChange::Confirm {
+                    pending: &pending,
+                    require_original,
+                },
+            )?;
+        if accepted && let Some(peer) = lock(&self.peers).get(&from) {
+            let _ = peer.tx.send(PeerFrame::GroupAccepted {
+                message_id: message.id.clone(),
+            });
+        }
+        let mut holds = Vec::new();
+        if reserved {
+            self.schedule_imported_delivery(&message, &local, &now, &mut holds, true);
+        }
+        drop(order);
+        log_first_holds(holds);
+        Ok(())
+    }
+
+    fn publish_accepted(
+        &self,
+        msg: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        direct_delivery_proof: Option<DirectDeliveryProof>,
+    ) {
+        self.notify_subscribers_message(msg, receipts);
         self.broadcast_to_peers(
-            Some(from_peer_id),
+            None,
             &PeerFrame::Publish {
-                message: message.clone(),
+                group_offer: false,
+                message: msg.clone(),
                 receipts: receipts.to_vec(),
-                direct_delivery_proof: self.direct_publish_proof(message),
+                direct_delivery_proof,
             },
         );
     }
 
     fn direct_publish_proof(&self, message: &WireMessage) -> Option<DirectDeliveryProof> {
-        message.to.is_direct().then(|| {
+        self.try_direct_publish_proof(message)
+            .unwrap_or(Some(DirectDeliveryProof::Ambiguous))
+    }
+
+    fn try_direct_publish_proof(
+        &self,
+        message: &WireMessage,
+    ) -> Result<Option<DirectDeliveryProof>, StoreError> {
+        if !message.to.is_direct() {
+            return Ok(None);
+        }
+        Ok(Some(
             self.store
-                .wire_unattempted_delivery_proofs(&[&message.id])
-                .unwrap_or_default()
+                .wire_unattempted_delivery_proofs(&[&message.id])?
                 .pop()
                 .map_or(DirectDeliveryProof::Ambiguous, |receipt| {
                     DirectDeliveryProof::Unattempted(Box::new(receipt))
-                })
-        })
+                }),
+        ))
     }
 
     /// Proofs are current snapshots, independent of journal offsets. Accept them
@@ -6584,33 +7326,9 @@ where
         proofs: &[DeliveryReceipt],
         now: &At,
     ) -> Result<WireImportReport, StoreError> {
-        let mut proved = BTreeSet::new();
-        let mut repeated = BTreeSet::new();
-        let mut combined = receipts.to_vec();
-        for proof in proofs {
-            if !proof.is_unattempted()
-                || !messages
-                    .iter()
-                    .any(|message| message.id == proof.message_id && message.to.is_direct())
-            {
-                continue;
-            }
-            if !proved.insert(proof.message_id.clone()) {
-                repeated.insert(proof.message_id.clone());
-            }
-            if !receipts.contains(proof) {
-                combined.push(proof.clone());
-            }
-        }
-        for id in repeated {
-            proved.remove(&id);
-        }
-        let imported = self.store.import_wire_batch_with_delivery(
-            messages,
-            &combined,
-            Some(now.clone()),
-            &proved,
-        );
+        let imported = self
+            .store
+            .import_peer_wire_batch(messages, receipts, proofs, now.clone());
         if imported.is_ok()
             && receipts
                 .iter()
@@ -6629,10 +7347,12 @@ where
         first_holds: &mut Vec<FenceDiagnostic>,
         admitted: bool,
     ) {
+        // Trees already have a committed per-recipient admission. Legacy
+        // groups require a live offer, and direct mail requires a Store proof.
+        if !message.to.is_tree() && !admitted {
+            return;
+        }
         if message.to.is_direct() {
-            if !admitted {
-                return;
-            }
             lock(&self.awaiting_daemon_state).insert(
                 message.id.clone(),
                 AwaitingDaemonEntry {
@@ -6655,6 +7375,7 @@ where
             self.broadcast_to_peers(
                 Some(from_peer_id),
                 &PeerFrame::Publish {
+                    group_offer: false,
                     message: message.clone(),
                     receipts: Vec::new(),
                     direct_delivery_proof: None,
@@ -6748,6 +7469,199 @@ where
         }
     }
 
+    fn announce_imported_legacy_receipt(&self, receipt: &DeliveryReceipt) {
+        if matches!(
+            receipt.status,
+            DeliveryStatus::Acked | DeliveryStatus::Expired
+        ) {
+            self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
+        }
+        self.notify_subscribers_receipt(receipt);
+    }
+
+    // A new group had no earlier rows. Relay the import transaction's final
+    // values without depending on another read after the commit.
+    fn new_group_receipts(report: &WireImportReport, id: &MessageId) -> Vec<DeliveryReceipt> {
+        report
+            .legacy_receipt_changes
+            .values()
+            .filter(|row| &row.message_id == id)
+            .cloned()
+            .collect()
+    }
+
+    fn announce_imported_legacy_changes(
+        &self,
+        from: u64,
+        report: &WireImportReport,
+        sync_announced: Option<&BTreeSet<&MessageId>>,
+    ) {
+        for receipt in report.legacy_receipt_changes.values() {
+            // Live frames announce their single new envelope after this call.
+            // A sync batch covers only rows actually sent with an envelope.
+            let covered = sync_announced.map_or_else(
+                || report.new_groups.contains_key(&receipt.message_id),
+                |sent| sent.contains(&receipt.message_id),
+            );
+            let relay = report.changed_groups.contains(&receipt.message_id) && !covered;
+            if sync_announced.is_some() || relay {
+                self.announce_imported_legacy_receipt(receipt);
+            }
+            if relay {
+                self.relay_group_receipt(from, receipt);
+            }
+        }
+    }
+
+    // A split group receipt is mailbox history. Use the same one-link-per-
+    // journal rule as its envelope, without consulting or granting any route.
+    fn relay_group_receipt(&self, from: u64, receipt: &DeliveryReceipt) {
+        let mut peers = lock(&self.peers);
+        let mut seen = BTreeSet::new();
+        seen.extend(peers.get(&from).and_then(ConnectedPeer::journal));
+        peers.retain(|&id, peer| {
+            let journal = peer.journal();
+            if id == from
+                || peer.node() == self.config.node_id
+                || journal.as_ref().is_some_and(|key| seen.contains(key))
+            {
+                return true;
+            }
+            if peer
+                .tx
+                .send(PeerFrame::ReceiptUpdate {
+                    receipt: receipt.clone(),
+                })
+                .is_err()
+            {
+                return false;
+            }
+            seen.extend(journal);
+            true
+        });
+    }
+
+    fn import_peer_sync_batch(
+        self: &Arc<Self>,
+        from_peer_id: u64,
+        batch: PeerSyncBatch,
+        position: Option<PeerSyncPosition>,
+        now: At,
+    ) -> Result<(), StoreError> {
+        if let Some(position) = position
+            && let Err(error) = self.verify_peer_sync_position(from_peer_id, position, &batch)
+        {
+            let peer = sanitize_for_warning(&self.peer_label(from_peer_id));
+            warn(&format!("PositionedSyncBatch from {peer}: {error}"));
+            return Err(error);
+        }
+        let PeerSyncBatch {
+            registry_events,
+            messages,
+            receipts,
+            direct_delivery_proofs,
+        } = batch;
+        let mut first_holds = Vec::new();
+        let _order = lock(&self.enqueue_gate);
+        if !registry_events.is_empty() {
+            if let Err(error) = self.store.import_registry_events(&registry_events) {
+                let peer = sanitize_for_warning(&self.peer_label(from_peer_id));
+                warn(&format!(
+                    "SyncBatch from {peer}: registry import failed: {}",
+                    sanitize_for_warning(&error.to_string())
+                ));
+                return Err(error);
+            }
+            if let Some(position) = position {
+                self.confirm_peer_sync_position(
+                    from_peer_id,
+                    PeerJournalPositions {
+                        registrations: position.through.registrations,
+                        ..position.after
+                    },
+                );
+            }
+        }
+        let imported = self.import_peer_deliveries(
+            &messages,
+            &receipts,
+            direct_delivery_proofs.as_deref().unwrap_or_default(),
+            &now,
+        );
+        // The report records terminal row rejections. Missing receipt envelopes
+        // have a proved message prefix on positioned batches and are terminal.
+        if position.is_none() || imported.is_err() {
+            let frame = if position.is_some() {
+                "PositionedSyncBatch"
+            } else {
+                "SyncBatch"
+            };
+            self.warn_on_import(from_peer_id, frame, &imported);
+        }
+        let report = imported?;
+        if let Some(position) = position {
+            let peer = self.peer_label(from_peer_id);
+            for rejection in &report.rejected {
+                warn(&positioned_terminal_warning(&peer, rejection));
+            }
+            self.confirm_peer_sync_position(from_peer_id, position.through);
+        }
+        #[cfg(test)]
+        self.run_after_wire_accept_hook();
+        let mut announced = BTreeSet::new();
+        let mut deferred_legacy = Vec::new();
+        for message in &messages {
+            if let Some(tree) = report.tree.get(&message.id) {
+                if announced.insert(&message.id) {
+                    self.announce_imported_tree_message(from_peer_id, tree);
+                }
+            } else if let Some(group) = report.new_groups.get(&message.id) {
+                // A rejected sibling can share this ID. Relay only the copy
+                // committed by the transaction, as mailbox history.
+                if announced.insert(&group.id) {
+                    let committed = Self::new_group_receipts(&report, &group.id);
+                    self.announce_imported_legacy_message(from_peer_id, group, &committed);
+                }
+            } else if report.new_legacy.contains(&message.id)
+                && !report.rejects_message(&message.id)
+                && announced.insert(&message.id)
+            {
+                let committed = self
+                    .store
+                    .list_wire_receipts(&message.id)
+                    .unwrap_or_default();
+                self.announce_imported_legacy_message(from_peer_id, message, &committed);
+                if position.is_none() && report.tree_receipt_appends.is_empty() {
+                    self.schedule_imported_delivery(
+                        message,
+                        &committed,
+                        &now,
+                        &mut first_holds,
+                        report.hosted_delivery.contains(&message.id),
+                    );
+                } else {
+                    deferred_legacy.push((message, committed));
+                }
+            }
+        }
+        // Workers can append new receipts. Enqueue every tree relay first.
+        let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
+        self.announce_imported_legacy_changes(from_peer_id, &report, Some(&announced));
+        for (message, committed) in deferred_legacy {
+            self.schedule_imported_delivery(
+                message,
+                &committed,
+                &now,
+                &mut first_holds,
+                report.hosted_delivery.contains(&message.id),
+            );
+        }
+        self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
+        drop(_order);
+        log_first_holds(first_holds);
+        Ok(())
+    }
+
     fn process_incoming_peer_frame(
         self: &Arc<Self>,
         from_peer_id: u64,
@@ -6760,102 +7674,26 @@ where
                 messages,
                 receipts,
                 direct_delivery_proofs,
-            } => {
-                self.advance_peer_sync_cursors(from_peer_id, 0, 0, registry_events.len() as u64);
-                let mut first_holds = Vec::new();
-                let _order = lock(&self.enqueue_gate);
-                if !registry_events.is_empty()
-                    && let Err(e) = self.store.import_registry_events(&registry_events)
-                {
-                    let peer = self.peer_label(from_peer_id);
-                    warn(&format!(
-                        "SyncBatch from {peer}: registry import failed: {e}"
-                    ));
-                }
-                let imported = self.import_peer_deliveries(
-                    &messages,
-                    &receipts,
-                    direct_delivery_proofs.as_deref().unwrap_or_default(),
-                    &now,
-                );
-                self.warn_on_import(from_peer_id, "SyncBatch", &imported);
-                let report = imported?;
-                #[cfg(test)]
-                self.run_after_wire_accept_hook();
-                // Only catch-up carries an ordered journal suffix. Live frames can
-                // combine, reorder, or omit rows, so reconnect replays their suffix.
-                self.advance_peer_sync_cursors(
-                    from_peer_id,
-                    messages.len() as u64,
-                    receipts.len() as u64,
-                    0,
-                );
-                let mut announced = BTreeSet::new();
-                let mut deferred_legacy = Vec::new();
-                for message in &messages {
-                    if let Some(tree) = report.tree.get(&message.id) {
-                        if announced.insert(&message.id) {
-                            self.announce_imported_tree_message(from_peer_id, tree);
-                        }
-                    } else if report.new_legacy.contains(&message.id)
-                        && !report.rejects_message(&message.id)
-                        && announced.insert(&message.id)
-                    {
-                        let committed = self
-                            .store
-                            .list_wire_receipts(&message.id)
-                            .unwrap_or_default();
-                        self.announce_imported_legacy_message(from_peer_id, message, &committed);
-                        if report.tree_receipt_appends.is_empty() {
-                            self.schedule_imported_delivery(
-                                message,
-                                &committed,
-                                &now,
-                                &mut first_holds,
-                                report.hosted_delivery.contains(&message.id),
-                            );
-                        } else {
-                            deferred_legacy.push((message, committed));
-                        }
-                    }
-                }
-                // Workers can append new receipts. Enqueue every tree relay first.
-                let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
-                for (message, committed) in deferred_legacy {
-                    self.schedule_imported_delivery(
-                        message,
-                        &committed,
-                        &now,
-                        &mut first_holds,
-                        report.hosted_delivery.contains(&message.id),
-                    );
-                }
-                self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
-                for receipt in &receipts {
-                    if !report.tree.contains_key(&receipt.message_id)
-                        && !report.rejects(&receipt.message_id)
-                    {
-                        if matches!(
-                            receipt.status,
-                            DeliveryStatus::Acked | DeliveryStatus::Expired
-                        ) {
-                            self.clear_pending_receipt(
-                                &receipt.recipient_name,
-                                &receipt.message_id,
-                            );
-                        }
-                        self.notify_subscribers_receipt(receipt);
-                    }
-                }
-                drop(_order);
-                log_first_holds(first_holds);
+            } => self.import_peer_sync_batch(
+                from_peer_id,
+                PeerSyncBatch {
+                    registry_events,
+                    messages,
+                    receipts,
+                    direct_delivery_proofs,
+                },
+                None,
+                now,
+            )?,
+            PeerFrame::PositionedSyncBatch { position, batch } => {
+                self.import_peer_sync_batch(from_peer_id, batch, Some(position), now)?;
             }
             PeerFrame::Publish {
+                group_offer: _,
                 message,
                 mut receipts,
                 direct_delivery_proof,
             } => {
-                self.advance_peer_sync_cursors(from_peer_id, 1, 0, 0);
                 let mut first_holds = Vec::new();
                 let _order = lock(&self.enqueue_gate);
                 let existing = if message.to.is_tree() {
@@ -6910,6 +7748,7 @@ where
                 if let Ok(report) = imported {
                     #[cfg(test)]
                     self.run_after_wire_accept_hook();
+                    self.announce_imported_legacy_changes(from_peer_id, &report, None);
                     if let Some(tree) = report.tree.get(&message.id) {
                         self.announce_imported_tree_message(from_peer_id, tree);
                         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
@@ -6918,16 +7757,21 @@ where
                         if report.new_legacy.contains(&message.id)
                             && !report.rejects_message(&message.id)
                         {
-                            let committed = self.store.list_wire_receipts(&message.id);
-                            let committed = committed.as_deref().unwrap_or(&receipts);
+                            let committed = if message.to.is_legacy_group() {
+                                Self::new_group_receipts(&report, &message.id)
+                            } else {
+                                self.store
+                                    .list_wire_receipts(&message.id)
+                                    .unwrap_or_else(|_| receipts.clone())
+                            };
                             self.announce_imported_legacy_message(
                                 from_peer_id,
                                 &message,
-                                committed,
+                                &committed,
                             );
                             self.schedule_imported_delivery(
                                 &message,
-                                committed,
+                                &committed,
                                 &now,
                                 &mut first_holds,
                                 report.hosted_delivery.contains(&message.id),
@@ -6961,22 +7805,6 @@ where
                     .ok()
                     .flatten()
                     .is_some_and(|m| m.to.is_tree());
-                let legacy_previous_rank = if tree_message {
-                    0
-                } else {
-                    self.store
-                        .list_wire_receipts(&receipt.message_id)
-                        .ok()
-                        .and_then(|list| {
-                            list.into_iter()
-                                .find(|r| {
-                                    r.recipient_id == receipt.recipient_id
-                                        || r.recipient_name == receipt.recipient_name
-                                })
-                                .map(|r| r.status.rank())
-                        })
-                        .unwrap_or(0)
-                };
                 let imported = self
                     .store
                     .import_wire_batch(&[], std::slice::from_ref(&receipt));
@@ -6988,10 +7816,19 @@ where
                     if report.tree.contains_key(&receipt.message_id) {
                         let dispatches = self.admit_imported_tree_receipts(from_peer_id, &report);
                         self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
+                    } else if report.changed_groups.contains(&receipt.message_id) {
+                        self.announce_imported_legacy_changes(from_peer_id, &report, None);
                     } else if !tree_message
                         && report.is_clean()
-                        && receipt.status.rank() > legacy_previous_rank
+                        && report.imported_receipts != 0
+                        && let Some(receipt) = self
+                            .store
+                            .list_wire_receipts(&receipt.message_id)?
+                            .into_iter()
+                            .find(|r| r.recipient_id == receipt.recipient_id)
                     {
+                        // The merge can advance attempts without changing status.
+                        // Relay the committed row, including any newer local fields.
                         if matches!(
                             receipt.status,
                             DeliveryStatus::Acked | DeliveryStatus::Expired
@@ -7012,7 +7849,7 @@ where
                 log_first_holds(first_holds);
             }
             PeerFrame::RegistryUpdate { event } => {
-                self.advance_peer_sync_cursors(from_peer_id, 0, 0, 1);
+                let _order = lock(&self.enqueue_gate);
                 if self
                     .store
                     .import_registry_events(std::slice::from_ref(&event))
@@ -7024,6 +7861,53 @@ where
                     );
                 }
             }
+            PeerFrame::GroupRoutes { names } => {
+                let _order = lock(&self.enqueue_gate);
+                if names.len() > MAX_GROUP_ROUTES
+                    || names
+                        .iter()
+                        .any(|name| normalize_persona(name).as_ref() != Some(name))
+                {
+                    return Err(StoreError::InvalidState("invalid group routes".into()));
+                }
+                let mut peers = lock(&self.peers);
+                let peer = peers
+                    .get_mut(&from_peer_id)
+                    .filter(|p| p.sync.is_some() && p.group_routes.is_some())
+                    .ok_or_else(|| {
+                        StoreError::InvalidState("group handoff was not negotiated".into())
+                    })?;
+                if peer.group_routes.as_ref() != Some(&names) {
+                    // A withdrawal can race the offer. Retry only the durable
+                    // pin when this node has a complete snapshot again.
+                    peer.in_flight_groups
+                        .retain(|_, flight| flight.required_routes.is_subset(&names));
+                    peer.group_routes = Some(names);
+                }
+            }
+            PeerFrame::GroupOffer {
+                message,
+                receipts,
+                recipients,
+            } => {
+                self.accept_group_offer(from_peer_id, message, receipts, recipients, now)?;
+            }
+            PeerFrame::GroupAccepted { message_id } => {
+                let _order = lock(&self.enqueue_gate);
+                let owner = lock(&self.peers)
+                    .get_mut(&from_peer_id)
+                    .filter(|peer| peer.in_flight_groups.contains_key(&message_id))
+                    .map(|peer| peer.node().to_owned());
+                if let Some(owner) = owner {
+                    self.store.change_wire_group_admission(
+                        &message_id,
+                        WireGroupChange::Accepted(&owner),
+                    )?;
+                    if let Some(peer) = lock(&self.peers).get_mut(&from_peer_id) {
+                        peer.in_flight_groups.remove(&message_id);
+                    }
+                }
+            }
             PeerFrame::Challenge { .. } | PeerFrame::Auth { .. } => {}
         }
         Ok(())
@@ -7033,6 +7917,33 @@ where
         if self.startup_queue_guards_known.load(Ordering::SeqCst) {
             let _ = self.drain_awaiting_daemon_messages_inner(recheck_unrouted);
         }
+    }
+
+    /// Serialized by awaiting_daemon_drain. Publication is independent of
+    /// transport admission: an inline claim, ACK or missing local route must
+    /// not suppress the envelope. Replays after a crash use the original ID.
+    fn publish_inline_mail(
+        &self,
+        id: &MessageId,
+        group: Option<&WireGroupAdmission>,
+    ) -> Result<(), StoreError> {
+        if let Some(msg) = self.store.get_wire_message(id)? {
+            let _order = lock(&self.enqueue_gate);
+            let receipts = self.store.list_wire_receipts(id)?;
+            // A failed proof read is retryable here. Sending an ambiguous
+            // first frame would permanently limit this peer to inbox history.
+            if msg.to.is_legacy_group() {
+                self.notify_subscribers_message(&msg, &receipts);
+                // Inline local members were already reserved at acceptance.
+                // Without an original admission a replay is history only.
+                self.publish_group(&msg, &receipts, group)?;
+                self.changed_publications(receipts);
+            } else {
+                let proof = self.try_direct_publish_proof(&msg)?;
+                self.publish_accepted(&msg, &receipts, proof);
+            }
+        }
+        self.store.clear_wire_publication(id)
     }
 
     fn drain_awaiting_daemon_messages_inner(
@@ -7059,7 +7970,60 @@ where
         // Keep claims made during the read visible to this drain, and preserve
         // sends that install their durable marker after the read begins.
         lock(&self.awaiting_daemon_state).retain(|_, entry| !entry.transport_started);
+        // Read the publication IDs first so a concurrent Hub acceptance cannot
+        // publish before its admission is visible. The Hub stage stays with
+        // the publication drain even if it arrives between these two reads.
+        let publications = self.store.list_wire_publications()?;
         let awaiting = self.store.list_wire_delivery_admissions()?;
+        // Snapshot updates first. A later write either appears in the envelope
+        // or remains marked for the next drain. Never retire a newer revision.
+        let updates = self.store.list_wire_receipt_publications()?;
+        let groups: BTreeMap<_, _> = awaiting
+            .iter()
+            .filter_map(|row| row.group.as_ref().map(|group| (&row.message_id, group)))
+            .collect();
+        let mut published = BTreeSet::new();
+        let mut failed = BTreeSet::new();
+        for id in publications {
+            match self.publish_inline_mail(&id, groups.get(&id).copied()) {
+                Ok(()) => {
+                    published.insert(id);
+                }
+                Err(error) => {
+                    warn(&format!("Wire publication {id} remains pending: {error}"));
+                    failed.insert(id);
+                }
+            }
+        }
+        // Refresh under the same gate used by immediate daemon ACKs. A
+        // snapshot from before an ACK may already have been retired.
+        let _order = lock(&self.enqueue_gate);
+        let current: BTreeMap<_, _> = if updates.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.store
+                .list_wire_receipt_publications()?
+                .into_iter()
+                .collect()
+        };
+        for (id, revision) in updates {
+            if current.get(&id) != Some(&revision) || failed.contains(&id) {
+                continue;
+            }
+            if !published.contains(&id) {
+                for receipt in self.changed_publications(self.store.list_wire_receipts(&id)?) {
+                    if matches!(
+                        receipt.status,
+                        DeliveryStatus::Acked | DeliveryStatus::Expired
+                    ) {
+                        self.clear_pending_receipt(&receipt.recipient_name, &id);
+                    }
+                    self.relay_receipt(&receipt);
+                }
+            }
+            self.store.clear_wire_receipt_publication(&id, revision)?;
+        }
+        drop(_order);
         if awaiting.is_empty() {
             return Ok(());
         }
@@ -7070,6 +8034,13 @@ where
 
         for marker in &awaiting {
             let mid = &marker.message_id;
+            if marker.group.as_ref().is_some_and(|g| {
+                g.stage == WireGroupStage::Hub
+                    || (g.stage == WireGroupStage::Selecting
+                        && (published.contains(mid) || failed.contains(mid)))
+            }) {
+                continue;
+            }
             let wait = hosted_waits.get(mid);
             let queued_at = &marker.queued_at;
             let expired = now.unix_millis().saturating_sub(queued_at.unix_millis())
@@ -7078,7 +8049,19 @@ where
                 if let Some((name, denial)) = wait {
                     self.invalidate_hosted_wait(name, denial);
                 }
-                let _ = self.store.clear_wire_awaiting_daemon(mid);
+                if let Some(group) = &marker.group {
+                    let _order = lock(&self.enqueue_gate);
+                    if self
+                        .store
+                        .change_wire_group_admission(mid, WireGroupChange::Expire(group))?
+                    {
+                        for peer in lock(&self.peers).values_mut() {
+                            peer.in_flight_groups.remove(mid);
+                        }
+                    }
+                } else {
+                    let _ = self.store.clear_wire_awaiting_daemon(mid);
+                }
                 lock(&self.awaiting_daemon_state).remove(mid);
                 continue;
             }
@@ -7137,6 +8120,61 @@ where
                     continue;
                 }
             };
+            if msg.to.is_legacy_group() {
+                let mut first_holds = Vec::new();
+                let order = lock(&self.enqueue_gate);
+                if let Some(group) = marker.group.as_ref()
+                    && msg.deadline_at.as_ref().is_some_and(|end| end <= &now_at())
+                {
+                    if self
+                        .store
+                        .change_wire_group_admission(mid, WireGroupChange::Expire(group))?
+                    {
+                        for peer in lock(&self.peers).values_mut() {
+                            peer.in_flight_groups.remove(mid);
+                        }
+                    }
+                    continue;
+                }
+                let local = match marker.group.as_ref() {
+                    Some(group) if group.stage == WireGroupStage::Local => {
+                        if !group.remote.is_empty() {
+                            self.relay_group(&msg, &receipts, None, Some(group), false);
+                        }
+                        receipts
+                            .into_iter()
+                            .filter(|receipt| group.matches(receipt))
+                            .collect()
+                    }
+                    group => {
+                        self.notify_subscribers_message(&msg, &receipts);
+                        self.publish_group(&msg, &receipts, group)?
+                    }
+                };
+                if marker.group.is_none() {
+                    self.store.clear_wire_awaiting_daemon(mid)?;
+                }
+                if !local.is_empty() {
+                    self.admit_pending_receipts(&msg, &local);
+                    let mut selected = local;
+                    if !recheck_unrouted
+                        && marker
+                            .group
+                            .as_ref()
+                            .is_some_and(|g| g.stage == WireGroupStage::Local)
+                    {
+                        selected.retain(|row| routed_snapshot.contains(&row.recipient_name));
+                    }
+                    if let Err(error) =
+                        self.schedule_dispatch(&msg, &selected, now.clone(), &mut first_holds)
+                    {
+                        warn(&error);
+                    }
+                }
+                drop(order);
+                log_first_holds(first_holds);
+                continue;
+            }
             let direct_singleton =
                 msg.to.is_direct() && (receipts.len() == 1 || marker.hosted.is_some());
             // Local explicit delegation stores the exact receipt and the message's
@@ -7201,7 +8239,8 @@ where
                 entry.locally_delegated_receipt = locally_delegated_receipt;
                 entry.require_hosted &= initially_requires_hosted;
                 entry.queued_at.get_or_insert_with(|| queued_at.clone());
-                let should_notify = !entry.notified;
+                let should_notify =
+                    !entry.notified && !published.contains(mid) && !failed.contains(mid);
                 entry.notified = true;
                 let mut to_schedule = Vec::new();
                 let mut all_routed = true;
@@ -7229,15 +8268,7 @@ where
                 self.admit_pending_receipts(&msg, &pending_receipts);
 
                 if should_notify {
-                    self.notify_subscribers_message(&msg, &pending_receipts);
-                    self.broadcast_to_peers(
-                        None,
-                        &PeerFrame::Publish {
-                            message: msg.clone(),
-                            receipts: pending_receipts.clone(),
-                            direct_delivery_proof: self.direct_publish_proof(&msg),
-                        },
-                    );
+                    self.publish_accepted(&msg, &pending_receipts, self.direct_publish_proof(&msg));
                 }
 
                 let mut schedule_ok = true;
@@ -7458,6 +8489,7 @@ where
             "a daemon that listens for or dials peers needs a non-empty pre-shared key",
         ));
     }
+    let journal_incarnation = new_peer_journal_incarnation()?;
     if let Some(parent) = config.socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -7573,6 +8605,7 @@ where
         pending_by_recipient: Mutex::new(initial_pending),
         awaiting_daemon_state: Mutex::new(BTreeMap::new()),
         awaiting_daemon_drain: Mutex::new(()),
+        group_relayed: Mutex::new(VecDeque::new()),
         composer_occupied_reprobes: Mutex::new(BTreeMap::new()),
         #[cfg(test)]
         composer_probe_hook: Mutex::new(None),
@@ -7589,7 +8622,8 @@ where
         #[cfg(test)]
         registration_probe_hook: Mutex::new(None),
         peers: Mutex::new(BTreeMap::new()),
-        peer_sync_cursors: Mutex::new(BTreeMap::new()),
+        journal_incarnation,
+        peer_sync_cursors: Mutex::new(PeerSyncCursors::default()),
         subscribers: Mutex::new(Vec::new()),
         next_peer_id: Mutex::new(0),
         inbound_peers: AtomicUsize::new(0),
@@ -7710,15 +8744,23 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod group_handoff;
+
     use fl_store::registry_authority::RegistryAuthorityError;
 
     use super::*;
     use crate::peer::handshake_peer;
+    use crate::ws::MAX_FRAME_PAYLOAD;
+    use fl_core::agent::RegistryEvent;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, WireAddress};
+    use fl_core::store::WireReceiptSnapshot;
     use fl_store::RedbStore;
     use tempfile::TempDir;
 
     thread_local! {
+        static GROUP_REDISCOVERY_PAUSE: RefCell<Option<(Sender<()>, Receiver<()>)>> =
+            const { RefCell::new(None) };
+        pub(super) static CLOCK_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         pub(super) static TRANSPORT_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static TRANSPORT_RESULT: std::cell::RefCell<Option<Result<(), String>>> = const { std::cell::RefCell::new(None) };
         pub(super) static TRANSPORT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -7727,6 +8769,15 @@ mod tests {
         /// The warning lines `warn` wrote on this thread.
         pub(super) static WARNINGS: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn pause_group_rediscovery() {
+        GROUP_REDISCOVERY_PAUSE.with_borrow(|pause| {
+            if let Some((ready, resume)) = pause {
+                ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
     }
 
     fn take_warnings() -> Vec<String> {
@@ -7758,6 +8809,7 @@ mod tests {
         _tmp: TempDir,
         inner: Arc<DaemonInner<RedbStore>>,
         sender: u64,
+        replies: Receiver<PeerFrame>,
         observed: Receiver<PeerFrame>,
         source: RedbStore,
     }
@@ -8026,6 +9078,7 @@ mod tests {
             pending_by_recipient: Mutex::new(BTreeMap::new()),
             awaiting_daemon_state: Mutex::new(BTreeMap::new()),
             awaiting_daemon_drain: Mutex::new(()),
+            group_relayed: Mutex::new(VecDeque::new()),
             composer_occupied_reprobes: Mutex::new(BTreeMap::new()),
             composer_probe_hook: Mutex::new(None),
             no_route_hook: Mutex::new(None),
@@ -8035,7 +9088,8 @@ mod tests {
             registration_locked_hook: Mutex::new(None),
             registration_probe_hook: Mutex::new(None),
             peers: Mutex::new(BTreeMap::new()),
-            peer_sync_cursors: Mutex::new(BTreeMap::new()),
+            journal_incarnation: new_peer_journal_incarnation().unwrap(),
+            peer_sync_cursors: Mutex::new(PeerSyncCursors::default()),
             subscribers: Mutex::new(Vec::new()),
             next_peer_id: Mutex::new(0),
             inbound_peers: AtomicUsize::new(0),
@@ -8056,15 +9110,16 @@ mod tests {
         let test = Arc::get_mut(&mut inner).unwrap();
         test.hosted_codex_lookup = hosted_codex_assistant_binding;
         test.hosted_codex_delivery_lookup = hosted_codex_delivery_binding;
-        let (tx, _unused) = mpsc::channel();
-        let sender = inner.register_peer("peer-a".into(), tx, 0);
+        let (tx, replies) = mpsc::channel();
+        let sender = inner.register_peer("peer-a".into(), tx, None);
         let (tx, observed) = mpsc::channel();
-        inner.register_peer("observer".into(), tx, 0);
+        inner.register_peer("observer".into(), tx, None);
         take_warnings();
         Rig {
             _tmp: tmp,
             inner,
             sender,
+            replies,
             observed,
             source,
         }
@@ -8109,11 +9164,13 @@ mod tests {
         after_inbox_snapshot: SnapshotHook,
         after_queue_guard_inventory: SnapshotHook,
         at_delivery_claim: SnapshotHook,
+        next_group_reservation: Mutex<Fault>,
         before_delivery_runtime_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         fail_delivery_admission_reads: AtomicBool,
         fail_runtime_reads: AtomicBool,
         fail_receipt_snapshot: AtomicBool,
         fail_next_wire_import: AtomicBool,
+        fail_next_registry_import: AtomicBool,
         fail_queue_guard_reads: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
     }
@@ -8193,6 +9250,14 @@ mod tests {
             lock(&self.calls).push("send");
             self.inner.send_wire_awaiting_daemon(args)
         }
+        fn send_wire_partitioned_group(
+            &self,
+            args: SendWireArgs,
+            selection: &WireGroupSelection,
+        ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+            lock(&self.calls).push("send");
+            self.inner.send_wire_partitioned_group(args, selection)
+        }
         fn send_wire_recover_hosted(
             &self,
             args: SendWireArgs,
@@ -8232,6 +9297,40 @@ mod tests {
             self.inner
                 .claim_wire_delivery_with_guard(receipt, runtime, guard)
         }
+        fn change_wire_group_admission(
+            &self,
+            id: &MessageId,
+            change: WireGroupChange<'_>,
+        ) -> Result<bool, StoreError> {
+            if matches!(
+                change,
+                WireGroupChange::Reserve {
+                    expected: Some(_),
+                    ..
+                }
+            ) {
+                match std::mem::take(&mut *lock(&self.next_group_reservation)) {
+                    Fault::Error => return Err(StoreError::Backend("reservation failed".into())),
+                    Fault::Missing => return Ok(false),
+                    _ => {}
+                }
+            }
+            if matches!(change, WireGroupChange::Claim(..))
+                && let Some(hook) = lock(&self.at_delivery_claim).take()
+            {
+                hook();
+            }
+            self.inner.change_wire_group_admission(id, change)
+        }
+
+        fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError> {
+            self.inner.list_wire_publications()
+        }
+
+        fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError> {
+            self.inner.clear_wire_publication(id)
+        }
+
         fn mark_wire_awaiting_daemon(
             &self,
             message_id: &MessageId,
@@ -8409,6 +9508,9 @@ mod tests {
             self.inner.registry_events_after(seq)
         }
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
+            if self.fail_next_registry_import.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Backend(SECRET_FAULT.into()));
+            }
             self.inner.import_registry_events(events)
         }
     }
@@ -8435,11 +9537,13 @@ mod tests {
             after_inbox_snapshot: Mutex::new(None),
             after_queue_guard_inventory: Mutex::new(None),
             at_delivery_claim: Mutex::new(None),
+            next_group_reservation: Mutex::new(Fault::Forward),
             before_delivery_runtime_lookup: Mutex::new(None),
             fail_delivery_admission_reads: AtomicBool::new(false),
             fail_runtime_reads: AtomicBool::new(false),
             fail_receipt_snapshot: AtomicBool::new(false),
             fail_next_wire_import: AtomicBool::new(false),
+            fail_next_registry_import: AtomicBool::new(false),
             fail_queue_guard_reads: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
         });
@@ -12565,24 +13669,18 @@ mod tests {
 
     #[test]
     fn broadcast_still_delivers_other_recipients_if_one_is_saturated() {
-        use fl_core::agent::{AgentRole, RegisterAgentArgs};
-        let rig = rig();
+        // Negotiate complete snapshots so both local members enter admission.
+        let rig = group_rig();
         for name in ["slow", "fast"] {
-            rig.inner
-                .store
-                .register_agent(RegisterAgentArgs {
-                    display_name: name.into(),
-                    email: None,
-                    project: "test".into(),
-                    role: AgentRole::Assistant,
-                    extra_areas: vec![],
-                    create_area: true,
-                    replace: false,
-                    at: now_at(),
-                    by: "owner".into(),
-                })
-                .unwrap();
+            rig.inner.store.register_agent(group_member(name)).unwrap();
         }
+        let slow = rig._tmp.path().join("broadcast-slow.sock");
+        let _slow_listener = crate::test_isolation::bind_unix_fixture(&slow).unwrap();
+        lock(&rig.inner.routes).upsert_explicit(
+            "slow",
+            VendorRoute::Webhook { socket_path: slow },
+            now_at(),
+        );
         let socket = rig._tmp.path().join("broadcast-fast.sock");
         let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -12604,10 +13702,19 @@ mod tests {
         let mut args = mail("slow", "broadcast");
         args.to = WireAddress::All;
         let (response, _) = rig.inner.handle_local_request(LocalRequest::Send { args });
-        assert!(matches!(response, LocalResponse::Sent { .. }));
+        let LocalResponse::Sent { message, .. } = response else {
+            panic!("broadcast was not accepted");
+        };
+        assert!(lock(&rig.inner.dispatch_queues)["slow"].overflowed);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if listener.accept().is_ok() {
+            if let Ok((stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<WireMessage>(&line).unwrap(), message);
                 break;
             }
             assert!(
@@ -12997,6 +14104,1430 @@ mod tests {
         assert!(saved.get("other-persona").is_none());
     }
 
+    fn group_rig() -> Rig {
+        let mut rig = rig();
+        lock(&rig.inner.peers).clear();
+        (rig.sender, rig.replies) = group_handoff::connect(&rig.inner, "peer-a", 42, &[]);
+        (_, rig.observed) = group_handoff::connect(&rig.inner, "observer", 42, &[]);
+        rig
+    }
+
+    fn group_member(name: &str) -> RegisterAgentArgs {
+        RegisterAgentArgs {
+            display_name: name.into(),
+            email: None,
+            project: "test".into(),
+            role: fl_core::agent::AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: now_at(),
+            by: "test".into(),
+        }
+    }
+
+    #[test]
+    fn group_ack_relays_only_changed_recipients_including_pending_writes() {
+        let rig = rig();
+        let inner = &rig.inner;
+        for name in ["first", "second", "third"] {
+            inner.store.register_agent(group_member(name)).unwrap();
+        }
+        let mut args = mail("first", "changed recipients");
+        args.to = WireAddress::All;
+        args.at = now_at();
+        let (msg, _) = inner.store.send_wire_for_publication(args).unwrap();
+        inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+        rig.observed.try_iter().for_each(drop);
+        let ack = |recipient: &str| {
+            inner.handle_local_request(LocalRequest::Ack {
+                recipient: recipient.into(),
+                message_ids: vec![msg.id.clone()],
+            });
+            inner.drain_awaiting_daemon_messages_inner(false).unwrap();
+            let mut names = rig
+                .observed
+                .try_iter()
+                .map(|frame| {
+                    let PeerFrame::ReceiptUpdate { receipt } = frame else {
+                        panic!("{frame:?}")
+                    };
+                    receipt.recipient_name
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(ack("first"), ["first"]);
+        inner
+            .store
+            .update_wire_receipt(&msg.id, "third", DeliveryStatus::Delivered, true, now_at())
+            .unwrap();
+        assert_eq!(ack("second"), ["second", "third"]);
+        assert!(
+            inner
+                .store
+                .list_wire_receipt_publications()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn queue_group_composer(inner: &Arc<DaemonInner<RedbStore>>) -> WireMessage {
+        inner.store.register_agent(group_member("held")).unwrap();
+        lock(&inner.dispatch_queues).insert(
+            "held".into(),
+            RecipientDispatchQueue {
+                worker_active: true,
+                ..Default::default()
+            },
+        );
+        let mut args = mail("held", "group composer");
+        args.to = WireAddress::All;
+        args.at = now_at();
+        let LocalResponse::Sent { message, .. } =
+            inner.handle_local_request(LocalRequest::Send { args }).0
+        else {
+            panic!()
+        };
+        message
+    }
+
+    fn write_group_claude_session(home: &Path, socket: &Path) {
+        let sessions = ferrohost_claude_route_evidence::sessions_root(home);
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("0.fixture.key"), r#"{"peerToken":"fixture"}"#).unwrap();
+        fs::write(
+            sessions.join("0.json"),
+            serde_json::json!({
+                "name": "held", "nameSource": "user", "sessionId": "group-session",
+                "messagingSocketPath": socket, "status": "idle", "tmux": "Held:@6.%12",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn group_claude_write_failure_cannot_fall_back_to_an_occupied_composer() {
+        let _lock = crate::dispatcher::TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path();
+        let _tmux = crate::dispatcher::occupied_claude_terminal(home, true);
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        write_group_claude_session(home, &socket);
+        lock(&inner.routes).discover_routes(Some(home), now_at());
+        let message = queue_group_composer(inner);
+        Arc::clone(inner).run_recipient_queue("held".into());
+
+        peer.accept().expect("the socket write was attempted");
+        let store = &inner.store;
+        let receipt = &store.list_wire_receipts(&message.id).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 1);
+        let commands = fs::read_to_string(home.join("tmux.out")).unwrap_or_default();
+        assert!(!commands.contains("capture-pane"), "{commands}");
+        assert!(!commands.contains("paste-buffer") && !commands.contains("send-keys"));
+        assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+        assert!(!lock(&inner.composer_occupied_reprobes).contains_key("held"));
+        assert!(peer.accept().is_err());
+    }
+
+    // Neither a socket nor a terminal can receive input on the first call.
+    fn stale_group_claude_route(home: &Path) -> VendorRoute {
+        let key = home.join("stale.key");
+        fs::write(&key, "{}").unwrap();
+        VendorRoute::Claude {
+            pid: 0,
+            session_id: String::new(),
+            socket_path: home.join("stale.sock"),
+            key_path: Some(key),
+        }
+    }
+
+    #[test]
+    fn group_claude_redispatch_after_no_submit_yields_to_concurrent_ack() {
+        for change in [
+            "ack",
+            "registration",
+            "runtime",
+            "sibling",
+            "owner",
+            "decommission",
+            "unavailable_lock",
+            "none",
+        ] {
+            let node = group_rig();
+            let inner = &node.inner;
+            let home = node._tmp.path().to_path_buf();
+            let peer_path = home.join("peer.sock");
+            let peer = crate::test_isolation::bind_unix_fixture(&peer_path).unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let stale = stale_group_claude_route(&home);
+            lock(&inner.routes).upsert("held", stale.clone(), At::from_unix_millis(1));
+            let message = queue_group_composer(inner);
+            // Publish the replacement after selection, then pause at its admission.
+            let (at_retry, retry) = mpsc::channel();
+            let (resume, resumed) = mpsc::channel();
+            let daemon = Arc::clone(inner);
+            *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+                write_group_claude_session(&home, &peer_path);
+                *lock(&daemon.before_direct_route_admission) = Some(Box::new(move || {
+                    at_retry.send(()).unwrap();
+                    resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+            }));
+            let worker = Arc::clone(inner);
+            let worker = std::thread::spawn(move || worker.run_recipient_queue("held".into()));
+            retry.recv_timeout(Duration::from_secs(5)).unwrap();
+            let home = node._tmp.path();
+            if change == "ack" {
+                let request = LocalRequest::Ack {
+                    recipient: "held".into(),
+                    message_ids: vec![message.id.clone()],
+                };
+                assert!(matches!(
+                    inner.handle_local_request(request).0,
+                    LocalResponse::Acked { receipts } if receipts.len() == 1
+                ));
+            } else if change == "registration" || change == "sibling" {
+                let mut routes = RouteTable::default();
+                if change == "registration" {
+                    routes.upsert_explicit(
+                        "held",
+                        VendorRoute::Webhook {
+                            socket_path: home.join("new.sock"),
+                        },
+                        now_at(),
+                    );
+                } else {
+                    routes.upsert_explicit(
+                        "sibling",
+                        VendorRoute::Claude {
+                            pid: 0,
+                            session_id: "other-session".into(),
+                            socket_path: home.join("peer.sock"),
+                            key_path: None,
+                        },
+                        now_at(),
+                    );
+                }
+                routes.save(inner.config.routes_path.as_deref()).unwrap();
+            } else if change == "runtime" {
+                // Even a stopped runtime changes the revision without claiming the route.
+                set_hosted_codex_status(
+                    inner.store.as_ref(),
+                    "held",
+                    "gen-2",
+                    None,
+                    Some("clean_exit"),
+                );
+            } else if change == "owner" {
+                let record = ferrohost_claude_route_evidence::sessions_root(home).join("0.json");
+                fs::remove_file(record).unwrap();
+            } else if change == "decommission" {
+                crate::identity::ensure_decommissioned_session_id(Some(home), "group-session")
+                    .unwrap();
+            } else if change == "unavailable_lock" {
+                let path = crate::identity::decommissioned_sessions_path(Some(home));
+                fs::create_dir_all(path.with_added_extension("lock")).unwrap();
+            }
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+
+            if matches!(change, "decommission" | "unavailable_lock") {
+                assert!(
+                    RouteTable::load(inner.config.routes_path.as_deref())
+                        .get("held")
+                        .is_none()
+                );
+                assert_eq!(lock(&inner.routes).get("held").unwrap().route, stale);
+            }
+            if change == "none" {
+                peer.accept()
+                    .expect("the pending receipt permits one retry");
+            }
+            assert!(
+                matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "unexpected connection to the replacement after {change}"
+            );
+            let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+            let expected = match change {
+                "none" | "ack" => DeliveryStatus::Acked,
+                _ => DeliveryStatus::Pending,
+            };
+            assert_eq!(receipt.status, expected, "{change}");
+            assert_eq!(receipt.attempts, 1);
+        }
+    }
+
+    #[test]
+    fn group_claude_rediscovery_times_out_on_held_decommission_lock() {
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path().to_path_buf();
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        crate::identity::save_decommissioned_session_ids(Some(&home), &BTreeSet::new()).unwrap();
+        let path = crate::identity::decommissioned_sessions_path(Some(&home));
+        let writer =
+            fl_store::private::open_private_lock(&path.with_added_extension("lock")).unwrap();
+        let stale = stale_group_claude_route(&home);
+        lock(&inner.routes).upsert("held", stale.clone(), At::from_unix_millis(1));
+        let message = queue_group_composer(inner);
+
+        // Contend only after discovery has selected the replacement for retry.
+        let (at_retry, retry) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let daemon = Arc::clone(inner);
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&home, &socket);
+            *lock(&daemon.before_direct_route_admission) = Some(Box::new(move || {
+                at_retry.send(()).unwrap();
+                resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+        }));
+        let (done, finished) = mpsc::channel();
+        let worker = Arc::clone(inner);
+        let worker = std::thread::spawn(move || {
+            worker.run_recipient_queue("held".into());
+            done.send(Instant::now()).unwrap();
+        });
+        retry.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.try_lock().unwrap();
+        let start = Instant::now();
+        resume.send(()).unwrap();
+        let end = finished
+            .recv_timeout(REGISTER_ROUTE_DEADLINE + Duration::from_secs(1))
+            .expect("rediscovery must return while the sidecar is still locked");
+        worker.join().unwrap();
+        drop(writer);
+        let elapsed = end.duration_since(start);
+        assert!(
+            elapsed >= REGISTER_ROUTE_DEADLINE,
+            "sidecar contention returned early after {elapsed:?}"
+        );
+
+        assert!(
+            RouteTable::load(inner.config.routes_path.as_deref())
+                .get("held")
+                .is_none()
+        );
+        assert_eq!(lock(&inner.routes).get("held").unwrap().route, stale);
+        assert!(matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 1);
+    }
+
+    #[test]
+    fn group_claude_rediscovery_fences_decommission_through_recheck() {
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path();
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        crate::identity::save_decommissioned_session_ids(Some(home), &BTreeSet::new()).unwrap();
+        let path = crate::identity::decommissioned_sessions_path(Some(home));
+        let writer =
+            fl_store::private::open_private_lock(&path.with_added_extension("lock")).unwrap();
+        lock(&inner.routes).upsert(
+            "held",
+            stale_group_claude_route(home),
+            At::from_unix_millis(1),
+        );
+        let message = queue_group_composer(inner);
+        let fixture = home.to_path_buf();
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&fixture, &socket);
+        }));
+        let (ready, paused) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let worker = Arc::clone(inner);
+        let worker = std::thread::spawn(move || {
+            GROUP_REDISCOVERY_PAUSE.set(Some((ready, resumed)));
+            worker.run_recipient_queue("held".into());
+        });
+
+        // Probe the writer lock after the read and again just after the Store
+        // recheck. Neither probe relies on the timing of a blocked writer.
+        for published in [false, true] {
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            let saved = RouteTable::load(inner.config.routes_path.as_deref());
+            assert_eq!(saved.get("held").is_some(), published);
+            assert!(matches!(
+                writer.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            assert!(matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            resume.send(()).unwrap();
+        }
+        worker.join().unwrap();
+        writer.try_lock().unwrap();
+        peer.accept().expect("the admitted retry reached the peer");
+        let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Acked);
+        assert_eq!(receipt.attempts, 1);
+    }
+
+    #[test]
+    fn group_claude_rediscovery_rejects_same_scan_socket_sibling() {
+        check_group_claude_scan(500, Some("other-session"), false);
+    }
+
+    #[test]
+    fn group_claude_rediscovery_rejects_same_scan_session_sibling() {
+        check_group_claude_scan(500, Some("group-session"), false);
+    }
+
+    #[test]
+    fn group_claude_rediscovery_uses_scan_time_when_enqueue_ties_incumbent() {
+        check_group_claude_scan(1000, None, true);
+        // A real tie at observation time still belongs to the incumbent.
+        check_group_claude_scan(2000, None, false);
+    }
+
+    fn check_group_claude_scan(
+        incumbent_ms: u64,
+        sibling: Option<&'static str>,
+        expect_retry: bool,
+    ) {
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path().to_path_buf();
+        let socket = home.join("peer.sock");
+        let peer = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let stale = stale_group_claude_route(&home);
+        lock(&inner.routes).upsert("held", stale.clone(), At::from_unix_millis(incumbent_ms));
+        CLOCK_MS.set(Some(1000));
+        let message = queue_group_composer(inner);
+        assert_eq!(
+            lock(&inner.dispatch_queues)["held"].pending[0].enqueued_at,
+            now_at()
+        );
+        let daemon = Arc::clone(inner);
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&home, &socket);
+            if let Some(id) = sibling {
+                let sibling_socket = if id == "group-session" {
+                    home.join("other.sock")
+                } else {
+                    socket
+                };
+                fs::write(
+                    ferrohost_claude_route_evidence::sessions_root(&home).join("42.json"),
+                    serde_json::json!({
+                        "name": "sibling", "nameSource": "user", "sessionId": id,
+                        "messagingSocketPath": sibling_socket, "status": "idle",
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            CLOCK_MS.set(Some(2000));
+            *lock(&daemon.before_direct_route_admission) = Some(Box::new(|| {
+                CLOCK_MS.set(Some(3000));
+            }));
+        }));
+        Arc::clone(inner).run_recipient_queue("held".into());
+        CLOCK_MS.take();
+        let receipt = &inner.store.list_wire_receipts(&message.id).unwrap()[0];
+        let saved = RouteTable::load(inner.config.routes_path.as_deref());
+        let live = lock(&inner.routes);
+        if expect_retry {
+            peer.accept().expect("the later scan permits one retry");
+            let entry = saved.get("held").unwrap();
+            assert_eq!(
+                entry.identity_evidence_at(),
+                Some(&At::from_unix_millis(2000))
+            );
+            assert_eq!(live.get("held"), Some(entry));
+            assert_eq!(receipt.status, DeliveryStatus::Acked);
+        } else {
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(live.get("held").unwrap().route, stale);
+            assert!(saved.get("held").is_none());
+            assert!(live.get("sibling").is_none() && saved.get("sibling").is_none());
+        }
+        assert_eq!(receipt.attempts, 1);
+        assert!(matches!(peer.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn group_claude_rediscovered_zero_key_hold_retries_after_proven_no_submit() {
+        let _lock = crate::dispatcher::TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let node = group_rig();
+        let inner = &node.inner;
+        let home = node._tmp.path();
+        let _tmux = crate::dispatcher::occupied_claude_terminal(home, false);
+        // A bound socket with no listener proves that the first route received nothing.
+        let stale = home.join("stale.sock");
+        let socket =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&socket2::SockAddr::unix(&stale).unwrap())
+            .unwrap();
+        let _fixture = crate::test_isolation::register_unix_socket(&stale).unwrap();
+        lock(&inner.routes).upsert(
+            "held",
+            VendorRoute::Webhook { socket_path: stale },
+            At::from_unix_millis(1),
+        );
+        let message = queue_group_composer(inner);
+        let peer_path = home.join("peer.sock");
+        let home = home.to_path_buf();
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            write_group_claude_session(&home, &home.join("peer.sock"));
+        }));
+        Arc::clone(inner).run_recipient_queue("held".into());
+
+        let row = &inner.diagnostics_snapshot().records[0];
+        assert_eq!(row.route_dispatch_calls, 2);
+        assert!(row.failure_stages.starts_with(&[
+            FailureStage::TransportError,
+            FailureStage::ComposerOccupiedByNonWireInput,
+        ]));
+        let commands = fs::read_to_string(node._tmp.path().join("tmux.out")).unwrap();
+        assert!(commands.contains("capture-pane"), "{commands}");
+        assert!(!commands.contains("paste-buffer") && !commands.contains("send-keys"));
+        let store = &inner.store;
+        let receipt = || store.list_wire_receipts(&message.id).unwrap().remove(0);
+        let held = receipt();
+        assert!(held.is_unattempted());
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0].message_id, message.id);
+        assert!(admissions[0].group.as_ref().unwrap().matches(&held));
+        let peer = crate::test_isolation::bind_unix_fixture(&peer_path).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        *lock(&inner.composer_probe_hook) = Some(Box::new(|_, _| Some(true)));
+        inner.poll_composer_occupied_holds(At::from_unix_millis(now_at().unix_millis() + 60_000));
+        wait_on_recovery(|| Arc::strong_count(inner) == 1);
+        peer.accept().expect("the clear composer allowed one retry");
+        assert!(peer.accept().is_err());
+        let delivered = receipt();
+        assert_eq!(delivered.status, DeliveryStatus::Acked);
+        assert_eq!(delivered.attempts, 1);
+    }
+
+    #[test]
+    fn group_composer_retry_requires_proven_zero_keys() {
+        for (hold, retry) in [
+            (
+                "composer_occupied_by_non_wire_input: holding delivery without sending keys",
+                true,
+            ),
+            (
+                "composer_occupied_by_non_wire_input: composer holds input after paste",
+                false,
+            ),
+        ] {
+            let node = group_rig();
+            let inner = &node.inner;
+            let socket = node._tmp.path().join("composer.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            lock(&inner.routes).upsert_explicit(
+                "held",
+                VendorRoute::Webhook {
+                    socket_path: socket,
+                },
+                now_at(),
+            );
+            let message = queue_group_composer(inner);
+            with_transport(Err(hold.into()), || {
+                Arc::clone(inner).run_recipient_queue("held".into());
+                assert_eq!(TRANSPORT_CALLS.with(Cell::get), 1);
+            });
+            *lock(&inner.composer_probe_hook) = Some(Box::new(|_, _| Some(true)));
+            inner.poll_composer_occupied_holds(At::from_unix_millis(
+                now_at().unix_millis() + 60_000,
+            ));
+            wait_on_recovery(|| Arc::strong_count(inner) == 1);
+            assert_eq!(listener.accept().is_ok(), retry);
+            assert!(listener.accept().is_err());
+            let receipt = inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .remove(0);
+            assert_eq!(receipt.attempts, 1);
+            assert_eq!(receipt.status == DeliveryStatus::Acked, retry);
+        }
+    }
+
+    #[test]
+    fn group_deferred_admission_declines_stale_hosted_generation() {
+        let node = group_rig();
+        let inner = &node.inner;
+        inner.store.register_agent(group_member("held")).unwrap();
+        lock(&inner.routes).upsert_explicit_with_meta(
+            "held",
+            VendorRoute::Codex {
+                thread_id: "old".into(),
+                cwd: None,
+            },
+            now_at(),
+            Some("codex:held".into()),
+            Some("gen-1".into()),
+            true,
+        );
+        lock(&inner.routes)
+            .save(inner.config.routes_path.as_deref())
+            .unwrap();
+        set_hosted_codex_assistant(inner.store.as_ref(), "held", "gen-2", Some("new"));
+        let mut args = mail("held", "stale generation");
+        args.to = WireAddress::All;
+        args.at = now_at();
+        let (msg, rows) = inner.store.send_wire_awaiting_daemon(args).unwrap();
+        let local = inner
+            .publish_group(
+                &msg,
+                &rows,
+                Some(&WireGroupAdmission::pending(
+                    &msg,
+                    &rows,
+                    WireGroupStage::Daemon,
+                )),
+            )
+            .unwrap();
+        assert_eq!(local, rows);
+        let mut attempt = DirectDispatchAttempt::new(DirectDispatch::Existing);
+        attempt.guard_retry = Some(QueueGuardRetry {
+            head: rows[0].clone(),
+            route: lock(&inner.routes).get("held").unwrap().clone(),
+            runtime: (inner.hosted_codex_delivery_lookup)(inner.store.as_ref(), "held")
+                .unwrap()
+                .1,
+        });
+        let mut report = DispatchReport {
+            required_receipt_id: Some(rows[0].recipient_id.clone()),
+            ..Default::default()
+        };
+        with_transport(Ok(()), || {
+            inner
+                .dispatch_and_refresh_route(&msg, "held", now_at(), &attempt, &mut report)
+                .unwrap();
+            assert_eq!(TRANSPORT_CALLS.with(Cell::get), 0);
+        });
+        assert_eq!(report.queue_guard_deferred.as_ref(), Some(&rows[0]));
+        assert!(
+            inner.store.list_wire_delivery_admissions().unwrap()[0]
+                .group
+                .as_ref()
+                .unwrap()
+                .matches(&rows[0])
+        );
+    }
+
+    #[test]
+    fn group_conflicting_local_and_peer_routes_are_history_only() {
+        let node = group_rig();
+        let inner = &node.inner;
+        inner.store.register_agent(group_member("shared")).unwrap();
+        let socket = node._tmp.path().join("shared.sock");
+        let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        lock(&inner.routes).upsert_explicit(
+            "shared",
+            VendorRoute::Webhook {
+                socket_path: socket,
+            },
+            now_at(),
+        );
+        let mut args = mail("shared", "conflicting routes");
+        args.to = WireAddress::All;
+        args.at = now_at();
+        for peer in lock(&inner.peers).values_mut() {
+            peer.group_routes = Some(BTreeSet::new());
+        }
+        inner
+            .process_incoming_peer_frame(
+                node.sender,
+                PeerFrame::GroupRoutes {
+                    names: BTreeSet::from(["shared".into()]),
+                },
+            )
+            .unwrap();
+        let LocalResponse::Sent { message, receipts } =
+            inner.handle_local_request(LocalRequest::Send { args }).0
+        else {
+            panic!()
+        };
+        wait_on_recovery(|| Arc::strong_count(inner) == 1);
+        assert!(listener.accept().is_err());
+        assert_eq!(
+            inner.store.list_wire_receipts(&message.id).unwrap(),
+            receipts
+        );
+        assert!(
+            inner
+                .store
+                .list_wire_delivery_admissions()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn group_ambiguous_routes_keep_history_and_prior_local_reservations() {
+        for (second_label, advert) in [
+            ("other", Some(true)),
+            ("owner", Some(false)),
+            ("other", None),
+            ("owner", None),
+        ] {
+            let origin = rig();
+            let inner = &origin.inner;
+            lock(&inner.peers).clear();
+            for name in ["shared", "local"] {
+                inner.store.register_agent(group_member(name)).unwrap();
+            }
+            let mut args = mail("shared", "ambiguous route");
+            args.to = WireAddress::All;
+            args.at = now_at();
+            let (message, _) = inner
+                .store
+                .send_wire_from_hub(
+                    args,
+                    &fl_core::ferrowire::WireHubDelivery::Group(BTreeSet::from(["local".into()])),
+                )
+                .unwrap();
+            let rows = inner.store.list_wire_receipts(&message.id).unwrap();
+            assert!(
+                rows.iter()
+                    .any(|r| r.recipient_name == "local" && r.attempts == 1)
+            );
+            let mut links = Vec::new();
+            for (label, advert) in [("owner", Some(true)), (second_label, advert)] {
+                let (id, rx) = group_handoff::connect(inner, label, 1, &[]);
+                if let Some(owns) = advert {
+                    let mut names = BTreeSet::from(["local".to_owned()]);
+                    if owns {
+                        names.insert("shared".to_owned());
+                    }
+                    inner
+                        .process_incoming_peer_frame(id, PeerFrame::GroupRoutes { names })
+                        .unwrap();
+                } else {
+                    lock(&inner.peers).get_mut(&id).unwrap().group_routes = None;
+                }
+                links.push(rx);
+            }
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            let frames = links
+                .iter()
+                .flat_map(|rx| rx.try_iter())
+                .collect::<Vec<_>>();
+            assert_eq!(frames.len(), if second_label == "owner" { 1 } else { 2 });
+            assert!(frames.iter().all(|frame| matches!(frame, PeerFrame::Publish { receipts, .. } if receipts == &rows)), "{frames:?}");
+            assert!(
+                inner
+                    .store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(inner.store.list_wire_receipts(&message.id).unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn group_star_routes_each_recipient_once_after_parallel_history() {
+        let origin = rig();
+        let left = group_rig();
+        let right = group_rig();
+        lock(&origin.inner.peers).clear();
+        let mut links = Vec::new();
+        for (node, name, label) in [(&left, "alice", "a"), (&right, "zoe", "z")] {
+            origin
+                .inner
+                .store
+                .register_agent(group_member(name))
+                .unwrap();
+            let local_id = node
+                .inner
+                .store
+                .register_agent(group_member(name))
+                .unwrap()
+                .id;
+            let socket = node._tmp.path().join("star.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(
+                node.inner
+                    .handle_local_request(LocalRequest::register(
+                        name,
+                        VendorRoute::Webhook {
+                            socket_path: socket
+                        },
+                        true
+                    ))
+                    .0,
+                LocalResponse::RouteRegistered
+            ));
+            group_handoff::advertise(&node.inner, node.sender);
+            let connect = || {
+                let (id, rx) = group_handoff::connect(&origin.inner, label, 1, &[]);
+                origin
+                    .inner
+                    .process_incoming_peer_frame(id, node.inner.group_routes_frame())
+                    .unwrap();
+                rx
+            };
+            links.push((node, name, local_id, listener, connect(), connect()));
+        }
+        let mut args = mail("alice", "star");
+        args.to = WireAddress::All;
+        args.at = now_at();
+        let LocalResponse::Sent { message, receipts } = origin
+            .inner
+            .handle_local_request(LocalRequest::Send { args })
+            .0
+        else {
+            panic!()
+        };
+        for (node, name, local_id, listener, first, second) in links {
+            assert!(receipts.iter().all(|r| &r.recipient_id != local_id.iri()));
+            let frames: Vec<_> = first.try_iter().chain(second.try_iter()).collect();
+            let [offer] = frames.as_slice() else {
+                panic!("expected one frame per node: {frames:?}")
+            };
+            // A parallel connection can complete catch-up before the live frame.
+            node.inner
+                .process_incoming_peer_frame(
+                    node.sender,
+                    PeerFrame::SyncBatch {
+                        messages: vec![message.clone()],
+                        receipts: receipts.clone(),
+                        registry_events: vec![],
+                        direct_delivery_proofs: None,
+                    },
+                )
+                .unwrap();
+            assert!(listener.accept().is_err());
+            for _ in 0..2 {
+                node.inner
+                    .process_incoming_peer_frame(node.sender, offer.clone())
+                    .unwrap();
+                wait_on_recovery(|| Arc::strong_count(&node.inner) == 1);
+            }
+            assert_eq!(
+                node.replies
+                    .try_iter()
+                    .filter(|frame| matches!(frame,
+                PeerFrame::GroupAccepted { message_id } if *message_id == message.id))
+                    .count(),
+                2
+            );
+            let rows = node.inner.store.list_wire_receipts(&message.id).unwrap();
+            assert_eq!(rows.len(), receipts.len());
+            for row in rows {
+                assert!(receipts.iter().any(|r| r.recipient_id == row.recipient_id));
+                assert_eq!(row.attempts, u32::from(row.recipient_name == name));
+            }
+            assert!(listener.accept().is_ok());
+            assert!(listener.accept().is_err());
+        }
+    }
+
+    #[test]
+    fn group_offer_reservations_survive_restart_and_exclude_later_receipts() {
+        use fl_core::ferrowire::WireHubDelivery;
+        use fl_store::{BackendKind, StoreOptions, open_store_with};
+
+        for backend in [BackendKind::Ferro, BackendKind::Redb] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join(match backend {
+                BackendKind::Ferro => "mail.fls",
+                BackendKind::Redb => "mail.redb",
+            });
+            let open = || {
+                Arc::new(
+                    open_store_with(
+                        &path,
+                        &StoreOptions {
+                            backend: Some(backend),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                )
+            };
+            let store = open();
+            let agent = store.register_agent(group_member("exact")).unwrap();
+            let mut args = mail("exact", "before restart");
+            args.to = fl_core::ferrowire::WireAddress::AgentId(agent.id.clone());
+            args.at = now_at();
+            assert!(
+                store
+                    .send_wire_from_hub_checked(
+                        args.clone(),
+                        &WireHubDelivery::Peer,
+                        Some(agent.id.as_str())
+                    )
+                    .is_err()
+            );
+            assert!(store.list_wire_publications().unwrap().is_empty());
+            args.to = WireAddress::All;
+            let (message, rows) = store
+                .send_wire_from_hub(args.clone(), &WireHubDelivery::Group(BTreeSet::new()))
+                .unwrap();
+            let (queued, local) = store.send_wire_awaiting_daemon(args).unwrap();
+            let original = store
+                .list_wire_delivery_admissions()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.message_id == queued.id)
+                .unwrap()
+                .group
+                .unwrap();
+            let reserved = WireGroupAdmission {
+                stage: WireGroupStage::Local,
+                ..original.clone()
+            };
+            assert!(
+                store
+                    .change_wire_group_admission(
+                        &queued.id,
+                        WireGroupChange::Reserve {
+                            expected: Some(&original),
+                            local: &reserved,
+                        }
+                    )
+                    .unwrap()
+            );
+            let mut later = rows[0].clone();
+            later.recipient_id = fl_core::ids::seq_iri(78);
+            later.recipient_name = "other".into();
+            store.import_wire_batch(&[], &[later.clone()]).unwrap();
+            drop(store);
+
+            let inner = rig_inner(&tmp, open(), hosted_reference::<AnyStore>, |_, _, _| {});
+            let (peer, rx) = group_handoff::connect(&inner, "remote", 1, &[]);
+            inner
+                .process_incoming_peer_frame(
+                    peer,
+                    PeerFrame::GroupRoutes {
+                        names: BTreeSet::from(["exact".into()]),
+                    },
+                )
+                .unwrap();
+            let item = WireInboxItem {
+                message: queued.clone(),
+                receipt: local[0].clone(),
+            };
+            let can_release = |item: &WireInboxItem| {
+                inner
+                    .fence_reschedule_authorization(
+                        item,
+                        &inner
+                            .fence_guarded_messages(std::slice::from_ref(item))
+                            .unwrap(),
+                        &BTreeSet::new(),
+                        true,
+                        None,
+                    )
+                    .is_some()
+            };
+            assert!(can_release(&item));
+            let mut wrong = item.clone();
+            wrong.receipt.recipient_id = later.recipient_id.clone();
+            assert!(!can_release(&wrong));
+            let claim = || {
+                inner
+                    .store
+                    .change_wire_group_admission(
+                        &queued.id,
+                        WireGroupChange::Claim(&item.receipt, None),
+                    )
+                    .unwrap()
+            };
+            assert!(claim());
+            assert!(!claim());
+            assert!(!can_release(&item));
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            let offer = rx.try_recv().unwrap();
+            let PeerFrame::GroupOffer {
+                recipients,
+                receipts,
+                ..
+            } = &offer
+            else {
+                panic!("{offer:?}")
+            };
+            assert_eq!(recipients, &BTreeSet::from([rows[0].recipient_id.clone()]));
+            assert!(receipts.contains(&later));
+            assert!(rx.try_recv().is_err());
+            // Lose the volatile enqueue. A new daemon must replay to the same
+            // owner even if another node now also advertises this route.
+            drop(inner);
+            let inner = rig_inner(&tmp, open(), hosted_reference::<AnyStore>, |_, _, _| {});
+            let (id, other) = group_handoff::connect(&inner, "earlier", 1, &[]);
+            let routes = PeerFrame::GroupRoutes {
+                names: BTreeSet::from(["exact".into()]),
+            };
+            inner
+                .process_incoming_peer_frame(id, routes.clone())
+                .unwrap();
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            assert!(other.try_recv().is_err());
+            let (peer, rx) = group_handoff::connect(&inner, "remote", 2, &[]);
+            inner
+                .process_incoming_peer_frame(
+                    peer,
+                    PeerFrame::GroupRoutes {
+                        names: BTreeSet::new(),
+                    },
+                )
+                .unwrap();
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            assert!(
+                rx.try_recv().is_err(),
+                "owner has not yet restored the route"
+            );
+            inner.process_incoming_peer_frame(peer, routes).unwrap();
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), offer);
+            inner
+                .process_incoming_peer_frame(
+                    peer,
+                    PeerFrame::GroupAccepted {
+                        message_id: message.id.clone(),
+                    },
+                )
+                .unwrap();
+            assert!(
+                inner
+                    .store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Lose the receiver after claim, before any receipt result. The
+            // replay still sees Pending(0), but the durable claim must win.
+            let dest = tmp.path().join("receiver");
+            let receiver = || {
+                rig_inner(
+                    &tmp,
+                    Arc::new(
+                        open_store_with(
+                            &dest,
+                            &StoreOptions {
+                                backend: Some(backend),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap(),
+                    ),
+                    hosted_reference::<AnyStore>,
+                    |_, _, _| {},
+                )
+            };
+            let receive = |inner: &Arc<DaemonInner<AnyStore>>| {
+                lock(&inner.routes).upsert_explicit(
+                    "exact",
+                    VendorRoute::Webhook {
+                        socket_path: tmp.path().join("exact.sock"),
+                    },
+                    now_at(),
+                );
+                lock(&inner.dispatch_queues)
+                    .entry("exact".into())
+                    .or_default()
+                    .worker_active = true;
+                let (id, rx) = group_handoff::connect(inner, "source", 1, &[]);
+                inner
+                    .process_incoming_peer_frame(id, offer.clone())
+                    .unwrap();
+                assert!(matches!(rx.try_recv(), Ok(PeerFrame::GroupAccepted { .. })));
+            };
+            let dest_inner = receiver();
+            receive(&dest_inner);
+            drop(dest_inner);
+            let dest_inner = receiver();
+            assert!(
+                dest_inner
+                    .store
+                    .change_wire_group_admission(
+                        &message.id,
+                        WireGroupChange::Claim(&rows[0], None)
+                    )
+                    .unwrap()
+            );
+            drop(dest_inner);
+            let dest_inner = receiver();
+            receive(&dest_inner);
+            assert!(
+                !dest_inner
+                    .store
+                    .change_wire_group_admission(
+                        &message.id,
+                        WireGroupChange::Claim(&rows[0], None)
+                    )
+                    .unwrap()
+            );
+            assert!(
+                lock(&dest_inner.dispatch_queues)["exact"]
+                    .pending
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn group_offer_has_one_owner_before_the_first_worker_can_submit() {
+        let origin = group_rig();
+        let relay = group_rig();
+        let downstream = rig();
+        let listener =
+            crate::test_isolation::bind_unix_fixture(origin._tmp.path().join("shared.sock"))
+                .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        for node in [&relay, &downstream] {
+            assert!(matches!(
+                node.inner
+                    .handle_local_request(LocalRequest::register(
+                        "shared",
+                        VendorRoute::Webhook {
+                            socket_path: origin._tmp.path().join("shared.sock")
+                        },
+                        true,
+                    ))
+                    .0,
+                LocalResponse::RouteRegistered
+            ));
+        }
+        origin
+            .inner
+            .store
+            .register_agent(group_member("shared"))
+            .unwrap();
+        let mut args = mail("shared", "one live offer");
+        args.to = WireAddress::All;
+        args.at = now_at();
+        group_handoff::advertise(&relay.inner, relay.sender);
+        let (id, second) = group_handoff::connect(&origin.inner, "z-node", 1, &[]);
+        origin
+            .inner
+            .process_incoming_peer_frame(id, relay.inner.group_routes_frame())
+            .unwrap();
+        let LocalResponse::Sent { message, .. } = origin
+            .inner
+            .handle_local_request(LocalRequest::Send { args })
+            .0
+        else {
+            panic!("group send failed")
+        };
+        let offer = second.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Block the relay before transport. Forward its publication to the
+        // overlapping node while every receipt is still Pending(0).
+        let gate = lock(&relay.inner.dispatch_queues);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                relay
+                    .inner
+                    .process_incoming_peer_frame(relay.sender, offer)
+                    .unwrap()
+            });
+            let frame = relay.observed.recv_timeout(Duration::from_secs(2)).unwrap();
+            downstream
+                .inner
+                .process_incoming_peer_frame(downstream.sender, frame)
+                .unwrap();
+            wait_on_recovery(|| Arc::strong_count(&downstream.inner) == 1);
+            drop(gate);
+        });
+        wait_on_recovery(|| Arc::strong_count(&relay.inner) == 1);
+        assert!(listener.accept().is_ok());
+        assert_eq!(
+            listener.accept().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(
+            matches!(origin.observed.try_recv(), Ok(PeerFrame::Publish { receipts, .. })
+            if receipts.len() == 1 && receipts[0].recipient_name == "shared")
+        );
+        assert!(origin.observed.try_recv().is_err());
+        assert_eq!(
+            relay.inner.store.list_wire_receipts(&message.id).unwrap()[0].attempts,
+            1
+        );
+        for frame in relay.observed.try_iter() {
+            downstream
+                .inner
+                .process_incoming_peer_frame(downstream.sender, frame)
+                .unwrap();
+        }
+        assert_eq!(
+            downstream
+                .inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap(),
+            relay.inner.store.list_wire_receipts(&message.id).unwrap()
+        );
+    }
+
+    #[test]
+    fn group_history_cannot_gain_delivery_on_fence_release() {
+        let node = rig();
+        node.inner
+            .store
+            .register_agent(group_member("local"))
+            .unwrap();
+        let mut args = mail("local", "historic group");
+        args.to = WireAddress::All;
+        node.source.register_agent(group_member("local")).unwrap();
+        let (message, receipts) = node.source.send_wire(args).unwrap();
+        node.inner
+            .process_incoming_peer_frame(
+                node.sender,
+                PeerFrame::SyncBatch {
+                    messages: vec![message],
+                    receipts: vec![],
+                    registry_events: vec![],
+                    direct_delivery_proofs: Some(vec![]),
+                },
+            )
+            .unwrap();
+        assert!(
+            node.inner
+                .store
+                .list_wire_receipts(&receipts[0].message_id)
+                .unwrap()
+                .is_empty()
+        );
+        node.inner
+            .process_incoming_peer_frame(
+                node.sender,
+                PeerFrame::ReceiptUpdate {
+                    receipt: receipts[0].clone(),
+                },
+            )
+            .unwrap();
+        let rows = node
+            .inner
+            .store
+            .list_wire_inbox(&WireFilter {
+                recipient: Some("local".into()),
+                unread_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            node.inner
+                .fence_reschedule_authorization(
+                    &rows[0],
+                    &node.inner.fence_guarded_messages(&rows).unwrap(),
+                    &BTreeSet::new(),
+                    true,
+                    None
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn relay_forwards_committed_attempts_once_even_when_pending() {
+        let relay = rig();
+        let downstream = rig();
+        let (message, initial) = relay.source.send_wire(mail("ada", "uncertain")).unwrap();
+        for node in [&relay, &downstream] {
+            node.inner
+                .store
+                .import_wire_batch(std::slice::from_ref(&message), &initial)
+                .unwrap();
+        }
+        let mut incoming = initial[0].clone();
+        incoming.attempts = 1;
+        incoming.updated_at = At::from_unix_millis(1);
+        for _ in 0..2 {
+            relay
+                .inner
+                .process_incoming_peer_frame(
+                    relay.sender,
+                    PeerFrame::ReceiptUpdate {
+                        receipt: incoming.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        let committed = relay.inner.store.list_wire_receipts(&message.id).unwrap();
+        assert_eq!(committed[0].attempts, 1);
+        assert_ne!(incoming, committed[0]);
+        let frames: Vec<_> = relay.observed.try_iter().collect();
+        assert_eq!(
+            frames,
+            [PeerFrame::ReceiptUpdate {
+                receipt: committed[0].clone()
+            }]
+        );
+        for frame in frames {
+            downstream
+                .inner
+                .process_incoming_peer_frame(downstream.sender, frame)
+                .unwrap();
+        }
+        assert_eq!(
+            downstream
+                .inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap(),
+            committed
+        );
+    }
+
+    #[test]
+    fn daemon_ack_retires_only_the_revision_it_announced() {
+        for read in [false, true] {
+            let rig = rig();
+            let (message, _) = rig
+                .inner
+                .store
+                .send_wire_for_publication(mail("ada", "ack"))
+                .unwrap();
+            rig.inner
+                .drain_awaiting_daemon_messages_inner(true)
+                .unwrap();
+            assert!(matches!(
+                rig.observed.try_recv(),
+                Ok(PeerFrame::Publish { .. })
+            ));
+            let (_, events) = rig.inner.handle_local_request(LocalRequest::Subscribe {
+                recipient: Some("ada".into()),
+                correlation_id: None,
+            });
+            let events = events.unwrap();
+            let request = if read {
+                LocalRequest::Read {
+                    filter: WireFilter {
+                        recipient: Some("ada".into()),
+                        ..Default::default()
+                    },
+                    ack: true,
+                }
+            } else {
+                LocalRequest::Ack {
+                    recipient: "ada".into(),
+                    message_ids: vec![message.id],
+                }
+            };
+            rig.inner.handle_local_request(request);
+            assert!(matches!(
+                rig.observed.try_recv(),
+                Ok(PeerFrame::ReceiptUpdate { .. })
+            ));
+            rig.inner
+                .drain_awaiting_daemon_messages_inner(true)
+                .unwrap();
+            assert!(rig.observed.try_recv().is_err());
+            assert!(matches!(events.try_recv(), Ok(LocalEvent::Receipt { .. })));
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn overlapping_all_routes_hold_uncertain_mail_but_dispatch_the_other_recipient() {
+        let rig = group_rig();
+        let mut args = mail("shared", "group evidence");
+        args.to = WireAddress::All;
+        let mut receipts = Vec::new();
+        let mut sockets = Vec::new();
+        for persona in ["shared", "remote"] {
+            let socket = rig._tmp.path().join(format!("{persona}.sock"));
+            let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            sockets.push(listener);
+            assert!(matches!(
+                rig.inner
+                    .handle_local_request(LocalRequest::register(
+                        persona,
+                        VendorRoute::Webhook {
+                            socket_path: socket
+                        },
+                        true
+                    ))
+                    .0,
+                LocalResponse::RouteRegistered
+            ));
+            rig.source
+                .register_agent(RegisterAgentArgs {
+                    display_name: persona.into(),
+                    email: None,
+                    project: "test".into(),
+                    role: fl_core::agent::AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: now_at(),
+                    by: "test".into(),
+                })
+                .unwrap();
+        }
+        let (history, historical) = rig.source.send_wire(args.clone()).unwrap();
+        rig.inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::SyncBatch {
+                    messages: vec![history],
+                    receipts: historical,
+                    registry_events: vec![],
+                    direct_delivery_proofs: Some(vec![]),
+                },
+            )
+            .unwrap();
+        wait_on_recovery(|| Arc::strong_count(&rig.inner) == 1);
+        for socket in &sockets {
+            assert_eq!(
+                socket.accept().err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        let (message, initial) = rig.source.send_wire(args).unwrap();
+        for mut receipt in initial {
+            if receipt.recipient_name == "shared" {
+                receipt.attempts = 1;
+            }
+            receipts.push(receipt);
+        }
+        group_handoff::advertise(&rig.inner, rig.sender);
+        rig.inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::GroupOffer {
+                    message: message.clone(),
+                    recipients: receipts.iter().map(|r| r.recipient_id.clone()).collect(),
+                    receipts,
+                },
+            )
+            .unwrap();
+        wait_on_recovery(|| Arc::strong_count(&rig.inner) == 1);
+        assert!(sockets[1].accept().is_ok());
+        assert_eq!(
+            sockets[0].accept().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let committed = rig.inner.store.list_wire_receipts(&message.id).unwrap();
+        assert!(committed.iter().any(|r| r.recipient_name == "shared"
+            && r.attempts == 1
+            && r.status == DeliveryStatus::Pending));
+    }
+
     #[test]
     fn hosted_codex_peer_admission_marks_only_new_unattempted_direct_mail() {
         let rig = rig();
@@ -13011,6 +15542,7 @@ mod tests {
         args.at = now_at();
         let (message, receipts) = rig.source.send_wire(args.clone()).unwrap();
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 receipts[0].clone(),
@@ -13048,6 +15580,7 @@ mod tests {
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: attempted,
                     receipts,
                     direct_delivery_proof: None,
@@ -13219,7 +15752,7 @@ mod tests {
                     remote_last_rcpt_seq: 0,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                None,
             )
             .unwrap();
         let incoming = |json: serde_json::Value| {
@@ -13715,6 +16248,7 @@ mod tests {
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: peer.clone(),
                     direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                         receipts[0].clone(),
@@ -13797,6 +16331,7 @@ mod tests {
             .unwrap();
         assert_ne!(receipts[0].recipient_id, agent.id.0);
         let frame = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 receipts[0].clone(),
@@ -13893,6 +16428,7 @@ mod tests {
         let (message, receipts) = rig.source.send_wire_awaiting_daemon(args).unwrap();
         assert_eq!(receipts[0].recipient_id, agent.id.0);
         let frame = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 receipts[0].clone(),
@@ -14117,6 +16653,7 @@ mod tests {
                 .process_incoming_peer_frame(
                     rig.sender,
                     PeerFrame::Publish {
+                        group_offer: false,
                         message: historical.clone(),
                         receipts,
                         direct_delivery_proof: None,
@@ -14385,6 +16922,184 @@ mod tests {
             drain.join().unwrap();
             assert!(lock(&inner.awaiting_daemon_state).contains_key(&message.id));
         });
+    }
+
+    #[test]
+    fn inline_publication_survives_restart_and_is_independent_of_delivery_claims() {
+        use fl_store::{BackendKind, StoreOptions, open_store_with};
+        for backend in [BackendKind::Ferro, BackendKind::Redb] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join(match backend {
+                BackendKind::Ferro => "mail.fls",
+                BackendKind::Redb => "mail.redb",
+            });
+            let open = || {
+                Arc::new(
+                    open_store_with(
+                        &path,
+                        &StoreOptions {
+                            backend: Some(backend),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                )
+            };
+            let store = open();
+            let accept = |to| {
+                let mut args = mail(to, "before daemon publication");
+                args.at = now_at();
+                use fl_core::ferrowire::WireHubDelivery;
+                let delivery = match to {
+                    "remote" => WireHubDelivery::Peer,
+                    "hosted" => WireHubDelivery::Hosted,
+                    _ => WireHubDelivery::Inline,
+                };
+                store.send_wire_from_hub(args, &delivery).unwrap()
+            };
+            let (remote, pending) = accept("remote");
+            assert!(!store.claim_wire_delivery(&pending[0]).unwrap());
+            let (hosted, deferred) = accept("hosted");
+            assert!(
+                store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.message_id == hosted.id
+                        && row.hosted.as_ref().unwrap().allow_external)
+            );
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &hosted.id,
+                    &deferred[0].recipient_id,
+                    DeliveryStatus::Acked,
+                    false,
+                    now_at(),
+                )
+                .unwrap();
+            let (uncertain, claimed) = accept("local");
+            assert!(store.claim_wire_delivery(&claimed[0]).unwrap());
+            let (queued, accepted) = accept("queued");
+            assert!(store.claim_wire_delivery(&accepted[0]).unwrap());
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &queued.id,
+                    &accepted[0].recipient_id,
+                    DeliveryStatus::Delivered,
+                    true,
+                    now_at(),
+                )
+                .unwrap();
+            drop(store);
+
+            let inner = rig_inner(
+                &tmp,
+                open(),
+                hosted_reference::<AnyStore>,
+                crate::hosted_recovery_notice::attach_to_local_inbox,
+            );
+            let (tx, frames) = mpsc::channel();
+            inner.register_peer("online".into(), tx, Default::default());
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            inner.drain_awaiting_daemon_messages_inner(false).unwrap();
+            let mut seen = BTreeSet::new();
+            for frame in frames.try_iter() {
+                let PeerFrame::Publish {
+                    message,
+                    receipts,
+                    direct_delivery_proof,
+                    ..
+                } = frame
+                else {
+                    panic!("unexpected frame");
+                };
+                assert!(seen.insert(message.id.clone()), "duplicate publication");
+                assert_eq!(
+                    receipts,
+                    inner.store.list_wire_receipts(&message.id).unwrap()
+                );
+                if message == remote {
+                    assert_eq!(
+                        direct_delivery_proof,
+                        Some(DirectDeliveryProof::Unattempted(Box::new(
+                            pending[0].clone()
+                        )))
+                    );
+                } else {
+                    assert_eq!(direct_delivery_proof, Some(DirectDeliveryProof::Ambiguous));
+                }
+            }
+            assert_eq!(
+                seen,
+                BTreeSet::from([remote.id, uncertain.id, queued.id, hosted.id])
+            );
+            assert!(lock(&inner.dispatch_queues).is_empty());
+            assert!(!inner.store.claim_wire_delivery(&claimed[0]).unwrap());
+            drop(inner);
+            let store = open();
+            assert!(store.list_wire_publications().unwrap().is_empty());
+            assert!(store.list_wire_receipt_publications().unwrap().is_empty());
+            assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+            assert_eq!(
+                store
+                    .wire_unattempted_delivery_proofs(&[&pending[0].message_id])
+                    .unwrap(),
+                pending
+            );
+            assert!(!store.claim_wire_delivery(&pending[0]).unwrap());
+
+            // A slow publisher may finish an older drain after an ACK. The
+            // final update must survive that clear and a service restart.
+            let receipt = &claimed[0];
+            store
+                .update_wire_receipt_for_recipient_id(
+                    &receipt.message_id,
+                    &receipt.recipient_id,
+                    DeliveryStatus::Delivered,
+                    true,
+                    now_at(),
+                )
+                .unwrap();
+            let (id, revision) = store
+                .list_wire_receipt_publications()
+                .unwrap()
+                .pop()
+                .unwrap();
+            let ack = store
+                .update_wire_receipt(
+                    &id,
+                    &receipt.recipient_name,
+                    DeliveryStatus::Acked,
+                    false,
+                    now_at(),
+                )
+                .unwrap()
+                .unwrap();
+            store.clear_wire_receipt_publication(&id, revision).unwrap();
+            drop(store);
+            let restarted = rig_inner(
+                &tmp,
+                open(),
+                hosted_reference::<AnyStore>,
+                crate::hosted_recovery_notice::attach_to_local_inbox,
+            );
+            let (tx, frames) = mpsc::channel();
+            restarted.register_peer("online".into(), tx, Default::default());
+            restarted
+                .drain_awaiting_daemon_messages_inner(true)
+                .unwrap();
+            assert_eq!(
+                frames.try_iter().collect::<Vec<_>>(),
+                [PeerFrame::ReceiptUpdate { receipt: ack }]
+            );
+            assert!(
+                restarted
+                    .store
+                    .list_wire_receipt_publications()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -16327,6 +19042,7 @@ printf '%s\n' "$3" >> '{}'
             source.send_wire(args("resident", "Publish")).unwrap();
         let (sync_msg, sync_receipts) = source.send_wire(args("resident", "SyncBatch")).unwrap();
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: publish_msg.clone(),
             direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
                 publish_receipts[0].clone(),
@@ -17447,6 +20163,7 @@ printf '%s\n' "$3" >> '{}'
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: invalid.clone(),
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17520,6 +20237,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             rig.observed.try_iter().collect::<Vec<_>>(),
             [PeerFrame::Publish {
+                group_offer: false,
                 message: original.clone(),
                 receipts: vec![],
                 direct_delivery_proof: None,
@@ -17584,6 +20302,7 @@ printf '%s\n' "$3" >> '{}'
             rig.observed.try_iter().collect::<Vec<_>>(),
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: new.clone(),
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17637,6 +20356,7 @@ printf '%s\n' "$3" >> '{}'
                 [LocalEvent::Receipt { receipt }] if receipt == &acked));
 
         send(PeerFrame::Publish {
+            group_offer: false,
             message: known,
             receipts: vec![late.clone(), acked.clone()],
             direct_delivery_proof: None,
@@ -17688,6 +20408,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             rig.observed.try_recv().unwrap(),
             PeerFrame::Publish {
+                group_offer: false,
                 message: new,
                 receipts: vec![],
                 direct_delivery_proof: None,
@@ -17705,17 +20426,20 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 2,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                Some(fixture_sync("observer", PeerJournalPositions::default())),
             )
             .unwrap();
+        let [PeerFrame::PositionedSyncBatch { batch, .. }] = catchup.as_slice() else {
+            panic!("expected one positioned catch-up batch");
+        };
         assert_eq!(
-            catchup,
-            [PeerFrame::SyncBatch {
+            batch,
+            &PeerSyncBatch {
                 registry_events: vec![],
                 messages: vec![],
                 receipts: vec![advanced.clone()],
                 direct_delivery_proofs: Some(Vec::new()),
-            }]
+            }
         );
         rig.inner.unregister_peer(peer);
         assert_eq!(live, PeerFrame::ReceiptUpdate { receipt: first });
@@ -17739,6 +20463,7 @@ printf '%s\n' "$3" >> '{}'
             .process_incoming_peer_frame(
                 upstream.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: message.clone(),
                     receipts: vec![pending.clone(), acked.clone()],
                     direct_delivery_proof: None,
@@ -17750,6 +20475,7 @@ printf '%s\n' "$3" >> '{}'
             relayed,
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: message.clone(),
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17770,9 +20496,10 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(downstream.sender, frame)
                 .unwrap();
         }
-        assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
-            (1, 0, 0)
+        assert!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .is_none()
         );
         let rows = downstream.inner.store.wire_receipts_after(0).unwrap();
         assert_eq!(rows, [(1, acked.clone())]);
@@ -17789,7 +20516,10 @@ printf '%s\n' "$3" >> '{}'
         );
         catch_up_relay_peer(&upstream, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (1, 2, 0)
         );
         assert_eq!(downstream.inner.store.wire_receipts_after(0).unwrap(), rows);
@@ -17822,6 +20552,7 @@ printf '%s\n' "$3" >> '{}'
         second.recipient_id = fl_core::iri::Iri::parse("urn:agent:second").unwrap();
         second.recipient_name = "second".into();
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             receipts: vec![first.clone(), second.clone()],
             direct_delivery_proof: None,
@@ -17830,6 +20561,7 @@ printf '%s\n' "$3" >> '{}'
             peer_frames_before_dispatch(&rig, publish, 3),
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message,
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17861,11 +20593,13 @@ printf '%s\n' "$3" >> '{}'
             peer_frames_before_dispatch(&rig, batch, 3),
             [
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: legacy,
                     receipts: legacy_receipts,
                     direct_delivery_proof: proof,
                 },
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: tree,
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -17875,8 +20609,56 @@ printf '%s\n' "$3" >> '{}'
         );
     }
 
+    fn build_sync_batches(
+        registry_events: Vec<RegistryEvent>,
+        messages: Vec<WireMessage>,
+        receipts: Vec<DeliveryReceipt>,
+        proofs: Vec<DeliveryReceipt>,
+    ) -> Vec<PeerFrame> {
+        let journal = PeerSyncJournal::from_rows(
+            (1..).zip(registry_events).collect(),
+            (1..).zip(messages).collect(),
+            WireReceiptSnapshot {
+                rows: (1..).zip(receipts).collect(),
+                ..Default::default()
+            },
+            proofs,
+        );
+        journal
+            .into_batches(PeerJournalPositions::default())
+            .into_iter()
+            .map(|(_, batch)| PeerFrame::catch_up(batch, None))
+            .collect()
+    }
+
+    const FIXTURE_JOURNAL: PeerJournalIncarnation = PeerJournalIncarnation([42; 16]);
+
+    fn fixture_sync(node_id: &str, confirmed: PeerJournalPositions) -> PeerSyncProgress {
+        PeerSyncProgress {
+            node_id: node_id.into(),
+            incarnation: FIXTURE_JOURNAL,
+            confirmed,
+        }
+    }
+
+    fn register_incoming_sync<S: AgentRegistry + MessageStore + Send + Sync + 'static>(
+        inner: &DaemonInner<S>,
+        confirmed: PeerJournalPositions,
+    ) -> (u64, Receiver<PeerFrame>) {
+        let (tx, incoming) = mpsc::channel();
+        let id = inner.register_peer(
+            "peer-a@host".into(),
+            tx,
+            Some(fixture_sync("peer-a", confirmed)),
+        );
+        (id, incoming)
+    }
+
     fn catch_up_relay_peer(relay: &Rig, downstream: &Rig) {
-        let (messages, receipts, registry) = lock(&downstream.inner.peer_sync_cursors)["peer-a"];
+        let confirmed = lock(&downstream.inner.peer_sync_cursors)
+            .position("peer-a", FIXTURE_JOURNAL)
+            .unwrap_or_default();
+        let (messages, receipts, registry) = confirmed.into_cursors();
         let (peer, frames, _live) = relay
             .inner
             .register_peer_with_catchup(
@@ -17887,13 +20669,10 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: receipts,
                     remote_last_agent_seq: registry,
                 },
-                0,
+                Some(fixture_sync("downstream", PeerJournalPositions::default())),
             )
             .unwrap();
-        let (tx, _incoming) = mpsc::channel();
-        let sender = downstream
-            .inner
-            .register_peer("peer-a".into(), tx, receipts);
+        let (sender, _sender_incoming) = register_incoming_sync(&downstream.inner, confirmed);
         for frame in frames {
             downstream
                 .inner
@@ -17940,6 +20719,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             legacy_publish,
             PeerFrame::Publish {
+                group_offer: false,
                 message: legacy,
                 receipts: vec![legacy_receipt],
                 direct_delivery_proof: Some(DirectDeliveryProof::Ambiguous),
@@ -17948,6 +20728,7 @@ printf '%s\n' "$3" >> '{}'
         assert_eq!(
             tree_publish,
             PeerFrame::Publish {
+                group_offer: false,
                 message: tree.clone(),
                 receipts: vec![],
                 direct_delivery_proof: None,
@@ -17999,10 +20780,12 @@ printf '%s\n' "$3" >> '{}'
                 std::slice::from_ref(&legacy_receipt),
             )
             .unwrap();
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (0, 0, 0));
         catch_up_relay_peer(&relay, &downstream);
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (1, 1, 0)
         );
 
@@ -18052,33 +20835,71 @@ printf '%s\n' "$3" >> '{}'
         );
     }
 
+    fn catchup_registry_event(index: u64) -> RegistryEvent {
+        use fl_core::agent::RegistryEventKind;
+
+        let name = format!("area-{index}");
+        let at = At::from_unix_millis(index);
+        RegistryEvent {
+            event_id: fl_core::ids::seq_iri(index),
+            at: at.clone(),
+            by: "owner".into(),
+            kind: RegistryEventKind::AreaUpsert(AreaRecord {
+                area_key: name.clone(),
+                name,
+                path: None,
+                parent: None,
+                purpose: "Test catch-up registry history".into(),
+                updated_at: at,
+                by: "owner".into(),
+            }),
+        }
+    }
+
     #[test]
-    fn peer_catchup_overlapping_links_count_the_same_receipt_suffix_once() {
+    fn peer_catchup_overlapping_links_confirm_the_same_three_suffixes_once() {
         let relay = rig();
         let downstream = rig();
+        let store = &relay.inner.store;
         let (original, first) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 10);
-        relay
-            .inner
-            .store
-            .import_wire_batch(&[original], &[first])
+        store.import_wire_batch(&[original], &[first]).unwrap();
+        store
+            .import_registry_events(&[catchup_registry_event(1)])
             .unwrap();
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (0, 0, 0));
         catch_up_relay_peer(&relay, &downstream);
-        assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
-            (1, 1, 0)
-        );
+        let confirmed = lock(&downstream.inner.peer_sync_cursors)
+            .position("peer-a", FIXTURE_JOURNAL)
+            .unwrap();
+        assert_eq!(confirmed.into_cursors(), (1, 1, 1));
 
         let (message, receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 20);
-        let (tx, _first_incoming) = mpsc::channel();
-        let first_link = downstream.inner.register_peer("peer-a@host".into(), tx, 1);
-        let (tx, _second_incoming) = mpsc::channel();
-        let second_link = downstream.inner.register_peer("peer-a@host".into(), tx, 1);
-        let repeated = PeerFrame::SyncBatch {
-            registry_events: vec![],
-            messages: vec![message.clone()],
-            receipts: vec![receipt.clone()],
-            direct_delivery_proofs: Some(Vec::new()),
+        let event = catchup_registry_event(2);
+        store
+            .import_registry_events(std::slice::from_ref(&event))
+            .unwrap();
+        store
+            .import_wire_batch(
+                std::slice::from_ref(&message),
+                std::slice::from_ref(&receipt),
+            )
+            .unwrap();
+        let (first_link, _first_link_incoming) =
+            register_incoming_sync(&downstream.inner, confirmed);
+        let (second_link, _second_link_incoming) =
+            register_incoming_sync(&downstream.inner, confirmed);
+        let through = (2, 2, 2).into();
+        let repeated = PeerFrame::PositionedSyncBatch {
+            position: PeerSyncPosition {
+                after: confirmed,
+                through,
+                receipt_message_through: 2,
+            },
+            batch: PeerSyncBatch {
+                registry_events: vec![event],
+                messages: vec![message.clone()],
+                receipts: vec![receipt.clone()],
+                direct_delivery_proofs: Some(Vec::new()),
+            },
         };
         for link in [first_link, second_link] {
             downstream
@@ -18086,7 +20907,12 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(link, repeated.clone())
                 .unwrap();
         }
-        assert_eq!(lock(&downstream.inner.peer_sync_cursors)["peer-a"].1, 2);
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap(),
+            through
+        );
         assert_eq!(
             downstream
                 .inner
@@ -18095,6 +20921,215 @@ printf '%s\n' "$3" >> '{}'
                 .unwrap(),
             [receipt]
         );
+
+        let (following, receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 30);
+        store
+            .import_registry_events(&[catchup_registry_event(3)])
+            .unwrap();
+        store
+            .import_wire_batch(
+                std::slice::from_ref(&following),
+                std::slice::from_ref(&receipt),
+            )
+            .unwrap();
+        catch_up_relay_peer(&relay, &downstream);
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
+            (3, 3, 3)
+        );
+        assert_eq!(
+            downstream
+                .inner
+                .store
+                .get_wire_message(&following.id)
+                .unwrap(),
+            Some(following)
+        );
+        assert!(downstream.inner.store.get_area("area-3").unwrap().is_some());
+    }
+
+    #[test]
+    fn peer_catchup_uses_absolute_positions_across_pruned_message_and_receipt_rows() {
+        let relay = rig();
+        let downstream = rig();
+        let (mut old, old_receipt) = tree_delivery(&relay.source, DeliveryStatus::Acked, 10);
+        old.durable = false;
+        let (kept, kept_receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 20);
+        let store = &relay.inner.store;
+        store
+            .import_wire_batch(&[old, kept.clone()], &[old_receipt, kept_receipt.clone()])
+            .unwrap();
+        assert_eq!(store.prune_wire(At::from_unix_millis(15)).unwrap(), 1);
+        assert_eq!(store.wire_messages_after(0).unwrap(), [(2, kept.clone())]);
+        assert_eq!(
+            store.wire_receipts_after(0).unwrap(),
+            [(2, kept_receipt.clone())]
+        );
+
+        catch_up_relay_peer(&relay, &downstream);
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
+            (2, 2, 0)
+        );
+        assert_eq!(
+            downstream.inner.store.get_wire_message(&kept.id).unwrap(),
+            Some(kept.clone())
+        );
+        assert_eq!(
+            downstream.inner.store.list_wire_receipts(&kept.id).unwrap(),
+            [kept_receipt]
+        );
+    }
+
+    #[test]
+    fn peer_catchup_logs_terminal_missing_receipts_after_the_dependency_prefix() {
+        let downstream = rig();
+        let (mut message, receipt) = tree_delivery(&downstream.source, DeliveryStatus::Acked, 10);
+        message.durable = false;
+        let prefix = (1, 0, 0).into();
+        let (link, _link_incoming) =
+            register_incoming_sync(&downstream.inner, PeerJournalPositions::default());
+        downstream
+            .inner
+            .process_incoming_peer_frame(
+                link,
+                PeerFrame::PositionedSyncBatch {
+                    position: PeerSyncPosition {
+                        after: PeerJournalPositions::default(),
+                        through: prefix,
+                        receipt_message_through: 0,
+                    },
+                    batch: PeerSyncBatch {
+                        messages: vec![message.clone()],
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let store = &downstream.inner.store;
+        assert_eq!(store.prune_wire(At::from_unix_millis(15)).unwrap(), 1);
+        assert!(store.get_wire_message(&message.id).unwrap().is_none());
+
+        let rejected_receipts: Vec<_> = (0..WARN_MAX_LISTED_SKIPS + 3)
+            .map(|index| {
+                let mut row = receipt.clone();
+                let name = if index > WARN_MAX_LISTED_SKIPS {
+                    "x".repeat(100)
+                } else {
+                    "missing".to_owned()
+                };
+                row.recipient_id = Iri::parse(&format!("urn:fl:agent:{name}-{index}")).unwrap();
+                row
+            })
+            .collect();
+        let through_receipts = rejected_receipts.len() as u64;
+        let receipt_only = |receipt_message_through| PeerFrame::PositionedSyncBatch {
+            position: PeerSyncPosition {
+                after: prefix,
+                through: (1, through_receipts, 0).into(),
+                receipt_message_through,
+            },
+            batch: PeerSyncBatch {
+                receipts: rejected_receipts.clone(),
+                ..Default::default()
+            },
+        };
+        assert!(
+            downstream
+                .inner
+                .process_incoming_peer_frame(link, receipt_only(2))
+                .is_err()
+        );
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap(),
+            prefix
+        );
+        assert!(take_warnings()[0].contains("missing its confirmed message prefix"));
+
+        downstream
+            .inner
+            .process_incoming_peer_frame(link, receipt_only(1))
+            .unwrap();
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
+            (1, through_receipts, 0)
+        );
+        let warnings = take_warnings();
+        assert_eq!(warnings.len(), rejected_receipts.len());
+        for (warning, receipt) in warnings.iter().zip(&rejected_receipts) {
+            assert!(warning.contains("terminal disposition"));
+            assert!(warning.contains("receipt for an unknown message"));
+            assert!(warning.contains(message.id.as_str()));
+            if receipt.recipient_id.as_str().len() < 80 {
+                assert!(warning.contains(receipt.recipient_id.as_str()));
+            } else {
+                assert!(warning.contains("sha256:"));
+                assert!(warning.len() < 320);
+            }
+        }
+        assert_ne!(warnings[warnings.len() - 2], warnings[warnings.len() - 1]);
+    }
+
+    #[test]
+    fn overlapping_positioned_direct_receipts_notify_only_the_committed_change() {
+        let rig = rig();
+        let events = subscribe_all(&rig);
+        let (message, receipts) = rig
+            .source
+            .send_wire(send_args("direct", "body", 10))
+            .unwrap();
+        let delivered = receipts[0].with_status_update(
+            DeliveryStatus::Delivered,
+            true,
+            At::from_unix_millis(11),
+        );
+        let acked =
+            delivered.with_status_update(DeliveryStatus::Acked, false, At::from_unix_millis(12));
+        let (first, _first_incoming) =
+            register_incoming_sync(&rig.inner, PeerJournalPositions::default());
+        let (overlap, _overlap_incoming) =
+            register_incoming_sync(&rig.inner, PeerJournalPositions::default());
+        let send = |link, receipts: Vec<DeliveryReceipt>| {
+            rig.inner
+                .process_incoming_peer_frame(
+                    link,
+                    PeerFrame::PositionedSyncBatch {
+                        position: PeerSyncPosition {
+                            after: PeerJournalPositions::default(),
+                            through: (1, receipts.len() as u64, 0).into(),
+                            receipt_message_through: 1,
+                        },
+                        batch: PeerSyncBatch {
+                            messages: vec![message.clone()],
+                            receipts,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .unwrap();
+        };
+
+        send(first, vec![delivered.clone(), acked.clone()]);
+        send(overlap, vec![delivered, acked.clone()]);
+        let announced: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                LocalEvent::Receipt { receipt } => Some(receipt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(announced, [acked]);
     }
 
     #[test]
@@ -18119,7 +21154,7 @@ printf '%s\n' "$3" >> '{}'
             receipt.recipient_name = format!("{side}-{index}");
             receipt
         };
-        let prepare = |peer: &DaemonInner<RedbStore>, other: &str| {
+        let prepare = |peer: &DaemonInner<RedbStore>, other: &DaemonInner<RedbStore>| {
             let receipts: Vec<_> = (0..ROWS)
                 .map(|index| make_receipt(&peer.config.node_id, index))
                 .collect();
@@ -18130,11 +21165,15 @@ printf '%s\n' "$3" >> '{}'
                 .import_wire_batch(std::slice::from_ref(&message), &receipts)
                 .unwrap();
             // Only receipts need to replay. Both peers already know the message envelope.
-            lock(&peer.peer_sync_cursors).insert(other.into(), (1, 0, 0));
+            lock(&peer.peer_sync_cursors).track(&PeerSyncProgress {
+                node_id: other.config.node_id.clone(),
+                incarnation: other.journal_incarnation,
+                confirmed: (1, 0, 0).into(),
+            });
             frame_bytes
         };
-        let left_bytes = prepare(&left, "right");
-        let right_bytes = prepare(&right, "left");
+        let left_bytes = prepare(&left, &right);
+        let right_bytes = prepare(&right, &left);
         let live = make_receipt("left", ROWS);
         let (events, observed) = mpsc::sync_channel(ROWS + 4);
         lock(&right.subscribers).push(Subscriber {
@@ -18182,7 +21221,11 @@ printf '%s\n' "$3" >> '{}'
                     delivered.push(receipt);
                 }
                 if delivered.last() == Some(&live)
-                    && lock(&left.peer_sync_cursors)["right"].1 == ROWS as u64
+                    && lock(&left.peer_sync_cursors)
+                        .position("right", right.journal_incarnation)
+                        .unwrap_or_default()
+                        .receipts
+                        == ROWS as u64
                 {
                     break;
                 }
@@ -18197,11 +21240,20 @@ printf '%s\n' "$3" >> '{}'
         });
 
         assert_eq!(
-            lock(&left.peer_sync_cursors)["right"].1,
+            lock(&left.peer_sync_cursors)
+                .position("right", right.journal_incarnation)
+                .unwrap_or_default()
+                .receipts,
             ROWS as u64,
             "left={left_result:?}, right={right_result:?}"
         );
-        assert_eq!(lock(&right.peer_sync_cursors)["left"].1, ROWS as u64);
+        assert_eq!(
+            lock(&right.peer_sync_cursors)
+                .position("left", left.journal_incarnation)
+                .unwrap()
+                .receipts,
+            ROWS as u64
+        );
         assert_eq!(
             delivered,
             (0..=ROWS)
@@ -18211,26 +21263,203 @@ printf '%s\n' "$3" >> '{}'
     }
 
     #[test]
-    fn peer_catchup_disconnects_on_failed_import_and_reuses_the_prior_cursor() {
+    fn peer_catchup_replays_a_replacement_journal_for_the_same_node() {
+        use fl_core::agent::AreaRecord;
+
+        let sender = rig();
+        let replacement = rig();
+        let mut receiver = rig();
+        Arc::get_mut(&mut receiver.inner).unwrap().config.node_id = "receiving-node".into();
+        assert_eq!(
+            sender.inner.config.node_id,
+            replacement.inner.config.node_id
+        );
+        assert_ne!(
+            sender.inner.journal_incarnation,
+            replacement.inner.journal_incarnation
+        );
+        let seed = |origin: &Rig, name: &str| {
+            let at = At::from_unix_millis(10);
+            origin
+                .inner
+                .store
+                .upsert_area(AreaRecord::new(name, None, "Fixture area", at, "owner").unwrap())
+                .unwrap();
+            origin
+                .inner
+                .store
+                .send_wire(send_args(name, "Fixture mail", 11))
+                .unwrap()
+        };
+        seed(&sender, "old-first");
+        seed(&sender, "old-last");
+        let (message, receipts) = seed(&replacement, "replacement");
+
+        let reconnect = |origin: &Rig, sender_is_client, expected_after, expected_confirmed| {
+            let origin = &origin.inner;
+            let downstream = &receiver.inner;
+            let timeout = Duration::from_secs(5);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
+            let address = listener.local_addr().unwrap();
+            let send = |mut ws: WsStream| {
+                let node = &origin.config.node_id;
+                let incarnation = origin.journal_incarnation;
+                let (peer, sync, _) = negotiate_peer_sync(
+                    &mut ws,
+                    node,
+                    &origin.config.host,
+                    &origin.config.psk,
+                    incarnation,
+                    false,
+                    |_, _| (0, 0, 0),
+                )
+                .unwrap();
+                assert_eq!(
+                    (
+                        peer.remote_last_msg_seq,
+                        peer.remote_last_rcpt_seq,
+                        peer.remote_last_agent_seq
+                    ),
+                    expected_after,
+                );
+                ws.set_read_timeout(Some(timeout)).unwrap();
+                assert!(matches!(
+                    ws.recv_json::<PeerFrame>().unwrap(),
+                    PeerFrame::PositionedSyncBatch { .. }
+                ));
+                let (id, frames, _live) = origin.register_peer_with_catchup(peer, sync).unwrap();
+                for frame in frames {
+                    ws.send_json(&frame).unwrap();
+                }
+                let deadline = Instant::now() + timeout;
+                while lock(&downstream.peer_sync_cursors).position(node, incarnation)
+                    != Some(expected_confirmed)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "catch-up did not reach {expected_confirmed:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ws.close().unwrap();
+                origin.unregister_peer(id);
+            };
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (tcp, _) = listener.accept().unwrap();
+                    let ws = WsStream::accept(tcp, timeout).unwrap();
+                    if sender_is_client {
+                        downstream.handle_peer_connection(ws).unwrap();
+                    } else {
+                        send(ws);
+                    }
+                });
+                let ws = WsStream::connect(&format!("ws://{address}/wire"), timeout).unwrap();
+                if sender_is_client {
+                    send(ws);
+                } else {
+                    downstream.handle_peer_connection(ws).unwrap();
+                }
+                server.join().unwrap();
+            });
+        };
+        reconnect(&sender, true, (0, 0, 0), (2, 2, 2).into());
+        reconnect(&sender, false, (2, 2, 2), (2, 2, 2).into());
+        reconnect(&replacement, false, (0, 0, 0), (1, 1, 1).into());
+        assert_eq!(
+            receiver
+                .inner
+                .store
+                .get_wire_message(&message.id)
+                .unwrap()
+                .as_ref(),
+            Some(&message)
+        );
+        assert_eq!(
+            receiver
+                .inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap(),
+            receipts
+        );
+        assert!(
+            receiver
+                .inner
+                .store
+                .get_area("replacement")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn peer_catchup_disconnects_on_failed_import_and_reuses_the_prior_positions() {
         let (_tmp, inner) = fault_rig();
         let relay = rig();
         let (message, receipt) = tree_delivery(&relay.source, DeliveryStatus::Delivered, 10);
+        let event = catchup_registry_event(1);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
         let address = listener.local_addr().unwrap();
-        let frame = PeerFrame::SyncBatch {
-            registry_events: vec![],
-            messages: vec![message.clone()],
-            receipts: vec![receipt.clone()],
-            direct_delivery_proofs: Some(Vec::new()),
-        };
-        inner
-            .store
-            .fail_next_wire_import
-            .store(true, Ordering::SeqCst);
-
-        let config = &inner.config;
-        for expect_error in [true, false] {
+        let sync =
+            |after: (u64, u64, u64), through: (u64, u64, u64)| PeerFrame::PositionedSyncBatch {
+                position: PeerSyncPosition {
+                    after: after.into(),
+                    through: through.into(),
+                    receipt_message_through: through.0,
+                },
+                batch: PeerSyncBatch {
+                    registry_events: (through.2 != after.2)
+                        .then(|| event.clone())
+                        .into_iter()
+                        .collect(),
+                    messages: (through.0 != after.0)
+                        .then(|| message.clone())
+                        .into_iter()
+                        .collect(),
+                    receipts: (through.1 != after.1)
+                        .then(|| receipt.clone())
+                        .into_iter()
+                        .collect(),
+                    direct_delivery_proofs: Some(Vec::new()),
+                },
+            };
+        let empty = (0, 0, 0);
+        let registry = (0, 0, 1);
+        let message_prefix = (1, 0, 1);
+        let full = (1, 1, 1);
+        for (after, frame, expected, fault) in [
+            (
+                empty,
+                sync(empty, message_prefix),
+                empty,
+                Some(&inner.store.fail_next_registry_import),
+            ),
+            (
+                empty,
+                sync(empty, message_prefix),
+                registry,
+                Some(&inner.store.fail_next_wire_import),
+            ),
+            (
+                registry,
+                sync(registry, message_prefix),
+                message_prefix,
+                None,
+            ),
+            (
+                message_prefix,
+                sync(message_prefix, full),
+                message_prefix,
+                Some(&inner.store.fail_next_wire_import),
+            ),
+            (message_prefix, sync(message_prefix, full), full, None),
+        ] {
+            if let Some(fault) = fault {
+                fault.store(true, Ordering::SeqCst);
+            }
             std::thread::scope(|scope| {
                 let receiver = scope.spawn(|| {
                     let (stream, _) = listener.accept().unwrap();
@@ -18241,40 +21470,58 @@ printf '%s\n' "$3" >> '{}'
                 let mut ws =
                     WsStream::connect(&format!("ws://{address}/wire"), Duration::from_secs(5))
                         .unwrap();
-                let remote =
-                    handshake_peer_with_cursors(&mut ws, "peer-a", "host", &config.psk, |_| {
-                        (0, 0, 0)
-                    })
-                    .unwrap();
+                let (remote, sync, _) = negotiate_peer_sync(
+                    &mut ws,
+                    "peer-a",
+                    "host",
+                    &inner.config.psk,
+                    FIXTURE_JOURNAL,
+                    false,
+                    |_, _| (0, 0, 0),
+                )
+                .unwrap();
+                assert_eq!(sync.unwrap().confirmed, PeerJournalPositions::default());
                 assert_eq!(
-                    (remote.remote_last_msg_seq, remote.remote_last_rcpt_seq),
-                    (0, 0)
+                    (
+                        remote.remote_last_msg_seq,
+                        remote.remote_last_rcpt_seq,
+                        remote.remote_last_agent_seq
+                    ),
+                    after,
                 );
-                ws.send_json(&frame).unwrap();
                 ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 assert!(matches!(
                     ws.recv_json::<PeerFrame>().unwrap(),
-                    PeerFrame::SyncBatch { .. }
+                    PeerFrame::PositionedSyncBatch { .. }
                 ));
-                if expect_error {
+                ws.send_json(&frame).unwrap();
+                if fault.is_some() {
                     assert!(matches!(ws.recv_json::<PeerFrame>(), Err(WsError::Closed)));
                 } else {
-                    // Confirm the second link committed before dropping the connection.
                     let deadline = Instant::now() + Duration::from_secs(5);
-                    while lock(&inner.peer_sync_cursors)["peer-a"].1 != 1 {
-                        assert!(
-                            Instant::now() < deadline,
-                            "receipt catch-up did not complete"
-                        );
+                    while lock(&inner.peer_sync_cursors)
+                        .position("peer-a", FIXTURE_JOURNAL)
+                        .unwrap_or_default()
+                        .into_cursors()
+                        != expected
+                    {
+                        assert!(Instant::now() < deadline, "catch-up did not complete");
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     ws.close().unwrap();
                 }
-                assert_eq!(receiver.join().unwrap().is_err(), expect_error);
+                assert_eq!(receiver.join().unwrap().is_err(), fault.is_some());
             });
             assert!(lock(&inner.peers).is_empty());
+            assert_eq!(
+                lock(&inner.peer_sync_cursors)
+                    .position("peer-a", FIXTURE_JOURNAL)
+                    .unwrap_or_default()
+                    .into_cursors(),
+                expected
+            );
         }
-        assert_eq!(lock(&inner.peer_sync_cursors)["peer-a"], (1, 1, 0));
+        assert!(inner.store.get_area("area-1").unwrap().is_some());
         assert_eq!(
             inner.store.list_wire_receipts(&message.id).unwrap(),
             [receipt]
@@ -18364,7 +21611,11 @@ printf '%s\n' "$3" >> '{}'
                 "admitted the ordinary recipient before its same-batch acknowledgment"
             );
         }
-        assert!(!lock(&downstream.inner.peer_sync_cursors).contains_key("peer-a"));
+        assert!(
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .is_none()
+        );
         assert_eq!(
             downstream
                 .inner
@@ -18413,9 +21664,8 @@ printf '%s\n' "$3" >> '{}'
                 )
                 .unwrap();
         }
-        lock(&downstream.inner.peer_sync_cursors).insert("peer-a".into(), (2, 1, 0));
-        let (tx, _incoming) = mpsc::channel();
-        let sender = downstream.inner.register_peer("peer-a".into(), tx, 1);
+        let (sender, _sender_incoming) =
+            register_incoming_sync(&downstream.inner, (2, 1, 0).into());
 
         let (response, _) = downstream
             .inner
@@ -18475,10 +21725,16 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 1,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                Some(fixture_sync("downstream", PeerJournalPositions::default())),
             )
             .unwrap();
         let [first, second]: [PeerFrame; 2] = catchup.try_into().unwrap();
+        // Check the final-tree projection on the actual positioned frame
+        // produced by PeerSyncJournal::into_batches, before receiver import.
+        assert!(
+            matches!(&first, PeerFrame::PositionedSyncBatch { batch, .. }
+            if batch.receipts.last() == Some(&acked))
+        );
         let consume = |frame: PeerFrame| {
             downstream
                 .inner
@@ -18498,13 +21754,19 @@ printf '%s\n' "$3" >> '{}'
                 LocalEvent::Receipt { receipt },
             ] if received == &message && receipt == &acked));
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (2, 1 + MAX_SYNC_BATCH_ITEMS as u64, 0)
         );
         consume(second.clone());
         assert!(events.try_recv().is_err());
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (2, 1 + journal.len() as u64, 0)
         );
         assert_eq!(raw_receipts(), journal);
@@ -18513,9 +21775,12 @@ printf '%s\n' "$3" >> '{}'
             .into_iter()
             .zip(journal.chunks(MAX_SYNC_BATCH_ITEMS))
         {
+            let PeerFrame::PositionedSyncBatch { batch, .. } = frame else {
+                panic!("expected positioned catch-up");
+            };
             assert_eq!(
-                frame,
-                PeerFrame::SyncBatch {
+                batch,
+                PeerSyncBatch {
                     registry_events: vec![],
                     messages: vec![],
                     receipts: expected.to_vec(),
@@ -18539,7 +21804,10 @@ printf '%s\n' "$3" >> '{}'
             matches!(events.try_recv().unwrap(), LocalEvent::Receipt { receipt } if receipt == acked)
         );
         assert_eq!(
-            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            lock(&downstream.inner.peer_sync_cursors)
+                .position("peer-a", FIXTURE_JOURNAL)
+                .unwrap()
+                .into_cursors(),
             (2, 1 + journal.len() as u64, 0)
         );
         assert_eq!(
@@ -18571,6 +21839,7 @@ printf '%s\n' "$3" >> '{}'
                 .process_incoming_peer_frame(
                     rig.sender,
                     PeerFrame::Publish {
+                        group_offer: false,
                         message: envelope.clone(),
                         receipts: vec![receipt.clone()],
                         direct_delivery_proof: None,
@@ -18597,6 +21866,7 @@ printf '%s\n' "$3" >> '{}'
             .process_incoming_peer_frame(
                 rig.sender,
                 PeerFrame::Publish {
+                    group_offer: false,
                     message: tree,
                     receipts: vec![receipt.clone()],
                     direct_delivery_proof: None,
@@ -18637,18 +21907,21 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 0,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                Some(fixture_sync("joining", PeerJournalPositions::default())),
             )
             .unwrap();
         inner.unregister_peer(peer);
+        let [PeerFrame::PositionedSyncBatch { batch, .. }] = catchup.as_slice() else {
+            panic!("expected one positioned catch-up batch");
+        };
         assert_eq!(
-            catchup,
-            [PeerFrame::SyncBatch {
+            batch,
+            &PeerSyncBatch {
                 registry_events: vec![],
                 messages: vec![],
                 receipts: vec![acked.clone(), acked],
                 direct_delivery_proofs: Some(Vec::new()),
-            }]
+            }
         );
         assert!(!lock(&inner.store.calls).contains(&"get"));
     }
@@ -18668,7 +21941,7 @@ printf '%s\n' "$3" >> '{}'
                 remote_last_rcpt_seq: 0,
                 remote_last_agent_seq: 0,
             },
-            0,
+            None,
         );
         assert!(matches!(result, Err(StoreError::Backend(_))));
         assert!(lock(&inner.peers).is_empty());
@@ -18680,12 +21953,13 @@ printf '%s\n' "$3" >> '{}'
         let source = RedbStore::open(&tmp.path().join("origin.redb")).unwrap();
         let (message, receipt) = tree_delivery(&source, DeliveryStatus::Delivered, 10);
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             receipts: vec![receipt.clone()],
             direct_delivery_proof: None,
         };
         let (origin_tx, _origin_rx) = mpsc::channel();
-        let origin = inner.register_peer("origin@host".into(), origin_tx, 0);
+        let origin = inner.register_peer("origin@host".into(), origin_tx, None);
         let timeout = Duration::from_secs(5);
 
         let (snapshot_tx, snapshot_rx) = mpsc::channel();
@@ -18705,7 +21979,7 @@ printf '%s\n' "$3" >> '{}'
                         remote_last_rcpt_seq: 0,
                         remote_last_agent_seq: 0,
                     },
-                    0,
+                    None,
                 )
             })
         };
@@ -18732,6 +22006,7 @@ printf '%s\n' "$3" >> '{}'
                     direct_delivery_proofs: Some(Vec::new()),
                 },
                 PeerFrame::Publish {
+                    group_offer: false,
                     message,
                     receipts: vec![],
                     direct_delivery_proof: None,
@@ -18767,7 +22042,7 @@ printf '%s\n' "$3" >> '{}'
                     remote_last_rcpt_seq: 0,
                     remote_last_agent_seq: 0,
                 },
-                0,
+                None,
             )
         };
         let registration = if inner.enqueue_gate.try_lock().is_ok() {
@@ -18820,6 +22095,7 @@ printf '%s\n' "$3" >> '{}'
         let stray = other_receipts[0].clone();
         assert_eq!(stray.message_id, other.id);
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: m.clone(),
             receipts: vec![stray],
             direct_delivery_proof: None,
@@ -18861,6 +22137,7 @@ printf '%s\n' "$3" >> '{}'
                     id(format!("urn:m:msg-{i}\u{1b}[2J"))
                 },
                 is_receipt: i % 2 == 1,
+                recipient_id: None,
                 reason: WireImportRejectReason::InvalidMessage,
                 detail: "SECRET body text".into(),
             })

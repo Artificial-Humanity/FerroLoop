@@ -25,6 +25,7 @@ import { canAttachTokenTo, isSafeInlineImageUrl, isSafeLinkUrl } from "../lib/sa
 import type {
   ArtifactPreviewResponse,
   HubWsFrame,
+  PromptResponse,
   StateEntry,
   TranscriptTurn,
   WireInboxItem,
@@ -281,6 +282,61 @@ function wsStub() {
 }
 
 describe("App", () => {
+  it("ignores composer and queue receipts from before a same-account cookie re-pair", async () => {
+    const sessionId = "sess-ferris";
+    const queuedId = "queued-before-pair";
+    const queue = [{
+      id: queuedId, session_id: sessionId, prompt: "Queued for Ferris", by: "operator",
+      created_at: "2026-10-31T00:00:00Z", delivery_state: "pending",
+    }];
+    const fetchImpl = appFetch((url) => {
+      if (url.endsWith("/auth/pair")) {
+        return Response.json({ authenticated: true, authority: { tier: "owner", login: "lmcfarlin" } });
+      }
+      if (url.endsWith("/sessions")) {
+        return Response.json({ sessions: [{ id: sessionId, persona: "ferris", adapter: "claude" }] });
+      }
+      if (url.endsWith("/transcript")) {
+        return Response.json({ session_id: sessionId, turns: [], is_busy: true, queue });
+      }
+      return undefined;
+    });
+    const apiClient = new HubApiClient({ fetchImpl });
+    const pendingPrompt = deferred<PromptResponse>();
+    const pendingQueue = deferred<PromptResponse>();
+    const sendPrompt = vi.spyOn(apiClient, "sendSessionPrompt").mockReturnValueOnce(pendingPrompt.promise);
+    const sendQueued = vi.spyOn(apiClient, "sendQueuedPromptNow").mockReturnValueOnce(pendingQueue.promise);
+    render(<App apiClient={apiClient} wsClient={wsStub() as unknown as HubWsClient} initialSelectedAgentName="ferris" />);
+
+    const queuedSend = () => screen.getByTestId(`queued-send-now-${queuedId}`);
+    const input = () => screen.getByPlaceholderText(/Send a message/i);
+    await screen.findByTestId(`queued-send-now-${queuedId}`);
+    fireEvent.click(queuedSend());
+    expect(sendQueued).toHaveBeenCalledWith(sessionId, queuedId);
+    fireEvent.change(input(), { target: { value: "Previous prompt" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+    expect(sendPrompt).toHaveBeenCalledWith(sessionId, expect.objectContaining({ prompt: "Previous prompt" }));
+
+    expect(apiClient.getToken()).toBeNull();
+    fireEvent.click(screen.getByTestId("authority-status-btn"));
+    fireEvent.change(screen.getByRole("textbox", { name: "1-Hour Pairing Code" }), {
+      target: { value: "FL-123456" },
+    });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pair with Code" })));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(apiClient.getToken()).toBeNull();
+    fireEvent.change(input(), { target: { value: "New draft after pairing" } });
+
+    await act(async () => {
+      pendingPrompt.resolve({ session_id: sessionId, delivery_stage: "transport_accepted", delivered: true });
+      pendingQueue.resolve({ session_id: sessionId, delivery_stage: "unconfirmed" });
+    });
+
+    expect(input()).toHaveValue("New draft after pairing");
+    expect(queuedSend()).toBeEnabled();
+    expect(screen.queryByText(/Delivery unconfirmed/i)).not.toBeInTheDocument();
+  });
+
   it("keeps the WebSocket connected across agent switches", async () => {
     const fetchImpl = appFetch();
     const apiClient = new HubApiClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
@@ -491,7 +547,7 @@ describe("ChatPane send race", () => {
     fireEvent.change(input(), { target: { value: "draft for beta" } });
 
     await act(async () => {
-      pending.resolve({ queued: false });
+      pending.resolve({ session_id: "sess-a", delivered: true, delivery_stage: "transport_accepted" });
       await pending.promise;
     });
 

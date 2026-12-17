@@ -49,12 +49,46 @@ A coding agent that is busy, restarted or on another machine still has to receiv
 
 - Daemons on different machines relay to each other over RFC 6455 WebSocket, on `ws://` or `wss://` (rustls with the `ring` provider).
 - A peer connection starts with a mutual challenge/response handshake. Each side proves it holds the shared token with an HMAC-SHA256 over both nonces and its own host name, with the role bound into the MAC so a reflected proof is useless.
-- After the handshake the peers exchange `SyncBatch` catch-up frames keyed by per-stream sequence numbers (messages, receipts, registry events), then live `Publish`, `ReceiptUpdate` and `RegistryUpdate` frames. Pings run every 15 seconds and an idle peer is dropped after 45.
+- After the handshake, peers exchange catch-up batches followed by live `Publish`, `ReceiptUpdate` and `RegistryUpdate` frames. Pings run every 15 seconds and an idle peer is dropped after 45.
 - Inbound peer connections are capped at 64. A daemon that listens for or dials peers refuses to start without a non-empty pre-shared key.
+
+**Catch-up across builds.** Integrated and standalone peers that both advertise positioned
+catch-up in the v2 handshake exchange `PositionedSyncBatch` frames. Receivers track the sender's
+journal positions for messages, receipts, and registry events across reconnects during the daemon's
+lifetime. They confirm only imported rows or rows with a logged terminal disposition. Live frames carry
+no positions. With an older v2 peer, the upgraded side requests the retained history from position
+zero and sends its own retained history as bounded legacy `SyncBatch` frames. Imports are idempotent
+on replay.
+
+**Direct mail across builds.** Proof-aware integrated and standalone receivers accept v2
+catch-up and live envelopes as mailbox data. Automatic direct delivery requires current
+first-delivery evidence for the exact receipt and a successful Store claim. A pending receipt
+alone carries no delivery authority. A receiver that first stored a copy without evidence
+keeps it in the mailbox even if a later copy brings a proof. An ambiguous local transport
+attempt leaves the item available for reconciliation through the mailbox.
+
+The evidence fields are optional in v2, so older senders can still synchronize mailbox data.
+A receiver running an older standalone build may automatically submit proofless history.
+Upgrade those receivers or keep them outside the peer topology used for automatic delivery
+before connecting them to proof-aware peers.
+
+**Live group mail across builds.** Both peers must advertise `group_handoff` during v2
+authentication. They exchange `GroupRoutes` snapshots of their live persona names. A directed
+`GroupOffer` carries the original group envelope and all its receipts, with the exact recipient
+IDs selected for that owner. `GroupAccepted` acknowledges the handoff. Other peer frames carry
+group mailbox history, which may arrive before the offer.
+
+Standalone FerroWire selects from the local routes and connected peer snapshots at the time of
+the send. A persona must have one unambiguous owner. Overlapping local and remote routes, claims
+from distinct peers, or a connected peer without a route snapshot can leave a group recipient
+mailbox-only. These snapshots cover the direct peer topology. Standalone makes a single outbound
+offer per selected owner. If that handoff stalls, the group remains available for mailbox reads.
+Upgrade or isolate peers that can automatically submit unproved group history before putting
+them on the same relay topology.
 
 ### Push delivery to five vendor CLIs
 
-The dispatcher keeps a route table (persona → live vendor session) and pushes each new message to the recipient's session. Routes are registered explicitly or discovered passively from the host.
+The dispatcher keeps a route table (persona → live vendor session) and pushes eligible messages to the recipient's session. Routes are registered explicitly or discovered passively from the host.
 
 | Vendor | Route kind |
 | --- | --- |
@@ -118,6 +152,22 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --workspace -- -D warnings
 cargo test --workspace
 ```
+
+Run the mixed-build group handoff check from the FerroLoop platform root with both the integrated
+and standalone handoff implementations present. Stage the harness and source changes if the
+test sandbox has yet to index those paths.
+
+```bash
+scripts/test-sandboxed.sh -- /usr/bin/env CARGO_BUILD_JOBS=2 \
+  python3 components/FerroWire/tests/mixed_group_handoff.py
+```
+
+The script builds both libraries offline and runs each daemon with its own temporary Store and
+loopback sockets. It checks one webhook with the exact group envelope in each direction and
+includes parallel links to the same owner. A peer using the capability-absent v2 handshake and a
+separate two-owner case each exercise mailbox-only delivery with zero webhook submissions.
+Use `--timeout` to adjust the readiness timeout in seconds and `--quiet-ms` to adjust the
+observation interval after mailbox and webhook checks converge.
 
 ## License
 

@@ -352,6 +352,20 @@ fn copy_tables(tx: &redb::ReadTransaction, txn: &mut Txn, remote: bool) -> Resul
             Ok(())
         }
     );
+    copy_rows!(tx, crate::ferrowire::WIRE_HUB_LOCAL, |key, value| {
+        doc::put_json(txn, doc::WIRE_HUB_LOCAL, key, &value)
+    });
+    copy_rows!(tx, crate::ferrowire::WIRE_PENDING_RECEIPTS, |key, value| {
+        doc::put_json(txn, doc::WIRE_PENDING_RECEIPTS, key, &value)
+    });
+    copy_rows!(
+        tx,
+        crate::ferrowire::WIRE_PENDING_PUBLICATION,
+        |key, _value| {
+            doc::put_unit(txn, doc::WIRE_PENDING_PUBLICATION, key);
+            Ok(())
+        }
+    );
     copy_rows!(tx, crate::ferrowire::WIRE_QUEUE_GUARD, |key, _value| {
         let (recipient, message) = key;
         let inbox_key = pair(recipient, message);

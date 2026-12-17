@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,11 +64,10 @@ use fl_wire::dispatcher::{
     MAX_DELIVER, SessionResetMode, clear_or_reforge_session, dispatch_operator_prompt_to_route,
     dispatch_to_route,
 };
-use fl_wire::identity::RouteTable;
+use fl_wire::identity::{RouteTable, VendorRoute};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::HubStoreGuard;
 use crate::artifacts::{self, ArtifactEntry};
 use crate::auth::{
     HubAuthority, constant_time_eq, extract_bearer_token, extract_session_cookie,
@@ -77,9 +76,10 @@ use crate::auth::{
 use crate::cloud_adapters;
 use crate::discovery::{
     DiscoveryStoreSnapshot, discover_route_sessions_without_model_info,
-    discover_sessions_from_snapshot, list_git_worktrees, read_session_context_usage_from_snapshot,
-    read_session_quota_usage_with_home, read_session_transcript_from_snapshot, read_worktree_diff,
-    scan_cargo_architecture_conformance, snapshot_discovery_store,
+    discover_sessions_with_routes, list_git_worktrees, read_native_context_usage,
+    read_native_transcript, read_session_quota_usage_with_home,
+    read_session_transcript_from_snapshot, read_worktree_diff, scan_cargo_architecture_conformance,
+    snapshot_discovery_store,
 };
 use crate::lifecycle::{
     self, DecommissionMode, LifecycleEnv, LifecycleError, SessionTarget, SpinUpRequest,
@@ -98,6 +98,10 @@ use crate::session_actions::{
 };
 use crate::settings;
 pub use crate::{HubState, QueuedOperatorPrompt, SavedPromptAttachment};
+use crate::{HubStoreGuard, PromptRoute, PromptTarget, QueueSnapshot};
+use crate::{
+    PromptAcceptance, PromptDelivery, PromptDeliveryError, QueueChange, QueueMutationError,
+};
 
 /// Parsed HTTP/1.1 request passed to [`handle_http_request`].
 #[derive(Debug, Clone)]
@@ -1253,16 +1257,22 @@ fn load_discovery_snapshot(state: &HubState) -> DiscoveryStoreSnapshot {
     }
 }
 
+fn sessions_with_model_overrides(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+) -> Vec<crate::DiscoveredSessionSummary> {
+    let (sessions, routes) =
+        discover_sessions_with_routes(snap, state.config.home_override.as_deref(), true);
+    state.with_route_model_overrides(sessions, &routes)
+}
+
 fn handle_get_sessions(state: &HubState) -> HttpResponse {
     drain_ready_session_queues(state);
     let snap = match state.open_store() {
         Ok(store) => snapshot_discovery_store(&store),
         Err(_) => return store_open_failure(),
     };
-    let sessions = state.with_model_overrides(discover_sessions_from_snapshot(
-        &snap,
-        state.config.home_override.as_deref(),
-    ));
+    let sessions = sessions_with_model_overrides(state, &snap);
     HttpResponse::json(200, json!({ "sessions": sessions }))
 }
 
@@ -1403,10 +1413,7 @@ fn handle_get_agents(state: &HubState, req: &HttpRequest) -> HttpResponse {
     };
     let snap = snapshot_discovery_store(&store);
     drop(store);
-    let routes = state.with_model_overrides(discover_sessions_from_snapshot(
-        &snap,
-        state.config.home_override.as_deref(),
-    ));
+    let routes = sessions_with_model_overrides(state, &snap);
     HttpResponse::json(
         200,
         json!({
@@ -3813,6 +3820,9 @@ fn handle_dynamic_api_routes(
     authority: &HubAuthority,
     req: &HttpRequest,
 ) -> HttpResponse {
+    if let Some(response) = crate::vendors_api::route(state, authority, req) {
+        return response;
+    }
     let method = req.method.as_str();
     let segments: Vec<&str> = req
         .path
@@ -3820,6 +3830,16 @@ fn handle_dynamic_api_routes(
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
+
+    match (method, segments.as_slice()) {
+        ("GET", ["api", "v1", "prompt-recovery"]) => {
+            return handle_prompt_recovery(state, authority, None);
+        }
+        ("DELETE", ["api", "v1", "prompt-recovery", id]) => {
+            return handle_prompt_recovery(state, authority, Some(id));
+        }
+        _ => {}
+    }
 
     // /api/v1/attachments/:filename
     if segments.len() == 4
@@ -3879,9 +3899,10 @@ fn handle_dynamic_api_routes(
                 drain_ready_session_queues(state);
                 let snap = load_discovery_snapshot(state);
                 let home = state.config.home_override.as_deref();
-                let (canonical_id, _persona) =
-                    resolve_session_target_from_snapshot(state, &snap, &session_id);
-                let all_turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
+                let target = resolve_prompt_target(state, &snap, &session_id);
+                let canonical_id = &target.canonical;
+                let all_turns = target.turns(&snap, home);
+                let is_busy = state.prompt_busy(&target, &all_turns);
                 let total_turns = all_turns.len();
                 let limit_opt = match req.query.get("limit").map(|s| s.trim()) {
                     Some("all" | "0") => None,
@@ -3892,19 +3913,13 @@ fn handle_dynamic_api_routes(
                     Some(limit) if total_turns > limit => all_turns[total_turns - limit..].to_vec(),
                     _ => all_turns,
                 };
-                let busy_turns = read_session_transcript_from_snapshot(&canonical_id, &snap, home);
-                let is_busy = state.is_session_busy_from_turns(&canonical_id, &busy_turns);
-                let queue = state.session_queue(&canonical_id);
-                let context_usage =
-                    read_session_context_usage_from_snapshot(&session_id, &snap, home);
-                let quota_usage =
-                    read_session_quota_usage_with_home(&canonical_id, home).or_else(|| {
-                        if canonical_id == session_id {
-                            None
-                        } else {
-                            read_session_quota_usage_with_home(&session_id, home)
-                        }
-                    });
+                let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
+                let session = target.session();
+                let context_usage = read_native_context_usage(canonical_id, home, session);
+                let quota_usage = match session {
+                    Some(session) => session.quota_usage.clone(),
+                    None => read_session_quota_usage_with_home(canonical_id, home),
+                };
                 return HttpResponse::json(
                     200,
                     json!({
@@ -3913,6 +3928,7 @@ fn handle_dynamic_api_routes(
                         "total_turns": total_turns,
                         "is_busy": is_busy,
                         "queue": queue,
+                        "in_flight_unconfirmed": unconfirmed,
                         "context_usage": context_usage,
                         "quota_usage": quota_usage,
                     }),
@@ -3920,14 +3936,17 @@ fn handle_dynamic_api_routes(
             }
             ("GET", "queue") => {
                 drain_ready_session_queues(state);
-                let (canonical_id, _persona) = resolve_session_target(state, &session_id);
-                let is_busy = state.is_session_busy_released(&canonical_id);
-                let queue = state.session_queue(&canonical_id);
+                let snap = load_discovery_snapshot(state);
+                let target = resolve_prompt_target(state, &snap, &session_id);
+                let canonical_id = &target.canonical;
+                let is_busy = prompt_target_busy(state, &snap, &target);
+                let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
                 return HttpResponse::json(
                     200,
                     json!({
                         "session_id": canonical_id,
                         "is_busy": is_busy,
+                        "in_flight_unconfirmed": unconfirmed,
                         "queue": queue,
                     }),
                 );
@@ -3969,16 +3988,22 @@ fn handle_dynamic_api_routes(
         && segments[2] == "sessions"
         && segments[4] == "queue"
     {
+        // A shared credential cannot manage any row. Reject before alias
+        // resolution, body parsing, or any queue maintenance.
+        let actor = crate::QueueActor::from(authority);
+        if !actor.owner && actor.verified_id.is_none() {
+            return queue_error(QueueMutationError::Forbidden);
+        }
         let session_id = percent_decode(segments[3]);
         let prompt_id = percent_decode(segments[5]);
         if segments.len() == 7 && segments[6] == "send-now" && method == "POST" {
-            return handle_post_queued_prompt_send_now(state, &session_id, &prompt_id);
+            return handle_post_queued_prompt_send_now(state, authority, &session_id, &prompt_id);
         }
         if segments.len() == 6 && (method == "PATCH" || method == "PUT") {
-            return handle_patch_queued_prompt(state, &session_id, &prompt_id, req);
+            return handle_patch_queued_prompt(state, authority, &session_id, &prompt_id, req);
         }
         if segments.len() == 6 && method == "DELETE" {
-            return handle_delete_queued_prompt(state, &session_id, &prompt_id);
+            return handle_delete_queued_prompt(state, authority, &session_id, &prompt_id);
         }
     }
 
@@ -4141,32 +4166,207 @@ fn resolve_session_target_from_snapshot(
     (trimmed.to_string(), Some(trimmed.to_ascii_lowercase()))
 }
 
-pub(crate) fn route_matches_session_id(
-    route: &fl_wire::identity::VendorRoute,
-    raw_id: &str,
-) -> bool {
-    let trimmed = raw_id.trim();
-    match route {
-        fl_wire::identity::VendorRoute::Claude { session_id, .. } => {
-            session_id == trimmed || trimmed.strip_prefix("claude-") == Some(session_id.as_str())
-        }
-        fl_wire::identity::VendorRoute::Agy {
-            conversation_id, ..
-        } => {
-            conversation_id == trimmed
-                || trimmed.strip_prefix("agy-") == Some(conversation_id.as_str())
-        }
-        fl_wire::identity::VendorRoute::Codex { thread_id, .. } => {
-            thread_id == trimmed || trimmed.strip_prefix("codex-") == Some(thread_id.as_str())
-        }
-        fl_wire::identity::VendorRoute::Muse { session_id, .. } => {
-            session_id == trimmed || trimmed.strip_prefix("muse-") == Some(session_id.as_str())
-        }
-        fl_wire::identity::VendorRoute::Grok { session_id, .. } => {
-            session_id == trimmed || trimmed.strip_prefix("grok-") == Some(session_id.as_str())
-        }
-        fl_wire::identity::VendorRoute::Webhook { .. } => false,
+pub(crate) fn resolve_prompt_target(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    raw: &str,
+) -> PromptTarget {
+    PromptDiscovery::load(state, snap).target(raw)
+}
+
+// Share the discovery view across a drain or bulk reset. Queue membership is
+// evaluated against this view under the queue lock, with no discovery I/O.
+pub(crate) struct PromptDiscovery {
+    sessions: Vec<crate::DiscoveredSessionSummary>,
+    routes: RouteTable,
+}
+
+impl PromptDiscovery {
+    fn load(state: &HubState, snap: &DiscoveryStoreSnapshot) -> Arc<Self> {
+        let (sessions, routes) =
+            discover_sessions_with_routes(snap, state.config.home_override.as_deref(), false);
+        Arc::new(Self { sessions, routes })
     }
+
+    // Only a unique native ID can identify a legacy marker without a pin.
+    // Count owners before session summaries deduplicate IDs.
+    pub(crate) fn unique_native_id(&self, persona: &str, canonical_id: &str) -> bool {
+        self.routes.entries.iter().all(|(name, other)| {
+            name == persona
+                || crate::discovery::route_session_id(name, &other.route) != canonical_id
+        })
+    }
+
+    // Resolve a qualified lifecycle name through its own vendor's registration.
+    // Discovery deduplicates native IDs for display, so check the full route
+    // table before letting one of those IDs authorize a lifecycle operation.
+    fn decommission_target(self: &Arc<Self>, raw: &str) -> Result<PromptTarget, LifecycleError> {
+        let mut selected = self.target(raw);
+        if let Some((vendor, persona)) = lifecycle::split_vendor_id(raw)
+            && let Some(entry) = self.routes.get(persona)
+            && crate::session_actions::route_vendor(&entry.route) == vendor
+            && let Some((_, native)) = route_identity(&entry.route)
+        {
+            if selected.route.is_some() && selected.canonical != native {
+                return Err(LifecycleError::Conflict(
+                    "Ambiguous session registration.".into(),
+                ));
+            }
+            selected = self.target(native);
+            if selected.canonical != native
+                || selected.route.as_deref() != Some(&entry.route)
+                || !selected
+                    .persona
+                    .as_ref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(persona))
+            {
+                return Err(LifecycleError::Conflict(
+                    "Ambiguous session registration.".into(),
+                ));
+            }
+        }
+        Ok(selected)
+    }
+
+    // Bind cleanup to a single session in the pre-teardown view. Lifecycle
+    // supplies the bare persona key only when it is safe to clear it. A
+    // webhook or legacy queue has no other evidence tying it to a vendor.
+    fn teardown_target<'a>(
+        self: &Arc<Self>,
+        target: &'a SessionTarget,
+        registration: Option<&PromptRoute>,
+    ) -> Option<(&'a str, PromptTarget)> {
+        let persona = target.persona.as_str();
+        let Some(route) = registration else {
+            return prompt_session(&self.sessions, &self.routes, persona)
+                .is_none()
+                .then(|| (persona, PromptTarget::unresolved(persona)));
+        };
+        if !target.matches_route(route) {
+            return None;
+        }
+        let key = match **route {
+            VendorRoute::Webhook { .. } => persona,
+            _ => &target.session_id,
+        };
+        let canonical = crate::discovery::route_session_id(persona, route);
+        Some((
+            key,
+            PromptTarget {
+                requested: canonical.clone(),
+                canonical,
+                persona: Some(persona.to_owned()),
+                route: Some(route.clone()),
+                discovery: Some(Arc::clone(self)),
+            },
+        ))
+    }
+
+    fn target(self: &Arc<Self>, raw: &str) -> PromptTarget {
+        let id = raw.trim();
+        let Some(session) = prompt_session(&self.sessions, &self.routes, id) else {
+            // Offline or ambiguous keys remain individually recoverable by the owner.
+            return PromptTarget::unresolved(id);
+        };
+        let route = session
+            .persona
+            .as_deref()
+            .and_then(|name| self.routes.get(name))
+            .map(|entry| PromptRoute::capture(&entry.route));
+        PromptTarget {
+            canonical: session.id.clone(),
+            persona: session.persona.clone(),
+            route,
+            requested: id.to_owned(),
+            discovery: Some(Arc::clone(self)),
+        }
+    }
+}
+
+// A native ID owns its exact spelling, including when another session uses it
+// as a persona or a vendor-qualified link. Never break an alias tie by order.
+fn prompt_session<'a>(
+    sessions: &'a [crate::DiscoveredSessionSummary],
+    routes: &RouteTable,
+    id: &str,
+) -> Option<&'a crate::DiscoveredSessionSummary> {
+    if let Some(exact) = sessions.iter().find(|s| s.id == id) {
+        return Some(exact);
+    }
+    let alias = fl_wire::identity::normalize_persona(id);
+    // Provisional Grok and Muse routes can have an empty native ID. A bare
+    // vendor prefix is never a qualified session ID.
+    let qualified = id
+        .split_once('-')
+        .is_some_and(|(_, native)| !native.trim().is_empty());
+    let mut matches = sessions.iter().filter(|s| {
+        s.persona.as_deref().is_some_and(|name| {
+            alias.as_deref() == Some(name)
+                || (qualified
+                    && routes
+                        .get(name)
+                        .is_some_and(|entry| route_matches_session_id(&entry.route, id)))
+        })
+    });
+    let session = matches.next()?;
+    matches.next().is_none().then_some(session)
+}
+
+impl PromptTarget {
+    pub(crate) fn unique_registration(&self) -> bool {
+        self.discovery
+            .as_ref()
+            .zip(self.persona.as_deref())
+            .is_some_and(|(view, persona)| view.unique_native_id(persona, &self.canonical))
+    }
+
+    fn session(&self) -> Option<&crate::DiscoveredSessionSummary> {
+        self.discovery
+            .as_ref()?
+            .sessions
+            .iter()
+            .find(|s| s.id == self.canonical)
+    }
+
+    pub(crate) fn matches_key(&self, key: &str) -> bool {
+        key == self.canonical
+            || self.discovery.as_ref().is_some_and(|view| {
+                prompt_session(&view.sessions, &view.routes, key)
+                    .is_some_and(|s| s.id == self.canonical)
+            })
+    }
+
+    fn turns(
+        &self,
+        snap: &DiscoveryStoreSnapshot,
+        home: Option<&Path>,
+    ) -> Vec<crate::TranscriptTurn> {
+        #[cfg(test)]
+        if let Some(replace) = BEFORE_TRANSCRIPT_READ.with(|slot| slot.take()) {
+            replace();
+        }
+        read_native_transcript(&self.canonical, snap, home, self.session())
+    }
+}
+
+pub(crate) fn route_identity(route: &VendorRoute) -> Option<(&'static str, &str)> {
+    match route {
+        VendorRoute::Claude { session_id, .. } => Some(("claude-", session_id)),
+        VendorRoute::Agy {
+            conversation_id, ..
+        } => Some(("agy-", conversation_id)),
+        VendorRoute::Codex { thread_id, .. } => Some(("codex-", thread_id)),
+        VendorRoute::Muse { session_id, .. } => Some(("muse-", session_id)),
+        VendorRoute::Grok { session_id, .. } => Some(("grok-", session_id)),
+        VendorRoute::Webhook { .. } => None,
+    }
+}
+
+pub(crate) fn route_matches_session_id(route: &VendorRoute, raw_id: &str) -> bool {
+    let trimmed = raw_id.trim();
+    route_identity(route).is_some_and(|(prefix, native)| {
+        native == trimmed || trimmed.strip_prefix(prefix) == Some(native)
+    })
 }
 
 fn vendor_route_for_session(
@@ -4187,19 +4387,338 @@ fn vendor_route_for_session(
     })
 }
 
-fn dispatch_operator_prompt_for_session(
-    state: &HubState,
-    persona: Option<&str>,
-    fallback_session_id: &str,
-    sender_name: &str,
-    effective_body: &str,
-) -> Result<(), String> {
-    let route = vendor_route_for_session(state, persona, fallback_session_id)?;
-    dispatch_operator_prompt_to_route(&route, sender_name, effective_body)
+#[cfg(test)]
+type PromptTransport = Box<dyn FnOnce() -> Result<(), String>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NEXT_PROMPT_TRANSPORT: std::cell::RefCell<Option<PromptTransport>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_PROMPT_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_TEARDOWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_MODEL_UPDATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_TRANSCRIPT_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static ON_MODEL_STORE_CONTENTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Automatically drain and dispatch the next queued operator prompt for any session whose
-/// transcript/in-flight state has transitioned from busy to idle.
+#[cfg(test)]
+pub(crate) fn before_prompt_lookup(f: impl FnOnce() + 'static) {
+    BEFORE_PROMPT_LOOKUP.with(|next| *next.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn stub_prompt_transport_with(f: impl FnOnce() -> Result<(), String> + 'static) {
+    NEXT_PROMPT_TRANSPORT.with(|next| *next.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn stub_prompt_transport(result: Result<(), String>) {
+    stub_prompt_transport_with(move || result);
+}
+
+fn dispatch_operator_prompt_for_session(
+    state: &HubState,
+    target: &PromptTarget,
+    sender_name: &str,
+    effective_body: &str,
+    queued: Option<&crate::QueuedOperatorPrompt>,
+) -> PromptDelivery {
+    #[cfg(test)]
+    if let Some(f) = BEFORE_PROMPT_LOOKUP.with(|next| next.borrow_mut().take()) {
+        f();
+    }
+    let Some(saved) = &target.route else {
+        return Err(PromptDeliveryError::Refused(format!(
+            "no verified route at admission for `{}`",
+            target.canonical
+        )));
+    };
+    if queued.is_some_and(|item| {
+        item.route.as_ref() != Some(saved)
+            || item.persona != target.persona
+            || item.session_id != target.canonical
+    }) {
+        return Err(PromptDeliveryError::Refused(
+            "Session registration changed since admission.".into(),
+        ));
+    }
+    // A fresh lookup can only veto the admitted registration. Release the
+    // store before probing the pane and before entering the transport.
+    let validate = || {
+        let current =
+            vendor_route_for_session(state, target.persona.as_deref(), &target.canonical)?;
+        if current != **saved {
+            return Err("Session registration changed since admission.".to_owned());
+        }
+        if let Some(pin) = queued.and_then(|item| item.decommission.as_ref())
+            && (!pin.matches(saved)
+                || !state
+                    .open_store()
+                    .is_ok_and(|store| pin.current(&*store).unwrap_or(false)))
+        {
+            return Err("Decommission preparation is no longer current.".to_owned());
+        }
+        if !saved.pane_unchanged() {
+            return Err("Session pane changed since admission.".to_owned());
+        }
+        Ok(())
+    };
+    let route = &**saved;
+    let dispatch = || match route {
+        VendorRoute::Codex { thread_id, cwd } => {
+            dispatch_codex_queue(thread_id, cwd.as_deref(), effective_body)
+        }
+        // Other pinned Wire transports expose no proof of zero submission.
+        _ => dispatch_operator_prompt_to_route(route, sender_name, effective_body)
+            .map_err(PromptDeliveryError::Unconfirmed),
+    };
+    #[cfg(test)]
+    let dispatch = || {
+        NEXT_PROMPT_TRANSPORT
+            .with(|next| next.borrow_mut().take())
+            .map_or_else(dispatch, |send| {
+                send().map_err(PromptDeliveryError::Unconfirmed)
+            })
+    };
+    validate().map_err(PromptDeliveryError::Refused)?;
+    dispatch()?;
+    validate().map_err(PromptDeliveryError::Unconfirmed)?;
+    Ok(match route {
+        fl_wire::identity::VendorRoute::Codex { .. } => PromptAcceptance::VendorQueued,
+        _ => PromptAcceptance::TransportAccepted,
+    })
+}
+
+/// Pinned Wire groups timeouts with spawn failures and tries the next binary.
+/// Keep its candidate order and deadline, but only a failed spawn permits fallback.
+fn dispatch_codex_queue(
+    thread_id: &str,
+    cwd: Option<&Path>,
+    body: &str,
+) -> Result<(), PromptDeliveryError> {
+    let spawn = |bin: &Path| {
+        let mut command = Command::new(bin);
+        command
+            .args(["queue", "--thread", thread_id, "--message", body])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(dir) = cwd.filter(|dir| dir.exists()) {
+            command.current_dir(dir);
+        }
+        // As in Wire, retry a just-written executable only before it starts.
+        let mut retries = 0;
+        loop {
+            match command.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 4 => {
+                    retries += 1;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => break result,
+            }
+        }
+    };
+    let mut child = if let Some(custom) = std::env::var_os("FL_WIRE_CODEX_BIN") {
+        spawn(Path::new(&custom))
+    } else {
+        spawn(Path::new("codex")).or_else(|error| {
+            let local =
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/codex"));
+            match local.filter(|path| path.is_file()) {
+                Some(bin) => spawn(&bin),
+                None => Err(error),
+            }
+        })
+    }
+    .map_err(PromptDeliveryError::QueueSpawn)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(PromptDeliveryError::Unconfirmed(format!(
+                    "codex queue exited with {status}"
+                )));
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => break "codex queue timed out".to_string(),
+            Err(error) => break format!("could not wait for codex queue: {error}"),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(PromptDeliveryError::Unconfirmed(error))
+}
+
+fn with_operator_delivery(mut data: Value, result: &PromptDelivery) -> Value {
+    data["delivery_stage"] = match result {
+        Ok(accepted) => json!(accepted),
+        Err(PromptDeliveryError::Refused(_)) => {
+            data["refusal_reason"] = json!("target_unverified");
+            json!("refused")
+        }
+        Err(PromptDeliveryError::QueueSpawn(_)) => {
+            data["failure_stage"] = json!(crate::QueuedPromptFailureStage::QueueSpawn);
+            json!("refused")
+        }
+        Err(PromptDeliveryError::Unconfirmed(_)) => json!("unconfirmed"),
+    };
+    data["status"] = json!(if result.is_ok() {
+        "sent"
+    } else {
+        "delivery_failed"
+    });
+    data["delivered"] = json!(result.is_ok());
+    data["delivery_error"] = json!(result.as_ref().err().map(ToString::to_string));
+    data
+}
+
+// Recovery is independent of session discovery. Neither operation drains
+// queues, probes a vendor or publishes a delivery receipt.
+fn handle_prompt_recovery(
+    state: &HubState,
+    authority: &HubAuthority,
+    dismiss: Option<&str>,
+) -> HttpResponse {
+    if !authority.is_owner() {
+        return HttpResponse::json(
+            403,
+            json!({
+                "error": "Only the owner can review or dismiss prompts. Refresh the list with an owner session."
+            }),
+        );
+    }
+    let mut queues = state
+        .prompt_queues
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = dismiss {
+        return match queues.dismiss_recovery(id) {
+            Ok(()) => HttpResponse::json(200, json!({"dismissed": true})),
+            Err(crate::RecoveryError::Missing) => HttpResponse::json(
+                404,
+                json!({
+                    "error": "This item changed or no longer exists. Refresh the recovery list and review it again."
+                }),
+            ),
+            Err(crate::RecoveryError::Claimed) => HttpResponse::json(
+                409,
+                json!({
+                    "error": "A send is in progress. Refresh the recovery list after it finishes and check the session before resubmitting."
+                }),
+            ),
+        };
+    }
+
+    // Explicit allowlist: no sender labels, submitter IDs, routes or transport errors.
+    let mut items = Vec::new();
+    for row in queues.queues.values().flatten() {
+        if row.delivery_state != crate::QueuedDeliveryState::Sending {
+            items.push(json!({
+                "id": row.recovery_id,
+                "session_id": row.session_id,
+                "kind": "queued",
+                "delivery_state": row.delivery_state,
+                "prompt": row.prompt,
+            }));
+        }
+    }
+    for (key, marker) in &queues.in_flight {
+        for id in &marker.unconfirmed {
+            items.push(json!({
+                "id": id,
+                "session_id": key.session_id,
+                "kind": "direct",
+                "delivery_state": "unconfirmed",
+            }));
+        }
+    }
+    drop(queues);
+    HttpResponse::json(200, json!({"items": items})).with_header("Cache-Control", "no-store")
+}
+
+fn queue_error(error: QueueMutationError) -> HttpResponse {
+    let (status, message) = match error {
+        QueueMutationError::Missing => (404, "queued prompt not found"),
+        QueueMutationError::Forbidden => (
+            403,
+            "only the owner or verified submitter may change this queued prompt",
+        ),
+        QueueMutationError::Conflict => (
+            409,
+            "A send is in progress or the prompt needs review. Check the session before resubmitting.",
+        ),
+    };
+    HttpResponse::json(status, json!({ "error": message }))
+}
+
+/// Send Now and auto-drain finish the same reservation. Keep the row and all
+/// alias fences until the outcome (including any in-flight marker) is recorded.
+fn dispatch_claimed_prompt(
+    mut claim: crate::PromptClaim<'_>,
+    turns: &[crate::TranscriptTurn],
+) -> Value {
+    let state = claim.state;
+    let target = claim.target;
+    let item = claim.item.as_ref().expect("queued dispatch");
+    let persona = target.persona.as_deref().or(item.persona.as_deref());
+    let accepted_at = stamp::now().to_string();
+    let result = dispatch_operator_prompt_for_session(
+        state,
+        target,
+        &item.by,
+        &item.effective_body,
+        Some(item),
+    );
+    let busy = if result.is_ok() {
+        state.record_prompt_dispatch(target, turns, false);
+        true
+    } else {
+        state.prompt_busy(target, turns)
+    };
+    let mut data = with_operator_delivery(
+        json!({
+            "session_id": target.canonical,
+            "persona": persona,
+            "queued": result.is_err(),
+            "is_busy": busy,
+            "accepted_at": accepted_at,
+            "queued_at": item.created_at,
+            "prompt_id": item.id,
+            "prompt": item.prompt,
+            "effective_body": item.effective_body,
+            "by": item.by,
+            "attachments": item.attachments,
+        }),
+        &result,
+    );
+    let QueueSnapshot { queue, unconfirmed } = claim.finish_queued(&result);
+    data["queue"] = json!(queue);
+    data["in_flight_unconfirmed"] = json!(unconfirmed);
+    if result.is_ok() {
+        state.broadcast("session", "prompt_sent", data.clone());
+    }
+    let update = json!({
+        "session_id": target.canonical,
+        "persona": data["persona"],
+        "queue": data["queue"],
+        "is_busy": busy,
+        "prompt_id": data["prompt_id"],
+        "in_flight_unconfirmed": data["in_flight_unconfirmed"],
+    });
+    state.broadcast(
+        "session",
+        "queue_updated",
+        with_operator_delivery(update, &result),
+    );
+    data
+}
+
+/// Automatically drain at most one ready prompt per session.
 pub fn drain_ready_session_queues(state: &HubState) {
     let keys = state.queued_session_keys();
     if keys.is_empty() {
@@ -4212,103 +4731,50 @@ pub fn drain_ready_session_queues(state: &HubState) {
         snapshot_discovery_store(&store)
     };
     let home = state.config.home_override.as_deref();
+    let discovery = PromptDiscovery::load(state, &snap);
+    let mut seen = BTreeSet::new();
     for session_id in keys {
-        let turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
-        if !state.is_session_busy_from_turns(&session_id, &turns)
-            && let Some((item, queue)) = state.pop_next_queued_prompt(&session_id)
+        let target = discovery.target(&session_id);
+        if !seen.insert(target.canonical.clone()) {
+            continue;
+        }
+        let turns = target.turns(&snap, home);
+        if !state.prompt_busy(&target, &turns)
+            && let Ok(claim) = state.claim_queued_prompt(&target, None)
         {
-            let delivery_res = dispatch_operator_prompt_for_session(
-                state,
-                item.persona.as_deref(),
-                &item.session_id,
-                &item.by,
-                &item.effective_body,
-            );
-            let after = read_session_transcript_from_snapshot(&session_id, &snap, home);
-            state.mark_session_in_flight_from_turns(&session_id, &after);
-            let sent_data = json!({
-                "session_id": item.session_id,
-                "persona": item.persona,
-                "status": "sent",
-                "queued": false,
-                "is_busy": true,
-                "delivered": delivery_res.is_ok(),
-                "delivery_error": delivery_res.as_ref().err(),
-                "prompt_id": item.id,
-                "prompt": item.prompt,
-                "effective_body": item.effective_body,
-                "by": item.by,
-                "queue": queue,
-                "attachments": item.attachments,
-            });
-            state.broadcast("session", "prompt_sent", sent_data);
-            state.broadcast(
-                "session",
-                "queue_updated",
-                json!({
-                    "session_id": item.session_id,
-                    "persona": item.persona,
-                    "is_busy": true,
-                    "queue": queue,
-                }),
-            );
+            dispatch_claimed_prompt(claim, &turns);
         }
     }
 }
 
 fn handle_post_queued_prompt_send_now(
     state: &HubState,
+    authority: &HubAuthority,
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
-    let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let removed = state
-        .remove_queued_prompt(&canonical_id, prompt_id)
-        .or_else(|| state.remove_queued_prompt(raw_session_id, prompt_id));
-    let Some((item, queue)) = removed else {
-        return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
+    let snap = load_discovery_snapshot(state);
+    let target = resolve_prompt_target(state, &snap, raw_session_id);
+    let claim = match state.claim_queued_prompt(&target, Some((authority, prompt_id))) {
+        Ok(claim) => claim,
+        Err(error) => return queue_error(error),
     };
+    let turns = target.turns(&snap, state.config.home_override.as_deref());
+    HttpResponse::json(200, dispatch_claimed_prompt(claim, &turns))
+}
 
-    let delivery_res = dispatch_operator_prompt_for_session(
-        state,
-        item.persona.as_deref().or(target_persona.as_deref()),
-        &canonical_id,
-        &item.by,
-        &item.effective_body,
-    );
-    state.mark_session_in_flight_released(&canonical_id);
-
-    let data = json!({
-        "session_id": canonical_id,
-        "persona": item.persona.clone().or(target_persona.clone()),
-        "status": "sent",
-        "queued": false,
-        "is_busy": true,
-        "delivered": delivery_res.is_ok(),
-        "delivery_error": delivery_res.as_ref().err(),
-        "prompt_id": prompt_id,
-        "prompt": item.prompt,
-        "effective_body": item.effective_body,
-        "by": item.by,
-        "queue": queue,
-        "attachments": item.attachments,
-    });
-    state.broadcast("session", "prompt_sent", data.clone());
-    state.broadcast(
-        "session",
-        "queue_updated",
-        json!({
-            "session_id": canonical_id,
-            "persona": item.persona.or(target_persona),
-            "is_busy": true,
-            "queue": queue,
-        }),
-    );
-    HttpResponse::json(200, data)
+fn prompt_target_busy(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    target: &PromptTarget,
+) -> bool {
+    let turns = target.turns(snap, state.config.home_override.as_deref());
+    state.prompt_busy(target, &turns)
 }
 
 fn handle_patch_queued_prompt(
     state: &HubState,
+    authority: &HubAuthority,
     raw_session_id: &str,
     prompt_id: &str,
     req: &HttpRequest,
@@ -4328,22 +4794,25 @@ fn handle_patch_queued_prompt(
         return HttpResponse::json(400, json!({ "error": "prompt must not be empty" }));
     }
 
-    let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let updated = state
-        .update_queued_prompt(&canonical_id, prompt_id, trimmed.clone())
-        .or_else(|| state.update_queued_prompt(raw_session_id, prompt_id, trimmed));
-    let Some((item, queue)) = updated else {
-        return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
-    };
+    let snap = load_discovery_snapshot(state);
+    let target = resolve_prompt_target(state, &snap, raw_session_id);
+    let canonical_id = &target.canonical;
+    let (item, QueueSnapshot { queue, unconfirmed }) =
+        match state.change_queued_prompt(authority, &target, prompt_id, QueueChange::Edit(trimmed))
+        {
+            Ok(updated) => updated,
+            Err(error) => return queue_error(error),
+        };
 
-    let is_busy = state.is_session_busy_released(&canonical_id);
+    let is_busy = prompt_target_busy(state, &snap, &target);
     state.broadcast(
         "session",
         "queue_updated",
         json!({
             "session_id": canonical_id,
-            "persona": item.persona.clone().or(target_persona),
+            "persona": target.persona.or(item.persona.clone()),
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     );
@@ -4355,6 +4824,7 @@ fn handle_patch_queued_prompt(
             "prompt_id": prompt_id,
             "queued_prompt": item,
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     )
@@ -4362,25 +4832,28 @@ fn handle_patch_queued_prompt(
 
 fn handle_delete_queued_prompt(
     state: &HubState,
+    authority: &HubAuthority,
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
-    let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let removed = state
-        .remove_queued_prompt(&canonical_id, prompt_id)
-        .or_else(|| state.remove_queued_prompt(raw_session_id, prompt_id));
-    let Some((item, queue)) = removed else {
-        return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
-    };
+    let snap = load_discovery_snapshot(state);
+    let target = resolve_prompt_target(state, &snap, raw_session_id);
+    let canonical_id = &target.canonical;
+    let (item, QueueSnapshot { queue, unconfirmed }) =
+        match state.change_queued_prompt(authority, &target, prompt_id, QueueChange::Remove) {
+            Ok(removed) => removed,
+            Err(error) => return queue_error(error),
+        };
 
-    let is_busy = state.is_session_busy_released(&canonical_id);
+    let is_busy = prompt_target_busy(state, &snap, &target);
     state.broadcast(
         "session",
         "queue_updated",
         json!({
             "session_id": canonical_id,
-            "persona": item.persona.or(target_persona),
+            "persona": target.persona.or(item.persona),
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     );
@@ -4391,6 +4864,7 @@ fn handle_delete_queued_prompt(
             "status": "cancelled",
             "prompt_id": prompt_id,
             "is_busy": is_busy,
+            "in_flight_unconfirmed": unconfirmed,
             "queue": queue,
         }),
     )
@@ -4434,8 +4908,44 @@ fn handle_post_session_prompt(
         );
     }
 
-    let mut saved_attachments = Vec::with_capacity(payload.attachments.len());
-    if !payload.attachments.is_empty() {
+    // Reject the whole batch before draining ready prompts or writing any files.
+    let mut attachments = Vec::with_capacity(payload.attachments.len());
+    for att in payload.attachments {
+        let raw_b64 = match att.data_base64.find(";base64,") {
+            Some(pos) if att.data_base64.trim_start().starts_with("data:") => {
+                &att.data_base64[pos + ";base64,".len()..]
+            }
+            _ => att.data_base64.as_str(),
+        };
+        match base64::engine::general_purpose::STANDARD.decode(raw_b64.trim()) {
+            Ok(bytes) => attachments.push((att.name, att.media_type, bytes)),
+            Err(e) => {
+                return HttpResponse::json(
+                    400,
+                    json!({ "error": format!("invalid base64 in attachment `{}`: {e}", att.name) }),
+                );
+            }
+        }
+    }
+
+    let snap = load_discovery_snapshot(state);
+    let target = resolve_prompt_target(state, &snap, session_id);
+    drain_ready_session_queues(state);
+    let canonical_session_id = &target.canonical;
+    let target_persona = &target.persona;
+    let turns = target.turns(&snap, state.config.home_override.as_deref());
+    let busy = state.prompt_busy(&target, &turns);
+    let claim = if !payload.send_now && busy {
+        None
+    } else {
+        match state.claim_direct_prompt(&target, payload.send_now) {
+            Ok(claim) => claim,
+            Err(error) => return queue_error(error),
+        }
+    };
+
+    let mut saved_attachments = Vec::with_capacity(attachments.len());
+    if !attachments.is_empty() {
         let dir = attachments_dir(state);
         if let Err(e) = fs::create_dir_all(&dir) {
             return HttpResponse::json(
@@ -4444,24 +4954,8 @@ fn handle_post_session_prompt(
             );
         }
         let now_ms = stamp::now().unix_millis();
-        for (idx, att) in payload.attachments.iter().enumerate() {
-            let raw_b64 = match att.data_base64.find(";base64,") {
-                Some(pos) if att.data_base64.trim_start().starts_with("data:") => {
-                    &att.data_base64[pos + ";base64,".len()..]
-                }
-                _ => att.data_base64.as_str(),
-            };
-            let decoded = match base64::engine::general_purpose::STANDARD.decode(raw_b64.trim()) {
-                Ok(b) => b,
-                Err(e) => {
-                    return HttpResponse::json(
-                        400,
-                        json!({ "error": format!("invalid base64 in attachment `{}`: {e}", att.name) }),
-                    );
-                }
-            };
-            let mut sanitized: String = att
-                .name
+        for (idx, (name, media_type, decoded)) in attachments.into_iter().enumerate() {
+            let mut sanitized: String = name
                 .chars()
                 .map(|c| {
                     if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
@@ -4483,10 +4977,10 @@ fn handle_post_session_prompt(
                     json!({ "error": format!("failed to write attachment: {e}") }),
                 );
             }
-            let media_type = if att.media_type.trim().is_empty() {
+            let media_type = if media_type.trim().is_empty() {
                 mime_type_for_path(&saved_path).to_string()
             } else {
-                att.media_type.trim().to_string()
+                media_type.trim().to_string()
             };
             saved_attachments.push(SavedPromptAttachment {
                 name: sanitized,
@@ -4512,19 +5006,14 @@ fn handle_post_session_prompt(
 
     let sender_name = resolve_prompt_sender(authority, payload.by.as_deref());
 
-    drain_ready_session_queues(state);
-    let (canonical_session_id, target_persona) = resolve_session_target(state, session_id);
-    let busy = state.is_session_busy_released(&canonical_session_id);
-    let has_queued = !state.session_queue(&canonical_session_id).is_empty();
-
-    if !payload.send_now && (busy || has_queued) {
-        let (item, queue) = state.enqueue_session_prompt(
-            &canonical_session_id,
-            target_persona.clone(),
+    let Some(mut claim) = claim else {
+        let (item, QueueSnapshot { queue, unconfirmed }) = state.enqueue_prompt(
+            &target,
             prompt_text,
             effective_body,
-            sender_name,
+            crate::PromptSender::authenticated(sender_name, authority),
             saved_attachments.clone(),
+            None,
         );
         state.broadcast(
             "session",
@@ -4533,6 +5022,7 @@ fn handle_post_session_prompt(
                 "session_id": canonical_session_id,
                 "persona": target_persona,
                 "is_busy": true,
+                "in_flight_unconfirmed": unconfirmed,
                 "queue": queue,
             }),
         );
@@ -4544,38 +5034,40 @@ fn handle_post_session_prompt(
                 "status": "queued",
                 "queued": true,
                 "is_busy": true,
+                "in_flight_unconfirmed": unconfirmed,
+                "prompt_id": item.id,
                 "queued_prompt": item,
                 "queue": queue,
                 "attachments": saved_attachments,
             }),
         );
-    }
+    };
 
-    let delivery_res = dispatch_operator_prompt_for_session(
-        state,
-        target_persona.as_deref(),
-        &canonical_session_id,
-        &sender_name,
-        &effective_body,
-    );
-    state.mark_session_in_flight_released(&canonical_session_id);
-    let queue = state.session_queue(&canonical_session_id);
-
-    let data = json!({
-        "session_id": canonical_session_id,
-        "persona": target_persona,
-        "status": "sent",
-        "queued": false,
-        "is_busy": true,
-        "delivered": delivery_res.is_ok(),
-        "delivery_error": delivery_res.as_ref().err(),
-        "prompt": prompt_text,
-        "effective_body": effective_body,
-        "by": sender_name,
-        "queue": queue,
-        "attachments": saved_attachments,
+    let accepted_at = stamp::now().to_string();
+    let result = claim.dispatch_direct(&turns, || {
+        dispatch_operator_prompt_for_session(state, &target, &sender_name, &effective_body, None)
     });
-    state.broadcast("session", "prompt_sent", data.clone());
+    let QueueSnapshot { queue, unconfirmed } = state.queue_snapshot(&target);
+    let data = with_operator_delivery(
+        json!({
+            "session_id": canonical_session_id,
+            "persona": target_persona,
+            "queued": false,
+            "accepted_at": accepted_at,
+            "prompt_id": uuid::Uuid::now_v7().to_string(),
+            "is_busy": busy || result.is_ok() || unconfirmed,
+            "in_flight_unconfirmed": unconfirmed,
+            "prompt": prompt_text,
+            "effective_body": effective_body,
+            "by": sender_name,
+            "queue": queue,
+            "attachments": saved_attachments,
+        }),
+        &result,
+    );
+    if result.is_ok() {
+        state.broadcast("session", "prompt_sent", data.clone());
+    }
     HttpResponse::json(200, data)
 }
 
@@ -4666,44 +5158,28 @@ fn handle_post_session_clear(
         }
     };
 
-    let (canonical_id, persona) = resolve_session_target(state, session_id);
-    match reset_session(
-        state,
-        authority.actor_name(),
-        session_id,
-        &canonical_id,
-        persona.as_deref(),
-        mode,
-    ) {
+    let target = resolve_prompt_target(state, &load_discovery_snapshot(state), session_id);
+    match reset_session(state, authority.actor_name(), &target, mode) {
         Ok(data) => HttpResponse::json(200, data),
         Err((status, error)) => HttpResponse::json(status, json!({ "error": error })),
     }
 }
 
 /// Clear or reforge one session: drop its queued prompts, build the reforge prompt, and reset
-/// the live vendor route. `mode` is `"clear"` or `"reforge"`. `raw_session_id` is the id the
-/// caller used (its queue is dropped too); `canonical_id` and `persona` come from
-/// [`resolve_session_target`]. Returns the response body, or `(status, error)`: 404 when there
+/// the live vendor route. `mode` is `"clear"` or `"reforge"`.
+/// Returns the response body, or `(status, error)`: 404 when there
 /// is no agent record (reforge) or no live route, 502 when the dispatch itself fails.
 /// Shared by the single-session clear handler and the bulk action.
 fn reset_session(
     state: &HubState,
     actor: &str,
-    raw_session_id: &str,
-    canonical_id: &str,
-    persona: Option<&str>,
+    target: &PromptTarget,
     mode: &str,
 ) -> Result<Value, (u16, String)> {
-    state.clear_session_prompt_queue(canonical_id);
-    if raw_session_id != canonical_id {
-        state.clear_session_prompt_queue(raw_session_id);
-    }
-    if let Some(name) = persona
-        && name != canonical_id
-        && name != raw_session_id
-    {
-        state.clear_session_prompt_queue(name);
-    }
+    let canonical_id = target.canonical.as_str();
+    let raw_session_id = target.requested.as_str();
+    let persona = target.persona.as_deref();
+    state.clear_prompt_queue(target);
     // The session starts over, so a model the operator chose for the old run no longer applies.
     for key in [Some(canonical_id), Some(raw_session_id), persona]
         .into_iter()
@@ -4743,17 +5219,12 @@ fn reset_session(
     Ok(data)
 }
 
-/// `{ "reason"?: string }`: an optional body. An empty body or `{}` is fine.
-fn optional_reason(req: &HttpRequest) -> Result<Option<String>, HttpResponse> {
-    let body = json_object_body(req)?;
-    match body.get("reason") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(reason)) => Ok(Some(reason.chars().take(500).collect())),
-        Some(_) => Err(HttpResponse::json(
-            400,
-            json!({ "error": "`reason` must be a string" }),
-        )),
-    }
+#[derive(Deserialize)]
+struct InterruptRequest {
+    reason: Option<String>,
+    /// Deck pins the selected native ID. Legacy callers can still address aliases.
+    #[serde(default)]
+    require_exact_native_id: bool,
 }
 
 /// `POST /api/v1/sessions/:id/interrupt` (Record 47): stop the turn the session is running.
@@ -4773,35 +5244,87 @@ fn handle_post_session_interrupt(
             json!({ "error": "only Owner authority may interrupt a session" }),
         );
     }
-    let reason = match optional_reason(req) {
-        Ok(reason) => reason,
+    let body = match json_object_body(req) {
+        Ok(body) => body,
         Err(resp) => return resp,
     };
-    let (canonical_id, persona) = resolve_session_target(state, session_id);
-    let route = match vendor_route_for_session(state, persona.as_deref(), &canonical_id) {
-        Ok(route) => route,
+    let request: InterruptRequest = match serde_json::from_value(body) {
+        Ok(request) => request,
+        Err(e) => return HttpResponse::json(400, json!({ "error": e.to_string() })),
+    };
+    let reason = request
+        .reason
+        .map(|s| s.chars().take(500).collect::<String>());
+    let view = PromptDiscovery::load(state, &load_discovery_snapshot(state));
+    let Some(entry) = crate::discovery::interrupt_target(&view.routes, session_id) else {
+        return HttpResponse::json(
+            404,
+            json!({"error": format!("no active vendor route for `{session_id}`")}),
+        );
+    };
+    let persona = entry.persona.as_str();
+    let canonical_id = crate::discovery::route_session_id(persona, &entry.route);
+    // A vanished ID can now name another session by persona or vendor prefix.
+    // A provisional window ID also cannot prove the selected native identity.
+    if request.require_exact_native_id
+        && (canonical_id != session_id
+            || route_identity(&entry.route).is_none_or(|(_, native)| native != canonical_id))
+    {
+        return HttpResponse::json(
+            404,
+            json!({"error": "The selected native session is no longer available."}),
+        );
+    }
+    let unique = view.unique_native_id(persona, &canonical_id);
+    let saved = PromptRoute::capture(&entry.route);
+    let target = PromptTarget {
+        canonical: canonical_id.clone(),
+        persona: Some(persona.to_owned()),
+        route: Some(saved.clone()),
+        requested: session_id.to_owned(),
+        discovery: Some(Arc::clone(&view)),
+    };
+    // Reserve the same aliases as a prompt through admission, invocation and
+    // marker cleanup. The reservation does not hold the queue lock over I/O.
+    let Ok(Some(_claim)) = state.claim_direct_prompt(&target, true) else {
+        return HttpResponse::json(409, json!({"error":"session dispatch already in progress"}));
+    };
+    let route = match vendor_route_for_session(state, Some(persona), &canonical_id) {
+        Ok(route) if lifecycle::same_registration(&entry.route, &route) => route,
+        Ok(_) => {
+            return HttpResponse::json(
+                404,
+                json!({"error":"session registration changed before interrupt"}),
+            );
+        }
         Err(e) => return HttpResponse::json(404, json!({ "error": e })),
     };
-    // Claude and Codex routes carry no tmux target; a hosted session's record names its pane.
-    // A Claude session the hub does not host falls back to the live pane its key file names.
-    let hosted_tmux = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref())
-        .and_then(|record| record.tmux_target)
-        .or_else(|| fl_wire::dispatcher::claude_route_live_pane(&route));
+    // A running record names a reusable window, not the registration occupying it.
+    // Only the selected route (including Claude's live key-file pane) can supply a target.
+    let vendor = route_vendor(&route);
+    if !saved.pane_unchanged() || (saved.pane.is_some() && !state.interrupt_pane_matches(&target)) {
+        return HttpResponse::json(
+            409,
+            json!({"error":"Claude pane changed since prompt delivery"}),
+        );
+    }
     let method = match session_actions::interrupt_route(
         &lifecycle_env(state),
         &route,
-        hosted_tmux.as_deref(),
+        saved.pane.as_deref(),
     ) {
         Ok(method) => method,
         Err(e) => return HttpResponse::json(502, json!({ "error": e })),
     };
-    // Whatever prompt was in flight is no longer running, so the session stops reading as busy.
-    // Queued prompts stay queued and drain as usual once the session is idle.
-    state.clear_session_in_flight(&canonical_id);
-    if session_id != canonical_id {
-        state.clear_session_in_flight(session_id);
+    if !vendor_route_for_session(state, Some(persona), &canonical_id)
+        .is_ok_and(|current| current == route && saved.pane_unchanged())
+    {
+        return HttpResponse::json(
+            409,
+            json!({"error":"Session changed during interrupt. Check the session before retrying."}),
+        );
     }
-    let vendor = route_vendor(&route);
+    state.clear_interrupted(&target, unique);
     let data = json!({
         "session_id": canonical_id,
         "interrupted": true,
@@ -4816,18 +5339,182 @@ fn handle_post_session_interrupt(
     HttpResponse::json(200, data)
 }
 
-/// The hosted-session record for one of `keys` (or the persona), if the store has one.
-fn hosted_record_for(
-    state: &HubState,
-    keys: &[&str],
-    persona: Option<&str>,
-) -> Option<lifecycle::HostedSessionRecord> {
-    let mut all: Vec<&str> = keys.to_vec();
-    if let Some(persona) = persona {
-        all.push(persona);
+fn model_session_digest(mut input: impl Read, muse: bool) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+
+    let mut digest = Sha256::new();
+    if muse {
+        // Pinned Wire checks 20 lines for ID/cwd, 50 for persona, and 200
+        // for a subagent system message. Even a single row can be large.
+        let mut reader = BufReader::new(input);
+        let mut remaining = 200;
+        while remaining > 0 {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            let len = match chunk.iter().position(|&byte| byte == b'\n') {
+                Some(end) => {
+                    remaining -= 1;
+                    end + 1
+                }
+                None => chunk.len(),
+            };
+            digest.update(&chunk[..len]);
+            reader.consume(len);
+        }
+    } else {
+        std::io::copy(&mut input, &mut digest)?;
     }
-    let store = state.open_store().ok()?;
-    lifecycle::find_hosted_session(&*store, &all).ok().flatten()
+    Ok(digest.finalize().into())
+}
+
+// An offline scan can hide a live Claude registration behind a dead PID,
+// and Wire only consults XDG_DATA_HOME for Muse during host discovery.
+// Compare readable registrations by path and content, independent of timestamps.
+fn model_session_files(home: &Path, xdg_data_home: Option<&Path>) -> BTreeMap<PathBuf, [u8; 32]> {
+    let mut dirs = vec![(home.join(".claude/sessions"), "json")];
+    if let Some(data) = xdg_data_home
+        && data != home.join(".local/share")
+    {
+        dirs.push((data.join("muse/sessions"), "jsonl"));
+    }
+    let mut files = BTreeMap::new();
+    for (dir, extension) in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != extension)
+                || (extension == "json" && stem.parse::<u32>().is_err())
+                || !path.is_file()
+            {
+                continue;
+            }
+            if let Ok(file) = fs::File::open(&path)
+                && let Ok(digest) = model_session_digest(file, extension == "jsonl")
+            {
+                files.insert(path, digest);
+            }
+        }
+    }
+    files
+}
+
+// With an explicit home Wire reads files without probing loopback ports.
+// Keep this baseline across retries, including the timestamp Wire assigns
+// to synthetic entries, so a rescan can compare the two tables directly.
+struct ModelFileSnapshot<'a> {
+    home: &'a Path,
+    xdg_data_home: Option<&'a Path>,
+    files: BTreeMap<PathBuf, [u8; 32]>,
+    at: fl_core::At,
+    routes: RouteTable,
+}
+
+impl<'a> ModelFileSnapshot<'a> {
+    fn capture(home: &'a Path, xdg_data_home: Option<&'a Path>, mut routes: RouteTable) -> Self {
+        let files = model_session_files(home, xdg_data_home);
+        let at = stamp::now();
+        routes.discover_routes(Some(home), at.clone());
+        Self {
+            home,
+            xdg_data_home,
+            files,
+            at,
+            routes,
+        }
+    }
+
+    fn unchanged(&self, mut routes: RouteTable) -> bool {
+        routes.discover_routes(Some(self.home), self.at.clone());
+        self.routes.entries == routes.entries
+            && model_session_files(self.home, self.xdg_data_home) == self.files
+    }
+
+    // Wire ranks custom Muse registrations by millisecond mtime, even for
+    // appends past line 200. Use the original map's stable path order.
+    fn muse_mtimes(&self) -> Vec<u64> {
+        self.files
+            .keys()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .map(|path| {
+                path.metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+}
+
+// A hosted-only choice depends on the absence of a route, just as a live choice
+// depends on its exact registration. Recheck both before publishing either one.
+fn model_registration_is_current(
+    state: &HubState,
+    view: &PromptDiscovery,
+    original: &RouteTable,
+    host: Option<(&ModelFileSnapshot<'_>, RouteTable)>,
+    name: &str,
+    native: Option<&str>,
+) -> bool {
+    // A writer can replace a Claude session file without changing saved routes.
+    let saved = original.get(name);
+    let mut routes = state.saved_model_routes();
+    if routes.get(name) != saved {
+        return false;
+    }
+    if let Some((files, live)) = host {
+        if !files.unchanged(routes) {
+            return false;
+        }
+        // Offline discovery cannot filter dead PIDs or supply live process
+        // metadata. Only the host scan can tell us which registration won.
+        routes = live;
+    } else if let Some(home) = state.config.home_override.as_deref() {
+        routes.discover_routes(Some(home), stamp::now());
+    }
+    // A session file can also mask a replacement in the saved table.
+    let current = state.saved_model_routes();
+    if current.get(name) != saved {
+        return false;
+    }
+    match (view.routes.get(name), routes.get(name)) {
+        (None, None) => {}
+        (Some(old), Some(now))
+            if old.persona == name
+                && now.persona == name
+                && lifecycle::same_registration(&old.route, &now.route) =>
+        {
+            // Discovery must not disguise a replacement in the saved table.
+            if let Some(saved) = saved
+                && native
+                    .is_some_and(|id| crate::discovery::route_session_id(name, &saved.route) == id)
+                && !lifecycle::same_registration(&saved.route, &now.route)
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    native.is_none_or(|id| {
+        view.unique_native_id(name, id)
+            && routes.entries.iter().all(|(key, other)| {
+                key == name || crate::discovery::route_session_id(key, &other.route) != id
+            })
+            && current.entries.iter().all(|(key, other)| {
+                key == name
+                    || original.get(key) == Some(other)
+                    || crate::discovery::route_session_id(key, &other.route) != id
+            })
+    })
 }
 
 /// `POST /api/v1/sessions/:id/model` (Records 48 and 57): switch the model of a session.
@@ -4840,6 +5527,35 @@ fn handle_post_session_model(
     authority: &HubAuthority,
     session_id: &str,
     req: &HttpRequest,
+) -> HttpResponse {
+    let shared_home = if state.config.home_override.is_none()
+        && std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1")
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else {
+        None
+    };
+    handle_post_session_model_with(
+        state,
+        authority,
+        session_id,
+        req,
+        shared_home.as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
+        |routes| {
+            routes.discover_routes(None, stamp::now());
+        },
+    )
+}
+
+pub(crate) fn handle_post_session_model_with(
+    state: &HubState,
+    authority: &HubAuthority,
+    session_id: &str,
+    req: &HttpRequest,
+    shared_home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    discover_host: impl Fn(&mut RouteTable),
 ) -> HttpResponse {
     if !authority.is_owner() {
         return HttpResponse::json(
@@ -4873,68 +5589,190 @@ fn handle_post_session_model(
         }
     };
 
-    let snap = load_discovery_snapshot(state);
-    // Only `id`, `persona` and `adapter` are read, so skip model discovery.
-    let sessions =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref());
-    let trimmed = session_id.trim();
-    let matched = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed));
-    let (canonical_id, persona) = match matched {
-        Some(s) => (s.id.clone(), s.persona.clone()),
-        None => (trimmed.to_string(), Some(trimmed.to_ascii_lowercase())),
+    // Capture the hosted run before discovery. A spin-up can reuse the exact same ID.
+    let (snap, records) = {
+        let Ok(store) = open_store_response(state) else {
+            return store_open_failure();
+        };
+        let records = match lifecycle::list_hosted_sessions(&*store) {
+            Ok(records) => records,
+            Err(e) => return lifecycle_error_response(&e),
+        };
+        (snapshot_discovery_store(&store), records)
     };
-    let route = vendor_route_for_session(state, persona.as_deref(), &canonical_id).ok();
-    let hosted = hosted_record_for(state, &[trimmed, &canonical_id], persona.as_deref());
-    if matched.is_none() && route.is_none() && hosted.is_none() {
-        return HttpResponse::json(
+    let saved = state.saved_model_routes();
+    let trimmed = session_id.trim();
+    let unknown = || {
+        HttpResponse::json(
             404,
             json!({ "error": format!("unknown session `{trimmed}`") }),
-        );
-    }
-    let vendor = match (&route, matched, &hosted) {
-        (Some(route), _, _) => route_vendor(route).to_string(),
-        (None, Some(s), _) => s.adapter.clone(),
-        (None, None, Some(record)) => record.vendor.clone(),
-        (None, None, None) => "unknown".to_string(),
+        )
+    };
+    let files =
+        shared_home.map(|home| ModelFileSnapshot::capture(home, xdg_data_home, saved.clone()));
+    let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
+        &snap,
+        state.config.home_override.as_deref(),
+        false,
+        saved.clone(),
+    );
+    let view = PromptDiscovery { sessions, routes };
+    // An exact ID wins even if a namesake persona sorts first. Only fold persona names.
+    let matched = if let Some(exact) = view.sessions.iter().find(|s| s.id == trimmed) {
+        Some(exact)
+    } else {
+        let mut aliases = view.sessions.iter().filter(|s| {
+            s.persona
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(trimmed))
+        });
+        let first = aliases.next();
+        if aliases.next().is_some() {
+            return unknown();
+        }
+        first
     };
 
-    // Key the override by the discovered session id. A session discovery does not list (a
-    // route or hosted record only) has no id a summary could match, so it is keyed by its
-    // lowercased persona, which `apply_model_overrides` also matches.
-    let override_key = match matched {
-        Some(s) => s.id.clone(),
-        None => hosted
-            .as_ref()
-            .map(|record| record.persona.as_str())
-            .or(persona.as_deref())
-            .unwrap_or(&canonical_id)
-            .to_ascii_lowercase(),
+    let hosted = match lifecycle::model_record(records, trimmed, matched) {
+        Ok(record) => record,
+        Err(e) => return lifecycle_error_response(&e),
     };
-    state.set_session_model_override(
-        &override_key,
-        ModelOverride {
-            model: model.clone(),
-            thinking_level: thinking_level.clone(),
-        },
-    );
-    if hosted.is_some() {
-        match open_store_response(state) {
-            Ok(store) => {
-                // Best effort: the override above already answers `GET /api/v1/sessions`.
-                let _ = lifecycle::set_hosted_session_model(
-                    &*store,
-                    &[trimmed, &canonical_id],
-                    &model,
-                    authority.actor_name(),
+    let persona = matched
+        .and_then(|s| s.persona.as_deref())
+        .or_else(|| hosted.as_ref().map(|record| record.persona.as_str()));
+    // A case-only fallback keeps its legacy persona key, unless another ID owns it.
+    let (canonical_id, vendor, override_key) = match (matched, &hosted) {
+        (Some(s), _) => {
+            let key = if s.id == trimmed || persona == Some(trimmed) {
+                s.id.clone()
+            } else {
+                trimmed.to_ascii_lowercase()
+            };
+            (s.id.as_str(), &s.adapter, key)
+        }
+        (None, Some(record)) => (trimmed, &record.vendor, record.persona.to_ascii_lowercase()),
+        (None, None) => return unknown(),
+    };
+    if override_key != canonical_id && view.sessions.iter().any(|s| s.id == override_key) {
+        return unknown();
+    }
+    let route = persona
+        .and_then(|name| view.routes.get(name))
+        .map(|entry| &entry.route)
+        .filter(|route| route_vendor(route) == vendor);
+    let registered_id = persona
+        .zip(route)
+        .map(|(name, r)| crate::discovery::route_session_id(name, r));
+    let native = matched
+        .map(|s| s.id.as_str())
+        .or_else(|| hosted.as_ref().and_then(|r| r.model_native_id()))
+        .or(registered_id.as_deref());
+    if (registered_id.is_some() && native != registered_id.as_deref())
+        || (persona.is_some() && matched.is_some() && route.is_none())
+    {
+        return unknown();
+    }
+    // Contention and Muse timestamp changes share one retry. Only the
+    // live scan and its mtime baseline refresh, never selection or digests.
+    let shared = files.as_ref().zip(persona);
+    let muse_mtimes = || shared.map(|(files, _)| files.muse_mtimes());
+    let mut retried = false;
+    let (store, mut overrides, current, superseded) = loop {
+        let baseline = muse_mtimes();
+        let host = if let Some((files, name)) = shared {
+            let mut routes = state.saved_model_routes();
+            if routes.get(name) != saved.get(name) {
+                return unknown();
+            }
+            discover_host(&mut routes);
+            Some((files, routes))
+        } else {
+            None
+        };
+        let Some((store, overrides)) = state.try_model_update() else {
+            if retried {
+                return HttpResponse::json(
+                    409,
+                    json!({"error": "Session busy. Retry the model change."}),
                 );
             }
-            Err(()) => return store_open_failure(),
+            #[cfg(test)]
+            if let Some(waiting) = ON_MODEL_STORE_CONTENTION.with(|slot| slot.take()) {
+                waiting();
+            }
+            let Ok(store) = open_store_response(state) else {
+                return store_open_failure();
+            };
+            drop(store);
+            let _overrides = state
+                .model_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            retried = true;
+            continue;
+        };
+        let records = match lifecycle::list_hosted_sessions(&*store) {
+            Ok(records) => records,
+            Err(e) => return lifecycle_error_response(&e),
+        };
+        let superseded = persona.filter(|_| vendor == "webhook").and_then(|name| {
+            overrides
+                .webhook_choice(name, &records)
+                .map(|(vendor, _)| (vendor.to_owned(), name))
+        });
+        let current = match lifecycle::model_record(records, trimmed, matched) {
+            Ok(record) => record,
+            Err(e) => return lifecycle_error_response(&e),
+        };
+        match (&hosted, &current) {
+            (None, None) => {}
+            (Some(old), Some(now)) if old.same_model_run(now, route) => {}
+            _ => return HttpResponse::json(409, json!({"error": "Hosted session changed."})),
         }
-    }
 
-    let method = match &route {
+        if let Some(name) = persona
+            && !model_registration_is_current(state, &view, &saved, host, name, native)
+        {
+            return unknown();
+        }
+        if muse_mtimes() == baseline {
+            break (store, overrides, current, superseded);
+        }
+        if retried {
+            return unknown();
+        }
+        // Drop both guards before asking Wire which registration now wins.
+        retried = true;
+    };
+    if let Some(record) = current
+        && let Err(e) =
+            lifecycle::write_model_record(&*store, record, &model, authority.actor_name())
+    {
+        return lifecycle_error_response(&e);
+    }
+    let choice = ModelOverride {
+        model: model.clone(),
+        thinking_level: thinking_level.clone(),
+    };
+    if let Some(id) = native {
+        if let Some((vendor, name)) = superseded {
+            overrides.retire_pending(vendor, name);
+        }
+        overrides.set_native(
+            id,
+            &override_key,
+            persona.map(|name| (vendor.as_str(), name)),
+            route,
+            choice,
+        );
+    } else if let Some(name) = persona {
+        overrides.set_pending(vendor, name, choice);
+    }
+    drop(overrides);
+    drop(store);
+
+    // A hosted-only request never dispatches to a route.
+    let method = match matched.and(route) {
         Some(route) if !matches!(route, fl_wire::identity::VendorRoute::Agy { .. }) => {
             match dispatch_operator_prompt_to_route(
                 route,
@@ -4991,18 +5829,18 @@ fn handle_post_session_bulk_action(
     }
 
     let snap = load_discovery_snapshot(state);
-    let targets: Vec<(String, Option<String>)> =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref())
-            .into_iter()
-            .filter(|s| s.source == "route")
-            .map(|s| (s.id, s.persona))
-            .collect();
+    let discovery = PromptDiscovery::load(state, &snap);
     let actor = authority.actor_name();
-    let mut results = Vec::with_capacity(targets.len());
-    for (id, persona) in &targets {
+    let mut results = Vec::new();
+    for session in discovery.sessions.iter().filter(|s| s.source == "route") {
+        let id = &session.id;
         let outcome: Result<(), String> = match action.as_str() {
-            "compact" => compact_session(state, actor, id, persona.as_deref()),
-            mode => reset_session(state, actor, id, id, persona.as_deref(), mode)
+            "compact" => {
+                dispatch_immediate_prompt(state, &snap, &discovery.target(id), actor, "/compact")
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+            mode => reset_session(state, actor, &discovery.target(id), mode)
                 .map(|_| ())
                 .map_err(|(_, error)| error),
         };
@@ -5022,16 +5860,24 @@ fn handle_post_session_bulk_action(
     HttpResponse::json(200, data)
 }
 
-/// Send `/compact` to one session through the operator-prompt path.
-fn compact_session(
+/// Compact and bridge calls select once and use the same reservation and
+/// receipt handling as a direct Send Now, even if discovery changes during I/O.
+fn dispatch_immediate_prompt(
     state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    target: &PromptTarget,
     actor: &str,
-    session_id: &str,
-    persona: Option<&str>,
-) -> Result<(), String> {
-    dispatch_operator_prompt_for_session(state, persona, session_id, actor, "/compact")?;
-    state.mark_session_in_flight_released(session_id);
-    Ok(())
+    body: &str,
+) -> PromptDelivery {
+    let Some(mut claim) = state.claim_direct_prompt(target, true).ok().flatten() else {
+        return Err(PromptDeliveryError::Refused(
+            "Session dispatch already in progress.".into(),
+        ));
+    };
+    let turns = target.turns(snap, state.config.home_override.as_deref());
+    claim.dispatch_direct(&turns, || {
+        dispatch_operator_prompt_for_session(state, target, actor, body, None)
+    })
 }
 
 /// `GET /api/v1/commands` (Record 30): built-in slash commands plus the workspace's skills
@@ -5062,7 +5908,7 @@ fn handle_post_session_spin_up(
     authority: &HubAuthority,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let payload: SpinUpRequest = match req.json() {
+    let payload = match SpinUpRequest::from_http(req) {
         Ok(payload) => payload,
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
@@ -5109,9 +5955,26 @@ fn handle_post_session_decommission(
         Err(e) => return lifecycle_error_response(&e),
     };
 
-    // Resolve before taking the store guard: discovery opens the store itself.
-    let discovered = resolve_session_target(state, session_id);
-    let discovered_id = discovered.0.clone();
+    // Pin one view before teardown can remove the route. A callback key
+    // such as a shared persona is not a second session selection.
+    let env = lifecycle_env(state);
+    let files = lifecycle::RouteFiles::load(env.home_override);
+    let (sessions, routes) = crate::discovery::discover_sessions_from_routes(
+        &load_discovery_snapshot(state),
+        env.home_override,
+        false,
+        files.merged(),
+    );
+    let discovery = Arc::new(PromptDiscovery { sessions, routes });
+    let selected = match discovery.decommission_target(session_id) {
+        Ok(selected) => selected,
+        Err(e) => return lifecycle_error_response(&e),
+    };
+    let discovered_id = selected.canonical.clone();
+    let discovered = selected
+        .discovery
+        .as_ref()
+        .map(|_| (discovered_id.clone(), selected.persona.clone()));
     // Read-only discovery of what the session's transcript and brain reference; it opens the
     // store itself, so it runs before the guard below. Nothing is archived until the teardown
     // gate has passed.
@@ -5121,62 +5984,150 @@ fn handle_post_session_decommission(
         Vec::new()
     };
     let by = authority.actor_name();
-    let env = lifecycle_env(state);
-    let Ok(store) = open_store_response(state) else {
+    let Ok(mut store) = open_store_response(state) else {
         return store_open_failure();
     };
-    let target = match SessionTarget::resolve(&*store, session_id, Some(discovered)) {
+    let vendor = selected
+        .route
+        .as_deref()
+        .filter(|route| route_identity(route).is_some())
+        .map(crate::session_actions::route_vendor);
+    let target = match SessionTarget::resolve_with_vendor(&*store, session_id, discovered, vendor) {
         Ok(target) => target,
         Err(e) => return lifecycle_error_response(&e),
     };
     let caller = caller_of(authority);
+    let mut fallback = None;
     let result = match mode {
         DecommissionMode::Prepare => {
-            lifecycle::prepare_decommission(&*store, &env, &target, by, caller)
+            let prepared = match lifecycle::prepare_decommission_pinned(
+                &*store,
+                &target,
+                &discovery.routes,
+                selected.route.as_ref(),
+                by,
+                caller,
+            ) {
+                Ok(prepared) => prepared,
+                Err(e) => return lifecycle_error_response(&e),
+            };
+            drop(store);
+            let dispatched = prepared.dispatch(&env, by);
+            if !dispatched {
+                fallback = Some(prepared.pin.clone());
+            }
+            store = match open_store_response(state) {
+                Ok(store) => store,
+                Err(_) => return store_open_failure(),
+            };
+            prepared.finish(&*store, &env, dispatched)
         }
         DecommissionMode::Teardown => {
-            // Keep the session's artifacts before the teardown lets its worktree go. Asking the
-            // teardown's own gate first means a refused caller archives nothing. Best effort:
-            // archive_session_artifacts logs and swallows its failures, so the teardown and its
-            // status never depend on it.
-            if lifecycle::authorize_teardown(&*store, &target, caller).is_ok() {
-                archive_session_artifacts(state, &target, &discovered_id, artifact_candidates);
+            let pinned = files.pin(&target, &discovery.routes);
+            if selected.route.is_some() && selected.route != pinned.selected {
+                return lifecycle_error_response(&LifecycleError::Conflict(
+                    "Session registration changed before teardown.".into(),
+                ));
             }
-            lifecycle::teardown_session(&*store, &env, &target, by, caller, |key| {
-                state.clear_session_prompt_queue(key);
-                state.clear_session_model_override(key);
-            })
+            let native = discovery.teardown_target(&target, pinned.selected.as_ref());
+            let removed_from_wire = pinned
+                .selected
+                .as_deref()
+                .is_none_or(|route| !target.matches_route(route));
+            #[cfg(test)]
+            if let Some(replace) = BEFORE_TEARDOWN.with(|next| next.take()) {
+                replace();
+            }
+            lifecycle::teardown_session_pinned(
+                &*store,
+                &env,
+                pinned,
+                by,
+                caller,
+                || archive_session_artifacts(state, &target, &discovered_id, artifact_candidates),
+                |keys, remaining| {
+                    if removed_from_wire {
+                        state.clear_unregistered_prompts(&target);
+                    }
+                    // Spelling alone is safe only if the original selection was
+                    // unambiguous and no surviving route now owns that key.
+                    let claimed: BTreeSet<_> = remaining
+                        .entries
+                        .iter()
+                        .map(|(name, entry)| crate::discovery::route_session_id(name, &entry.route))
+                        .collect();
+                    let exclusive = |key: &str| {
+                        discovery.unique_native_id(&target.persona, key) && !claimed.contains(key)
+                    };
+                    for key in keys {
+                        let owner = native.as_ref().filter(|(owner, _)| key == *owner);
+                        if let Some((_, prompt_target)) = owner
+                            && prompt_target.route.is_some()
+                        {
+                            state.clear_teardown_prompt_queue(
+                                prompt_target,
+                                exclusive(&prompt_target.canonical),
+                            );
+                        }
+                        let persona = key == target.persona && native.is_some();
+                        let hosted =
+                            key == target.session_id && lifecycle::split_vendor_id(key).is_some();
+                        let live = native
+                            .as_ref()
+                            .is_some_and(|(_, t)| t.route.is_some() && t.canonical == key);
+                        if (persona || hosted || live) && exclusive(key) {
+                            if hosted || (persona && owner.is_some()) {
+                                state.clear_legacy_prompt_queue(key);
+                            }
+                            if exclusive(&key.to_ascii_lowercase()) {
+                                state.clear_session_model_override(key);
+                            }
+                        }
+                    }
+                },
+            )
         }
     };
     let out = match result {
         Ok(out) => out,
         Err(e) => return lifecycle_error_response(&e),
     };
-    if let (DecommissionMode::Prepare, false, Some(prompt)) =
-        (mode, out.handshake_dispatched, out.prompt.as_ref())
-    {
-        // No live route took the handshake: leave it on the session queue for the next idle turn.
-        let (_, queue) = state.enqueue_session_prompt(
-            &target.session_id,
-            Some(target.persona.clone()),
+    if let (Some(pin), Some(prompt)) = (fallback, out.prompt.as_ref()) {
+        let mut pending = if selected
+            .route
+            .as_deref()
+            .is_some_and(|route| target.matches_route(route) && route_identity(route).is_some())
+        {
+            selected
+        } else {
+            PromptTarget::unresolved(&target.session_id)
+        };
+        pending.persona = Some(target.persona.clone());
+        let (_, snapshot) = state.enqueue_prompt(
+            &pending,
             prompt.clone(),
             prompt.clone(),
-            by.to_string(),
+            crate::PromptSender {
+                label: by.to_string(),
+                verified_submitter: None,
+            },
             Vec::new(),
+            Some(pin),
         );
         state.broadcast(
             "session",
             "queue_updated",
             json!({
-                "session_id": target.session_id,
+                "session_id": pending.canonical,
                 "persona": target.persona,
                 "is_busy": true,
-                "queue": queue,
+                "queue": snapshot.queue,
             }),
         );
     }
     let data = serde_json::to_value(&out).unwrap_or_default();
     state.broadcast("sessions", "session.decommission", data.clone());
+    drop(store);
     HttpResponse::json(200, data)
 }
 
@@ -6164,23 +7115,18 @@ fn handle_post_gate_bridge_webhook(
 
     match &plan.target {
         BridgeTarget::WireAgent { persona } => {
-            let (canonical_id, target_persona) = resolve_session_target(state, persona);
+            let snap = load_discovery_snapshot(state);
+            let target = resolve_prompt_target(state, &snap, persona);
             let sender_label =
                 bridge_prompt_sender(event.sender_name.as_deref().unwrap_or(&event.sender_id));
-            let delivery_res = dispatch_operator_prompt_for_session(
-                state,
-                target_persona.as_deref(),
-                &canonical_id,
-                &sender_label,
-                &plan.prompt_body,
-            );
-            state.mark_session_in_flight_released(&canonical_id);
+            let delivery_res =
+                dispatch_immediate_prompt(state, &snap, &target, &sender_label, &plan.prompt_body);
             HttpResponse::json(
                 200,
                 json!({
                     "status": "dispatched",
                     "delivered": delivery_res.is_ok(),
-                    "session_id": canonical_id,
+                    "session_id": target.canonical,
                     "plan": plan,
                 }),
             )
@@ -6229,6 +7175,23 @@ mod tests {
     use super::*;
     use fl_core::at::At;
     use fl_core::ids::{RevisionId, StateId, seq_iri};
+
+    #[test]
+    fn model_session_digest_distinguishes_equal_length_rewrites_without_file_stamps() {
+        // Exercise a long Muse line and a Claude ID past line 200 in memory.
+        for muse in [false, true] {
+            let padding = if muse {
+                " ".repeat(16 * 1024)
+            } else {
+                "\n".repeat(201)
+            };
+            let digest = |id: &str| {
+                let json = format!(r#"{padding}{{"sessionId":"{id}"}}"#);
+                model_session_digest(json.as_bytes(), muse).unwrap()
+            };
+            assert_ne!(digest("one"), digest("two"));
+        }
+    }
 
     fn memory_entry(n: u64, slug: &str, body: &str, sensitive: bool) -> StateEntry {
         StateEntry {

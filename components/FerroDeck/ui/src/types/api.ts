@@ -563,6 +563,9 @@ export interface SavedPromptAttachment {
 }
 
 export interface QueuedOperatorPrompt {
+  delivery_state?: "pending" | "sending" | "unconfirmed" | "refused";
+  delivery_error?: string | null;
+  retained_as_draft?: boolean;
   id: string;
   session_id: string;
   persona?: string | null;
@@ -579,6 +582,14 @@ export interface SessionQueueResponse {
   queue: QueuedOperatorPrompt[];
 }
 
+export interface PromptRecoveryItem {
+  id: string;
+  session_id: string;
+  kind: "queued" | "direct";
+  delivery_state: string;
+  prompt?: string;
+}
+
 export type ClearSessionMode = "clear" | "reforge";
 
 export interface ClearSessionResponse {
@@ -589,12 +600,54 @@ export interface ClearSessionResponse {
   prompt?: string | null;
 }
 
+export interface VendorSummary {
+  /** Canonical vendor id: trimmed, ASCII lowercase. */
+  id: string;
+  label: string;
+  capabilities: string[];
+}
+
+export interface VendorsResponse {
+  vendors: VendorSummary[];
+}
+
+export interface EffortOption {
+  /** The value passed to the vendor at launch. */
+  id: string;
+  /** Display text from the adapter; `null` shows `id`. The default effort is marked by
+   * `ModelOption.default_effort`, never in a label. */
+  label: string | null;
+}
+
+export interface ModelOption {
+  /** The value passed to the vendor at launch. */
+  id: string;
+  /** Display text; `null` shows `id`. */
+  label: string | null;
+  is_default: boolean;
+  /** Effort choices in display order. Empty means the model has no effort choice. */
+  efforts: EffortOption[];
+  /** The effort the vendor uses when none is chosen; one of `efforts`. */
+  default_effort: string | null;
+  /** A launch must name an effort. */
+  effort_required: boolean;
+}
+
+/** The model and effort fields of the Hub vendor catalog. */
+export interface VendorCatalogResponse {
+  vendor: string;
+  models: ModelOption[];
+  stale: boolean;
+  error: { kind: string; message: string } | null;
+}
+
 export interface SpinUpSessionRequest {
   persona: string;
   project: string;
   role: string;
   vendor: string;
   model?: string;
+  thinking_level?: string;
   node_id?: string;
   hosted?: boolean;
   cwd?: string;
@@ -636,6 +689,33 @@ export interface InterruptSessionResponse {
   interrupted: boolean;
   vendor: string;
   method: string;
+}
+
+// Keep the Hub's route_vendor -> route_identity prefixes together. A vendor
+// string from a receipt cannot introduce a new alias.
+const routePrefixes = new Map([
+  ["claude", "claude-"],
+  ["antigravity", "agy-"],
+  ["codex", "codex-"],
+  ["muse", "muse-"],
+  ["grok", "grok-"],
+]);
+
+export function requireInterruptConfirmation(
+  target: string, result: unknown, nativeId?: string | null, adapter?: string | null,
+): void {
+  const receipt = result as Partial<InterruptSessionResponse> | null;
+  const id = receipt?.session_id;
+  const vendor = receipt?.vendor;
+  // Discovery takes precedence even when the native ID looks like an alias.
+  if (receipt?.interrupted === true && typeof id === "string" && id.trim() &&
+    typeof vendor === "string" && vendor.trim() && (!adapter || adapter === vendor) &&
+    (!nativeId || nativeId === id)) {
+    if (target === id) return;
+    const prefix = routePrefixes.get(vendor);
+    if (prefix && target === prefix + id) return;
+  }
+  throw new Error("The Hub did not confirm Stop for the selected session.");
 }
 
 export interface SetSessionModelRequest {
@@ -731,10 +811,14 @@ export interface PromptRequest {
 export interface PromptResponse {
   session_id: string;
   persona?: string | null;
-  status?: "sent" | "queued";
+  status?: "sent" | "queued" | "delivery_failed";
   queued?: boolean;
   is_busy?: boolean;
+  /** Transport compatibility only; never proof of model consumption. */
   delivered?: boolean;
+  delivery_stage?: "transport_accepted" | "vendor_queued" | "app_server_accepted" | "compaction_accepted" | "refused" | "unconfirmed" | "not_connected" | "held";
+  hold_reason?: string | null;
+  delivery_error?: string | null;
   prompt_id?: string;
   prompt?: string;
   effective_body?: string;
@@ -744,6 +828,71 @@ export interface PromptResponse {
   message?: WireMessage;
   receipts?: WireReceipt[];
   attachments?: SavedPromptAttachment[];
+}
+
+/** Explicit uncertainty is handled without restoring a draft that might deliver twice. */
+export function isPromptDeliveryFailure(response?: Partial<PromptResponse>): boolean {
+  if (!response) return false;
+  if (response.status === "queued" && !response.delivery_stage) return false;
+  if (response.delivery_stage === "held") {
+    // A zero-key hold only retains the submission if it entered the queue.
+    return response.queued === false && response.status !== "queued";
+  }
+  if (["transport_accepted", "vendor_queued", "app_server_accepted", "compaction_accepted", "unconfirmed"].includes(response.delivery_stage ?? "")) return false;
+  return response.delivery_stage === "refused" || response.delivery_stage === "not_connected" ||
+    response.status === "delivery_failed" || response.delivered === false;
+}
+
+export function isPromptQueued(response?: Partial<PromptResponse>): boolean {
+  return response?.queued === true || response?.status === "queued";
+}
+
+/** Only positive transport or vendor evidence can create an optimistic turn. */
+export function hasPromptDeliveryAcceptance(response?: Partial<PromptResponse>): boolean {
+  if (!response || isPromptQueued(response) || isPromptDeliveryFailure(response)) return false;
+  switch (response.delivery_stage) {
+    case "unconfirmed":
+    case "held":
+      return false;
+    case "transport_accepted":
+    case "vendor_queued":
+    case "app_server_accepted":
+    case "compaction_accepted":
+      return true;
+    default:
+      return response.delivered === true;
+  }
+}
+
+export const UNCONFIRMED_PROMPT_DELIVERY =
+  "Delivery unconfirmed. Check the session before resending; no automatic retry was made.";
+
+export function composerHoldDetail(reason?: string | null): string {
+  switch (reason) {
+    case "session_busy": return "the session is busy";
+    case "composer_unlocated": return "the session composer could not be located";
+    case "composer_suggestion": return "the session composer shows an inline suggestion";
+    default: return "the session composer is occupied";
+  }
+}
+
+/** Historical submission evidence, not the current queue or model-consumption state. */
+export function promptDeliveryStatus(response?: PromptResponse): string | null {
+  switch (response?.delivery_stage) {
+    case "vendor_queued": return "Submitted to Codex queue.";
+    case "app_server_accepted": return "Codex app server accepted the submission for the targeted turn. This receipt does not confirm model consumption.";
+    case "unconfirmed": return UNCONFIRMED_PROMPT_DELIVERY;
+    case "held": {
+      const detail = composerHoldDetail(response.hold_reason);
+      if (isPromptDeliveryFailure(response)) {
+        return response.hold_reason
+          ? `Nothing was sent or queued because ${detail}. Check the session and try again.`
+          : "FerroDeck could not use the session composer. Nothing was sent or queued.";
+      }
+      return `Held: ${detail}, so nothing was sent.`;
+    }
+    default: return null;
+  }
 }
 
 export type SessionPromptResponse = PromptResponse;
@@ -1530,7 +1679,21 @@ export interface TerminalOutputPayload {
 
 export interface TerminalInputPayload {
   session_id?: string;
+  request_id?: string;
   data: string;
+}
+
+export interface TerminalInputReceiptPayload {
+  session_id: string;
+  request_id: string;
+}
+
+export interface TerminalInputErrorPayload {
+  session_id?: string;
+  request_id?: string;
+  status: number;
+  code?: string;
+  message: string;
 }
 
 export interface TerminalResizePayload {

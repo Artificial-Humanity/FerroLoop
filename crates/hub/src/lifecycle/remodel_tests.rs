@@ -549,8 +549,13 @@ fn a_failed_pre_check_leaves_the_old_session_untouched() {
         ..remodel_req("codex")
     };
     remodel(&store, &env, "claude:ferris", &unhosted, Caller::Owner).unwrap();
-    // Undo the prepare: a restart marks the record running again.
-    restart_hosted_session(&store, &env, "claude:ferris", "owner").unwrap();
+    // Undo the prepare against the still-live runtime, even though its cwd is gone.
+    let runtime = FakeRuntime::default();
+    runtime.add_session_windows(&[("Ferris", "claude")]);
+    let restarted =
+        restart_hosted_session(&store, &runtime.env(home.path()), "claude:ferris", "owner")
+            .unwrap();
+    assert!(restarted.runtime_live);
 
     // Another agent took the Lead seat outside the lifecycle (registering as Lead with
     // `replace` retires the sitting Lead).

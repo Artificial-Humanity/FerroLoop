@@ -23,7 +23,7 @@ use ferrohost_codex_route_evidence::{
 };
 use ferrohost_codex_terminal::CODEX_BINARY;
 use ferrohost_codex_transcript_evidence::{ResponseItem, is_tool_output_kind};
-use ferrohost_contracts::RouteEnvelope;
+use ferrohost_contracts::{RouteEnvelope, TerminalPromptBindings};
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_lemonade_terminal as lemonade_terminal;
 use ferrohost_muse_route_evidence::{self as muse_route, transcripts as muse_transcripts};
@@ -205,6 +205,18 @@ impl VendorRoute {
         ))
     }
 
+    pub(crate) fn shares_claude_endpoint(
+        &self,
+        target: claude_route::DirectRouteBinding<'_>,
+    ) -> bool {
+        self.claude_binding().is_some_and(|other| {
+            (target.session_identity().is_some()
+                && other.session_identity() == target.session_identity())
+                || other.socket_path() == target.socket_path()
+                || (target.route_pid().is_some() && other.route_pid() == target.route_pid())
+        })
+    }
+
     /// Borrow native Codex route fields without normalizing the stored ID or path.
     pub fn codex_binding(&self) -> Option<DirectRouteBinding<'_>> {
         let Self::Codex { thread_id, cwd } = self else {
@@ -215,36 +227,37 @@ impl VendorRoute {
 
     /// Adapt the old typed route without changing the route API or its persisted representation.
     pub(crate) fn terminal_prompt_binding(&self) -> Option<(RouteEnvelope<Value>, Option<&Path>)> {
-        let (binding, cwd) = match self {
-            Self::Grok {
-                session_id,
-                cwd,
-                tmux_target,
-                tmux_pane,
-            } => (
-                grok_route::terminal_prompt_envelope(
-                    session_id,
-                    tmux_target.as_deref(),
-                    tmux_pane.as_deref(),
-                ),
-                cwd,
-            ),
-            Self::Muse {
-                session_id,
-                cwd,
-                tmux_target,
-                tmux_pane,
-            } => (
-                muse_route::terminal_prompt_envelope(
-                    session_id,
-                    tmux_target.as_deref(),
-                    tmux_pane.as_deref(),
-                ),
-                cwd,
-            ),
-            _ => return None,
+        let (Self::Grok {
+            session_id,
+            cwd,
+            tmux_target,
+            tmux_pane,
+        }
+        | Self::Muse {
+            session_id,
+            cwd,
+            tmux_target,
+            tmux_pane,
+        }
+        | Self::HostCli {
+            session_id,
+            cwd,
+            tmux_target,
+            tmux_pane,
+            ..
+        }) = self
+        else {
+            return None;
         };
-        Some((binding, cwd.as_deref()))
+        let hints = TerminalPromptBindings {
+            tmux_target: tmux_target.as_deref(),
+            tmux_pane: tmux_pane.as_deref(),
+            host_session: matches!(self, Self::HostCli { .. }).then_some(session_id.as_str()),
+        };
+        Some((
+            hints.envelope(self.canonical_vendor(), session_id),
+            cwd.as_deref(),
+        ))
     }
 
     pub fn canonical_vendor(&self) -> &str {
@@ -1118,6 +1131,15 @@ fn lock_decommissioned_sidecars<'a>(
     fallback: Option<&'a Path>,
     strict: bool,
 ) -> io::Result<(Vec<fs::File>, Option<&'a Path>)> {
+    lock_decommissioned_sidecars_with(primary, fallback, strict, fs::File::lock)
+}
+
+fn lock_decommissioned_sidecars_with<'a>(
+    primary: &Path,
+    fallback: Option<&'a Path>,
+    strict: bool,
+    acquire: impl Fn(&fs::File) -> io::Result<()>,
+) -> io::Result<(Vec<fs::File>, Option<&'a Path>)> {
     let (primary_id, primary_lock) = open_decommissioned_sidecar_lock(primary)?;
     // Order by the open file's identity so callers with different path aliases agree.
     let mut plan = BTreeMap::new();
@@ -1136,7 +1158,7 @@ fn lock_decommissioned_sidecars<'a>(
     plan.insert(primary_id, (primary_lock, None));
     let mut locks = Vec::with_capacity(plan.len());
     for (_, (lock, fallback_path)) in plan {
-        match lock.lock() {
+        match acquire(&lock) {
             Ok(()) => {
                 locks.push(lock);
                 locked_fallback = locked_fallback.or(fallback_path);
@@ -1146,6 +1168,43 @@ fn lock_decommissioned_sidecars<'a>(
         }
     }
     Ok((locks, locked_fallback))
+}
+
+/// Hold the returned locks through group retry admission. Use the fallback
+/// only for a missing primary and refuse admission on lock or read errors.
+pub(crate) fn lock_decommissioned_session_ids_until(
+    home_override: Option<&Path>,
+    deadline: Instant,
+) -> io::Result<(Vec<fs::File>, BTreeSet<String>)> {
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
+    let (locks, fallback) =
+        lock_decommissioned_sidecars_with(&primary, fallback.as_deref(), true, |file| {
+            lock_file_until(file, deadline, "decommission sidecar is busy; retry")
+        })?;
+    let mut payload = read_decommissioned_tombstones_strict(&primary)?;
+    if payload.is_none()
+        && let Some(path) = fallback
+    {
+        payload = read_decommissioned_tombstones_strict(path)?;
+    }
+    Ok((
+        locks,
+        decommissioned_session_ids_from(payload.map(Value::Object)),
+    ))
+}
+
+fn lock_file_until(file: &fs::File, deadline: Instant, busy: &'static str) -> io::Result<()> {
+    while Instant::now() < deadline {
+        match file.try_lock() {
+            Ok(()) if Instant::now() < deadline => return Ok(()),
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
+                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, busy))
 }
 
 fn write_decommissioned_session_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -2718,6 +2777,24 @@ impl RouteTable {
             .unwrap_or_default())
     }
 
+    /// Run a short admission check against the effective table, ordered with
+    /// registration and external rebind. Return the selected route to the
+    /// caller and release both sidecars before any vendor I/O.
+    pub fn with_admission_snapshot<T>(
+        path: &Path,
+        admit: impl FnOnce(&Self) -> T,
+    ) -> io::Result<T> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let legacy = Self::durable_fallback_path(path);
+        let (_guards, routes) = Self::lock_deferred_route_files(
+            path,
+            legacy.as_deref(),
+            |path| Self::lock_registration_file_until(path, deadline),
+            |path| Self::read_snapshot(path, true),
+        )?;
+        Ok(admit(&routes))
+    }
+
     /// Keep the selected snapshot locked through deferred admission. Missing primary
     /// files need both locks so a new primary cannot supersede the legacy snapshot.
     pub(crate) fn lock_snapshot_for_deferred_admission(
@@ -2735,21 +2812,25 @@ impl RouteTable {
         let legacy = Self::durable_fallback_path(&primary);
         #[cfg(test)]
         let legacy = legacy_override.map(Path::to_path_buf).or(legacy);
-        Self::lock_deferred_route_files(&primary, legacy.as_deref(), |path| {
-            Self::lock_registration_file_until(path, deadline)
-        })
+        Self::lock_deferred_route_files(
+            &primary,
+            legacy.as_deref(),
+            |path| Self::lock_registration_file_until(path, deadline),
+            Self::read_writer_file,
+        )
     }
 
     fn lock_deferred_route_files(
         primary: &Path,
         legacy: Option<&Path>,
         mut lock: impl FnMut(&Path) -> io::Result<fs::File>,
+        read: impl Fn(&Path) -> io::Result<Option<Self>>,
     ) -> io::Result<(LockedRouteSnapshot, Self)> {
         let mut guards = LockedRouteSnapshot {
             _primary: lock(primary)?,
             _legacy: None,
         };
-        if let Some(table) = Self::read_writer_file(primary)? {
+        if let Some(table) = read(primary)? {
             return Ok((guards, table));
         }
         let Some(legacy) = legacy.filter(|path| *path != primary) else {
@@ -2765,19 +2846,23 @@ impl RouteTable {
                 _primary: lock(primary)?,
                 _legacy: Some(legacy_guard),
             };
-            if let Some(table) = Self::read_writer_file(primary)? {
+            if let Some(table) = read(primary)? {
                 guards._legacy = None;
                 return Ok((guards, table));
             }
         } else {
             guards._legacy = Some(lock(legacy)?);
         }
-        let table = Self::read_writer_file(legacy)?.unwrap_or_default();
+        let table = read(legacy)?.unwrap_or_default();
         Ok((guards, table))
     }
 
     /// Read exactly this snapshot. Missing files never select a fallback here.
     pub fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
+        Self::read_snapshot(path, false)
+    }
+
+    fn read_snapshot(path: &Path, admission: bool) -> io::Result<Option<Self>> {
         let read_error = |error: io::Error| {
             io::Error::new(
                 error.kind(),
@@ -2810,7 +2895,11 @@ impl RouteTable {
                 if persisted::is_versioned_route_snapshot(&value) {
                     persisted::decode_versioned_route_snapshot(value)
                 } else {
-                    Self::decode_writer_table(&value)
+                    Self::decode_writer_table(&value).or_else(|| {
+                        admission
+                            .then(|| Self::legacy_admission_rows(&value))
+                            .flatten()
+                    })
                 }
             })
             .ok_or_else(|| {
@@ -2823,6 +2912,39 @@ impl RouteTable {
                 )
             })?;
         Ok(Some(table))
+    }
+
+    // A read-only admission may ignore an unrelated unknown legacy adapter.
+    // Check the names on *all* rows before discarding any. A second spelling
+    // or an embedded persona can otherwise hide a conflicting registration.
+    fn legacy_admission_rows(value: &Value) -> Option<Self> {
+        let mut seen = BTreeSet::new();
+        let mut entries = BTreeMap::new();
+        for (key, row) in value.as_object()? {
+            let alias = normalize_persona(key)?;
+            if !seen.insert(alias.clone())
+                || row.get("persona").is_some_and(|p| {
+                    p.as_str().and_then(normalize_persona).as_ref() != Some(&alias)
+                })
+            {
+                return None;
+            }
+            if let Some((persona, route)) = checked_legacy_route_item(&alias, row) {
+                entries.insert(alias, Self::legacy_entry_from_route(persona, route, row));
+            } else if row
+                .get("vendor")
+                .or_else(|| row.get("kind"))
+                .and_then(Value::as_str)
+                .is_none()
+                || parse_legacy_route_item(row).is_some()
+            {
+                return None;
+            }
+        }
+        (!entries.is_empty()).then_some(Self {
+            entries,
+            ..Self::default()
+        })
     }
 
     fn decode_writer_table(value: &Value) -> Option<Self> {
@@ -3620,28 +3742,8 @@ impl RouteTable {
         let mut name = path.as_os_str().to_owned();
         name.push(".registration.lock");
         let guard = fl_store::private::open_private_lock(Path::new(&name))?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "route table writer is busy; retry",
-                ));
-            }
-            match guard.try_lock() {
-                Ok(()) if Instant::now() < deadline => return Ok(guard),
-                Ok(()) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "route table writer is busy; retry",
-                    ));
-                }
-                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
-                    Duration::from_millis(25)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                ),
-                Err(fs::TryLockError::Error(error)) => return Err(error),
-            }
-        }
+        lock_file_until(&guard, deadline, "route table writer is busy; retry")?;
+        Ok(guard)
     }
 
     /// Apply just the durable changes made between two snapshots. Preserve
@@ -4137,6 +4239,44 @@ impl RouteTable {
         self.get(persona).map(|e| e.route.clone()) != before
     }
 
+    /// Keep conflicting evidence out of both retry selection and the later dispatch merge.
+    /// Passive upserts can evict a sibling with the same session ID, so inspect the
+    /// observations from this scan as well as the resulting table.
+    pub(crate) fn refresh_group_persona(
+        &mut self,
+        prior: &RouteEntry,
+        home: Option<&Path>,
+        at: At,
+    ) -> bool {
+        let mut scan = self.clone();
+        let mut observed = Vec::new();
+        scan.discover_routes_inner(home, at, Some(&mut observed));
+        let persona = &prior.persona;
+        let fresh = scan.get(persona).map(|entry| &entry.route);
+        // If a sibling evicted this persona, check its last observation before
+        // accepting the removal. Uncontested prunes still reach the live table.
+        let candidate = fresh.or_else(|| {
+            observed
+                .iter()
+                .rfind(|(name, _)| name == persona)
+                .map(|(_, route)| route)
+        });
+        if let Some(target) = candidate.and_then(VendorRoute::claude_binding)
+            && (scan
+                .entries
+                .iter()
+                .any(|(name, entry)| name != persona && entry.route.shares_claude_endpoint(target))
+                || observed
+                    .iter()
+                    .any(|(name, route)| name != persona && route.shares_claude_endpoint(target)))
+        {
+            return false;
+        }
+        let changed = Some(&prior.route) != fresh;
+        *self = scan;
+        changed
+    }
+
     /// `true` when no discovery has run yet, or the last one was more than `interval` ago.
     pub fn discovery_due(&self, interval: Duration) -> bool {
         self.last_discovery
@@ -4151,6 +4291,15 @@ impl RouteTable {
 
     /// Passively discover Claude, Antigravity, Codex, Meta Muse, and xAI Grok routes from vendor session files.
     pub fn discover_routes(&mut self, home_override: Option<&Path>, at: At) {
+        self.discover_routes_inner(home_override, at, None);
+    }
+
+    fn discover_routes_inner(
+        &mut self,
+        home_override: Option<&Path>,
+        at: At,
+        observed: Option<&mut Vec<(String, VendorRoute)>>,
+    ) {
         self.last_discovery = Some(Instant::now());
         #[cfg(test)]
         {
@@ -4180,7 +4329,7 @@ impl RouteTable {
             .map(|k| k.to_ascii_lowercase())
             .collect();
         let agy_candidates = self.revalidate_passive_agy_entries(&home);
-        self.discover_claude_routes(&home, check_proc, &at);
+        self.discover_claude_routes(&home, check_proc, &at, observed);
         self.discover_agy_routes_with_candidates(&home, check_proc, &at, agy_candidates);
         self.discover_codex_routes(&home, &at);
         self.discover_muse_routes(&home, home_override.is_some(), &at);
@@ -4283,7 +4432,13 @@ impl RouteTable {
         }
     }
 
-    fn discover_claude_routes(&mut self, home: &Path, check_proc: bool, at: &At) {
+    fn discover_claude_routes(
+        &mut self,
+        home: &Path,
+        check_proc: bool,
+        at: &At,
+        mut observed: Option<&mut Vec<(String, VendorRoute)>>,
+    ) {
         if check_proc {
             self.entries.retain(|_, entry| {
                 entry.explicit
@@ -4331,16 +4486,16 @@ impl RouteTable {
             let socket_path = PathBuf::from(sock_str);
             let session_id = claude_route::session_id(&record).unwrap_or("").to_string();
             let key_path = resolve_claude_key_path(&sessions_dir, pid, &socket_path);
-            self.upsert_passive(
-                &persona,
-                VendorRoute::Claude {
-                    pid,
-                    session_id,
-                    socket_path,
-                    key_path,
-                },
-                at.clone(),
-            );
+            let route = VendorRoute::Claude {
+                pid,
+                session_id,
+                socket_path,
+                key_path,
+            };
+            if let Some(observed) = &mut observed {
+                observed.push((persona.clone(), route.clone()));
+            }
+            self.upsert_passive(&persona, route, at.clone());
         }
     }
 
@@ -5351,7 +5506,7 @@ impl RouteTable {
 /// `true` when `route` names a decommissioned native session id.
 /// Webhook routes are not vendor sessions. An empty id and a persona-derived id
 /// (`vendor:persona`, `grok-ada`, `claude-ada-1234`) match nothing.
-fn route_is_decommissioned(route: &VendorRoute, banned: &BTreeSet<String>) -> bool {
+pub(crate) fn route_is_decommissioned(route: &VendorRoute, banned: &BTreeSet<String>) -> bool {
     matches!(
         route.session_identity(),
         Some((_, id)) if is_native_session_id(id) && banned.contains(id)
@@ -7510,8 +7665,10 @@ mod tests {
             .unwrap();
             let mut hub_legacy = Some(RouteTable::lock_registration_file(&legacy).unwrap());
 
-            let (guards, table) =
-                RouteTable::lock_deferred_route_files(&primary, Some(&legacy), |path| {
+            let (guards, table) = RouteTable::lock_deferred_route_files(
+                &primary,
+                Some(&legacy),
+                |path| {
                     if path == legacy.as_path() {
                         // Reproduce Hub holding the first sorted lock. Wire must
                         // yield primary before it can wait for the held legacy lock.
@@ -7532,8 +7689,10 @@ mod tests {
                         drop(hub_legacy.take().unwrap());
                     }
                     RouteTable::lock_registration_file(path)
-                })
-                .unwrap();
+                },
+                RouteTable::read_writer_file,
+            )
+            .unwrap();
 
             assert!(hub_legacy.is_none());
             let expected = if publish_primary { "primary" } else { "legacy" };
@@ -7542,6 +7701,36 @@ mod tests {
                 Some(("codex", expected))
             );
             assert_eq!(guards._legacy.is_none(), publish_primary);
+        }
+    }
+
+    #[test]
+    fn admission_keeps_unambiguous_legacy_rows_under_the_registration_lock() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let mixed = r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"vendor":"unknown"},"third":{"kind":"unknown"}}"#;
+        fs::write(&path, mixed).unwrap();
+        RouteTable::with_admission_snapshot(&path, |routes| {
+            assert_eq!(
+                routes.get("ada").unwrap().route,
+                VendorRoute::codex("id".into(), None)
+            );
+            assert!(routes.get("other").is_none());
+            assert!(routes.get("third").is_none());
+        })
+        .unwrap();
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), mixed);
+        for ambiguous in [
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"Ada":{"vendor":"unknown"}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"persona":"ada","vendor":"unknown"}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"ada":{"vendor":"unknown"}}"#,
+        ] {
+            fs::write(&path, ambiguous).unwrap();
+            assert!(
+                !RouteTable::with_admission_snapshot(&path, |r| r.get("ada").is_some())
+                    .unwrap_or(false)
+            );
         }
     }
 
@@ -8098,7 +8287,7 @@ mod tests {
             )
             .unwrap();
             let mut table = RouteTable::default();
-            table.discover_claude_routes(home, false, &At::from_unix_millis(100));
+            table.discover_claude_routes(home, false, &At::from_unix_millis(100), None);
             table
         };
         assert!(

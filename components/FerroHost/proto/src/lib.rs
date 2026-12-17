@@ -31,11 +31,11 @@ pub use endpoint::{HubTestHostFixture, register_hub_test_host_fixture};
 #[cfg(unix)]
 pub use endpoint::{probe_explicit_run_user_dir, probe_run_user_dir};
 pub use frame::{
-    EventSeq, Frame, FrameKind, LineReassembler, ResponseCorrelator, checked_frame_len,
-    checked_unauth_len, decode_request, decode_request_for_minor, decode_response,
-    decode_response_for_minor, encode_request, encode_request_for_minor, encode_response,
-    encode_response_for_minor, fragment_line, fragment_line_with_termination, frame_total_len,
-    line_fragment, line_fragment_with_termination, read_frame, write_frame,
+    EventSeq, Frame, FrameKind, LineReassembler, ResponseCorrelator, captured_output_payload_bound,
+    checked_frame_len, checked_unauth_len, decode_request, decode_request_for_minor,
+    decode_response, decode_response_for_minor, encode_request, encode_request_for_minor,
+    encode_response, encode_response_for_minor, fragment_line, fragment_line_with_termination,
+    frame_total_len, line_fragment, line_fragment_with_termination, read_frame, write_frame,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use transport::interpret_ucred;

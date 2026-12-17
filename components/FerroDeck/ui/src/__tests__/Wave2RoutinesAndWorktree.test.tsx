@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { FerroFlowPane } from "../components/FerroFlowPane";
 import { SpinUpAgentModal, computeWorktreeBootstrapPreview } from "../components/SpinUpAgentModal";
 import { AgentSettingsModal } from "../components/AgentSettingsModal";
+import { mockLaunchVendors } from "./fixtures/operatorCatalogs";
 
 describe("Record #100 — Bounded Scheduled Workflow Routines (FerroFlowPane / HubDrawer)", () => {
   beforeEach(() => {
@@ -87,6 +88,7 @@ describe("Record #100 — Bounded Scheduled Workflow Routines (FerroFlowPane / H
 });
 
 describe("Record #87 — Worktree Bootstrap & Port Allocation UI (SpinUpAgentModal & AgentSettingsModal)", () => {
+  mockLaunchVendors();
   it("computes deterministic worktree paths, conflict-free ports, and .fl/worktree.toml bootstrap hooks", () => {
     const createPreview = computeWorktreeBootstrapPreview("felix", "ferroloop", "create");
     expect(createPreview.worktreePath).toBe(
@@ -140,6 +142,7 @@ describe("Record #87 — Worktree Bootstrap & Port Allocation UI (SpinUpAgentMod
       "~/Projects/Artificial-Humanity/.worktrees/ferroloop/reused-felix",
     );
 
+    await waitFor(() => expect(screen.getByTestId("spin-up-submit-btn")).toBeEnabled());
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
 
     await waitFor(() => {

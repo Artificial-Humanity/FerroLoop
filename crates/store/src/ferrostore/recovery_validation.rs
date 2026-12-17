@@ -696,6 +696,9 @@ fn known_collection(c: &str) -> bool {
             | doc::WIRE_THREADS
             | doc::WIRE_REPLIES
             | doc::WIRE_AWAITING_DAEMON
+            | doc::WIRE_PENDING_PUBLICATION
+            | doc::WIRE_PENDING_RECEIPTS
+            | doc::WIRE_HUB_LOCAL
             | doc::WIRE_AWAITING_HOSTED
             | doc::WIRE_CLAIMED_HOSTED
             | doc::WIRE_PEER_INBOX_ONLY
@@ -1054,10 +1057,18 @@ fn validate_domain(
             reference("/key", doc::WIRE_MESSAGES, &json!(message))?;
         }
         doc::WIRE_AWAITING_DAEMON => {
-            let _ = parse!(fl_core::At);
+            let _ = parse!(crate::ferrowire::DaemonMarker);
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
         }
-        doc::WIRE_CLAIMED_HOSTED => {
+        doc::WIRE_HUB_LOCAL => {
+            let _ = parse!(bool);
+            reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
+        }
+        doc::WIRE_PENDING_RECEIPTS => {
+            let _ = parse!(u64);
+            reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
+        }
+        doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PENDING_PUBLICATION => {
             if !value.is_null() {
                 return Err(l.verification());
             }

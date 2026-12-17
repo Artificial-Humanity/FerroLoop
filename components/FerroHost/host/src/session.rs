@@ -1,5 +1,6 @@
 //! In-memory owner for one session. Disk updates are applied by the host before waiters wake.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,9 +12,11 @@ use fl_host_proto::{
     InputState, MAX_STDOUT_BACKLOG, STDERR_TAIL_BYTES, SessionEpoch, SessionId, SpawnKind,
 };
 
-use crate::child::{CleanupReport, DescendantExit};
+use crate::child::{CleanupReport, DescendantExit, DescendantExitHistory};
 use crate::exit_evidence::TerminalTail;
 use crate::input::WriterHandle;
+#[cfg(unix)]
+use crate::limits::MAX_DESCENDANT_EXITS;
 use crate::projection::CursorReports;
 
 // A total completion order, independent of map iteration and session names.
@@ -46,7 +49,7 @@ pub struct Session {
     cleanup: Mutex<Option<CleanupReport>>,
     cleanup_cv: Condvar,
     completion_order: AtomicU64,
-    descendants: Mutex<Vec<DescendantExit>>,
+    descendants: Mutex<DescendantHistory>,
     stdout: Mutex<OutBuf>,
     stdout_cv: Condvar,
     stderr: Mutex<Vec<u8>>,
@@ -64,12 +67,16 @@ pub struct Session {
     cursor_reply_writer: OnceLock<Weak<WriterHandle>>,
     #[cfg(unix)]
     resize_master: Option<File>,
-    #[cfg(unix)]
-    supervisor: Mutex<Option<std::process::Child>>,
     #[cfg(windows)]
     pub job: Mutex<Option<std::os::windows::io::OwnedHandle>>,
     #[cfg(windows)]
     pub process: Mutex<Option<std::os::windows::io::OwnedHandle>>,
+}
+
+#[derive(Default)]
+struct DescendantHistory {
+    exits: VecDeque<DescendantExit>,
+    truncated: u64,
 }
 
 struct OutBuf {
@@ -318,7 +325,7 @@ impl Session {
             cleanup: Mutex::new(None),
             cleanup_cv: Condvar::new(),
             completion_order: AtomicU64::new(0),
-            descendants: Mutex::new(Vec::new()),
+            descendants: Mutex::new(DescendantHistory::default()),
             stdout: Mutex::new(OutBuf {
                 bytes: Vec::new(),
                 eof: false,
@@ -342,21 +349,11 @@ impl Session {
             cursor_reply_writer: OnceLock::new(),
             #[cfg(unix)]
             resize_master: None,
-            #[cfg(unix)]
-            supervisor: Mutex::new(None),
             #[cfg(windows)]
             job: Mutex::new(None),
             #[cfg(windows)]
             process: Mutex::new(None),
         }
-    }
-
-    #[cfg(unix)]
-    pub fn set_supervisor(&self, child: std::process::Child) {
-        *self
-            .supervisor
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(child);
     }
 
     #[cfg(any(windows, test))]
@@ -479,10 +476,15 @@ impl Session {
 
     #[cfg(unix)]
     pub fn note_descendant(&self, exit: DescendantExit) {
-        self.descendants
+        let mut history = self
+            .descendants
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .push(exit);
+            .unwrap_or_else(|err| err.into_inner());
+        if history.exits.len() == MAX_DESCENDANT_EXITS {
+            history.exits.pop_front();
+            history.truncated = history.truncated.saturating_add(1);
+        }
+        history.exits.push_back(exit);
     }
 
     pub fn note_cleanup(&self, report: CleanupReport) {
@@ -598,7 +600,19 @@ impl Session {
         let buf = self.stdout.lock().unwrap_or_else(|err| err.into_inner());
         let cap = max_bytes.min(fl_host_proto::MAX_RAW_INPUT);
         let start = buf.bytes.len().saturating_sub(cap);
-        let mut text = String::from_utf8_lossy(&buf.bytes[start..]).into_owned();
+        let bytes = &buf.bytes[start..];
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_owned();
+        }
+
+        // Admission for raw capture covers this worst-case allocation.
+        let mut text = String::with_capacity(bytes.len() * char::REPLACEMENT_CHARACTER.len_utf8());
+        for chunk in bytes.utf8_chunks() {
+            text.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
         if text.len() > fl_host_proto::MAX_RAW_INPUT {
             let mut trim_from = text.len() - fl_host_proto::MAX_RAW_INPUT;
             while trim_from < text.len() && !text.is_char_boundary(trim_from) {
@@ -715,11 +729,15 @@ impl Session {
         }
     }
 
-    pub fn descendants(&self) -> Vec<DescendantExit> {
-        self.descendants
+    pub fn descendant_exit_history(&self) -> DescendantExitHistory {
+        let history = self
+            .descendants
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
+            .unwrap_or_else(|err| err.into_inner());
+        DescendantExitHistory {
+            exits: history.exits.iter().cloned().collect(),
+            truncated: history.truncated,
+        }
     }
 
     pub(crate) fn take_stdin(&self) -> Option<File> {
@@ -795,14 +813,6 @@ impl Session {
         } else {
             ChildState::Running(record)
         }
-    }
-
-    #[cfg(unix)]
-    pub fn take_supervisor(&self) -> Option<std::process::Child> {
-        self.supervisor
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
     }
 }
 

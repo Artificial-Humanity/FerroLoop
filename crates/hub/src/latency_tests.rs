@@ -1040,6 +1040,12 @@ fn removed_route_alias_falls_back_to_original_queue_and_refuses_send_now() {
     assert_eq!(queued.json_value().unwrap()["session_id"], "conv-ferris-1");
     assert_eq!(state.session_queue("conv-ferris-1").len(), 1);
     assert!(state.session_queue("ferris").is_empty());
+    let view = get(&state, "/api/v1/sessions/ferris/queue")
+        .0
+        .json_value()
+        .unwrap();
+    assert_eq!(view["session_id"], "conv-ferris-1");
+    assert_eq!(view["queue"][0]["prompt"], "hi");
     let (forced, _) = post_prompt(&state, true);
     assert_eq!(forced.json_value().unwrap()["delivered"], false);
     assert!(state.session_in_flight_unconfirmed("conv-ferris-1"));
@@ -1102,6 +1108,56 @@ fn replacement_session_cannot_overtake_fenced_queue_via_persona_alias() {
 }
 
 #[test]
+fn retained_queue_removal_between_offline_lookup_and_admission_fences_the_request() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub_with_ferris(&tmp, 3);
+    let native = "conv-ferris-1";
+    let (item, _) = state.enqueue_session_prompt(
+        native,
+        Some("ferris".into()),
+        "first".into(),
+        "first".into(),
+        "owner".into(),
+        vec![],
+    );
+    let retained = state.prompt_queue_target("ferris").unwrap().unwrap();
+    assert!(retained.registration.is_some());
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| state.remove_queued_prompt(native, &item.id).unwrap())
+            .join()
+            .unwrap();
+    });
+    let input = crate::DirectPromptInput {
+        registration: retained.registration,
+        queue_target: None,
+        claude_terminal: false,
+        claude_binding: None,
+        intended_vendor: None,
+        intended_codex_thread_id: None,
+        persona: retained.persona,
+        prompt: "offline".into(),
+        effective_body: "offline".into(),
+        by: "owner".into(),
+        attachments: vec![],
+    };
+    let decision = state.admit_direct_prompt_with_codex_alias(
+        native,
+        "ferris",
+        None,
+        false,
+        crate::DirectPromptActivity::Retained,
+        input,
+    );
+    assert!(matches!(
+        decision,
+        crate::DirectPromptDecision::FencedAlias(_)
+    ));
+    assert!(state.session_queue(native).is_empty());
+    assert!(state.prompt_queue_target("ferris").unwrap().is_none());
+}
+
+#[test]
 fn replacement_admission_checks_queue_created_after_its_discovery() {
     let tmp = TempDir::new().unwrap();
     let state = hub_with_ferris(&tmp, 3);
@@ -1114,10 +1170,11 @@ fn replacement_admission_checks_queue_created_after_its_discovery() {
     let mut replacement = original.clone();
     replacement.id = "conv-ferris-2".into();
     let input = |session: &crate::DiscoveredSessionSummary| crate::DirectPromptInput {
+        registration: None,
         claude_terminal: false,
         claude_binding: None,
         intended_vendor: None,
-        queue_target: crate::PromptQueueTarget::observed(session, "ferris"),
+        queue_target: crate::PromptQueueTarget::observed(session, "ferris", None),
         intended_codex_thread_id: None,
         persona: Some("ferris".into()),
         prompt: "prompt".into(),
@@ -1193,9 +1250,16 @@ fn ambiguous_queued_alias_records_delivery_error_without_push() {
     .unwrap();
     let mut replacement = original.clone();
     replacement.id = "conv-replacement".into();
+    let routes = crate::discovery::discovered_route_table(state.route_files());
     for session in [&original, &replacement] {
+        let registration =
+            crate::api::session_route_query(Some("ferris"), &session.id).registration(&routes);
         let mut guard = state.prompt_queues.lock().unwrap();
-        guard.remember_target(crate::PromptQueueTarget::observed(session, "ferris"));
+        guard.remember_target(crate::PromptQueueTarget::observed(
+            session,
+            "ferris",
+            registration.as_ref(),
+        ));
         drop(guard);
         state.mark_session_in_flight_from_observation(&session.id, None);
     }
@@ -1227,6 +1291,139 @@ fn ambiguous_queued_alias_records_delivery_error_without_push() {
             .contains("ambiguous queued session alias")
     );
     assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+}
+
+#[test]
+fn retained_queue_rejects_overlapping_registrations_without_learning_the_new_alias() {
+    use fl_core::at::At;
+    use fl_wire::identity::RouteTable;
+
+    let home = TempDir::new().unwrap();
+    let state = hub_with_ferris(&home, 2);
+    let native = "shared-conversation";
+    let publish = |name: &str| {
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(name, route_lookup::agy(native), At::from_unix_millis(1));
+        routes.save(Some(&state.route_files().primary())).unwrap();
+    };
+    let submit = |name: &str, force| {
+        handle_http_request(
+            &state,
+            &HttpRequest::new("POST", format!("/api/v1/sessions/{name}/prompt"))
+                .with_header("Authorization", OWNER)
+                .with_json_body(&json!({"prompt": name, "send_now": force})),
+        )
+    };
+    publish("ada");
+    state.mark_session_in_flight_from_turns(native, &[]);
+    let original = submit("ada", false).json_value().unwrap();
+    assert_eq!(original["status"], "queued", "{original}");
+    publish("bob");
+    for name in ["bob", native] {
+        for force in [false, true] {
+            let result = submit(name, force);
+            let body = result.json_value().unwrap();
+            assert_eq!(result.status, 409, "{body}");
+            assert_eq!(body["refusal_reason"], "queue_fenced");
+        }
+    }
+    assert!(state.prompt_queue_target("bob").unwrap().is_none());
+    RouteTable::default()
+        .save(Some(&state.route_files().primary()))
+        .unwrap();
+    let offline = submit("bob", false).json_value().unwrap();
+    assert_ne!(offline["session_id"], native);
+    assert_eq!(state.session_queue(native).len(), 1);
+    assert_eq!(
+        state.session_queue(native)[0].id,
+        original["queued_prompt"]["id"]
+    );
+    assert_eq!(
+        submit("ada", false).json_value().unwrap()["session_id"],
+        native
+    );
+}
+
+#[test]
+fn retained_queue_starts_a_new_binding_after_the_previous_queue_empties() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub_with_ferris(&tmp, 3);
+    let native = "conv-ferris-1";
+    let enqueue = || {
+        state
+            .enqueue_session_prompt(
+                native,
+                Some("ferris".into()),
+                "queued".into(),
+                "queued".into(),
+                "owner".into(),
+                vec![],
+            )
+            .0
+    };
+    let first = enqueue();
+    state.remove_queued_prompt(native, &first.id).unwrap();
+    let files = state.route_files();
+    let mut routes = files.load();
+    routes.upsert_explicit(
+        "ferris",
+        route_lookup::agy(native),
+        fl_core::at::At::from_unix_millis(4_000_000_000_000),
+    );
+    routes.save(Some(&files.primary())).unwrap();
+    let second = enqueue();
+    assert_ne!(first.registration, second.registration);
+    let target = state.prompt_queue_target("ferris").unwrap().unwrap();
+    assert_eq!(target.registration, second.registration);
+}
+
+#[test]
+fn retained_queue_refuses_same_conversation_at_a_replacement_endpoint() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub_with_ferris(&tmp, 3);
+    let path = tmp.path().join(
+        ".gemini/antigravity-cli/brain/conv-ferris-1/.system_generated/logs/transcript.jsonl",
+    );
+    crate::api::after_next_prompt_dispatch(move || fs::remove_file(path).unwrap());
+    post_prompt(&state, false);
+    let (queued, _) = post_prompt(&state, false);
+    let queued = queued.json_value().unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let id = queued["queued_prompt"]["id"].as_str().unwrap();
+    let native = "conv-ferris-1";
+    write_ferris_transcript(tmp.path(), 4);
+    let files = state.route_files();
+    let mut routes = files.load();
+    routes.upsert_explicit(
+        "ferris",
+        fl_wire::identity::VendorRoute::Agy {
+            conversation_id: native.into(),
+            ls_pid: None,
+            ls_address: Some("127.0.0.1:2".into()),
+            csrf_token: None,
+            agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
+        },
+        fl_core::at::At::from_unix_millis(4_000_000_000_000),
+    );
+    routes.save(Some(&files.primary())).unwrap();
+    state.clear_session_in_flight(native);
+    let _stub = crate::api::stub_queued_delivery_success();
+    crate::api::reset_queued_delivery_calls();
+    let response = handle_http_request(
+        &state,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/{native}/queue/{id}/send-now"),
+        )
+        .with_header("Authorization", OWNER),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(crate::api::queued_delivery_calls(), 0, "{response}");
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    let drafts = state.session_prompt_queue_view(native, Some("ferris"), true);
+    assert_eq!(drafts[0].prompt, "hi");
+    assert!(drafts[0].retained_as_draft);
 }
 
 #[test]
@@ -1270,17 +1467,26 @@ fn retained_queue_refuses_replacement_route_even_when_changed_before_dispatch() 
         } else {
             replace();
         }
+        crate::api::reset_queued_delivery_calls();
         crate::api::drain_ready_session_queues(&state);
-        let pending = state.session_queue("conv-ferris-1");
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert!(state.session_queue("conv-ferris-1").is_empty());
+        let drafts = state.session_prompt_queue_view("conv-ferris-1", Some("ferris"), true);
         assert_eq!(
-            pending.len(),
+            drafts.len(),
             1,
             "replacement must never receive old queue (race={during_dispatch})"
         );
         assert_eq!(
-            pending[0].delivery_state,
-            crate::QueuedDeliveryState::Pending
+            drafts[0].delivery_state,
+            crate::QueuedDeliveryState::Refused
         );
+        assert_eq!(
+            drafts[0].refusal_reason.as_deref(),
+            Some("session_replaced")
+        );
+        assert!(drafts[0].retained_as_draft);
+        assert_eq!(drafts[0].prompt, "hi");
         assert!(state.session_queue("conv-replacement").is_empty());
     }
 }
@@ -1357,13 +1563,14 @@ fn retained_queue_refuses_a_replacement_discovered_on_connect_retry() {
         attempted.load(std::sync::atomic::Ordering::SeqCst),
         "must exercise the connection refusal"
     );
-    let queue = state.session_queue("conv-ferris-1");
+    let queue = state.session_prompt_queue_view("conv-ferris-1", Some("ferris"), true);
     assert_eq!(
         queue.len(),
         1,
         "a retry cannot send to the replacement native ID"
     );
-    assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Pending);
+    assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Refused);
+    assert!(queue[0].retained_as_draft);
     assert!(
         queue[0]
             .delivery_error
@@ -1386,17 +1593,25 @@ fn retained_alias_is_ambiguous_until_its_original_queue_and_flight_are_gone() {
     .unwrap();
     let mut replacement = original.clone();
     replacement.id = "conv-replacement".into();
+    let routes = crate::discovery::discovered_route_table(state.route_files());
     for session in [&original, &replacement] {
+        let registration =
+            crate::api::session_route_query(Some("ferris"), &session.id).registration(&routes);
         let decision = state.admit_direct_prompt(
             &session.id,
             "ferris",
             false,
             false,
             crate::DirectPromptInput {
+                queue_target: crate::PromptQueueTarget::observed(
+                    session,
+                    "ferris",
+                    registration.as_ref(),
+                ),
+                registration,
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
-                queue_target: crate::PromptQueueTarget::observed(session, "ferris"),
                 intended_codex_thread_id: None,
                 persona: Some("ferris".into()),
                 prompt: "one".into(),
@@ -1997,6 +2212,7 @@ mod route_lookup {
 
     fn by_persona(persona: &str) -> RouteQuery<'_> {
         RouteQuery {
+            registration: None,
             persona: Some(persona),
             fallback_session_id: persona,
             session_id: None,
@@ -2030,6 +2246,7 @@ mod route_lookup {
         save_route(home.path(), "ada", agy("conv-ada"));
         scanned_just_now(home.path());
         let query = RouteQuery {
+            registration: None,
             persona: Some("ada"),
             fallback_session_id: "conv-ada",
             session_id: Some("conv-ada"),
@@ -2047,6 +2264,7 @@ mod route_lookup {
         let (hook, _listener) = listening_webhook(home.path(), "bob.sock");
         save_route(home.path(), "bob", hook.clone());
         let query = RouteQuery {
+            registration: None,
             persona: Some("bob"),
             fallback_session_id: "webhook-bob",
             session_id: Some("webhook-bob"),
@@ -2067,6 +2285,7 @@ mod route_lookup {
         host_runs_claude(home.path(), "ada", "new-sid");
         scanned_just_now(home.path());
         let query = RouteQuery {
+            registration: None,
             persona: Some("ada"),
             fallback_session_id: "new-sid",
             session_id: Some("new-sid"),
@@ -2085,6 +2304,964 @@ mod route_lookup {
             matches!(again, Some(RouteLookup::Saved(ref r)) if claude_session_id(r) == "new-sid")
         );
         assert_eq!(costs.route_scans, 0);
+    }
+
+    #[test]
+    fn exact_route_never_dispatches_to_a_successor_found_by_scan_or_retry() {
+        for fresh in [false, true] {
+            let home = TempDir::new().unwrap();
+            let files = RouteFiles::for_home(Some(home.path()));
+            let old = claude("old-sid", 0);
+            save_route(home.path(), "ada", old.clone());
+            host_runs_claude(home.path(), "ada", "new-sid");
+            if fresh {
+                scanned_just_now(home.path());
+            }
+            let mut sent = Vec::new();
+            let query = RouteQuery {
+                registration: None,
+                persona: Some("ada"),
+                fallback_session_id: "old-sid",
+                session_id: Some("old-sid"),
+            };
+            let result = dispatch_with_rediscovery(files, query, |route| {
+                sent.push(route.clone());
+                if route == &old {
+                    Err(PushError::NotConnected("refused".into()))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(
+                claude_session_id(&files.load().get("ada").unwrap().route),
+                "new-sid"
+            );
+            assert_eq!(sent, if fresh { vec![old] } else { vec![] });
+            assert_eq!(result, fresh.then(|| Err("refused".into())));
+        }
+    }
+
+    #[test]
+    fn exact_route_rejects_same_id_replacement_on_connect_retry() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        let old = claude("same", 0);
+        save_route(home.path(), "ada", old.clone());
+        scanned_just_now(home.path());
+        let query = RouteQuery {
+            registration: None,
+            persona: Some("ada"),
+            fallback_session_id: "claude-same",
+            session_id: Some("claude-same"),
+        };
+        let mut sent = Vec::new();
+        let result = dispatch_with_rediscovery(files, query, |route| {
+            sent.push(route.clone());
+            host_runs_claude(home.path(), "ada", "same");
+            Err::<(), _>(PushError::NotConnected("refused".into()))
+        });
+        assert_eq!(sent, vec![old]);
+        assert_eq!(result, Some(Err("refused".into())));
+    }
+
+    #[test]
+    fn exact_route_registration_survives_direct_and_queued_http_admission() {
+        for action in ["direct", "send-now", "drain"] {
+            let home = TempDir::new().unwrap();
+            let state = super::hub_with_ferris(&home, 2);
+            let (old, original) = listening_webhook(home.path(), "original.sock");
+            let (new, replacement) = listening_webhook(home.path(), "replacement.sock");
+            save_route(home.path(), "ada", old);
+            let request = |url: &str| {
+                super::handle_http_request(
+                    &state,
+                    &super::HttpRequest::new("POST", url)
+                        .with_header("Authorization", super::OWNER)
+                        .with_json_body(&serde_json::json!({"prompt":"draft"})),
+                )
+                .json_value()
+                .unwrap()
+            };
+            let path = home.path().to_owned();
+            let replace = move || save_route(&path, "ada", new);
+            let url = "/api/v1/sessions/ada/prompt";
+            let id = "webhook-ada";
+            if action == "direct" {
+                crate::api::before_next_prompt_dispatch(replace);
+                let response = request(url);
+                assert_eq!(response["session_id"], id);
+                assert_eq!(response["delivery_stage"], "refused", "{response}");
+                assert_eq!(response["delivered"], false);
+            } else {
+                state.mark_session_in_flight_from_turns(id, &[]);
+                let admission = request(url);
+                assert_eq!(admission["queued_prompt"]["session_id"], id, "{admission}");
+                let prompt = admission["queued_prompt"]["id"].as_str().unwrap();
+                replace();
+                state.clear_session_in_flight(id);
+                if action == "drain" {
+                    crate::api::drain_ready_session_queues(&state);
+                } else {
+                    let response =
+                        request(&format!("/api/v1/sessions/{id}/queue/{prompt}/send-now"));
+                    assert_eq!(response["delivery_stage"], "refused", "{response}");
+                    assert_eq!(response["delivered"], false);
+                }
+                let queue = state.session_prompt_queue_view(id, Some("ada"), true);
+                assert_eq!(queue.len(), 1, "{action}");
+                assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Refused);
+                assert!(queue[0].retained_as_draft);
+                assert!(state.session_queue(id).is_empty());
+                assert_eq!(queue[0].prompt, "draft");
+            }
+            assert!(connections(&replacement).is_empty());
+            assert!(connections(&original).is_empty());
+        }
+    }
+
+    #[test]
+    fn exact_route_preserves_the_original_host_generation_even_on_a_timestamp_tie() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let files = state.route_files();
+        let path = files.primary();
+        let (route, listener) = listening_webhook(home.path(), "ada.sock");
+        save_route(home.path(), "ada", route);
+        let mut routes = files.load();
+        routes.entries.get_mut("ada").unwrap().hydration_generation = Some("first".into());
+        routes.save(Some(&path)).unwrap();
+        scanned_just_now(home.path());
+        crate::api::before_next_prompt_dispatch(move || {
+            routes.entries.get_mut("ada").unwrap().hydration_generation = Some("second".into());
+            routes.save(Some(&path)).unwrap();
+        });
+        let response = super::handle_http_request(
+            &state,
+            &super::HttpRequest::new("POST", "/api/v1/sessions/webhook-ada/prompt")
+                .with_header("Authorization", super::OWNER)
+                .with_json_body(&serde_json::json!({"prompt":"first only"})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(response["delivery_stage"], "refused", "{response}");
+        assert!(connections(&listener).is_empty());
+    }
+
+    #[test]
+    fn exact_route_accepts_only_the_discovered_provisional_id() {
+        for (route, id) in [
+            (claude("", 4), "claude-ada-4"),
+            (
+                VendorRoute::Grok {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_pane: None,
+                    tmux_target: None,
+                },
+                "grok-ada",
+            ),
+            (
+                VendorRoute::Muse {
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_pane: None,
+                    tmux_target: None,
+                },
+                "muse-ada",
+            ),
+            (
+                VendorRoute::HostCli {
+                    vendor: "local".into(),
+                    session_id: String::new(),
+                    cwd: None,
+                    tmux_pane: None,
+                    tmux_target: None,
+                },
+                "local-ada",
+            ),
+        ] {
+            let home = TempDir::new().unwrap();
+            let files = RouteFiles::for_home(Some(home.path()));
+            save_route(home.path(), "ada", route.clone());
+            scanned_just_now(home.path());
+            let find = |id| lookup_route(files, crate::api::session_route_query(Some("ada"), id));
+            assert_eq!(find(id), Some(RouteLookup::Saved(route)));
+            assert_eq!(find("unrelated"), None);
+        }
+    }
+
+    #[test]
+    fn exact_route_admission_holds_only_the_persona_fence_through_transport() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        save_route(home.path(), "ada", claude("sid", 0));
+        scanned_just_now(home.path());
+        let query = crate::api::session_route_query(Some("ada"), "sid");
+        let result = dispatch_with_rediscovery(files, query, |_| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let env = crate::lifecycle::LifecycleEnv::new(Some(home.path()));
+                        let rebind = |persona| {
+                            crate::lifecycle::with_lifecycle_fence(&env, persona, "replace", |_| {
+                                Ok(())
+                            })
+                        };
+                        assert!(rebind("ada").is_err());
+                        assert!(rebind("bob").is_ok());
+                        // Registration and unrelated route publication stay available.
+                        let _lock = RouteTable::lock_registration_file(&files.primary()).unwrap();
+                    })
+                    .join()
+                    .unwrap();
+            });
+            Ok(())
+        });
+        assert_eq!(result, Some(Ok(())));
+    }
+
+    #[test]
+    fn exact_route_non_codex_alias_can_read_edit_delete_and_send_queued_prompts() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let native = "original";
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Grok {
+                session_id: native.into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        state.mark_session_in_flight_from_turns(native, &[]);
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let request = |method, suffix: &str| {
+            let url = format!("/api/v1/sessions/grok-original/{suffix}");
+            let prompt = if method == "PATCH" { "edited" } else { "draft" };
+            let response = super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(method, &url)
+                    .with_header("Authorization", super::OWNER)
+                    .with_json_body(&serde_json::json!({"prompt": prompt})),
+            );
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 200, "{method} {suffix} {body}");
+            assert_eq!(body["session_id"], native, "{method} {suffix} {body}");
+            body
+        };
+        let first = request("POST", "prompt");
+        let second = request("POST", "prompt");
+        let first = first["queued_prompt"]["id"].as_str().unwrap();
+        let second = second["queued_prompt"]["id"].as_str().unwrap();
+        assert_eq!(request("GET", "queue")["queue"][0]["id"], first);
+        assert_eq!(
+            request("PATCH", &format!("queue/{first}"))["queued_prompt"]["prompt"],
+            "edited"
+        );
+        request("DELETE", &format!("queue/{second}"));
+        assert_eq!(
+            request("POST", &format!("queue/{first}/send-now"))["delivered"],
+            true
+        );
+        assert!(state.session_queue(native).is_empty());
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
+    }
+
+    #[test]
+    fn exact_route_native_id_takes_precedence_over_another_sessions_persona() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        for (name, id) in [("ada", "unrelated"), ("bea", "ada")] {
+            save_route(
+                home.path(),
+                name,
+                VendorRoute::Grok {
+                    session_id: id.into(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: None,
+                },
+            );
+            state.mark_session_in_flight_from_turns(id, &[]);
+        }
+        let submit = |target: &str| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new("POST", format!("/api/v1/sessions/{target}/prompt"))
+                    .with_header("Authorization", "Bearer peer-tok-secret")
+                    .with_json_body(&serde_json::json!({"prompt":target})),
+            )
+            .json_value()
+            .unwrap()
+        };
+        let exact = submit("ada");
+        assert_eq!(exact["session_id"], "ada", "{exact}");
+        assert_eq!(exact["persona"], "bea");
+        let alias = submit("grok:ada");
+        assert_eq!(alias["session_id"], "unrelated", "{alias}");
+        assert_eq!(alias["persona"], "ada");
+        for (target, expected) in [("ada", "ada"), ("grok:ada", "unrelated")] {
+            let view = super::get(&state, &format!("/api/v1/sessions/{target}/queue"))
+                .0
+                .json_value()
+                .unwrap();
+            assert_eq!(view["session_id"], expected, "{view}");
+            assert_eq!(view["queue"][0]["prompt"], target, "{view}");
+        }
+    }
+
+    #[test]
+    fn exact_route_qualified_queue_lookup_verifies_the_vendor_and_preserves_owner_control() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Grok {
+                session_id: "original".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        state.mark_session_in_flight_from_turns("original", &[]);
+        let call = |token: &str, method: &str, target: &str, suffix: &str| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(method, format!("/api/v1/sessions/{target}/{suffix}"))
+                    .with_header("Authorization", token)
+                    .with_header("X-Fl-Agent", "peername")
+                    .with_json_body(&serde_json::json!({"prompt":"draft"})),
+            )
+        };
+        let peer = "Bearer peer-tok-secret";
+        let owner = super::OWNER;
+        let submitted = call(peer, "POST", "grok:ada", "prompt")
+            .json_value()
+            .unwrap();
+        assert_eq!(submitted["session_id"], "original", "{submitted}");
+        let id = submitted["queued_prompt"]["id"].as_str().unwrap();
+        for token in [peer, owner] {
+            for suffix in ["queue", "transcript"] {
+                let read = call(token, "GET", "grok:ada", suffix).json_value().unwrap();
+                assert_eq!(read["queue"][0]["id"], id, "{read}");
+                let wrong = call(token, "GET", "muse:ada", suffix).json_value().unwrap();
+                assert_ne!(wrong["queue"][0]["id"], id, "{wrong}");
+            }
+        }
+        assert_eq!(call(peer, "POST", "muse:ada", "prompt").status, 409);
+        let path = format!("queue/{id}");
+        for (method, suffix) in [
+            ("PATCH", path.clone()),
+            ("DELETE", path.clone()),
+            ("POST", format!("{path}/send-now")),
+        ] {
+            for name in ["grok:ada", "ada", "original"] {
+                assert_eq!(
+                    call(peer, method, name, &suffix).status,
+                    403,
+                    "{method} {name}"
+                );
+            }
+        }
+        assert_ne!(call(owner, "DELETE", "muse:ada", &path).status, 200);
+        assert_eq!(call(owner, "PATCH", "grok:ada", &path).status, 200);
+        assert_eq!(call(owner, "DELETE", "grok:ada", &path).status, 200);
+        assert!(state.session_queue("original").is_empty());
+    }
+
+    fn legacy_grok_prompt(state: &crate::HubState, persona: &str) -> crate::QueuedOperatorPrompt {
+        let (mut item, _) = state.enqueue_session_prompt(
+            "same",
+            Some(persona.into()),
+            "draft".into(),
+            "draft".into(),
+            "owner".into(),
+            vec![],
+        );
+        item.intended_vendor = Some("grok".into());
+        let legacy = serde_json::from_value(serde_json::to_value(&item).unwrap()).unwrap();
+        let mut queues = state.prompt_queues.lock().unwrap();
+        *queues.queues.get_mut("same").unwrap().last_mut().unwrap() = legacy;
+        item
+    }
+
+    fn grok_registration(home: &Path, persona: &str, version: &str) {
+        save_route(
+            home,
+            persona,
+            VendorRoute::Grok {
+                session_id: "same".into(),
+                cwd: Some(home.join(version)),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        scanned_just_now(home);
+    }
+
+    #[test]
+    fn exact_route_legacy_edit_pins_only_the_authorized_selection() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        grok_registration(home.path(), "ada", "original");
+        let item = legacy_grok_prompt(&state, "ada");
+        let edit = |token| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(
+                    "PATCH",
+                    format!("/api/v1/sessions/grok:ada/queue/{}", item.id),
+                )
+                .with_header("Authorization", token)
+                .with_json_body(&serde_json::json!({"prompt":"edited"})),
+            )
+        };
+        assert_eq!(edit("Bearer peer-tok-secret").status, 403);
+        assert!(state.session_queue("same")[0].registration.is_none());
+        assert_eq!(edit(super::OWNER).status, 200);
+        let edited = state.session_queue("same");
+        assert_eq!(edited[0].registration, item.registration);
+        grok_registration(home.path(), "ada", "replacement");
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        let drafts = state.session_prompt_queue_view("same", Some("ada"), true);
+        assert!(drafts[0].retained_as_draft);
+        assert_eq!(drafts[0].prompt, "edited");
+    }
+
+    #[test]
+    fn exact_route_drain_head_removal_requires_fresh_discovery_for_the_next_row() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Muse {
+                session_id: "same".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        let (first, _) = state.enqueue_session_prompt(
+            "same",
+            Some("ada".into()),
+            "first".into(),
+            "first".into(),
+            "owner".into(),
+            vec![],
+        );
+        grok_registration(home.path(), "bob", "second");
+        let second = legacy_grok_prompt(&state, "bob");
+        let concurrent = state.clone();
+        crate::api::AFTER_QUEUE_HEAD_READ.replace(Some(Box::new(move || {
+            concurrent.remove_queued_prompt("same", &first.id).unwrap();
+        })));
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        let pending = state.session_queue("same");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, second.id);
+        assert_eq!(
+            pending[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        assert!(pending[0].registration.is_none());
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
+        assert!(state.session_queue("same").is_empty());
+    }
+
+    #[test]
+    fn exact_route_legacy_contention_cannot_transfer_the_retry_to_a_new_pane() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let register = |pane: &str| {
+            save_route(
+                home.path(),
+                "ada",
+                VendorRoute::Grok {
+                    session_id: "same".into(),
+                    cwd: None,
+                    tmux_target: None,
+                    tmux_pane: Some(pane.into()),
+                },
+            );
+            scanned_just_now(home.path());
+        };
+        register("%1");
+        let original = legacy_grok_prompt(&state, "ada").registration.unwrap();
+        std::thread::scope(|scope| {
+            crate::lifecycle::with_lifecycle_fence(
+                &crate::api::lifecycle_env(&state),
+                "ada",
+                "replace",
+                |_| {
+                    scope
+                        .spawn(|| {
+                            let _pane = crate::lifecycle::TestTmuxPane::set("%1");
+                            let _stub = crate::api::stub_queued_delivery_success();
+                            crate::api::reset_queued_delivery_calls();
+                            crate::drain_ready_session_queues(&state);
+                            assert_eq!(crate::api::queued_delivery_calls(), 0);
+                        })
+                        .join()
+                        .unwrap();
+                    register("%2");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        let pending = state.session_queue("same");
+        assert_eq!(
+            pending[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        assert!(
+            pending[0]
+                .registration
+                .as_ref()
+                .is_some_and(|pin| pin.same_registration(&original))
+        );
+        let _pane = crate::lifecycle::TestTmuxPane::set("%2");
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        let drafts = state.session_prompt_queue_view("same", Some("ada"), true);
+        assert!(drafts[0].retained_as_draft);
+        assert_eq!(drafts[0].prompt, "draft");
+    }
+
+    #[test]
+    fn exact_route_late_codex_contention_pins_the_first_discovered_registration() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let thread = "73000000-0000-4000-8000-000000000021";
+        let legacy = format!("codex-{thread}");
+        let (item, _) = state.enqueue_session_prompt(
+            &legacy,
+            None,
+            "late".into(),
+            "late".into(),
+            "owner".into(),
+            vec![],
+        );
+        assert!(item.registration.is_none());
+        std::thread::scope(|scope| {
+            crate::lifecycle::with_lifecycle_fence(
+                &crate::api::lifecycle_env(&state),
+                "seat",
+                "replace",
+                |_| {
+                    scope
+                        .spawn(|| {
+                            let _stub = crate::api::stub_queued_delivery_success();
+                            crate::api::reset_queued_delivery_calls();
+                            let path = home.path().to_owned();
+                            crate::api::before_next_prompt_dispatch(move || {
+                                save_route(
+                                    &path,
+                                    "seat",
+                                    VendorRoute::Codex {
+                                        thread_id: thread.into(),
+                                        cwd: Some(path.join("old")),
+                                    },
+                                );
+                                scanned_just_now(&path);
+                            });
+                            crate::drain_ready_session_queues(&state);
+                            assert_eq!(crate::api::queued_delivery_calls(), 0);
+                        })
+                        .join()
+                        .unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        let pending = state.session_queue(&legacy);
+        assert_eq!(
+            pending[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        assert_eq!(pending[0].registration.as_ref().unwrap().persona(), "seat");
+        save_route(
+            home.path(),
+            "seat",
+            VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(home.path().join("replacement")),
+            },
+        );
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert!(state.session_prompt_queue_view(&legacy, Some("seat"), true)[0].retained_as_draft);
+    }
+
+    #[test]
+    fn exact_route_unpinned_legacy_requires_consistent_identity() {
+        for (persona, vendor) in [
+            (None, "grok"),
+            (Some("other"), "grok"),
+            (Some("ada"), "muse"),
+        ] {
+            for send_now in [false, true] {
+                let home = TempDir::new().unwrap();
+                let state = super::hub_with_ferris(&home, 2);
+                save_route(
+                    home.path(),
+                    "ada",
+                    VendorRoute::Grok {
+                        session_id: "same".into(),
+                        cwd: None,
+                        tmux_target: None,
+                        tmux_pane: Some("%1".into()),
+                    },
+                );
+                let (mut item, _) = state.enqueue_session_prompt(
+                    "same",
+                    persona.map(str::to_owned),
+                    "legacy".into(),
+                    "legacy".into(),
+                    "owner".into(),
+                    vec![],
+                );
+                item.intended_vendor = Some(vendor.into());
+                let id = item.id.clone();
+                let legacy = serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap();
+                state
+                    .prompt_queues
+                    .lock()
+                    .unwrap()
+                    .queues
+                    .insert("same".into(), vec![legacy]);
+                let _stub = crate::api::stub_queued_delivery_success();
+                crate::api::reset_queued_delivery_calls();
+                if send_now {
+                    let response = super::handle_http_request(
+                        &state,
+                        &super::HttpRequest::new(
+                            "POST",
+                            format!("/api/v1/sessions/same/queue/{id}/send-now"),
+                        )
+                        .with_header("Authorization", super::OWNER),
+                    );
+                    assert_ne!(response.json_value().unwrap()["delivered"], true);
+                } else {
+                    crate::drain_ready_session_queues(&state);
+                }
+                assert_eq!(
+                    crate::api::queued_delivery_calls(),
+                    0,
+                    "{persona:?} {vendor}"
+                );
+                assert_eq!(
+                    state.session_queue("same")[0].delivery_state,
+                    crate::QueuedDeliveryState::Refused
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_route_qualified_queue_does_not_cross_a_shared_native_id() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let call = |method: &str, target: &str, suffix: &str| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(method, format!("/api/v1/sessions/{target}/{suffix}"))
+                    .with_header("Authorization", super::OWNER)
+                    .with_json_body(&serde_json::json!({"prompt":"changed"})),
+            )
+        };
+        save_route(
+            home.path(),
+            "zoe",
+            VendorRoute::Grok {
+                session_id: "shared".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: Some("%1".into()),
+            },
+        );
+        state.mark_session_in_flight_from_turns("shared", &[]);
+        let (item, _) = state.enqueue_session_prompt(
+            "shared",
+            Some("zoe".into()),
+            "original".into(),
+            "original".into(),
+            "owner".into(),
+            vec![],
+        );
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Muse {
+                session_id: "shared".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: Some("%2".into()),
+            },
+        );
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let path = format!("queue/{}", item.id);
+        for suffix in ["queue", "transcript"] {
+            let wrong = call("GET", "muse:ada", suffix).json_value().unwrap();
+            assert_eq!(wrong["queue"], serde_json::json!([]), "{wrong}");
+            let own = call("GET", "grok:zoe", suffix).json_value().unwrap();
+            assert_eq!(own["queue"][0]["id"], item.id, "{own}");
+        }
+        assert_eq!(call("PATCH", "muse:ada", &path).status, 404);
+        assert_eq!(
+            call("POST", "muse:ada", &format!("{path}/send-now")).status,
+            404
+        );
+        assert_eq!(call("DELETE", "muse:ada", &path).status, 404);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert_eq!(state.session_queue("shared"), vec![item.clone()]);
+        let added = super::handle_http_request(
+            &state,
+            &super::HttpRequest::new("POST", "/api/v1/sessions/muse:ada/prompt")
+                .with_header("Authorization", "Bearer peer-tok-secret")
+                .with_json_body(&serde_json::json!({"prompt":"muse"})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(added["queue"].as_array().unwrap().len(), 1, "{added}");
+        assert_eq!(added["queue"][0]["prompt"], "muse");
+        let edited = call("PATCH", "grok:zoe", &path).json_value().unwrap();
+        assert_eq!(edited["queue"].as_array().unwrap().len(), 1, "{edited}");
+        assert_eq!(edited["queue"][0]["id"], item.id);
+        let removed = call("DELETE", "grok:zoe", &path).json_value().unwrap();
+        assert_eq!(removed["queue"], serde_json::json!([]));
+        assert_eq!(state.session_queue("shared")[0].prompt, "muse");
+        // Matching the vendor and persona alone does not prove that this is
+        // still the registration that owns the queue.
+        let mut routes = state.route_files().load();
+        routes.entries.get_mut("ada").unwrap().hydration_generation = Some("second".into());
+        routes.save(Some(&routes_file(home.path()))).unwrap();
+        let stale = call("GET", "muse:ada", "queue").json_value().unwrap();
+        assert_eq!(stale["queue"], serde_json::json!([]));
+        let path = format!("queue/{}", added["queued_prompt"]["id"].as_str().unwrap());
+        assert_eq!(call("DELETE", "muse:ada", &path).status, 404);
+        assert_eq!(state.session_queue("shared")[0].prompt, "muse");
+    }
+
+    #[test]
+    fn exact_route_qualified_archived_draft_keeps_its_original_vendor_after_teardown() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        save_route(
+            home.path(),
+            "ada",
+            VendorRoute::Grok {
+                session_id: "old".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: Some("%1".into()),
+            },
+        );
+        let (item, _) = state.enqueue_session_prompt(
+            "old",
+            Some("ada".into()),
+            "draft".into(),
+            "draft".into(),
+            "owner".into(),
+            vec![],
+        );
+        let (_, claim) = state
+            .claim_queued_for_dispatch("old", "old", &item.id, false)
+            .unwrap();
+        state.hold_refused_queued_prompt(
+            "old",
+            &item.id,
+            "replaced".into(),
+            Some("session_replaced"),
+            None,
+            None,
+        );
+        claim.finish();
+        RouteTable::default()
+            .save(Some(&routes_file(home.path())))
+            .unwrap();
+        let call = |method: &str, target: &str, suffix: &str| {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new(
+                    method,
+                    format!("/api/v1/sessions/{target}/queue{suffix}"),
+                )
+                .with_header("Authorization", super::OWNER),
+            )
+        };
+        let path = format!("/{}", item.id);
+        for after_rebind in [false, true] {
+            if after_rebind {
+                save_route(
+                    home.path(),
+                    "ada",
+                    VendorRoute::Muse {
+                        session_id: "new".into(),
+                        cwd: None,
+                        tmux_target: None,
+                        tmux_pane: Some("%2".into()),
+                    },
+                );
+            }
+            let draft = call("GET", "grok:ada", "").json_value().unwrap();
+            assert_eq!(draft["queue"][0]["id"], item.id, "{draft}");
+            assert_eq!(
+                call("GET", "muse:ada", "").json_value().unwrap()["queue"],
+                serde_json::json!([])
+            );
+            assert_eq!(call("DELETE", "muse:ada", &path).status, 404);
+        }
+        assert_eq!(call("DELETE", "grok:ada", &path).status, 200);
+    }
+
+    #[test]
+    fn exact_route_contention_leaves_automatic_drain_pending_until_recovery() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let native = "conv-ferris-1";
+        let (head, _) = state.enqueue_session_prompt(
+            native,
+            Some("ferris".into()),
+            "first".into(),
+            "first".into(),
+            "owner".into(),
+            vec![],
+        );
+        let mut events = state.subscribe();
+        std::thread::scope(|scope| {
+            crate::lifecycle::with_lifecycle_fence(
+                &crate::api::lifecycle_env(&state),
+                "ferris",
+                "replace",
+                |_| {
+                    scope
+                        .spawn(|| crate::drain_ready_session_queues(&state))
+                        .join()
+                        .unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        let queue = state.session_queue(native);
+        assert_eq!(queue[0].id, head.id);
+        assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Pending);
+        assert!(queue[0].refusal_reason.is_none());
+        assert!(!state.is_session_busy_from_turns(native, &[]));
+        assert!(!home.path().join(".local/bin/agy.calls").exists());
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event.event, "prompt_sent");
+        }
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        crate::drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
+        assert!(state.session_queue(native).is_empty());
+    }
+
+    #[test]
+    fn exact_route_contention_refuses_before_send_without_flight_or_sent_event() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let mut events = state.subscribe();
+        std::thread::scope(|scope| {
+            crate::lifecycle::with_lifecycle_fence(
+                &crate::api::lifecycle_env(&state),
+                "ferris",
+                "replace",
+                |_| {
+                    let result = scope
+                        .spawn(|| super::post_prompt(&state, false).0)
+                        .join()
+                        .unwrap();
+                    let body = result.json_value().unwrap();
+                    assert_eq!(result.status, 409, "{body}");
+                    assert_eq!(body["refusal_reason"], "dispatch_busy", "{body}");
+                    assert_eq!(body["delivery_stage"], "refused", "{body}");
+                    assert_eq!(body["delivered"], false, "{body}");
+                    assert_ne!(body["status"], "sent");
+                    assert_ne!(body["is_busy"], true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        assert!(!state.is_session_busy_from_turns("conv-ferris-1", &[]));
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event.event, "prompt_sent");
+        }
+        assert!(!home.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
+    fn exact_route_alias_stop_reports_the_canonical_session() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let result = super::handle_http_request(
+            &state,
+            &super::HttpRequest::new("POST", "/api/v1/sessions/agy-conv-ferris-1/interrupt")
+                .with_header("Authorization", super::OWNER),
+        );
+        let body = result.json_value().unwrap();
+        assert_eq!(result.status, 200, "{body}");
+        assert_eq!(body["session_id"], "conv-ferris-1");
+    }
+
+    #[test]
+    fn exact_route_stop_contends_only_with_the_selected_lifecycle() {
+        let home = TempDir::new().unwrap();
+        let state = super::hub_with_ferris(&home, 2);
+        let id = "conv-ferris-1";
+        state.mark_session_in_flight_from_turns(id, &[]);
+        let stop = || {
+            super::handle_http_request(
+                &state,
+                &super::HttpRequest::new("POST", "/api/v1/sessions/ferris/interrupt")
+                    .with_header("Authorization", super::OWNER),
+            )
+        };
+        for persona in ["ferris", "ada"] {
+            std::thread::scope(|scope| {
+                crate::lifecycle::with_lifecycle_fence(
+                    &crate::api::lifecycle_env(&state),
+                    persona,
+                    "replace",
+                    |_| {
+                        let result = scope.spawn(stop).join().unwrap();
+                        let body = result.json_value().unwrap();
+                        if persona == "ferris" {
+                            assert_ne!(result.status, 200, "{body}");
+                            assert_ne!(body["interrupted"], true);
+                            assert!(state.is_session_busy_from_turns(id, &[]));
+                        } else {
+                            assert_eq!(result.status, 200, "{body}");
+                            assert_eq!(body["session_id"], id);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            });
+        }
     }
 
     #[test]
@@ -2143,6 +3320,7 @@ mod route_lookup {
             lookup_route(
                 RouteFiles::for_home(Some(home.path())),
                 RouteQuery {
+                    registration: None,
                     persona: None,
                     fallback_session_id: "conv-x",
                     session_id: None,
@@ -2384,6 +3562,55 @@ mod route_lookup {
         );
         assert_eq!(tried.into_inner(), vec!["old-sid".to_string()]);
         assert_eq!(costs.route_scans, 0);
+    }
+
+    #[test]
+    fn exact_route_scan_persists_pid_start_time_but_skips_timestamp_refreshes() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        save_route(home.path(), "ada", claude("native", u32::MAX));
+        let base = files.load();
+        let mut scan = base.clone();
+        scan.entries.get_mut("ada").unwrap().updated_at = At::from_unix_millis(2);
+        let save = |scan: &RouteTable| {
+            crate::discovery::save_route_scan(files, &base, scan, Instant::now())
+        };
+        assert_eq!(save(&scan).get("ada"), base.get("ada"));
+        scan.entries.get_mut("ada").unwrap().pid_start_time = Some(123);
+        assert_eq!(save(&scan).get("ada"), scan.get("ada"));
+        assert_eq!(files.load().get("ada"), scan.get("ada"));
+
+        // Even a new process observed in the same millisecond must supersede
+        // the saved PID evidence, unless another writer already replaced it.
+        let base = scan.clone();
+        scan.entries.get_mut("ada").unwrap().pid_start_time = Some(456);
+        let effective = crate::discovery::save_route_scan(files, &base, &scan, Instant::now());
+        assert_eq!(effective.get("ada"), scan.get("ada"));
+        let mut racing = base.clone();
+        racing.entries.get_mut("ada").unwrap().pid_start_time = Some(789);
+        let stale = crate::discovery::save_route_scan(files, &base, &racing, Instant::now());
+        assert_eq!(stale.get("ada"), scan.get("ada"));
+    }
+
+    #[test]
+    fn exact_route_scan_returns_the_concurrently_published_registration() {
+        for changed in [false, true] {
+            let home = TempDir::new().unwrap();
+            let files = RouteFiles::for_home(Some(home.path()));
+            save_route(home.path(), "ada", agy("before"));
+            let base = files.load();
+            let mut scanned = base.clone();
+            if changed {
+                scanned.upsert("ada", agy("passive"), At::from_unix_millis(3));
+            }
+            let mut live = base.clone();
+            live.upsert_explicit("ada", agy("winner"), At::from_unix_millis(4));
+            live.save(Some(&files.primary())).unwrap();
+            let effective =
+                crate::discovery::save_route_scan(files, &base, &scanned, Instant::now());
+            assert_eq!(files.load().get("ada"), live.get("ada"));
+            assert_eq!(effective.get("ada"), live.get("ada"));
+        }
     }
 
     #[test]
@@ -2911,6 +4138,509 @@ mod wire_send {
     }
 
     #[test]
+    fn inline_mail_uses_the_discovered_agy_conversation_and_acks_once() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let (body, costs) = send(&state, "ferris");
+        assert_eq!(costs.route_scans, 1);
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".local/bin/agy.calls")).unwrap(),
+            "conv-ferris-1\n"
+        );
+    }
+
+    #[test]
+    fn direct_mail_captures_the_route_published_before_admission() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let prior = tmp.path().join("prior.sock");
+        let next = tmp.path().join("next.sock");
+        let old = UnixListener::bind(&prior).unwrap();
+        let current = UnixListener::bind(&next).unwrap();
+        save_webhook(&state, "ada", &prior);
+        super::route_lookup::scanned_just_now(tmp.path());
+        let path = route_table_path(Some(tmp.path())).unwrap();
+        crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(move |_, _| {
+            let _lock = RouteTable::lock_registration_file(&path).unwrap();
+            let mut routes = RouteTable::load_for_write(Some(&path)).unwrap();
+            routes.upsert_explicit(
+                "ada",
+                VendorRoute::Webhook { socket_path: next },
+                fl_exec::stamp::now(),
+            );
+            routes.save(Some(&path)).unwrap();
+        })));
+        let (body, _) = send(&state, "ada");
+        assert!(super::route_lookup::connections(&old).is_empty());
+        let calls = super::route_lookup::connections(&current);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0]).unwrap()["id"],
+            body["message"]["id"]
+        );
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
+    }
+
+    #[test]
+    fn inline_codex_mail_stays_unread_until_ack_and_never_retries_uncertainty() {
+        use fl_core::ferrowire::WireFilter;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        const CHILD: &str = "FL_TEST_INLINE_CODEX_MAIL_CALLS";
+        const PRIOR: &str = "01900000-0000-7000-8000-000000000011";
+        const QUEUED: &str = "01900000-0000-7000-8000-000000000012";
+        let Some(calls) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let home = TempDir::new().unwrap();
+            let bin = home.path().join("codex");
+            std::fs::write(
+                &bin,
+                r#"#!/bin/sh
+set -eu
+test "$1" = queue
+test "$2" = --thread
+printf '%s\n' "$3" >> "$0.calls"
+test "$3" != uncertain
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "latency_tests::wire_send::inline_codex_mail_stays_unread_until_ack_and_never_retries_uncertainty", "--nocapture"])
+                .env_clear()
+                .env(CHILD, home.path().join("codex.calls"))
+                .env("HOME", home.path())
+                .env("PATH", home.path())
+                .env("FL_WIRE_CODEX_BIN", &bin)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("codex.calls")).unwrap(),
+                format!("{QUEUED}\nuncertain\n{REPLACEMENT_THREAD}\n")
+            );
+            return;
+        };
+        for (thread, expected) in [(PRIOR, "delivered"), ("uncertain", "pending")] {
+            let tmp = TempDir::new().unwrap();
+            let state = hub_with_ferris(&tmp, 1);
+            let path = route_table_path(Some(tmp.path())).unwrap();
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit(
+                "ada",
+                VendorRoute::codex(thread.into(), None),
+                fl_exec::stamp::now(),
+            );
+            routes.save(Some(&path)).unwrap();
+            super::route_lookup::scanned_just_now(tmp.path());
+            if thread == PRIOR {
+                let cwd = tmp.path().to_owned();
+                crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(move |_, _| {
+                    let _lock = RouteTable::lock_registration_file(&path).unwrap();
+                    routes.upsert_external_rebind(
+                        "ada",
+                        PRIOR.parse().unwrap(),
+                        QUEUED.parse().unwrap(),
+                        cwd,
+                        fl_exec::stamp::now(),
+                    );
+                    routes.save(Some(&path)).unwrap();
+                })));
+            }
+            let socket = tmp.path().join("replacement.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            crate::api::BEFORE_WIRE_DELIVERY_PUSH.set(Some(Box::new(move |state, _| {
+                let path = state.route_files().primary();
+                let mut routes = RouteTable::load_for_write(Some(&path)).unwrap();
+                routes.upsert_explicit(
+                    "ada",
+                    VendorRoute::Webhook {
+                        socket_path: socket,
+                    },
+                    fl_exec::stamp::now(),
+                );
+                routes.save(Some(&path)).unwrap();
+            })));
+            let (body, _) = send(&state, "ada");
+            assert!(calls.exists());
+            assert_eq!(body["receipts"][0]["status"], expected);
+            assert_eq!(body["receipts"][0]["attempts"], 1);
+            assert!(super::route_lookup::connections(&listener).is_empty());
+            let store = state.open_store().unwrap();
+            let filter = WireFilter {
+                recipient: Some("ada".into()),
+                unread_only: true,
+                ..Default::default()
+            };
+            let unread = store.list_wire_inbox(&filter).unwrap();
+            assert_eq!(unread.len(), 1);
+            let id: MessageId = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+            assert_eq!(unread[0].message.id, id);
+            assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+            if thread == PRIOR {
+                drop(store);
+                state.set_wire_socket(Some(tmp.path().join("offline.sock")));
+                let ack = handle_http_request(
+                    &state,
+                    &HttpRequest::new("POST", "/api/v1/wire/ack")
+                        .with_header("Authorization", OWNER)
+                        .with_json_body(&json!({"id": id, "by": "ada"})),
+                );
+                assert_eq!(ack.status, 200);
+                assert_eq!(ack.json_value().unwrap()["receipt"]["status"], "acked");
+                assert!(
+                    state
+                        .open_store()
+                        .unwrap()
+                        .list_wire_inbox(&filter)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        for (generation, expected) in [(PRIOR, "pending"), (RECOVERY_GENERATION, "delivered")] {
+            let tmp = TempDir::new().unwrap();
+            let state = hub_with_ferris(&tmp, 1);
+            register_ada(&state);
+            save_ada_runtime(&state.open_store().unwrap(), "running");
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit_with_meta(
+                "ada",
+                VendorRoute::codex(REPLACEMENT_THREAD.into(), None),
+                fl_exec::stamp::now(),
+                Some("codex:ada".into()),
+                Some(generation.into()),
+                false,
+            );
+            routes.save(Some(&state.route_files().primary())).unwrap();
+            super::route_lookup::scanned_just_now(tmp.path());
+            let (body, _) = send(&state, "@all");
+            assert_eq!(body["receipts"][0]["status"], expected);
+            assert_eq!(body["receipts"][0]["attempts"], 1);
+        }
+    }
+
+    #[test]
+    fn agent_id_import_during_discovery_uses_the_new_local_route() {
+        let source_home = TempDir::new().unwrap();
+        let source = hub_with_ferris(&source_home, 1);
+        let id = register_ada(&source);
+        let events = source
+            .open_store()
+            .unwrap()
+            .registry_events_after(0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect::<Vec<_>>();
+        let tmp = TempDir::new().unwrap();
+        let state = std::rc::Rc::new(hub_with_ferris(&tmp, 1));
+        let socket = tmp.path().join("ada.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        save_webhook(&state, "ada", &socket);
+        let during_discovery = state.clone();
+        crate::api::BEFORE_WIRE_ACCEPTANCE.set(Some(Box::new(move || {
+            during_discovery
+                .open_store()
+                .unwrap()
+                .import_registry_events(&events)
+                .unwrap();
+        })));
+        let (body, _) = send(&state, id.as_str());
+        assert_eq!(body["receipts"][0]["recipient_name"], "ada");
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(super::route_lookup::connections(&listener).len(), 1);
+    }
+
+    #[test]
+    fn inline_mail_reselects_after_codex_preflight_refuses_before_submission() {
+        use std::path::PathBuf;
+        const CHILD: &str = "FL_TEST_INLINE_MAIL_CONTROL";
+        let Some(socket) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let tmp = TempDir::new().unwrap();
+            let socket = tmp.path().join("control.sock");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "latency_tests::wire_send::inline_mail_reselects_after_codex_preflight_refuses_before_submission", "--nocapture"])
+                .env_clear()
+                .env(CHILD, &socket)
+                .env("HOME", tmp.path())
+                .env("PATH", tmp.path())
+                .env("FL_WIRE_CODEX_CONTROL_SOCK", socket)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let path = state.route_files().primary();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("first".into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&path)).unwrap();
+        // Even if the first lookup scanned, an adapter refusal can reveal a later rebind.
+        let next = tmp.path().join("next.sock");
+        let listener = UnixListener::bind(&next).unwrap();
+        let control = UnixListener::bind(socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = control.accept().unwrap();
+            crate::tests::serve_mock_codex_control(stream, |request| {
+                match request["method"].as_str().unwrap() {
+                    "initialize" => Some(json!({})),
+                    "thread/read" => {
+                        assert_eq!(request["params"]["threadId"], "first");
+                        let _lock = RouteTable::lock_registration_file(&path).unwrap();
+                        routes.upsert_explicit(
+                            "ada",
+                            VendorRoute::Webhook {
+                                socket_path: next.clone(),
+                            },
+                            fl_exec::stamp::now(),
+                        );
+                        routes.save(Some(&path)).unwrap();
+                        None
+                    }
+                    method => panic!("unexpected method {method}"),
+                }
+            })
+        });
+        let (body, costs) = send(&state, "ada");
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
+        assert_eq!(costs.route_scans, 1);
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        assert_eq!(super::route_lookup::connections(&listener).len(), 1);
+    }
+
+    #[test]
+    fn remote_only_mail_reaches_an_already_connected_peer_once() {
+        use fl_wire::daemon::{
+            DaemonConfig, LocalClient, LocalRequest, LocalResponse, spawn_workspace_daemon,
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let home = TempDir::new().unwrap();
+        let mut state = hub_with_ferris(&home, 1);
+        state.store_backend = Some(fl_store::BackendKind::Ferro);
+        let options = fl_store::StoreOptions {
+            backend: state.store_backend,
+            ..Default::default()
+        };
+        let local =
+            Arc::new(fl_store::open_store_with(&state.config.store_path, &options).unwrap());
+        let remote_home = TempDir::new().unwrap();
+        let remote = Arc::new(
+            fl_store::open_store_with(&remote_home.path().join("remote.fls"), &options).unwrap(),
+        );
+        let config = |tmp: &TempDir, node: &str| DaemonConfig {
+            node_id: node.into(),
+            host: node.into(),
+            socket_path: tmp.path().join("wire.sock"),
+            routes_path: route_table_path(Some(tmp.path())),
+            home_override: Some(tmp.path().to_path_buf()),
+            listen_addr: None,
+            peers: vec![],
+            psk: b"mail-test".to_vec(),
+        };
+        let mut a = config(&home, "a");
+        a.listen_addr = Some("127.0.0.1:0".into());
+        let local_socket = home.path().join("shared.sock");
+        let local_listener = UnixListener::bind(&local_socket).unwrap();
+        let _local_fixture = fl_wire::test_isolation::register_unix_socket(&local_socket).unwrap();
+        save_webhook(&state, "shared", &local_socket);
+        let da = spawn_workspace_daemon(Arc::clone(&local), a).unwrap();
+        let mut b = config(&remote_home, "b");
+        b.peers = vec![format!("ws://{}/wire", da.listen_addr().unwrap())];
+        let endpoint = remote_home.path().join("recipient.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let _socket = fl_wire::test_isolation::register_unix_socket(&endpoint).unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "shared",
+            VendorRoute::Webhook {
+                socket_path: endpoint.clone(),
+            },
+            fl_exec::stamp::now(),
+        );
+        routes.upsert_explicit(
+            "remote",
+            VendorRoute::Webhook {
+                socket_path: endpoint,
+            },
+            fl_exec::stamp::now(),
+        );
+        routes.save(b.routes_path.as_deref()).unwrap();
+        let _db = spawn_workspace_daemon(Arc::clone(&remote), b).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = LocalClient::connect(da.socket_path(), Duration::from_secs(1))
+                .unwrap()
+                .request(&LocalRequest::Status {
+                    include_codex_queues: false,
+                })
+                .unwrap();
+            if matches!(status, LocalResponse::Status(s) if !s.connected_peers.is_empty()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "peer failed to connect");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (body, _) = send(&state, "remote");
+        let id: MessageId = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while local.list_wire_receipts(&id).unwrap()[0].status != DeliveryStatus::Acked {
+            assert!(
+                Instant::now() < deadline,
+                "missing live ACK, remote envelope: {:?}",
+                remote.get_wire_message(&id)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            remote.get_wire_message(&id).unwrap(),
+            local.get_wire_message(&id).unwrap()
+        );
+        let calls = super::route_lookup::connections(&listener);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0]).unwrap()["id"],
+            body["message"]["id"]
+        );
+
+        // Pause after the local claim but before submission. Even with a
+        // matching route on both nodes, this still-Pending envelope is history
+        // on the peer. Only the live inline caller owns the native attempt.
+        let peer = Arc::clone(&remote);
+        crate::api::BEFORE_WIRE_DELIVERY_PUSH.set(Some(Box::new(move |_, receipt| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while remote
+                .get_wire_message(&receipt.message_id)
+                .unwrap()
+                .is_none()
+            {
+                assert!(Instant::now() < deadline, "missing claimed envelope");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                remote
+                    .wire_peer_inbox_only_messages(&[&receipt.message_id])
+                    .unwrap()
+                    .contains(&receipt.message_id)
+            );
+        })));
+        let (shared, _) = send(&state, "shared");
+        assert_eq!(shared["receipts"][0]["status"], "acked");
+        assert_eq!(shared["receipts"][0]["attempts"], 1);
+        let assert_converged = |body: &Value| {
+            let id: MessageId = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let expected = local.list_wire_receipts(&id).unwrap();
+            while peer.list_wire_receipts(&id).unwrap() != expected {
+                assert!(Instant::now() < deadline, "missing final receipt for {id}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_converged(&shared);
+        assert_eq!(super::route_lookup::connections(&local_listener).len(), 1);
+        assert!(super::route_lookup::connections(&listener).is_empty());
+
+        // Stop before the Store claim, while a reconnect or a live drain
+        // could otherwise issue an Unattempted proof to the other node.
+        let observing = Arc::clone(&peer);
+        crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(move |store, msg| {
+            assert!(
+                store
+                    .wire_unattempted_delivery_proofs(&[&msg.id])
+                    .unwrap()
+                    .is_empty()
+            );
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while observing.get_wire_message(&msg.id).unwrap().is_none() {
+                assert!(Instant::now() < deadline, "missing pre-claim envelope");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                observing
+                    .wire_peer_inbox_only_messages(&[&msg.id])
+                    .unwrap()
+                    .contains(&msg.id)
+            );
+        })));
+        let (shared, _) = send(&state, "shared");
+        assert_eq!(shared["receipts"][0]["status"], "acked");
+        assert_converged(&shared);
+        assert_eq!(super::route_lookup::connections(&local_listener).len(), 1);
+        assert!(super::route_lookup::connections(&listener).is_empty());
+    }
+
+    #[test]
+    fn group_send_reserves_only_local_recipients_before_inline_transport() {
+        let home = TempDir::new().unwrap();
+        let state = hub_with_ferris(&home, 1);
+        register_ada(&state);
+        state
+            .open_store()
+            .unwrap()
+            .register_agent(RegisterAgentArgs {
+                display_name: "Remote".into(),
+                email: None,
+                project: "FerroLoop".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: fl_exec::stamp::now(),
+                by: "test".into(),
+            })
+            .unwrap();
+        let path = home.path().join("ada.sock");
+        let local = UnixListener::bind(&path).unwrap();
+        save_webhook(&state, "ada", &path);
+        crate::api::BEFORE_WIRE_DELIVERY_PUSH.set(Some(Box::new(|state, receipt| {
+            let store = state.open_store().unwrap();
+            let rows = store.list_wire_receipts(&receipt.message_id).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|r| r.recipient_name == "ada" && r.attempts == 1)
+            );
+            assert!(
+                rows.iter()
+                    .any(|r| r.recipient_name == "remote" && r.is_unattempted())
+            );
+            assert!(
+                store
+                    .list_wire_publications()
+                    .unwrap()
+                    .contains(&receipt.message_id)
+            );
+        })));
+        let (body, _) = send(&state, "@all");
+        assert_eq!(super::route_lookup::connections(&local).len(), 1);
+        let rows = body["receipts"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|r| r["recipient_name"] == "ada"
+                && r["status"] == "acked"
+                && r["attempts"] == 1)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["recipient_name"] == "remote" && r["attempts"] == 0)
+        );
+    }
+
+    #[test]
     fn hosted_codex_direct_mail_waits_for_wire_during_registration() {
         let tmp = TempDir::new().unwrap();
         let state = hub_with_ferris(&tmp, 1);
@@ -2959,6 +4689,13 @@ mod wire_send {
         );
         for id in queued {
             assert!(markers.iter().any(|(marked, _)| marked == &id));
+            assert!(store.list_wire_publications().unwrap().contains(&id));
+            assert!(
+                store
+                    .wire_unattempted_delivery_proofs(&[&id])
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 

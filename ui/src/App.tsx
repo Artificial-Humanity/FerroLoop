@@ -1,7 +1,13 @@
 import { useRoles } from "./hooks/useRoles";
+import { useSessionSettingsScope } from "./hooks/useSessionSettingsScope";
 import {
   codexSendNowReceipt,
+  hasPromptDeliveryAcceptance,
   isPromptDeliveryFailure,
+  isSyntheticSessionId,
+  promptReceiptMatchesTarget,
+  unconfirmedPromptReceipt,
+  UNCONFIRMED_PROMPT_DELIVERY,
   resolveLivenessState,
 } from "./types/api";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -51,7 +57,7 @@ import {
   type SettingsTabId,
 } from "./components/SettingsModal";
 import { SpinUpAgentModal } from "./components/SpinUpAgentModal";
-import { TerminalPane } from "./components/TerminalPane";
+import { TerminalPane, type QuickCommandDraft } from "./components/TerminalPane";
 import { VaultGatePane } from "./components/VaultGatePane";
 import { FerroStatePane } from "./components/FerroStatePane";
 import { FerroWatchPane } from "./components/FerroWatchPane";
@@ -326,14 +332,6 @@ export const OPTIMISTIC_PROMPT_BUSY_MAX_MS = 1_800_000;
 function transcriptShowsWork({ is_working, is_busy, turns }: SessionTranscriptResponse): boolean {
   if (typeof is_working === "boolean") return is_working;
   return is_busy !== false && hasTrailingIncompleteWork(turns);
-}
-
-/** `claude-felix-2027881`: the placeholder id used before a session's canonical id resolves. */
-function isSyntheticSessionId(id: string): boolean {
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
-    return false;
-  }
-  return /^[a-z]+-[a-z0-9_.]+(?:-[a-z0-9_.]+)*-\d+$/i.test(id);
 }
 
 /**
@@ -730,7 +728,37 @@ export const App: React.FC<AppProps> = ({
   const wsClient = propWsClient ?? wsClientRef.current;
 
   // Auth & Pairing State
-  const [authority, setAuthority] = useState<HubAuthority | null>(null);
+  const [authority, setAuthorityState] = useState<HubAuthority | null>(null);
+  const [workflows, setWorkflows] = useState<WorkflowDef[]>([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
+  const [stats, setStats] = useState<HubStatsResponse | null>(null);
+  const authenticatedPaneRef = useRef<{ generation: number; quickCommandDraft: QuickCommandDraft }>({
+    generation: 0,
+    quickCommandDraft: { input: "", message: "" },
+  });
+  const workflowSnapshotRef = useRef({ requested: 0, definitions: 0, runs: 0, stats: 0 });
+  const workflowAuthorityRef = useRef<{ token: string | null; principal: string } | null>(null);
+  const clearWorkflowAndTerminal = useCallback(() => {
+    // Fence reads that began before a new principal was confirmed with the same credentials.
+    const snapshot = workflowSnapshotRef.current;
+    snapshot.definitions = snapshot.runs = snapshot.stats = snapshot.requested;
+    setWorkflows([]);
+    setWorkflowRuns([]);
+    setStats(null);
+    authenticatedPaneRef.current = {
+      generation: authenticatedPaneRef.current.generation + 1,
+      quickCommandDraft: { input: "", message: "" },
+    };
+  }, []);
+  const setAuthority = useCallback((next: HubAuthority | null) => {
+    const owner = workflowAuthorityRef.current;
+    const token = apiClient.getToken();
+    const principal = next?.tier === "owner" ? `owner:${next.login}`
+      : next?.tier === "peer" ? `peer:${next.agent ?? ""}` : null;
+    if (owner && (owner.token !== token || owner.principal !== principal)) clearWorkflowAndTerminal();
+    workflowAuthorityRef.current = principal === null ? null : { token, principal };
+    setAuthorityState(next);
+  }, [apiClient, clearWorkflowAndTerminal]);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [pairingOpen, setPairingOpen] = useState<boolean>(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
@@ -1247,7 +1275,7 @@ export const App: React.FC<AppProps> = ({
   const authIdentityRef = useRef({ apiClient, token: apiClient.getToken() });
   const wireSocketOpenedRef = useRef(false);
   const confirmedAuthEpochRef = useRef<number | null>(null);
-  const pairingSnapshotRef = useRef<{ authEpoch: number; refreshWire: boolean } | null>(null);
+  const pairingSnapshotRef = useRef<{ authEpoch: number; refreshWire: boolean; refreshWorkflows: boolean } | null>(null);
   const ownsSnapshot = useCallback((authEpoch: number) =>
     mountedRef.current && !loggedOutRef.current && ownerRef.current.authEpoch === authEpoch &&
     pairingSnapshotRef.current?.authEpoch !== authEpoch && authIdentityRef.current.apiClient === apiClient &&
@@ -1396,6 +1424,7 @@ export const App: React.FC<AppProps> = ({
   if (authIdentityRef.current.apiClient !== apiClient || authIdentityRef.current.token !== apiClient.getToken()) {
     advanceTranscriptAuth();
     clearIdentitySnapshots();
+    setAuthority(null);
   }
 
   const recordAgentBusy = useCallback(
@@ -1659,17 +1688,14 @@ export const App: React.FC<AppProps> = ({
     });
     passiveTranscriptReadRef.current = entry;
     return entry.promise;
-  }, [apiClient, transcriptGuard, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, recordAgentQuotaUsage, isTranscriptResetPending, setSessionMetadataOwner, adoptPromptMetadata, queueRefreshPending]);
+  }, [apiClient, transcriptGuard, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, recordAgentQuotaUsage, isTranscriptResetPending, setSessionMetadataOwner, adoptPromptMetadata, queueRefreshPending, setAuthority]);
 
   const [worktrees, setWorktrees] = useState<WorktreeSummary[]>([]);
   const [selectedWorktreeId, setSelectedWorktreeId] = useState<string | null>(null);
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiff | null>(null);
   const [prs, setPrs] = useState<PullRequestItem[]>([]);
 
-  const [workflows, setWorkflows] = useState<WorkflowDef[]>([]);
-  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [architecture, setArchitecture] = useState<ArchitectureResponse | null>(null);
-  const [stats, setStats] = useState<HubStatsResponse | null>(null);
 
   const [loading, setLoading] = useState<boolean>(false);
 
@@ -1971,26 +1997,41 @@ export const App: React.FC<AppProps> = ({
   );
   refreshSessionsAndTranscriptRef.current = refreshSessionsAndTranscript;
 
-  const refreshWorkflows = useCallback(async () => {
-    try {
-      const [wfRes, runsRes, statsRes] = await Promise.all([
-        apiClient.getWorkflows().catch(() => null),
-        apiClient.getWorkflowRuns().catch(() => null),
-        apiClient.getStats().catch(() => null),
-      ]);
-      if (wfRes?.workflows) {
-        setWorkflows(wfRes.workflows);
-      }
-      if (runsRes?.runs) {
-        setWorkflowRuns(runsRes.runs);
-      }
-      if (statsRes) {
-        setStats(statsRes);
-      }
-    } catch {
-      // Ignore
+  const applyWorkflowSnapshot = useCallback((
+    sequence: number,
+    definitions: WorkflowDef[] | undefined,
+    runs: WorkflowRun[] | undefined,
+    stats: HubStatsResponse | null,
+  ) => {
+    const snapshot = workflowSnapshotRef.current;
+    if (definitions && sequence > snapshot.definitions) {
+      snapshot.definitions = sequence;
+      setWorkflows(definitions);
     }
-  }, [apiClient]);
+    if (runs && sequence > snapshot.runs) {
+      snapshot.runs = sequence;
+      setWorkflowRuns(runs);
+    }
+    if (stats && sequence > snapshot.stats) {
+      snapshot.stats = sequence;
+      setStats(stats);
+    }
+  }, []);
+
+  const refreshWorkflows = useCallback(async () => {
+    const authEpoch = ownerRef.current.authEpoch;
+    const stillAuthenticated = () => confirmedAuthEpochRef.current === authEpoch && ownsSnapshot(authEpoch);
+    if (!stillAuthenticated()) return;
+    const sequence = ++workflowSnapshotRef.current.requested;
+    const [wfRes, runsRes, statsRes] = await Promise.all([
+      apiClient.getWorkflows().catch(() => null),
+      apiClient.getWorkflowRuns().catch(() => null),
+      apiClient.getStats().catch(() => null),
+    ]);
+    if (stillAuthenticated()) {
+      applyWorkflowSnapshot(sequence, wfRes?.workflows, runsRes?.runs, statsRes);
+    }
+  }, [apiClient, ownsSnapshot, applyWorkflowSnapshot]);
 
   const refreshNodes = useCallback(async () => {
     try {
@@ -2005,6 +2046,7 @@ export const App: React.FC<AppProps> = ({
     const initialOwner = { ...ownerRef.current };
     if (!ownsSnapshot(initialOwner.authEpoch)) return;
     const sequence = ++snapshotSequenceRef.current;
+    const workflowSequence = ++workflowSnapshotRef.current.requested;
     setLoading(true);
     void refreshHostedSessions();
     try {
@@ -2061,6 +2103,9 @@ export const App: React.FC<AppProps> = ({
       }
       applyRosterSnapshot(sequence, agentsRes, livenessRes);
       applyWireSnapshot(sequence, wireRes?.messages);
+      if (confirmedAuthEpochRef.current === initialOwner.authEpoch) {
+        applyWorkflowSnapshot(workflowSequence, workflowsRes?.workflows, runsRes?.runs, statsRes);
+      }
       if (!sameTranscriptOwner(initialOwner, ownerRef.current)) return;
 
       if (settingsRes?.timezone) {
@@ -2082,17 +2127,8 @@ export const App: React.FC<AppProps> = ({
       if (prsRes?.prs) {
         setPrs(prsRes.prs);
       }
-      if (workflowsRes?.workflows) {
-        setWorkflows(workflowsRes.workflows);
-      }
-      if (runsRes?.runs) {
-        setWorkflowRuns(runsRes.runs);
-      }
       if (archRes) {
         setArchitecture(archRes);
-      }
-      if (statsRes) {
-        setStats(statsRes);
       }
 
       if (initialOwner.selectionEpoch === ownerRef.current.selectionEpoch && initialOwner.resetEpoch === ownerRef.current.resetEpoch) {
@@ -2110,7 +2146,7 @@ export const App: React.FC<AppProps> = ({
     } finally {
       if (mountedRef.current && initialOwner.authEpoch === ownerRef.current.authEpoch) setLoading(false);
     }
-  }, [apiClient, refreshProjects, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions, ownsSnapshot, applyRosterSnapshot, applyWireSnapshot]);
+  }, [apiClient, refreshProjects, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions, ownsSnapshot, applyRosterSnapshot, applyWireSnapshot, applyWorkflowSnapshot, setAuthority]);
 
   // Startup URL pairing check + Auth session check + initial load
   useEffect(() => {
@@ -2181,6 +2217,8 @@ export const App: React.FC<AppProps> = ({
             setAuthority(authRes.authority);
             setAuthRequired(false);
           } else {
+            confirmedAuthEpochRef.current = null;
+            setAuthority(null);
             setAuthRequired(true);
             setPairingOpen(true);
           }
@@ -2188,6 +2226,8 @@ export const App: React.FC<AppProps> = ({
       } catch (err) {
         if (acceptsBootstrap()) {
           if (err instanceof HubApiError && err.status === 401) {
+            confirmedAuthEpochRef.current = null;
+            setAuthority(null);
             setAuthRequired(true);
             setPairingOpen(true);
           }
@@ -2204,7 +2244,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, wsClient, loadAllInitialState]);
+  }, [apiClient, wsClient, loadAllInitialState, setAuthority]);
 
   // Connect WebSocket and subscribe to wire, session, and workflow channels
   useEffect(() => {
@@ -2239,7 +2279,7 @@ export const App: React.FC<AppProps> = ({
       void refreshWireAndRoster();
     });
     const unsubSession = wsClient.subscribe("session", (frame) => {
-      if (loggedOutRef.current || !mountedRef.current) return;
+      if (!ownsSnapshot(ownerRef.current.authEpoch)) return;
       if (
         frame?.event === "prompt_sent" &&
         frame.data &&
@@ -2266,7 +2306,7 @@ export const App: React.FC<AppProps> = ({
         const matchesActive = rawSessionId
           ? rawSessionId === activeSessionId && (!rawPersona || rawPersona === activeKey)
           : !activeSessionId && Boolean(rawPersona) && rawPersona === activeKey;
-        if (matchesActive && rawContent && data.delivered !== false) {
+        if (matchesActive && rawContent && hasPromptDeliveryAcceptance(data)) {
           const acceptedAtMs = parseAcceptedAtMs(data.accepted_at);
           recordOptimisticPrompt(
             rawContent,
@@ -2283,8 +2323,18 @@ export const App: React.FC<AppProps> = ({
       }
       void refreshSessionsAndTranscript();
     });
-    const unsubWorkflow = wsClient.subscribe("workflow", () => {
+    const refreshSocketWorkflows = () => {
+      const pairing = pairingSnapshotRef.current;
+      if (pairing?.authEpoch === ownerRef.current.authEpoch) {
+        pairing.refreshWorkflows = true;
+        return;
+      }
       void refreshWorkflows();
+    };
+    const unsubWorkflow = wsClient.subscribe("workflow", refreshSocketWorkflows);
+    const unsubSystem = wsClient.subscribe("system", (frame) => {
+      // The Hub's connected frame arrives after its broadcast subscription starts.
+      if (frame.event === "connected" || frame.event === "resync_required") refreshSocketWorkflows();
     });
     const unsubSessionsLifecycle = wsClient.subscribe("sessions", (frame) => {
       if (loggedOutRef.current || !mountedRef.current) return;
@@ -2445,6 +2495,7 @@ export const App: React.FC<AppProps> = ({
       unsubWire();
       unsubSession();
       unsubWorkflow();
+      unsubSystem();
       unsubSessionsLifecycle();
       unsubSettings();
       wsClient.disconnect();
@@ -2558,9 +2609,11 @@ export const App: React.FC<AppProps> = ({
       {
         adapter: string;
         model: string | null;
+        thinkingLevel?: string | null;
         sessionId: string | null;
         hydrationDispatched?: boolean;
         hydrationStatus?: HydrationStatus;
+        hydrationGeneration?: string;
         warnings?: string[];
       }
     >
@@ -2569,40 +2622,66 @@ export const App: React.FC<AppProps> = ({
     Record<string, HostedSessionSummary>
   >({});
 
+  const activeAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
+  const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
+  const selectedLaunch = selectedSessionId && selectedSessionId === activeSpunUp?.sessionId ? activeSpunUp : null;
+  const [promotedLaunch, setPromotedLaunch] = useState<{
+    session: DiscoveredSessionSummary;
+    authEpoch: number;
+  } | null>(null);
+  const selectedPromotedLaunch = promotedLaunch && promotedLaunch.session.id === selectedSessionId &&
+    promotedLaunch.session.persona?.toLowerCase() === activeAgentKey &&
+    promotedLaunch.authEpoch === ownerRef.current.authEpoch ? promotedLaunch.session : null;
   const activeSession = useMemo(() => {
-    const key = (selectedAgent?.name_key ?? "").toLowerCase();
     if (selectedSessionId) {
+      if (selectedLaunch?.hydrationGeneration) {
+        const native = sessions.find((session) =>
+          session.persona?.toLowerCase() === activeAgentKey &&
+          session.hosted_launch?.session_id === selectedSessionId &&
+          session.hosted_launch.hydration_generation === selectedLaunch.hydrationGeneration,
+        );
+        if (native) return native;
+      }
       const explicit = sessions.find((s) => s.id === selectedSessionId);
       if (
         explicit &&
-        (!key || !explicit.persona || explicit.persona.toLowerCase() === key)
+        (!activeAgentKey || !explicit.persona || explicit.persona.toLowerCase() === activeAgentKey)
       ) {
         return explicit;
       }
+      // A discovery gap does not replace the verified native session with a sibling.
+      if (selectedLaunch || selectedPromotedLaunch) return selectedPromotedLaunch;
     }
-    if (!key) {
+    if (!activeAgentKey) {
       return null;
     }
     return (
-      sessions.find((s) => (s.persona ?? "").toLowerCase() === key) ??
-      routes.find((r) => (r.persona ?? "").toLowerCase() === key) ??
+      sessions.find((s) => (s.persona ?? "").toLowerCase() === activeAgentKey) ??
+      routes.find((r) => (r.persona ?? "").toLowerCase() === activeAgentKey) ??
       null
     );
-  }, [sessions, routes, selectedSessionId, selectedAgent]);
+  }, [sessions, routes, selectedSessionId, activeAgentKey, selectedLaunch, selectedPromotedLaunch]);
 
-  const concreteSessionId = activeSession?.id ?? null;
-  const derivedAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
-  if (ownerRef.current.agentKey !== derivedAgentKey || ownerRef.current.sessionId !== concreteSessionId) {
-    advanceTranscriptSelection(derivedAgentKey, concreteSessionId);
+  const activePromptSessionId = activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  if (ownerRef.current.agentKey !== activeAgentKey || ownerRef.current.sessionId !== activePromptSessionId) {
+    advanceTranscriptSelection(activeAgentKey, activePromptSessionId);
   }
-  activeSessionIdRef.current = concreteSessionId;
+  activeSessionIdRef.current = activePromptSessionId;
+  const discoveredLaunch = selectedLaunch && activeSession?.id !== selectedSessionId ? activeSession : null;
+  useEffect(() => {
+    if (!discoveredLaunch || selectedSessionIdRef.current !== selectedSessionId) return;
+    setPromotedLaunch({ session: discoveredLaunch, authEpoch: ownerRef.current.authEpoch });
+    selectedSessionIdRef.current = discoveredLaunch.id;
+    setSelectedSessionId(discoveredLaunch.id);
+    void refreshSessionsAndTranscript(discoveredLaunch.id);
+  }, [discoveredLaunch, refreshSessionsAndTranscript, selectedSessionId]);
   const snapshotMatches = transcriptSnapshot && sameTranscriptOwner(transcriptSnapshot.owner, ownerRef.current);
   const transcriptRefreshState: TranscriptRefreshState = snapshotMatches ? transcriptSnapshot.status : "loading";
   const metadataMatches = sessionMetadataOwner && sameTranscriptOwner(sessionMetadataOwner, ownerRef.current) &&
     transcriptRefreshState !== "denied";
   const sessionQueue = metadataMatches ? rawSessionQueue : [];
   const isSessionBusy = metadataMatches ? rawIsSessionBusy : false;
-  const inFlightUnconfirmed = unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ?? false;
+  const inFlightUnconfirmed = unconfirmedBySession[activePromptSessionId ?? selectedAgent?.name_key ?? ""] ?? false;
   // Send receipts can set the queue gate. Only an accepted transcript read supplies working evidence.
   const isSessionWorking = transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true;
   const activeSessionBusy = isSessionBusy ||
@@ -2616,10 +2695,9 @@ export const App: React.FC<AppProps> = ({
     snapshotMatches ? transcriptSnapshot.turns : [],
     loggedOutRef.current || transcriptRefreshState === "denied" ? [] : optimisticPromptRef.current.filter(
       (prompt) => prompt.authEpoch === ownerRef.current.authEpoch),
-    Date.now(), ownerRef.current.agentKey, ownerRef.current.sessionId, activeSessionBusy,
+    Date.now(), ownerRef.current.agentKey, activePromptSessionId, activeSessionBusy,
   );
 
-  const activeAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
   const activeRoute = useMemo(
     () =>
       activeAgentKey
@@ -2636,7 +2714,6 @@ export const App: React.FC<AppProps> = ({
         : null,
     [liveness, activeAgentKey],
   );
-  const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
   const activeHostedSession = activeAgentKey
     ? hostedSessionsByAgent[activeAgentKey]
     : undefined;
@@ -2715,11 +2792,12 @@ export const App: React.FC<AppProps> = ({
     return "dead";
   }, [activeSession, activeRoute, activeHostedSession, activeSpunUp, activeLiveness]);
   const activeAdapter = useMemo(() => {
+    const launchedAdapter = activeSpunUp?.sessionId === activePromptSessionId ? activeSpunUp?.adapter : undefined;
     const candidates = [
       activeSession?.adapter,
+      launchedAdapter,
       activeRoute?.adapter,
       activeLiveness?.adapter,
-      activeSpunUp?.adapter,
     ];
     for (const candidate of candidates) {
       const trimmed = (candidate ?? "").trim();
@@ -2729,11 +2807,11 @@ export const App: React.FC<AppProps> = ({
     }
     return (
       activeSession?.adapter ??
+      launchedAdapter ??
       activeRoute?.adapter ??
-      activeSpunUp?.adapter ??
       null
     );
-  }, [activeSession, activeRoute, activeLiveness, activeSpunUp]);
+  }, [activeSession, activeRoute, activeLiveness, activeSpunUp, activePromptSessionId]);
   const activeModel = useMemo(() => {
     const candidates = [
       activeSession?.model,
@@ -2748,6 +2826,32 @@ export const App: React.FC<AppProps> = ({
     }
     return null;
   }, [activeSession, activeRoute, activeSpunUp]);
+  // Settings follow the same exact session as the composer, including a verified launch promotion.
+  const settingsSessionId = activePromptSessionId;
+  const settingsDiscovered = sessions.find((session) => session.id === settingsSessionId);
+  const settingsRoute = routes.find((route) => route.id === settingsSessionId);
+  const settingsLaunch = activeSpunUp?.sessionId === settingsSessionId ? activeSpunUp : undefined;
+  const settingsAdapter = [settingsDiscovered?.adapter, settingsRoute?.adapter, settingsLaunch?.adapter]
+    .find((candidate) => candidate?.trim() && candidate.trim().toLowerCase() !== "unknown");
+  const sessionSettings = {
+    sessionId: settingsSessionId,
+    adapter: settingsSessionId ? settingsAdapter ?? null : activeAdapter,
+    model: settingsSessionId
+      ? settingsDiscovered?.model || settingsRoute?.model || settingsLaunch?.model || null
+      : activeModel,
+    thinkingLevel: settingsDiscovered?.thinking_level !== undefined
+      ? settingsDiscovered.thinking_level
+      : settingsRoute?.thinking_level !== undefined
+        ? settingsRoute.thinking_level
+        : settingsLaunch?.thinkingLevel ?? null,
+    executionMode: settingsSessionId
+      ? settingsDiscovered?.execution_mode ?? settingsRoute?.execution_mode
+      : activeRoute?.execution_mode,
+  };
+  // App applies token transitions through its pairing and bootstrap flow.
+  const settingsRequest = useSessionSettingsScope(
+    settingsSessionId, selectedAgent?.name_key, apiClient, authority, () => loggedOutRef.current ? null : ownerRef.current.authEpoch, false,
+  );
 
   // Selection ownership is advanced synchronously above and at every navigation entry point.
   useEffect(() => {
@@ -2894,7 +2998,7 @@ export const App: React.FC<AppProps> = ({
     const pairingToken = apiClient.getToken();
     advanceTranscriptAuth();
     const authEpoch = ownerRef.current.authEpoch;
-    const pairing = { authEpoch, refreshWire: false };
+    const pairing = { authEpoch, refreshWire: false, refreshWorkflows: false };
     pairingSnapshotRef.current = pairing;
     const res = await apiClient.pair(credential).finally(() => {
       if (pairingSnapshotRef.current === pairing) pairingSnapshotRef.current = null;
@@ -2905,6 +3009,7 @@ export const App: React.FC<AppProps> = ({
           void refreshWireSnapshot();
           setWireStatusRefresh((value) => value + 1);
         }
+        if (pairing.refreshWorkflows) void refreshWorkflows();
       }
       throw error;
     });
@@ -2913,9 +3018,9 @@ export const App: React.FC<AppProps> = ({
     authIdentityRef.current = { apiClient, token: apiClient.getToken() };
     clearIdentitySnapshots();
     wireSocketOpenedRef.current = false;
+    setAuthority(res.authority ?? null);
     if (res.authority) {
       confirmedAuthEpochRef.current = authEpoch;
-      setAuthority(res.authority);
       setAuthRequired(false);
     }
     wsClient.setToken(apiClient.getToken());
@@ -2933,8 +3038,8 @@ export const App: React.FC<AppProps> = ({
     ownerRef.current = { ...ownerRef.current, authEpoch: ownerRef.current.authEpoch + 1 };
     transcriptGuard.invalidate(); refreshInFlightRef.current = false; refreshQueuedRef.current = null;
     setTranscriptSnapshot(null);
-    await apiClient.logout().catch(() => {});
     setAuthority(null);
+    await apiClient.logout().catch(() => {});
     setAuthRequired(true);
     wsClient.setToken(null);
     wsClient.disconnect();
@@ -2959,10 +3064,7 @@ export const App: React.FC<AppProps> = ({
     setWorktrees([]);
     setWorktreeDiff(null);
     setPrs([]);
-    setWorkflows([]);
-    setWorkflowRuns([]);
     setArchitecture(null);
-    setStats(null);
     setNodes([]);
     setAgentSettingsOpen(false);
     setPairingOpen(true);
@@ -2975,13 +3077,16 @@ export const App: React.FC<AppProps> = ({
     const submittedToken = apiClient.getToken();
     const submittedAgent = selectedAgentNameRef.current;
     const submittedSession = selectedSessionIdRef.current;
-    const submittedActiveSession = activeSessionIdRef.current;
+    const submittedActiveSession = activePromptSessionId;
     const response = await apiClient.sendSessionPrompt(targetId, payload);
+    if (!promptReceiptMatchesTarget(targetId, submittedActiveSession, response)) {
+      return unconfirmedPromptReceipt(targetId);
+    }
     const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" && payload.send_now
       ? codexSendNowReceipt(targetId, response) : response;
     if (
-      !mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
-      (res.delivery_stage === "held" && apiClient.getToken() !== submittedToken) ||
+      !ownsSnapshot(submittedOwner.authEpoch) || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
+      apiClient.getToken() !== submittedToken ||
       (!res.queued && res.status !== "queued" && res.delivery_stage !== "held" && isPromptDeliveryFailure(res)) ||
       selectedAgentNameRef.current !== submittedAgent ||
       selectedSessionIdRef.current !== submittedSession ||
@@ -2996,8 +3101,7 @@ export const App: React.FC<AppProps> = ({
         setUnconfirmedBySession((prev) => ({ ...prev, [targetId]: unconfirmed }));
       }
     }
-    if (!res.queued && res.status !== "queued" &&
-        res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
+    if (hasPromptDeliveryAcceptance(res)) {
       const content = res.effective_body || payload.prompt;
       const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
         .trim()
@@ -3017,17 +3121,24 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    if (authority?.tier !== "owner" || loggedOutRef.current) return;
+    const targetId = activePromptSessionId ?? selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
     const routeAtSend = queueDiagnosticRouteRef.current;
     const submittedQueueRefresh = queueRefreshRef.current;
-    const submittedSession = activeSessionIdRef.current;
+    const submittedSession = activePromptSessionId;
+    const submittedToken = apiClient.getToken();
     const submittedAgent = selectedAgentNameRef.current;
     const response = await apiClient.sendQueuedPromptNow(targetId, promptId);
-    const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" ? codexSendNowReceipt(targetId, response) : response;
-    if (!mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
-      activeSessionIdRef.current !== submittedSession || selectedAgentNameRef.current !== submittedAgent) {
+    if (!promptReceiptMatchesTarget(targetId, submittedSession, response)) {
+      return unconfirmedPromptReceipt(targetId);
+    }
+    const res = activeAdapter === CODEX_ADAPTER ? codexSendNowReceipt(targetId, response) : response;
+    if (!ownsSnapshot(submittedOwner.authEpoch) || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
+      apiClient.getToken() !== submittedToken ||
+      activeSessionIdRef.current !== submittedSession ||
+      selectedAgentNameRef.current !== submittedAgent) {
       return res;
     }
     if (queueRefreshRef.current === submittedQueueRefresh) adoptPromptMetadata(res, submittedOwner, routeAtSend);
@@ -3035,7 +3146,7 @@ export const App: React.FC<AppProps> = ({
       return res;
     }
     const content = res.effective_body || res.prompt;
-    if (content && res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
+    if (content && hasPromptDeliveryAcceptance(res)) {
       const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
         .trim()
         .toLowerCase();
@@ -3095,18 +3206,26 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleCancelQueued = async (promptId: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    if (authority?.tier !== "owner" || loggedOutRef.current) return;
+    const targetId = activePromptSessionId ?? selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
     const receipt = await apiClient.cancelQueuedPrompt(targetId, promptId);
+    if (!promptReceiptMatchesTarget(targetId, activePromptSessionId, receipt)) {
+      throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+    }
     void refreshQueueAfterMutation(targetId, submittedOwner, receipt?.session_id);
   };
 
   const handleUpdateQueued = async (promptId: string, prompt: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    if (authority?.tier !== "owner" || loggedOutRef.current) return;
+    const targetId = activePromptSessionId ?? selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
     const receipt = await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
+    if (!promptReceiptMatchesTarget(targetId, activePromptSessionId, receipt)) {
+      throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+    }
     void refreshQueueAfterMutation(targetId, submittedOwner, receipt?.session_id);
   };
 
@@ -3156,6 +3275,7 @@ export const App: React.FC<AppProps> = ({
           sessionId: res.session_id || null,
           hydrationDispatched: Boolean(res.hydration_dispatched),
           hydrationStatus,
+          hydrationGeneration: res.hydration_generation,
           warnings,
         },
       }));
@@ -3347,14 +3467,16 @@ export const App: React.FC<AppProps> = ({
     model: string,
     thinkingLevel?: string | null,
   ) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const targetId = settingsSessionId || selectedAgent?.name_key;
     if (!targetId) {
       throw new Error("No active session selected to update model.");
     }
+    if (!settingsRequest.isCurrent()) return;
     const res = await apiClient.setSessionModel(targetId, model, thinkingLevel);
-    const matchesTarget = (sess: DiscoveredSessionSummary) =>
-      sess.id === targetId ||
-      (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
+    if (!settingsRequest.isCurrent()) return;
+    const matchesTarget = (sess: DiscoveredSessionSummary) => settingsSessionId
+      ? sess.id === settingsSessionId
+      : (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
     const updatedModel = res.model || model;
     const updatedThinking =
       res.thinking_level !== undefined ? res.thinking_level : thinkingLevel;
@@ -3362,7 +3484,7 @@ export const App: React.FC<AppProps> = ({
     if (updateThinking || res.live?.model_applied) {
       setSessions((prev) =>
         prev.map((sess) =>
-          matchesTarget(sess)
+          settingsRequest.isCurrent() && matchesTarget(sess)
             ? {
                 ...sess,
                 model: updatedModel,
@@ -3373,9 +3495,23 @@ export const App: React.FC<AppProps> = ({
             : sess,
         ),
       );
+      if (settingsSessionId && settingsLaunch?.sessionId === settingsSessionId) {
+        setSpunUpByAgent((previous) => {
+          const launch = previous[activeAgentKey];
+          if (!settingsRequest.isCurrent() || launch?.sessionId !== settingsSessionId) return previous;
+          return {
+            ...previous,
+            [activeAgentKey]: {
+              ...launch,
+              model: updatedModel,
+              ...(updateThinking && updatedThinking !== undefined ? { thinkingLevel: updatedThinking } : {}),
+            },
+          };
+        });
+      }
       setRoutes((prev) =>
         prev.map((sess) =>
-          matchesTarget(sess)
+          settingsRequest.isCurrent() && matchesTarget(sess)
             ? {
                 ...sess,
                 model: updatedModel,
@@ -3566,12 +3702,11 @@ export const App: React.FC<AppProps> = ({
             onRefreshWorktrees={() => void loadAllInitialState()}
             onReviewPr={handleReviewPr}
             onMergePr={handleMergePr}
-            sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+            sessionId={activePromptSessionId}
             agentName={selectedAgent?.name_key ?? null}
             onSubmitDiffReview={async (batch) => {
               const targetId =
-                activeSession?.id ??
-                activeSpunUp?.sessionId ??
+                activePromptSessionId ??
                 selectedAgent?.name_key ??
                 "";
               if (!targetId) {
@@ -3610,6 +3745,8 @@ export const App: React.FC<AppProps> = ({
       case "terminal":
         return (
           <TerminalPane
+            key={authenticatedPaneRef.current.generation}
+            quickCommandDraft={authenticatedPaneRef.current.quickCommandDraft}
             authority={authority}
             sessionId={activeSession?.id ?? selectedAgent?.name_key ?? "shell"}
             cwd={activeSession?.cwd ?? null}
@@ -3620,6 +3757,7 @@ export const App: React.FC<AppProps> = ({
       case "hub":
         return (
           <HubDrawer
+            key={authenticatedPaneRef.current.generation}
             workflows={workflows}
             workflowRuns={workflowRuns}
             architecture={architecture}
@@ -3711,6 +3849,7 @@ export const App: React.FC<AppProps> = ({
           selectTranscriptAgent(nameKey);
           selectedAgentNameRef.current = nameKey;
           selectedSessionIdRef.current = null;
+          setSelectedSessionId(null);
           setTranscriptTurns([]);
           setSessionQueue([]);
           setIsSessionBusy(false);
@@ -3718,7 +3857,6 @@ export const App: React.FC<AppProps> = ({
           setSessionQuotaUsage(quotaUsageByAgent[nextKey] ?? null);
         }
         setSelectedAgentName(nameKey);
-        setSelectedSessionId(null);
       }
       if (deviceLayoutRef.current === "phone") {
         // Agent settings render inside ChatPane, so show Chat without touching desktop state.
@@ -4001,7 +4139,7 @@ export const App: React.FC<AppProps> = ({
       hydrationDispatched={activeHydrationDispatched}
       hydrationWarnings={activeHydrationWarnings}
       hostedVendorVersions={hostedVendorVersions}
-      sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+      sessionId={activePromptSessionId}
       turns={transcriptTurns}
       transcriptRefreshState={transcriptRefreshState}
       onResetSession={handleResetSession}
@@ -4055,6 +4193,7 @@ export const App: React.FC<AppProps> = ({
       onUpdateQueued={handleUpdateQueued}
       onDecommissionSession={handleDecommissionSession}
       onInterruptSession={handleInterruptSession}
+      sessionSettings={sessionSettings}
       onSetSessionModel={handleSetSessionModel}
       onOpenArtifact={handleOpenArtifact}
       onOpenHelpTopic={(topic) => {
@@ -4174,6 +4313,11 @@ export const App: React.FC<AppProps> = ({
     />
   );
 
+  const sessionPickerRoutes = selectedPromotedLaunch &&
+    !mergedRoutes.some((route) => route.id === selectedPromotedLaunch.id)
+    ? [...mergedRoutes, selectedPromotedLaunch]
+    : mergedRoutes;
+
   const renderPhoneView = (): React.ReactNode => {
     switch (effectivePhoneView) {
       case "chat":
@@ -4203,7 +4347,7 @@ export const App: React.FC<AppProps> = ({
           onNavigate={setPhoneView}
           onBack={() => navigatePhone("chat")}
           selectedAgent={selectedAgent}
-          sessions={mergedRoutes}
+          sessions={sessionPickerRoutes}
           selectedSessionId={activeSession?.id ?? null}
           onSelectSession={handleSelectSessionFromHeader}
           wsConnected={wsConnected}
@@ -4229,7 +4373,7 @@ export const App: React.FC<AppProps> = ({
           <ContextHeader
           roles={rosterRoles}
             selectedAgent={selectedAgent}
-            sessions={mergedRoutes}
+            sessions={sessionPickerRoutes}
             selectedSessionId={activeSession?.id ?? null}
             onSelectSession={handleSelectSessionFromHeader}
             activeTab={activeTab}
@@ -4364,9 +4508,7 @@ export const App: React.FC<AppProps> = ({
           loggedOutRef.current = false;
           confirmedAuthEpochRef.current = ownerRef.current.authEpoch;
           setAuthRequired(false);
-          if (auth) {
-            setAuthority(auth);
-          }
+          setAuthority(auth ?? null);
           wsClient.setToken(apiClient.getToken());
           wsClient.connect();
           setPairingOpen(false);
@@ -4392,6 +4534,7 @@ export const App: React.FC<AppProps> = ({
         }
         onSpinUp={handleSpinUpSession}
         apiClient={apiClient}
+        catalogAuthScope={settingsRequest.scope}
       />
 
       <SettingsModal

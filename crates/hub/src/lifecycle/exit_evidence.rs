@@ -152,6 +152,25 @@ impl HostedExitIncident {
         self.launch.take().is_some()
     }
 
+    pub(super) fn live_generation(
+        &self,
+        runtime: &dyn SessionRuntime,
+        record: &HostedSessionRecord,
+    ) -> Result<Option<&str>, LifecycleError> {
+        let Some(launch) = self.launch.as_ref() else {
+            return Ok(None);
+        };
+        // A matching registration alone cannot establish ownership of a new epoch.
+        if !is_valid_hydration_generation(&launch.generation)
+            || !runtime.owns_host_stream(&launch.stream, &record.session_id)
+        {
+            return Err(LifecycleError::Conflict(
+                "cannot verify the original hosted launch".into(),
+            ));
+        }
+        Ok(Some(&launch.generation))
+    }
+
     pub(super) fn keep_live_launch(
         &mut self,
         runtime: &dyn SessionRuntime,
@@ -356,6 +375,32 @@ fn capture_exact(
     }
 }
 
+/// Only a successful spawn supplies a rollback target. Never resolve a native
+/// stream again by name, or kill an entire shared session for one failed launch.
+pub(super) enum SpawnOutcome {
+    Refused,
+    Native(StreamId),
+    Window(Option<SpawnedWindow>),
+}
+
+impl SpawnOutcome {
+    pub(super) fn spawned(&self) -> bool {
+        !matches!(self, Self::Refused)
+    }
+
+    pub(super) fn rollback(&self, runtime: &dyn SessionRuntime, target: &str, id: &str) {
+        match self {
+            Self::Refused | Self::Window(None) => {}
+            Self::Native(stream) => {
+                if runtime.owns_host_stream(stream, id) {
+                    runtime.rollback_host_spawn(stream, runtime.unit(target), id);
+                }
+            }
+            Self::Window(Some(window)) => runtime.rollback_window_spawn(window, target, id),
+        }
+    }
+}
+
 pub(super) fn spawn_and_remember<S: StateStore + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
@@ -375,6 +420,7 @@ pub(super) fn spawn_and_remember<S: StateStore + AgentRegistry>(
         by,
         NativeSpawnAdmission::RuntimeDefault,
     )
+    .map(|outcome| outcome.spawned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,11 +433,11 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
     config: Option<&CheckedVendorConfig>,
     by: &str,
     admission: NativeSpawnAdmission,
-) -> Result<bool, LifecycleError> {
+) -> Result<SpawnOutcome, LifecycleError> {
     let (session, window) = runtime_names(&record.vendor, &record.persona);
     let launched = if record.supervisor_transfer {
         if admission != NativeSpawnAdmission::NativeVacant {
-            return Ok(false);
+            return Ok(SpawnOutcome::Refused);
         }
         let transfer = state
             .transfer
@@ -411,16 +457,16 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             launch,
             &record.session_id,
         ) {
-            Some(launch) => launch,
+            Some(launch) => RuntimeSpawn::from_launch(launch),
             None => {
                 // The connection did not identify the admitted Host. No stream was created.
                 transfer.spawn_not_sent();
                 save_hosted_respawn_state(store, &record.session_id, state, by)?;
-                return Ok(false);
+                return Ok(SpawnOutcome::Refused);
             }
         }
     } else {
-        env.runtime.spawn_with_admission(
+        env.runtime.spawn_with_ownership(
             &session,
             &window,
             record.cwd.as_deref(),
@@ -429,8 +475,12 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             admission,
         )
     };
-    let (spawned, stream, leader_pid) = launched;
-    if spawned {
+    if let Some(RuntimeSpawn {
+        stream,
+        leader_pid,
+        window_id,
+    }) = launched
+    {
         let leader = leader_pid.and_then(launch_versions::ProcessIdentity::capture);
         let startup = if codex_supervisor(&record.vendor, &record.role)
             && admission == NativeSpawnAdmission::NativeVacant
@@ -472,9 +522,21 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             None
         };
         remember_spawn(store, env, state, record, stream.clone(), startup, by)?;
-        launch_versions::remember_launch(store, env, record, stream, leader, config, by);
+        launch_versions::remember_launch(
+            store,
+            env,
+            record,
+            stream.clone(),
+            leader.clone(),
+            config,
+            by,
+        );
+        return Ok(match stream {
+            Some(stream) => SpawnOutcome::Native(stream),
+            None => SpawnOutcome::Window(window_id.map(|id| SpawnedWindow { id, leader })),
+        });
     }
-    Ok(spawned)
+    Ok(SpawnOutcome::Refused)
 }
 
 pub(super) fn save_counted_exit<S: StateStore>(

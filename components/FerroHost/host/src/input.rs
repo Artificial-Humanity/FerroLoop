@@ -701,14 +701,19 @@ impl WriterHandle {
         let report = format!("\x1b[{};{}R", row + 1, col + 1);
         let deadline = Instant::now() + CURSOR_REPORT_TIMEOUT;
         let mut written = 0;
+        let mut closed = false;
         while written < report.len() {
             match write_some(&mut file, &report.as_bytes()[written..], deadline) {
                 WriteStep::Wrote(count) if count > 0 => written += count,
+                WriteStep::Closed => {
+                    closed = true;
+                    break;
+                }
                 _ => break,
             }
         }
         let mut state = self.lock();
-        if written > 0 && written < report.len() {
+        if closed || (written > 0 && written < report.len()) {
             self.fence_locked(&mut state);
         }
         if !state.fenced {
@@ -952,6 +957,9 @@ impl WriterHandle {
             };
             {
                 let mut state = self.lock();
+                if matches!(step, WriteStep::Closed) {
+                    self.fence_locked(&mut state);
+                }
                 if state.fenced {
                     drop(file);
                 } else {
@@ -981,11 +989,7 @@ impl WriterHandle {
                     return;
                 }
                 WriteStep::Wrote(n) => written = written.saturating_add(n),
-                WriteStep::Closed => {
-                    self.abandon(job, written, SendBlock::Io);
-                    return;
-                }
-                WriteStep::Err => {
+                WriteStep::Closed | WriteStep::Err => {
                     self.abandon(job, written, SendBlock::Io);
                     return;
                 }
@@ -1013,7 +1017,7 @@ impl WriterHandle {
         }
     }
 
-    /// Zero bytes is a proven refusal and does not fence. Any abandoned byte fences.
+    /// Zero bytes is a proven refusal. A partial write also fences the remaining input.
     fn abandon(&self, job: DataJob, written: usize, reason: SendBlock) {
         self.finish_active(0);
         if written == 0 {
@@ -1204,6 +1208,7 @@ fn write_some(file: &mut File, buf: &[u8], deadline: Instant) -> WriteStep {
                 Ok(0) => return WriteStep::Closed,
                 Ok(n) => return WriteStep::Wrote(n),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return WriteStep::Closed,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     if !wait_writable(file, deadline) {
                         return WriteStep::Timeout;

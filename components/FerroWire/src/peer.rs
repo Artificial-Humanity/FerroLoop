@@ -1,12 +1,19 @@
 //! Cross-boundary WebSocket/TLS peer protocol, mutual HMAC-SHA256 PSK handshake,
 //! and catch-up sync framing (spec §3.4).
 
-use std::time::Duration;
+use std::{collections::BTreeSet, io, time::Duration};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fl_core::agent::RegistryEvent;
+pub use fl_core::ferrowire::DirectDeliveryProof;
+use fl_core::ferrowire::peer_sync::{
+    PeerJournalIncarnation, PeerSyncBatch, PeerSyncPosition, PeerSyncProgress,
+    positioned_auth_transcript,
+};
 use fl_core::ferrowire::{DeliveryReceipt, WireMessage};
+use fl_core::ids::MessageId;
+use fl_core::iri::Iri;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -34,14 +41,40 @@ pub enum PeerFrame {
         last_rcpt_seq: u64,
         last_agent_seq: u64,
     },
+    GroupRoutes {
+        names: BTreeSet<String>,
+    },
+    GroupOffer {
+        message: WireMessage,
+        receipts: Vec<DeliveryReceipt>,
+        recipients: BTreeSet<Iri>,
+    },
+    GroupAccepted {
+        message_id: MessageId,
+    },
     SyncBatch {
         registry_events: Vec<RegistryEvent>,
         messages: Vec<WireMessage>,
         receipts: Vec<DeliveryReceipt>,
+        /// Current proofs for direct envelopes in this batch. Only `receipts`
+        /// advances the receipt journal cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_delivery_proofs: Option<Vec<DeliveryReceipt>>,
+    },
+    PositionedSyncBatch {
+        position: PeerSyncPosition,
+        #[serde(flatten)]
+        batch: PeerSyncBatch,
     },
     Publish {
         message: WireMessage,
         receipts: Vec<DeliveryReceipt>,
+        /// Legacy extension, retained for compatibility. Publish carries group history.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group_offer: bool,
+        /// Absence indicates a legacy peer or an envelope outside direct delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_delivery_proof: Option<DirectDeliveryProof>,
     },
     ReceiptUpdate {
         receipt: DeliveryReceipt,
@@ -49,6 +82,44 @@ pub enum PeerFrame {
     RegistryUpdate {
         event: RegistryEvent,
     },
+}
+
+impl PeerFrame {
+    pub(crate) fn catch_up(batch: PeerSyncBatch, position: Option<PeerSyncPosition>) -> Self {
+        match position {
+            Some(position) => Self::PositionedSyncBatch { position, batch },
+            None => Self::SyncBatch {
+                registry_events: batch.registry_events,
+                messages: batch.messages,
+                receipts: batch.receipts,
+                direct_delivery_proofs: batch.direct_delivery_proofs,
+            },
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerHello {
+    #[serde(flatten)]
+    frame: PeerFrame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_incarnation: Option<PeerJournalIncarnation>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerAuth {
+    #[serde(flatten)]
+    frame: PeerFrame,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    group_handoff: bool,
+}
+
+pub(crate) fn new_peer_journal_incarnation() -> io::Result<PeerJournalIncarnation> {
+    let mut bytes = [0; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| io::Error::other("could not generate a Wire journal incarnation"))?;
+    Ok(PeerJournalIncarnation(bytes))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,10 +190,10 @@ pub fn compute_psk_mac(
     prover_nonce: &[u8],
     prover_host: &str,
 ) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, token);
-    let input = build_mac_input(prover, verifier_nonce, prover_nonce, prover_host);
-    let tag = hmac::sign(&key, &input);
-    BASE64.encode(tag.as_ref())
+    sign_psk_mac(
+        token,
+        &build_mac_input(prover, verifier_nonce, prover_nonce, prover_host),
+    )
 }
 
 pub fn verify_psk_mac(
@@ -133,12 +204,51 @@ pub fn verify_psk_mac(
     prover_host: &str,
     mac_b64: &str,
 ) -> bool {
+    verify_auth_mac(
+        token,
+        &build_mac_input(prover, verifier_nonce, prover_nonce, prover_host),
+        mac_b64,
+    )
+}
+
+fn sign_psk_mac(token: &[u8], input: &[u8]) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, token);
+    BASE64.encode(hmac::sign(&key, input).as_ref())
+}
+
+fn verify_auth_mac(token: &[u8], input: &[u8], mac_b64: &str) -> bool {
     let Ok(mac_bytes) = BASE64.decode(mac_b64.trim()) else {
         return false;
     };
     let key = hmac::Key::new(hmac::HMAC_SHA256, token);
-    let input = build_mac_input(prover, verifier_nonce, prover_nonce, prover_host);
-    hmac::verify(&key, &input, &mac_bytes).is_ok()
+    hmac::verify(&key, input, &mac_bytes).is_ok()
+}
+
+struct PeerChallenge<'a> {
+    node_id: &'a str,
+    host: &'a str,
+    nonce: &'a [u8],
+    journal_incarnation: Option<PeerJournalIncarnation>,
+}
+
+fn build_auth_mac_input(
+    role: PeerRole,
+    verifier: &PeerChallenge<'_>,
+    prover: &PeerChallenge<'_>,
+    cursors: (u64, u64, u64),
+) -> Vec<u8> {
+    let legacy = build_mac_input(role, verifier.nonce, prover.nonce, prover.host);
+    let (Some(prover_journal), Some(verifier_journal)) =
+        (prover.journal_incarnation, verifier.journal_incarnation)
+    else {
+        return legacy;
+    };
+    positioned_auth_transcript(
+        &legacy,
+        (prover.node_id, prover_journal),
+        (verifier.node_id, verifier_journal),
+        cursors.into(),
+    )
 }
 
 /// Execute the mutual 32-byte nonce + HMAC-SHA256 PSK handshake on `ws` (spec §3.4).
@@ -151,6 +261,59 @@ pub fn handshake_peer(
     last_rcpt_seq: u64,
     last_agent_seq: u64,
 ) -> Result<PeerHandshakeOutcome, WsError> {
+    handshake_peer_with_cursors(ws, local_node_id, local_host, psk, |_| {
+        (last_msg_seq, last_rcpt_seq, last_agent_seq)
+    })
+}
+
+/// Execute the mutual PSK handshake on `ws`, resolving the catch-up sequence cursors
+/// `(last_msg_seq, last_rcpt_seq, last_agent_seq)` for `remote_node_id` after receiving
+/// the remote peer's `Challenge`.
+pub fn handshake_peer_with_cursors(
+    ws: &mut WsStream,
+    local_node_id: &str,
+    local_host: &str,
+    psk: &[u8],
+    cursors_for_remote: impl FnOnce(&str) -> (u64, u64, u64),
+) -> Result<PeerHandshakeOutcome, WsError> {
+    handshake_with_mode(ws, local_node_id, local_host, psk, None, |node_id, _| {
+        cursors_for_remote(node_id)
+    })
+    .map(|(peer, _, _)| peer)
+}
+
+/// A positioned link has authenticated both running journal incarnations.
+/// Group handoff also requires both peers to opt in.
+pub(crate) fn negotiate_peer_sync(
+    ws: &mut WsStream,
+    local_node_id: &str,
+    local_host: &str,
+    psk: &[u8],
+    local_journal: PeerJournalIncarnation,
+    cursors_for_remote: impl FnOnce(&str, PeerJournalIncarnation) -> (u64, u64, u64),
+) -> Result<(PeerHandshakeOutcome, Option<PeerSyncProgress>, bool), WsError> {
+    handshake_with_mode(
+        ws,
+        local_node_id,
+        local_host,
+        psk,
+        Some(local_journal),
+        |node_id, incarnation| {
+            incarnation
+                .map(|id| cursors_for_remote(node_id, id))
+                .unwrap_or_default()
+        },
+    )
+}
+
+fn handshake_with_mode(
+    ws: &mut WsStream,
+    local_node_id: &str,
+    local_host: &str,
+    psk: &[u8],
+    local_journal: Option<PeerJournalIncarnation>,
+    cursors_for_remote: impl FnOnce(&str, Option<PeerJournalIncarnation>) -> (u64, u64, u64),
+) -> Result<(PeerHandshakeOutcome, Option<PeerSyncProgress>, bool), WsError> {
     ws.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     ws.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
@@ -160,20 +323,25 @@ pub fn handshake_peer(
         .map_err(|_| WsError::Handshake("RNG failure".into()))?;
     let local_nonce_b64 = BASE64.encode(local_nonce);
 
-    ws.send_json(&PeerFrame::Challenge {
-        protocol_version: WIRE_PROTOCOL_VERSION,
-        node_id: local_node_id.to_string(),
-        host: local_host.to_string(),
-        nonce: local_nonce_b64,
+    ws.send_json(&PeerHello {
+        frame: PeerFrame::Challenge {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            node_id: local_node_id.to_string(),
+            host: local_host.to_string(),
+            nonce: local_nonce_b64,
+        },
+        // This field is also our capability offer. A peer that only knows the
+        // earlier positioned_catchup flag must replay legacy frames with us.
+        journal_incarnation: local_journal,
     })?;
 
-    let challenge: PeerFrame = ws.recv_json()?;
+    let hello: PeerHello = ws.recv_json()?;
     let PeerFrame::Challenge {
         protocol_version,
         node_id: remote_node_id,
         host: remote_host,
         nonce: remote_nonce_b64,
-    } = challenge
+    } = hello.frame
     else {
         let _ = ws.close();
         return Err(WsError::Handshake("expected PeerFrame::Challenge".into()));
@@ -198,34 +366,62 @@ pub fn handshake_peer(
     } else {
         PeerRole::Server
     };
-    let local_mac = compute_psk_mac(psk, local_role, &remote_nonce, &local_nonce, local_host);
-    ws.send_json(&PeerFrame::Auth {
-        mac: local_mac,
-        last_msg_seq,
-        last_rcpt_seq,
-        last_agent_seq,
+    let local_challenge = PeerChallenge {
+        node_id: local_node_id,
+        host: local_host,
+        nonce: &local_nonce,
+        journal_incarnation: local_journal,
+    };
+    let remote_challenge = PeerChallenge {
+        node_id: &remote_node_id,
+        host: &remote_host,
+        nonce: &remote_nonce,
+        journal_incarnation: hello.journal_incarnation,
+    };
+    // The daemon's lookup only reads existing progress. The caller records the
+    // incarnation after Auth verifies. Legacy public callers choose their own offsets.
+    let requested = cursors_for_remote(&remote_node_id, hello.journal_incarnation);
+    let (last_msg_seq, last_rcpt_seq, last_agent_seq) = requested;
+    let local_mac = sign_psk_mac(
+        psk,
+        &build_auth_mac_input(local_role, &remote_challenge, &local_challenge, requested),
+    );
+    let group_handoff = local_journal.is_some() && hello.journal_incarnation.is_some();
+    ws.send_json(&PeerAuth {
+        frame: PeerFrame::Auth {
+            mac: local_mac,
+            last_msg_seq,
+            last_rcpt_seq,
+            last_agent_seq,
+        },
+        group_handoff,
     })?;
 
-    let auth: PeerFrame = ws.recv_json()?;
+    let auth: PeerAuth = ws.recv_json()?;
     let PeerFrame::Auth {
         mac: remote_mac,
         last_msg_seq: remote_last_msg_seq,
         last_rcpt_seq: remote_last_rcpt_seq,
         last_agent_seq: remote_last_agent_seq,
-    } = auth
+    } = auth.frame
     else {
         let _ = ws.close();
         return Err(WsError::Handshake("expected PeerFrame::Auth".into()));
     };
 
-    // The remote proved itself over the nonce we issued, its own nonce and its host, in the
-    // role opposite to ours.
-    if !verify_psk_mac(
+    let remote_requested = (
+        remote_last_msg_seq,
+        remote_last_rcpt_seq,
+        remote_last_agent_seq,
+    );
+    if !verify_auth_mac(
         psk,
-        local_role.opposite(),
-        &local_nonce,
-        &remote_nonce,
-        &remote_host,
+        &build_auth_mac_input(
+            local_role.opposite(),
+            &local_challenge,
+            &remote_challenge,
+            remote_requested,
+        ),
         &remote_mac,
     ) {
         let _ = ws.close();
@@ -235,19 +431,234 @@ pub fn handshake_peer(
     }
 
     ws.set_read_timeout(Some(PEER_READ_TIMEOUT))?;
-    Ok(PeerHandshakeOutcome {
-        remote_node_id,
-        remote_host,
-        remote_last_msg_seq,
-        remote_last_rcpt_seq,
-        remote_last_agent_seq,
-    })
+    let sync = local_journal
+        .and(hello.journal_incarnation)
+        .map(|incarnation| PeerSyncProgress {
+            node_id: remote_node_id.clone(),
+            incarnation,
+            confirmed: requested.into(),
+        });
+    Ok((
+        PeerHandshakeOutcome {
+            remote_node_id,
+            remote_host,
+            remote_last_msg_seq,
+            remote_last_rcpt_seq,
+            remote_last_agent_seq,
+        },
+        sync,
+        group_handoff && auth.group_handoff,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn legacy_v2_peers_negotiate_replay_in_either_connection_role() {
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        const PSK: &[u8] = b"positioned compatibility test key";
+        let legacy = |mut ws: WsStream, flag_only: bool| {
+            let role = if ws.is_client() {
+                PeerRole::Client
+            } else {
+                PeerRole::Server
+            };
+            let nonce = [8u8; 32];
+            let mut hello = serde_json::to_value(PeerFrame::Challenge {
+                protocol_version: WIRE_PROTOCOL_VERSION,
+                node_id: "legacy".into(),
+                host: "legacy-host".into(),
+                nonce: BASE64.encode(nonce),
+            })
+            .unwrap();
+            if flag_only {
+                hello["positioned_catchup"] = serde_json::json!(true);
+            }
+            ws.send_json(&hello).unwrap();
+            let remote_hello: serde_json::Value = ws.recv_json().unwrap();
+            assert!(remote_hello.get("positioned_catchup").is_none());
+            let PeerFrame::Challenge { nonce: remote, .. } =
+                serde_json::from_value(remote_hello).unwrap()
+            else {
+                panic!("expected a legacy-readable challenge");
+            };
+            let remote = BASE64.decode(remote).unwrap();
+            // A flag-only daemon sees no old offer and sends zero, whereas a
+            // public legacy caller can still provide its own cursor tuple.
+            let (last_msg_seq, last_rcpt_seq, last_agent_seq) =
+                if flag_only { (0, 0, 0) } else { (31, 32, 33) };
+            ws.send_json(&PeerFrame::Auth {
+                mac: compute_psk_mac(PSK, role, &remote, &nonce, "legacy-host"),
+                last_msg_seq,
+                last_rcpt_seq,
+                last_agent_seq,
+            })
+            .unwrap();
+            let PeerFrame::Auth {
+                mac,
+                last_msg_seq,
+                last_rcpt_seq,
+                last_agent_seq,
+            } = ws.recv_json().unwrap()
+            else {
+                panic!("expected a legacy auth frame");
+            };
+            assert!(verify_psk_mac(
+                PSK,
+                role.opposite(),
+                &nonce,
+                &remote,
+                "new-host",
+                &mac
+            ));
+            assert_eq!((last_msg_seq, last_rcpt_seq, last_agent_seq), (0, 0, 0));
+        };
+        let upgraded = |mut ws: WsStream, flag_only: bool| {
+            let (peer, sync, group_handoff) = negotiate_peer_sync(
+                &mut ws,
+                "new",
+                "new-host",
+                PSK,
+                PeerJournalIncarnation([5; 16]),
+                |_, _| panic!("a legacy challenge cannot select a journal cursor"),
+            )
+            .unwrap();
+            assert_eq!(peer.remote_node_id, "legacy");
+            assert_eq!(
+                (
+                    peer.remote_last_msg_seq,
+                    peer.remote_last_rcpt_seq,
+                    peer.remote_last_agent_seq
+                ),
+                if flag_only { (0, 0, 0) } else { (31, 32, 33) }
+            );
+            assert!(sync.is_none());
+            assert!(!group_handoff);
+        };
+        for (legacy_is_client, flag_only) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (tcp, _) = listener.accept().unwrap();
+                    let ws = WsStream::accept(tcp, TIMEOUT).unwrap();
+                    if legacy_is_client {
+                        upgraded(ws, flag_only)
+                    } else {
+                        legacy(ws, flag_only)
+                    }
+                });
+                let ws = WsStream::connect(&format!("ws://{address}/wire"), TIMEOUT).unwrap();
+                if legacy_is_client {
+                    legacy(ws, flag_only)
+                } else {
+                    upgraded(ws, flag_only)
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn positioned_peer_without_group_handoff_keeps_its_journal_cursor() {
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        const PSK: &[u8] = b"private positioned group compatibility fixture";
+        let old_journal = PeerJournalIncarnation([2; 16]);
+        let new_journal = PeerJournalIncarnation([3; 16]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            let newer = scope.spawn(|| {
+                let (tcp, _) = listener.accept().unwrap();
+                let mut ws = WsStream::accept(tcp, TIMEOUT).unwrap();
+                let (peer, sync, handoff) = negotiate_peer_sync(
+                    &mut ws,
+                    "new",
+                    "new-host",
+                    PSK,
+                    new_journal,
+                    |node, incarnation| {
+                        assert_eq!((node, incarnation), ("old", old_journal));
+                        (1, 2, 3)
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    (
+                        peer.remote_last_msg_seq,
+                        peer.remote_last_rcpt_seq,
+                        peer.remote_last_agent_seq
+                    ),
+                    (4, 5, 6)
+                );
+                assert_eq!(sync.unwrap().confirmed, (1, 2, 3).into());
+                assert!(!handoff);
+            });
+            let mut ws = WsStream::connect(&format!("ws://{addr}/wire"), TIMEOUT).unwrap();
+            let old_nonce = [7; 32];
+            ws.send_json(&PeerHello {
+                frame: PeerFrame::Challenge {
+                    protocol_version: WIRE_PROTOCOL_VERSION,
+                    node_id: "old".into(),
+                    host: "old-host".into(),
+                    nonce: BASE64.encode(old_nonce),
+                },
+                journal_incarnation: Some(old_journal),
+            })
+            .unwrap();
+            let PeerHello {
+                frame:
+                    PeerFrame::Challenge {
+                        node_id,
+                        host,
+                        nonce,
+                        ..
+                    },
+                journal_incarnation,
+            } = ws.recv_json().unwrap()
+            else {
+                panic!("expected a positioned challenge");
+            };
+            let old = PeerChallenge {
+                node_id: "old",
+                host: "old-host",
+                nonce: &old_nonce,
+                journal_incarnation: Some(old_journal),
+            };
+            let new_nonce = BASE64.decode(nonce).unwrap();
+            let new = PeerChallenge {
+                node_id: &node_id,
+                host: &host,
+                nonce: &new_nonce,
+                journal_incarnation,
+            };
+            let mac = sign_psk_mac(
+                PSK,
+                &build_auth_mac_input(PeerRole::Client, &new, &old, (4, 5, 6)),
+            );
+            ws.send_json(&PeerFrame::Auth {
+                mac,
+                last_msg_seq: 4,
+                last_rcpt_seq: 5,
+                last_agent_seq: 6,
+            })
+            .unwrap();
+            // The prior release reads the ordinary Auth and ignores the additive group field.
+            let PeerFrame::Auth { mac, .. } = ws.recv_json().unwrap() else {
+                panic!("expected Auth")
+            };
+            assert!(verify_auth_mac(
+                PSK,
+                &build_auth_mac_input(PeerRole::Server, &old, &new, (1, 2, 3)),
+                &mac
+            ));
+            newer.join().unwrap();
+        });
+    }
 
     #[test]
     fn mutual_psk_handshake_succeeds_for_matching_token_and_rejects_mismatch() {

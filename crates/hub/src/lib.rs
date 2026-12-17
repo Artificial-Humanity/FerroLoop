@@ -70,6 +70,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_codex_route_evidence as codex_route;
 use fl_core::pr_policy::{DEFAULT_OWNER_LOGIN, ReviewerApps};
 use fl_core::store::StoreError;
@@ -77,6 +78,7 @@ use fl_exec::stamp;
 use fl_store::AnyStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use session_actions::{ModelOverride, ModelOverrides};
 use tokio::sync::broadcast;
 
 pub use api::{
@@ -137,12 +139,74 @@ pub enum PromptAdmissionWaitReason {
     AwaitingConfirmedIdle,
 }
 
+/// The peer token authenticates a tier only. Neither `by` nor the peer's chosen
+/// agent name is a principal. Keep this evidence process-local, including on reload.
+#[derive(Clone, Copy)]
+struct QueueActor<'a> {
+    owner: bool,
+    verified_id: Option<&'a str>,
+}
+
+impl<'a> From<&'a HubAuthority> for QueueActor<'a> {
+    fn from(authority: &'a HubAuthority) -> Self {
+        Self {
+            owner: authority.is_owner(),
+            verified_id: match authority {
+                HubAuthority::Owner { login } => Some(login.as_str()),
+                HubAuthority::Peer { .. } => None,
+            },
+        }
+    }
+}
+
+impl QueueActor<'_> {
+    // The Hub's own drain and lifecycle operations are not HTTP mutations.
+    const SYSTEM: Self = Self {
+        owner: true,
+        verified_id: None,
+    };
+
+    fn can_manage(self, item: &QueuedOperatorPrompt) -> bool {
+        self.owner
+            || self
+                .verified_id
+                .is_some_and(|id| item.verified_submitter.as_deref() == Some(id))
+    }
+}
+
+#[derive(Clone)]
+struct PromptSender {
+    label: String,
+    verified_submitter: Option<String>,
+}
+
+impl PromptSender {
+    fn authenticated(label: String, authority: &HubAuthority) -> Self {
+        Self {
+            label,
+            verified_submitter: QueueActor::from(authority).verified_id.map(str::to_owned),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for PromptSender {
+    fn from(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            verified_submitter: None,
+        }
+    }
+}
+
 /// A queued operator chat prompt waiting for a busy session to become idle (or for "Send Now").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedOperatorPrompt {
     pub id: String,
     #[serde(skip)]
     admission_seq: u64,
+    #[serde(skip)]
+    pub(crate) registration: Option<lifecycle::RouteRegistration>,
     pub session_id: String,
     /// Captured at admission; persona rediscovery must never retarget an explicit Codex send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +232,8 @@ pub struct QueuedOperatorPrompt {
     pub prompt: String,
     pub effective_body: String,
     pub by: String,
+    #[serde(skip)]
+    verified_submitter: Option<String>,
     #[serde(default)]
     pub attachments: Vec<SavedPromptAttachment>,
     pub created_at: String,
@@ -218,6 +284,10 @@ pub enum QueuedPromptFailureStage {
 
 #[derive(Debug, Clone)]
 struct InFlightPrompt {
+    /// Identity for Stop receipts, independent of timestamps and transcript observations.
+    admission_seq: u64,
+    /// The admitted registration, when known. Native IDs can span registrations.
+    registration: Option<lifecycle::RouteRegistration>,
     baseline_turn_count: Option<usize>,
     baseline_busy: bool,
     codex_completion: Option<Arc<prompt_completion::Completion>>,
@@ -232,7 +302,9 @@ struct InFlightPrompt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObservedPromptDispatch {
-    Generic,
+    GenericAccepted,
+    GenericUnconfirmed,
+    CodexTracked,
     CodexAccepted,
     CodexUnconfirmed,
 }
@@ -242,12 +314,17 @@ enum ObservedPromptDispatch {
 pub(crate) struct PromptQueueTarget {
     pub(crate) session_id: String,
     pub(crate) persona: Option<String>,
+    pub(crate) registration: Option<lifecycle::RouteRegistration>,
     adapter: String,
     aliases: std::collections::BTreeSet<String>,
 }
 
 impl PromptQueueTarget {
-    pub(crate) fn observed(session: &DiscoveredSessionSummary, raw: &str) -> Option<Self> {
+    pub(crate) fn observed(
+        session: &DiscoveredSessionSummary,
+        raw: &str,
+        registration: Option<&lifecycle::RouteRegistration>,
+    ) -> Option<Self> {
         // Only passive Antigravity invalidation needs this retained ownership binding.
         if session.adapter != "antigravity" {
             return None;
@@ -257,9 +334,17 @@ impl PromptQueueTarget {
         Some(Self {
             session_id: session.id.clone(),
             persona: session.persona.clone(),
+            registration: registration.cloned(),
             adapter: session.adapter.clone(),
             aliases,
         })
+    }
+
+    fn matches_registration(&self, registration: Option<&lifecycle::RouteRegistration>) -> bool {
+        self.registration
+            .as_ref()
+            .zip(registration)
+            .is_some_and(|(old, new)| old.same_registration(new))
     }
 
     pub(crate) fn accepts(&self, route: &fl_wire::identity::VendorRoute) -> bool {
@@ -273,6 +358,140 @@ impl PromptQueueTarget {
             _ => return false,
         };
         adapter == self.adapter && route.matches_session_id(&self.session_id)
+    }
+}
+
+/// Route evidence from the same snapshot that resolved the queue URL. This
+/// restricts the destination independently of who may manage the prompt.
+#[derive(Default)]
+pub(crate) struct QueueRoute {
+    pub qualified: Option<(String, String)>,
+    pub registration: Option<lifecycle::RouteRegistration>,
+    pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
+}
+
+/// Re-evaluate both checks on the physical row under the queue lock.
+#[derive(Clone, Copy)]
+struct QueueAccess<'a> {
+    actor: QueueActor<'a>,
+    route: &'a QueueRoute,
+}
+
+impl QueueAccess<'_> {
+    fn can_manage(self, item: &QueuedOperatorPrompt) -> bool {
+        self.actor.can_manage(item) && self.route.matches(item)
+    }
+}
+
+impl QueueRoute {
+    fn for_actor<'a>(&'a self, actor: QueueActor<'a>) -> QueueAccess<'a> {
+        QueueAccess { actor, route: self }
+    }
+
+    pub(crate) fn matches(&self, item: &QueuedOperatorPrompt) -> bool {
+        let Some((vendor, name)) = &self.qualified else {
+            return true;
+        };
+        if item.retained_as_draft {
+            return item.registered_as(vendor, name);
+        }
+        if let Some(current) = &self.claude_binding {
+            // Peer rows hold a route pin, terminal rows a binding. Compare both to
+            // the same primary evidence, even while discovery shows the old route.
+            return item.registered_as(vendor, name)
+                && match &item.claude_binding {
+                    Some(binding) => binding.same_registration(current),
+                    None => item
+                        .registration
+                        .as_ref()
+                        .is_some_and(|pin| pin.matches_claude_binding(current)),
+                };
+        }
+        if item.claude_binding.is_some() {
+            return false;
+        }
+        self.registration.as_ref().is_some_and(|selected| {
+            selected.vendor() == vendor
+                && selected.persona() == name
+                && match &item.registration {
+                    Some(pin) => {
+                        pin.same_registration(selected) && item.registered_as(vendor, name)
+                    }
+                    None => item.persona.is_some() && item.can_bind(selected),
+                }
+        })
+    }
+
+    pub(crate) fn filter(&self, mut queue: Vec<QueuedOperatorPrompt>) -> Vec<QueuedOperatorPrompt> {
+        queue.retain(|item| self.matches(item));
+        queue
+    }
+}
+
+impl QueuedOperatorPrompt {
+    fn consistent_with(&self, vendor: &str, name: &str) -> bool {
+        self.persona
+            .as_deref()
+            .is_none_or(|p| p.eq_ignore_ascii_case(name))
+            && self
+                .intended_vendor
+                .as_deref()
+                .is_none_or(|v| fl_wire::identity::canonical_vendor_id(v) == vendor)
+            && (self.intended_codex_thread_id.is_none() || vendor == codex_route::VENDOR_ID)
+            && (!self.claude_terminal || vendor == claude_route::VENDOR_ID)
+    }
+
+    fn registered_as(&self, vendor: &str, name: &str) -> bool {
+        self.consistent_with(vendor, name)
+            && if let Some(binding) = &self.claude_binding {
+                vendor == claude_route::VENDOR_ID && binding.persona_name() == name
+            } else {
+                self.registration.as_ref().is_some_and(|pin| {
+                    pin.vendor() == vendor
+                        && pin.persona() == name
+                        && self
+                            .intended_codex_thread_id
+                            .as_ref()
+                            .is_none_or(|id| *id == pin.session_id())
+                })
+            }
+    }
+
+    // An unpinned legacy row needs its own positive identity. Discovery
+    // alone cannot turn an opaque queue key into authority for a new pane.
+    fn can_bind(&self, pin: &lifecycle::RouteRegistration) -> bool {
+        if (!self.admitted_current && self.persona.is_none())
+            || !pin.matches_native_id(&self.session_id)
+            || !self.consistent_with(pin.vendor(), pin.persona())
+            || self.claude_terminal
+        {
+            return false;
+        }
+        if let Some(thread) = &self.intended_codex_thread_id {
+            return !thread.is_empty() && *thread == pin.session_id();
+        }
+        (self.persona.is_some()
+            && self.intended_vendor.is_some()
+            && pin.vendor() != claude_route::VENDOR_ID)
+            || (self.admitted_current
+                && pin.vendor() == codex_route::VENDOR_ID
+                && self.session_id == pin.session_id()
+                && uuid::Uuid::parse_str(&self.session_id).is_ok())
+    }
+
+    fn bind_registration(&mut self, pin: &lifecycle::RouteRegistration) {
+        self.registration = Some(pin.clone());
+        self.persona = Some(pin.persona().to_owned());
+    }
+
+    /// Called under the queue lock only after the mutation has been authorized.
+    fn pin_selection(&mut self, route: &QueueRoute) {
+        if self.registration.is_none()
+            && self.claude_binding.is_none()
+            && let Some(pin) = route.registration.as_ref().filter(|pin| self.can_bind(pin))
+        {
+            self.bind_registration(pin);
+        }
     }
 }
 
@@ -308,6 +527,8 @@ const MAX_SESSION_QUEUED_PROMPTS: usize = 16;
 const MAX_HUB_QUEUED_PROMPTS: usize = 128;
 const MAX_QUEUED_PROMPT_BYTES: usize = 256 * 1024;
 const REFUSED_PROMPT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const PLAN_REFUSED: &str = "plan_refused";
+#[derive(Debug)]
 pub(crate) struct QueuedPromptTooLarge;
 pub(crate) const PARKED_PROMPT_REPLACED: &str =
     "The original conversation changed. Review the retained draft before resubmitting.";
@@ -321,6 +542,10 @@ struct DirectParkReservation {
 
 enum QueuedPromptCompletion {
     Delivered,
+    CodexDeferred {
+        registration: lifecycle::RouteRegistration,
+        error: String,
+    },
     NotConnected(String),
     Held(String),
     Unconfirmed(String),
@@ -343,9 +568,55 @@ struct PromptQueueState {
     composer_hold_probes: BTreeMap<String, (u32, i64, bool)>,
 }
 
+/// Stop owns the same keys as a prompt dispatch, but a refused or unwound Stop
+/// leaves the existing flights alone. No queue mutex is held over transport I/O.
+struct InterruptClaim<'a> {
+    state: &'a HubState,
+    keys: [Option<&'a str>; 3],
+    active_turns: [Option<u64>; 3],
+    accepted: bool,
+}
+
+impl InterruptClaim<'_> {
+    fn accept(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for InterruptClaim<'_> {
+    fn drop(&mut self) {
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (key, active) in self.keys.into_iter().zip(self.active_turns) {
+            let Some(key) = key else { continue };
+            if self.accepted
+                && queues
+                    .in_flight
+                    .get(key)
+                    .is_some_and(|flight| Some(flight.admission_seq) == active)
+            {
+                queues.in_flight.remove(key);
+            }
+            queues.active_queue_sends.remove(key);
+        }
+    }
+}
+
+/// All keys fenced together for one queued dispatch.
+#[derive(Clone, Copy)]
+struct QueueAliases<'a> {
+    canonical: &'a str,
+    raw: &'a str,
+    codex_legacy: Option<&'a str>,
+}
+
 /// A logical dispatch claim, held across I/O without holding the queue mutex.
 /// Drop releases it even if the dispatch path unwinds.
 pub(crate) struct SessionDispatchGuard<'a> {
+    registration: Option<lifecycle::RouteRegistration>,
     state: &'a HubState,
     canonical: String,
     raw: String,
@@ -357,6 +628,34 @@ pub(crate) struct SessionDispatchGuard<'a> {
 }
 
 impl SessionDispatchGuard<'_> {
+    /// A registration can first become visible after the queue claim. Keep
+    /// the proof on both the claim and its row before attempting admission.
+    fn bind_queued_registration(&mut self, pin: lifecycle::RouteRegistration) -> bool {
+        let Some(id) = self.prompt_id.as_deref() else {
+            return false;
+        };
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in [&self.canonical, &self.raw] {
+            if let Some(item) = queues.queues.get_mut(key).and_then(|queue| {
+                queue.iter_mut().find(|item| {
+                    item.id == id && item.delivery_state == QueuedDeliveryState::Sending
+                })
+            }) {
+                if item.registration.is_some() || !item.can_bind(&pin) {
+                    return false;
+                }
+                item.bind_registration(&pin);
+                self.registration = Some(pin);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn codex_queue_pair(&self) -> Option<(&str, &str)> {
         let peer = self.codex_peer.as_deref()?;
         let canonical = self.canonical.as_str();
@@ -409,15 +708,18 @@ impl SessionDispatchGuard<'_> {
 
     pub(crate) fn defer_codex_prompt(
         &self,
-        native: &str,
+        registration: &lifecycle::RouteRegistration,
         mut input: DirectPromptInput,
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
-        input.intended_codex_thread_id = Some(native.to_owned());
+        let native = registration.session_id();
+        input.intended_codex_thread_id = Some(native.clone());
+        input.persona = Some(registration.persona().to_owned());
+        input.registration = Some(registration.clone());
         self.state
             .prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .enqueue_direct_prompt(native, input, self.direct_admission_seq, None)
+            .enqueue_direct_prompt(&native, input, self.direct_admission_seq, None)
     }
 
     pub(crate) fn park_claude_prompt(
@@ -479,14 +781,17 @@ impl Drop for SessionDispatchGuard<'_> {
                     }
                 }
             }
+            let admission_seq = queues.next_admission_seq();
             queues.in_flight.insert(
                 self.canonical.clone(),
                 InFlightPrompt {
+                    admission_seq,
+                    registration: self.registration.clone(),
                     baseline_turn_count: None,
                     baseline_busy: false,
                     codex_completion: None,
                     require_observed_completion: true,
-                    dispatch: ObservedPromptDispatch::Generic,
+                    dispatch: ObservedPromptDispatch::GenericUnconfirmed,
                     unknown_overridden: false,
                     unwind_queue_keys: has_queue_evidence
                         .then(|| (self.canonical.clone(), self.raw.clone())),
@@ -506,6 +811,7 @@ impl Drop for SessionDispatchGuard<'_> {
 
 #[derive(Clone)]
 pub(crate) struct DirectPromptInput {
+    pub registration: Option<lifecycle::RouteRegistration>,
     pub queue_target: Option<PromptQueueTarget>,
     pub claude_terminal: bool,
     pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
@@ -514,7 +820,7 @@ pub(crate) struct DirectPromptInput {
     pub persona: Option<String>,
     pub prompt: String,
     pub effective_body: String,
-    pub by: String,
+    by: PromptSender,
     pub attachments: Vec<SavedPromptAttachment>,
 }
 
@@ -526,6 +832,8 @@ impl DirectPromptInput {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectPromptActivity {
+    /// No live route. Admission depends on the previously observed queue or flight.
+    Retained,
     Idle,
     ObservedBusy,
     UnobservedBusy,
@@ -565,7 +873,9 @@ impl QueuedOperatorPrompt {
         self.refusal_reason = reason.map(str::to_owned);
         self.failure_stage = None;
         self.codex_thread_unavailable = None;
-        self.retained_as_draft = self.claude_binding.is_some();
+        self.retained_as_draft = self.claude_binding.is_some()
+            || reason == Some(PLAN_REFUSED)
+            || (self.registration.is_some() && reason == Some("session_replaced"));
         self.delivery_error = Some(error);
         self.retries_exhausted = false;
     }
@@ -636,7 +946,7 @@ impl PromptQueueState {
         };
         let mut changed = false;
         queue.retain(|item| {
-            if item.claude_binding.is_some() && item.retained_as_draft {
+            if item.retained_as_draft {
                 self.composer_hold_probes.remove(&item.id);
                 self.refused_claude_drafts
                     .insert(item.id.clone(), (item.clone(), Instant::now()));
@@ -672,11 +982,37 @@ impl PromptQueueState {
         !self.refused_claude_drafts.is_empty() && !self.session_full(session_key)
     }
 
+    fn prune_inactive_targets(&mut self) {
+        self.targets.retain(|key, _| {
+            self.in_flight.contains_key(key)
+                || self.active_queue_sends.contains(key)
+                || self.queues.get(key).is_some_and(|q| !q.is_empty())
+        });
+    }
+
+    // A reused conversation ID does not transfer any aliases to its old queue.
+    // Check while holding the admission lock, including for a forced dispatch or
+    // an offline submission that read the retained registration before locking.
+    fn conflicts_with_target(
+        &mut self,
+        native: &str,
+        registration: Option<&lifecycle::RouteRegistration>,
+    ) -> bool {
+        self.prune_inactive_targets();
+        self.targets
+            .get(native)
+            .is_some_and(|saved| !saved.matches_registration(registration))
+    }
+
     fn remember_target(&mut self, target: Option<PromptQueueTarget>) {
         if let Some(target) = target {
             self.targets
                 .entry(target.session_id.clone())
-                .and_modify(|saved| saved.aliases.extend(target.aliases.iter().cloned()))
+                .and_modify(|saved| {
+                    if saved.matches_registration(target.registration.as_ref()) {
+                        saved.aliases.extend(target.aliases.iter().cloned());
+                    }
+                })
                 .or_insert(target);
         }
     }
@@ -736,6 +1072,7 @@ impl PromptQueueState {
             id: format!("qp-{}-{admission_seq}", now.unix_millis()),
             admission_seq,
             session_id: session_key.to_string(),
+            registration: input.registration,
             intended_codex_thread_id: input.intended_codex_thread_id,
             claude_terminal: input.claude_terminal,
             claude_binding: input.claude_binding,
@@ -746,7 +1083,8 @@ impl PromptQueueState {
             persona: input.persona,
             prompt: input.prompt,
             effective_body: input.effective_body,
-            by: input.by,
+            by: input.by.label,
+            verified_submitter: input.by.verified_submitter,
             attachments: input.attachments,
             created_at: now.to_string(),
             admission_wait_reason: None,
@@ -828,7 +1166,7 @@ pub struct HubState {
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
     pub(crate) queue_epoch: uuid::Uuid,
-    model_overrides: Arc<Mutex<BTreeMap<String, session_actions::ModelOverride>>>,
+    model_overrides: Arc<Mutex<ModelOverrides>>,
     /// Login throttling and passkey challenges, in memory only.
     login_guard: Arc<operators::LoginGuard>,
     /// One runtime probe at a time, and the last result (see [`runtime_matrix::ProbeGate`]).
@@ -865,6 +1203,8 @@ pub struct HubState {
     pub(crate) wire_socket: Arc<Mutex<Option<PathBuf>>>,
     /// Route table selected by the Wire CLI's daemon path policy.
     pub(crate) wire_routes_path: Option<PathBuf>,
+    /// Native Stop transport supplied by the executable, never a terminal fallback.
+    codex_interrupt: Option<session_actions::CodexInterrupt>,
     /// The ONE persistent gate-governor store shared by every hub governed
     /// gate path, built lazily on first use (see [`GateGovernorStoreCache`]).
     pub(crate) gate_governor_store: GateGovernorStoreCache,
@@ -1009,7 +1349,7 @@ impl HubState {
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             prompt_queues: Arc::new(Mutex::new(PromptQueueState::default())),
             queue_epoch: uuid::Uuid::now_v7(),
-            model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
+            model_overrides: Arc::new(Mutex::new(ModelOverrides::default())),
             login_guard: Arc::new(operators::LoginGuard::default()),
             probe_gate: Arc::new(runtime_matrix::ProbeGate::default()),
             update_gate: Arc::new(runtime_update::UpdateGate::default()),
@@ -1025,6 +1365,7 @@ impl HubState {
             vault_consumers: Arc::default(),
             wire_socket: Arc::new(Mutex::new(None)),
             wire_routes_path: None,
+            codex_interrupt: None,
             gate_governor_store: GateGovernorStoreCache::default(),
             hosted_blocker_evidence: Arc::default(),
             vendor_catalogs: Arc::default(),
@@ -1086,46 +1427,85 @@ impl HubState {
             })
     }
 
-    /// Remember the model an operator chose. `key` is the discovered session id when discovery
-    /// lists the session, else the lowercased persona: [`session_actions::apply_model_overrides`]
-    /// matches a summary on its id first and its persona second, so either key applies. The map
+    /// Remember the model for an exact session ID or, if no ID matches, a
+    /// lowercased persona that identifies a single discovered session. The map
     /// is in memory only: it is lost when the hub restarts, after which discovery reports what
     /// the vendor session itself says, and an override is dropped by
     /// [`HubState::clear_session_model_override`] when its session is cleared, reforged,
     /// spun up again or torn down. `GET /api/v1/sessions` overlays it on every summary.
-    pub fn set_session_model_override(
-        &self,
-        session_id: &str,
-        model_override: session_actions::ModelOverride,
-    ) {
-        let mut guard = self
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.insert(session_id.to_string(), model_override);
+    pub fn set_session_model_override(&self, session_id: &str, model_override: ModelOverride) {
+        self.model_overrides().set(session_id, model_override);
     }
 
-    /// Drop the override recorded under `key`, or under its lowercased form (the persona key).
+    fn model_overrides(&self) -> std::sync::MutexGuard<'_, ModelOverrides> {
+        self.model_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drop the choice owned by this exact session ID, qualified slot or unique persona.
     /// A session that is cleared, reforged, spun up or torn down no longer runs the model the
     /// operator chose for its previous run, so the override must not mask what it reports now.
     pub fn clear_session_model_override(&self, key: &str) {
-        let mut guard = self
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.remove(key);
-        guard.remove(&key.to_ascii_lowercase());
+        self.model_overrides().request_clear(key);
+        self.resolve_pending_model_clears();
     }
 
-    pub fn session_model_override(
+    // A caller can hold the workspace guard itself. Never wait for it or take
+    // the store while holding the model mutex. If busy, the next public read
+    // or discovery binding completes the clear using its publication cutoff.
+    fn resolve_pending_model_clears(&self) {
+        if !self.model_overrides().has_pending_clears() {
+            return;
+        }
+        if let Ok(store) = self.try_open_lifecycle_store() {
+            let targets = self.saved_model_targets(&store);
+            self.model_overrides().resolve_saved(&targets);
+        }
+    }
+
+    // Capture ownership even with no choices yet. A public setter can publish
+    // after this snapshot and before the launch or teardown changes the routes.
+    // Use discovery's registered, non-retired winners without probing terminals.
+    fn saved_model_targets(
         &self,
-        session_id: &str,
-    ) -> Option<session_actions::ModelOverride> {
-        let guard = self
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.get(session_id).cloned()
+        store: &AnyStore,
+    ) -> Vec<(String, String, fl_wire::identity::VendorRoute)> {
+        discovery::saved_reset_targets(
+            &discovery::snapshot_discovery_names(store),
+            self.route_files(),
+        )
+    }
+
+    fn clear_route_model_override(&self, id: &str, selected: Option<(&str, &str)>) {
+        let Some((vendor, name)) = selected else {
+            return self.clear_session_model_override(id);
+        };
+        if self.model_overrides().is_empty() {
+            return;
+        }
+        // A reset already verified its route.
+        let store = self.try_open_lifecycle_store().ok();
+        let targets = store.as_ref().map(|store| self.saved_model_targets(store));
+        let mut overrides = self.model_overrides();
+        if let Some(targets) = targets {
+            overrides.resolve_saved(&targets);
+        }
+        overrides.clear_route(vendor, name, id);
+    }
+
+    pub fn session_model_override(&self, session_id: &str) -> Option<ModelOverride> {
+        self.resolve_pending_model_clears();
+        self.model_overrides().get(session_id).cloned()
+    }
+
+    fn model_overrides_for(
+        &self,
+        sessions: &[DiscoveredSessionSummary],
+    ) -> std::sync::MutexGuard<'_, ModelOverrides> {
+        let mut guard = self.model_overrides();
+        guard.resolve(sessions);
+        guard
     }
 
     /// Session summaries with the in-memory model overrides applied. An override the vendor has
@@ -1134,33 +1514,19 @@ impl HubState {
         &self,
         mut sessions: Vec<DiscoveredSessionSummary>,
     ) -> Vec<DiscoveredSessionSummary> {
-        let mut guard = self
-            .model_overrides
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        session_actions::apply_model_overrides(&mut sessions, &mut guard);
+        self.model_overrides_for(&sessions).apply(&mut sessions);
         sessions
     }
 
     /// Resolve only queue ownership. Ambiguous aliases must never bypass a retained fence.
     pub(crate) fn prompt_queue_target(&self, raw: &str) -> Result<Option<PromptQueueTarget>, ()> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let PromptQueueState {
-            targets,
-            queues,
-            in_flight,
-            active_queue_sends,
-            ..
-        } = &mut *guard;
-        targets.retain(|key, _| {
-            in_flight.contains_key(key)
-                || active_queue_sends.contains(key)
-                || queues.get(key).is_some_and(|q| !q.is_empty())
-        });
-        if let Some(target) = targets.get(raw) {
+        guard.prune_inactive_targets();
+        if let Some(target) = guard.targets.get(raw) {
             return Ok(Some(target.clone()));
         }
-        let mut found = targets
+        let mut found = guard
+            .targets
             .values()
             .filter(|target| target.aliases.contains(raw));
         let first = found.next().cloned();
@@ -1168,6 +1534,45 @@ impl HubState {
             return Err(());
         }
         Ok(first)
+    }
+
+    fn claim_interrupt<'a>(
+        &'a self,
+        canonical: &'a str,
+        requested: &'a str,
+        codex_legacy: Option<&'a str>,
+        owns_flight: impl Fn(Option<&lifecycle::RouteRegistration>) -> bool,
+    ) -> Option<InterruptClaim<'a>> {
+        let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [Some(canonical), Some(requested), codex_legacy];
+        if keys
+            .into_iter()
+            .flatten()
+            .any(|key| queues.active_queue_sends.contains(key))
+        {
+            return None;
+        }
+        queues
+            .active_queue_sends
+            .extend(keys.into_iter().flatten().map(str::to_owned));
+        Some(InterruptClaim {
+            state: self,
+            keys,
+            // Stop acknowledges only the active turn. A native queue receipt,
+            // ambiguous acceptance or unresolved write still needs reconciliation.
+            active_turns: keys.map(|key| {
+                let flight = queues.in_flight.get(key?)?;
+                // A failed transcript read affects completion tracking, not the
+                // transport's positive acknowledgement of a generic dispatch.
+                let active = flight.codex_completion.as_ref().map_or(
+                    flight.dispatch == ObservedPromptDispatch::GenericAccepted,
+                    |completion| !completion.is_queued(),
+                );
+                (active && !flight.unknown_overridden && owns_flight(flight.registration.as_ref()))
+                    .then_some(flight.admission_seq)
+            }),
+            accepted: false,
+        })
     }
 
     /// Forget the in-flight marker for `session_key`, so the session no longer reads as busy
@@ -1301,9 +1706,18 @@ impl HubState {
         persona: Option<&str>,
     ) -> bool {
         if let Some(name) = persona {
+            if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(name) {
+                return item.registered_as(&vendor, &persona);
+            }
             item.claude_binding
                 .as_ref()
-                .is_some_and(|binding| binding.persona_name().eq_ignore_ascii_case(name))
+                .map(|binding| binding.persona_name())
+                .or_else(|| {
+                    item.registration
+                        .as_ref()
+                        .map(lifecycle::RouteRegistration::persona)
+                })
+                .is_some_and(|registered| registered.eq_ignore_ascii_case(name))
         } else {
             item.session_id == session_key
         }
@@ -1378,10 +1792,12 @@ impl HubState {
         by: String,
         attachments: Vec<SavedPromptAttachment>,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        let observed = discovery::lookup_one_route_session(
+        let routes = discovery::discovered_route_table(self.route_files());
+        let observed = discovery::lookup_one_route_session_in(
             &discovery::DiscoveryStoreSnapshot::default(),
             self.route_files(),
             session_key,
+            &routes,
         );
         let intended_codex_thread_id = match &observed {
             Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
@@ -1390,30 +1806,44 @@ impl HubState {
                 .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
                 .map(str::to_string),
         };
+        let registration = api::session_route_query(
+            observed
+                .as_ref()
+                .and_then(|s| s.persona.as_deref())
+                .or(persona.as_deref()),
+            observed.as_ref().map_or(session_key, |s| &s.id),
+        )
+        .registration(&routes);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
+        let native = observed.as_ref().map_or(session_key, |s| s.id.as_str());
+        if guard.conflicts_with_target(native, registration.as_ref())
+            || !guard.has_room(session_key)
+            || effective_body.len() > MAX_QUEUED_PROMPT_BYTES
+        {
             return None;
         }
-        Some(
-            guard.enqueue(
-                session_key,
-                DirectPromptInput {
-                    queue_target: observed
-                        .as_ref()
-                        .and_then(|session| PromptQueueTarget::observed(session, session_key)),
-                    intended_codex_thread_id,
-                    claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
-                        && fl_wire::dispatcher::is_owner_sender(&by),
-                    claude_binding: None,
-                    intended_vendor: None,
-                    persona,
-                    prompt,
-                    effective_body,
-                    by,
-                    attachments,
+        Some(guard.enqueue(
+            session_key,
+            DirectPromptInput {
+                queue_target: observed.as_ref().and_then(|session| {
+                    PromptQueueTarget::observed(session, session_key, registration.as_ref())
+                }),
+                registration,
+                intended_codex_thread_id,
+                claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
+                    && fl_wire::dispatcher::is_owner_sender(&by),
+                claude_binding: None,
+                intended_vendor: None,
+                persona,
+                prompt,
+                effective_body,
+                by: PromptSender {
+                    label: by,
+                    verified_submitter: None,
                 },
-            ),
-        )
+                attachments,
+            },
+        ))
     }
 
     /// Claim against both names under one lock so an alias cannot bypass the send fence.
@@ -1424,17 +1854,30 @@ impl HubState {
         raw: &str,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
-        self.claim_queued_prompt_aliases_inner(canonical, raw, None, prompt_id, false)
+        self.claim_queued_prompt_aliases_inner(
+            QueueAliases {
+                canonical,
+                raw,
+                codex_legacy: None,
+            },
+            prompt_id,
+            false,
+            QueueRoute::default().for_actor(QueueActor::SYSTEM),
+        )
     }
 
     fn claim_queued_prompt_aliases_inner(
         &self,
-        canonical: &str,
-        raw: &str,
-        codex_legacy: Option<&str>,
+        aliases: QueueAliases<'_>,
         prompt_id: &str,
         require_idle: bool,
+        access: QueueAccess<'_>,
     ) -> Option<QueuedOperatorPrompt> {
+        let QueueAliases {
+            canonical,
+            raw,
+            codex_legacy,
+        } = aliases;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
         if keys
@@ -1474,9 +1917,12 @@ impl HubState {
                 return None;
             }
             let item = queue.iter_mut().find(|item| item.id == prompt_id)?;
-            if item.delivery_state != QueuedDeliveryState::Pending {
+            if !access.can_manage(item) || item.delivery_state != QueuedDeliveryState::Pending {
                 return None;
             }
+            // Save the selection on the physical row before lifecycle admission
+            // can defer it. A later drain must use this same registration.
+            item.pin_selection(access.route);
             item.delivery_state = QueuedDeliveryState::Sending;
             item.delivery_error = None;
             item.hold_reason = None;
@@ -1510,36 +1956,35 @@ impl HubState {
         require_idle: bool,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
         self.claim_queued_for_dispatch_with_codex_alias(
-            canonical,
-            raw,
-            None,
+            QueueAliases {
+                canonical,
+                raw,
+                codex_legacy: None,
+            },
             prompt_id,
             require_idle,
+            QueueRoute::default().for_actor(QueueActor::SYSTEM),
         )
     }
 
-    pub(crate) fn claim_queued_for_dispatch_with_codex_alias<'a>(
+    fn claim_queued_for_dispatch_with_codex_alias<'a>(
         &'a self,
-        canonical: &str,
-        raw: &str,
-        codex_legacy: Option<&str>,
+        aliases: QueueAliases<'_>,
         prompt_id: &str,
         require_idle: bool,
+        access: QueueAccess<'_>,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
-        let item = self.claim_queued_prompt_aliases_inner(
-            canonical,
-            raw,
-            codex_legacy,
-            prompt_id,
-            require_idle,
-        )?;
+        let item =
+            self.claim_queued_prompt_aliases_inner(aliases, prompt_id, require_idle, access)?;
+        let registration = item.registration.clone();
         Some((
             item,
             SessionDispatchGuard {
+                registration,
                 state: self,
-                canonical: canonical.into(),
-                raw: raw.into(),
-                codex_peer: codex_legacy.map(str::to_owned),
+                canonical: aliases.canonical.into(),
+                raw: aliases.raw.into(),
+                codex_peer: aliases.codex_legacy.map(str::to_owned),
                 prompt_id: Some(prompt_id.to_owned()),
                 require_idle,
                 direct_admission_seq: None,
@@ -1563,6 +2008,7 @@ impl HubState {
         guard.active_queue_sends.insert(requested.to_owned());
         guard.active_claude_clears.insert(native.to_owned());
         Some(SessionDispatchGuard {
+            registration: None,
             state: self,
             canonical: native.into(),
             raw: requested.into(),
@@ -1606,6 +2052,14 @@ impl HubState {
         // Discovery can change while a prompt is being admitted. Check retained ownership
         // under the same lock as enqueue/claim so a persona cannot overtake its old queue.
         // An exact native session ID is an intentional, independent destination.
+        if guard.conflicts_with_target(canonical, input.registration.as_ref())
+            || (activity == DirectPromptActivity::Retained
+                && !guard.targets.get(canonical).is_some_and(|saved| {
+                    raw.trim() == canonical || saved.aliases.contains(raw.trim())
+                }))
+        {
+            return DirectPromptDecision::FencedAlias(canonical.to_owned());
+        }
         if raw.trim() != canonical
             && let Some(target) = guard.targets.values().find(|target| {
                 target.session_id != canonical
@@ -1681,6 +2135,7 @@ impl HubState {
             .active_queue_sends
             .extend(keys.into_iter().flatten().map(str::to_owned));
         DirectPromptDecision::Dispatch(SessionDispatchGuard {
+            registration: input.registration,
             state: self,
             canonical: canonical.into(),
             raw: raw.into(),
@@ -1727,6 +2182,16 @@ impl HubState {
     ) -> Vec<QueuedOperatorPrompt> {
         let completion = match result {
             Ok(()) => QueuedPromptCompletion::Delivered,
+            Err(fl_wire::dispatcher::PushError::PlanRefused(error)) => {
+                return self.hold_refused_queued_prompt(
+                    session_key,
+                    prompt_id,
+                    error,
+                    Some(PLAN_REFUSED),
+                    None,
+                    None,
+                );
+            }
             Err(fl_wire::dispatcher::PushError::NotConnected(error)) => {
                 QueuedPromptCompletion::NotConnected(error)
             }
@@ -1774,6 +2239,17 @@ impl HubState {
                 QueuedPromptCompletion::Delivered => {
                     queue.remove(pos);
                     finished_ok = true;
+                }
+                QueuedPromptCompletion::CodexDeferred {
+                    registration,
+                    error,
+                } => {
+                    let item = &mut queue[pos];
+                    item.intended_codex_thread_id = Some(registration.session_id());
+                    item.persona = Some(registration.persona().to_owned());
+                    item.registration = Some(registration);
+                    item.delivery_state = QueuedDeliveryState::Pending;
+                    item.delivery_error = Some(error);
                 }
                 QueuedPromptCompletion::NotConnected(error) => {
                     queue[pos].delivery_state = QueuedDeliveryState::Pending;
@@ -2149,8 +2625,22 @@ impl HubState {
         }
     }
 
-    pub fn remove_queued_prompt(
+    #[cfg(test)]
+    fn remove_queued_prompt(
         &self,
+        session_key: &str,
+        prompt_id: &str,
+    ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
+        self.remove_queued_prompt_as(
+            QueueRoute::default().for_actor(QueueActor::SYSTEM),
+            session_key,
+            prompt_id,
+        )
+    }
+
+    fn remove_queued_prompt_as(
+        &self,
+        access: QueueAccess<'_>,
         session_key: &str,
         prompt_id: &str,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
@@ -2161,7 +2651,9 @@ impl HubState {
         }
         let queue = guard.queues.get_mut(session_key)?;
         let pos = queue.iter().position(|item| {
-            item.id == prompt_id && item.delivery_state != QueuedDeliveryState::Sending
+            item.id == prompt_id
+                && access.can_manage(item)
+                && item.delivery_state != QueuedDeliveryState::Sending
         })?;
         let item = queue.remove(pos);
         let remaining = queue.clone();
@@ -2202,8 +2694,9 @@ impl HubState {
         Some((item, remaining))
     }
 
-    pub(crate) fn update_queued_prompt(
+    fn update_queued_prompt(
         &self,
+        access: QueueAccess<'_>,
         session_key: &str,
         prompt_id: &str,
         new_prompt: String,
@@ -2214,7 +2707,9 @@ impl HubState {
             return Ok(None);
         };
         let Some(item) = queue.iter_mut().find(|item| {
-            item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Pending
+            item.id == prompt_id
+                && access.can_manage(item)
+                && item.delivery_state == QueuedDeliveryState::Pending
         }) else {
             return Ok(None);
         };
@@ -2228,6 +2723,7 @@ impl HubState {
         if effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return Err(QueuedPromptTooLarge);
         }
+        item.pin_selection(access.route);
         item.prompt = new_prompt;
         item.effective_body = effective_body;
         let updated = item.clone();
@@ -2494,11 +2990,24 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
     ) {
-        self.mark_observed_prompt_dispatch(
-            session_key,
-            observation,
-            ObservedPromptDispatch::Generic,
-        );
+        self.mark_generic_dispatch(session_key, observation, true, None);
+    }
+
+    /// The transport result determines what Stop can clear. A transcript
+    /// observation independently supplies the baseline for normal completion.
+    pub(crate) fn mark_generic_dispatch(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+        accepted: bool,
+        registration: Option<&lifecycle::RouteRegistration>,
+    ) {
+        let dispatch = if accepted {
+            ObservedPromptDispatch::GenericAccepted
+        } else {
+            ObservedPromptDispatch::GenericUnconfirmed
+        };
+        self.mark_observed_prompt_dispatch(session_key, observation, dispatch, registration);
     }
 
     pub(crate) fn mark_codex_accepted_without_submission(&self, session_key: &str) {
@@ -2507,6 +3016,7 @@ impl HubState {
             session_key,
             None,
             ObservedPromptDispatch::CodexAccepted,
+            None,
         );
     }
 
@@ -2515,6 +3025,7 @@ impl HubState {
             session_key,
             None,
             ObservedPromptDispatch::CodexUnconfirmed,
+            None,
         );
     }
 
@@ -2523,10 +3034,12 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
         dispatch: ObservedPromptDispatch,
+        registration: Option<&lifecycle::RouteRegistration>,
     ) {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let codex_dispatch_unconfirmed = dispatch == ObservedPromptDispatch::CodexUnconfirmed;
+        let admission_seq = guard.next_admission_seq();
         let mut unknown_overridden = false;
         if let Some(flight) = guard.in_flight.get_mut(session_key) {
             if codex_dispatch_unconfirmed {
@@ -2541,6 +3054,7 @@ impl HubState {
                     || (dispatch == ObservedPromptDispatch::CodexAccepted
                         && flight.require_observed_completion)
                 {
+                    flight.admission_seq = admission_seq;
                     flight.unknown_overridden = true;
                     return;
                 }
@@ -2549,6 +3063,8 @@ impl HubState {
         guard.in_flight.insert(
             session_key.to_string(),
             InFlightPrompt {
+                admission_seq,
+                registration: registration.cloned(),
                 baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
                 baseline_busy: observation.is_some_and(is_transcript_busy),
                 codex_completion: None,
@@ -2562,17 +3078,29 @@ impl HubState {
         );
     }
 
-    pub(crate) fn mark_codex_prompt_in_flight(
+    #[cfg(test)]
+    fn mark_codex_prompt_in_flight(
+        &self,
+        session_key: &str,
+        completion: prompt_completion::Completion,
+    ) {
+        self.mark_codex_dispatch(session_key, completion, None);
+    }
+
+    pub(crate) fn mark_codex_dispatch(
         &self,
         session_key: &str,
         mut completion: prompt_completion::Completion,
+        registration: Option<&lifecycle::RouteRegistration>,
     ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let admission_seq = guard.next_admission_seq();
         if let Some(flight) = guard.in_flight.get_mut(session_key)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
         {
             // An explicit override may be accepted while a previous write remains unknown.
+            flight.admission_seq = admission_seq;
             flight.unknown_overridden = true;
             return;
         }
@@ -2590,11 +3118,13 @@ impl HubState {
         guard.in_flight.insert(
             session_key.to_owned(),
             InFlightPrompt {
+                admission_seq,
+                registration: registration.cloned(),
                 baseline_turn_count: None,
                 baseline_busy: false,
                 codex_completion: Some(Arc::new(completion)),
                 require_observed_completion: true,
-                dispatch: ObservedPromptDispatch::Generic,
+                dispatch: ObservedPromptDispatch::CodexTracked,
                 unknown_overridden: false,
                 unwind_queue_keys: None,
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
@@ -2626,6 +3156,15 @@ impl HubState {
     /// Open the store, snapshot, drop the guard, then read the transcript and mark in-flight.
     /// A failed open still reads vendor files and records in-flight.
     pub fn mark_session_in_flight_released(&self, session_key: &str) {
+        self.mark_generic_dispatch_released(session_key, true, None);
+    }
+
+    pub(crate) fn mark_generic_dispatch_released(
+        &self,
+        session_key: &str,
+        accepted: bool,
+        registration: Option<&lifecycle::RouteRegistration>,
+    ) {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
@@ -2635,7 +3174,7 @@ impl HubState {
             &snap,
             self.route_files(),
         );
-        self.mark_session_in_flight_from_observation(session_key, turns.as_deref());
+        self.mark_generic_dispatch(session_key, turns.as_deref(), accepted, registration);
     }
 
     /// Open the workspace `AnyStore` for the duration of a single operation, retrying
@@ -3041,6 +3580,7 @@ mod tests {
                 false,
                 false,
                 DirectPromptInput {
+                    registration: None,
                     claude_terminal: false,
                     claude_binding: None,
                     intended_vendor: None,
@@ -3066,6 +3606,7 @@ mod tests {
             false,
             false,
             DirectPromptInput {
+                registration: None,
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
@@ -3603,10 +4144,15 @@ mod tests {
             stream.read_exact(&mut byte).unwrap();
             drop(stream);
         });
-        // Inject a payload larger than a socket's send buffer to force a partial write.
+        // The webhook has no native ID. Pin the admitted endpoint before
+        // injecting a payload larger than the socket's send buffer.
+        let registration = lifecycle::RouteRegistration::from_entry(
+            state.route_files().load().get("ada").unwrap(),
+        );
         let (item, _) = state.prompt_queues.lock().unwrap().enqueue(
             "ada",
             DirectPromptInput {
+                registration: Some(registration),
                 queue_target: None,
                 claude_terminal: false,
                 claude_binding: None,
@@ -3628,10 +4174,10 @@ mod tests {
             )
             .with_header("Authorization", "Bearer owner-tok-secret"),
         );
-        server.join().unwrap();
         let body = response.json_value().unwrap();
-        assert_eq!(body["delivered"], false);
+        assert_eq!(body["delivered"], false, "{body}");
         assert_eq!(body["queue"][0]["delivery_state"], "unconfirmed");
+        server.join().unwrap();
         assert_eq!(
             state.session_queue("ada")[0].delivery_state,
             QueuedDeliveryState::Unconfirmed
@@ -4693,6 +5239,45 @@ mod tests {
         assert_eq!(trav_resp.status, 400);
     }
 
+    #[tokio::test]
+    async fn websocket_lag_requests_resync_before_retained_events() {
+        let tmp = TempDir::new().unwrap();
+        let server = HubServer::bind(test_hub_state(&tmp).config).await.unwrap();
+        let state = server.state().clone();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let task = tokio::spawn(server.serve());
+        let mut ws = tokio::task::spawn_blocking(move || {
+            let mut ws = HubWsClient::connect(
+                &format!("ws://{addr}/ws/v1"),
+                &[("Authorization", "Bearer owner-tok-secret")],
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(ws.recv_frame().unwrap().event, "connected");
+            ws
+        })
+        .await
+        .unwrap();
+        // No yield on this single-thread runtime until the subscriber is behind.
+        state.broadcast("workflow", "completed", json!({}));
+        for _ in 0..256 {
+            state.broadcast("sessions", "updated", json!({}));
+        }
+        tokio::task::spawn_blocking(move || {
+            let signal = ws.recv_frame().unwrap();
+            assert_eq!(signal.channel, "system");
+            assert_eq!(signal.event, "resync_required");
+            assert_eq!(signal.data["missed"], 1);
+            assert_eq!(ws.recv_frame().unwrap().event, "updated");
+            ws.close().unwrap();
+        })
+        .await
+        .unwrap();
+        shutdown.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_broadcast_and_owner_only_terminal_session() {
         let tmp = TempDir::new().unwrap();
@@ -5208,6 +5793,188 @@ mod tests {
     }
 
     #[test]
+    fn queue_mutations_require_both_the_verified_actor_and_selected_registration() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("shared", Some("muse:ada")));
+        let (mut item, _) = state.enqueue_session_prompt(
+            "shared",
+            Some("ada".into()),
+            "draft".into(),
+            "draft".into(),
+            "display".into(),
+            vec![],
+        );
+        item.verified_submitter = Some("verified".into());
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .queues
+            .get_mut("shared")
+            .unwrap()[0] = item.clone();
+        let actor = QueueActor {
+            owner: false,
+            verified_id: Some("verified"),
+        };
+        let other = QueueActor {
+            owner: false,
+            verified_id: Some("display"),
+        };
+        let selected = QueueRoute {
+            qualified: Some(("muse".into(), "ada".into())),
+            registration: item.registration.clone(),
+            claude_binding: None,
+        };
+        let wrong = QueueRoute {
+            qualified: Some(("muse".into(), "bea".into())),
+            registration: item.registration.clone(),
+            claude_binding: None,
+        };
+        let aliases = QueueAliases {
+            canonical: "shared",
+            raw: "ada",
+            codex_legacy: None,
+        };
+        for access in [selected.for_actor(other), wrong.for_actor(actor)] {
+            assert!(
+                state
+                    .update_queued_prompt(access, "shared", &item.id, "changed".into())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                state
+                    .remove_queued_prompt_as(access, "shared", &item.id)
+                    .is_none()
+            );
+            assert!(
+                state
+                    .claim_queued_prompt_aliases_inner(aliases, &item.id, false, access)
+                    .is_none()
+            );
+            assert_eq!(state.session_queue("shared"), vec![item.clone()]);
+        }
+        let access = selected.for_actor(actor);
+        let (changed, _) = state
+            .update_queued_prompt(access, "shared", &item.id, "changed".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.prompt, "changed");
+        assert!(
+            state
+                .claim_queued_prompt_aliases_inner(aliases, &item.id, false, access)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn queue_submitter_is_private_and_only_verified_ids_can_match() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let (mut item, _) = state.enqueue_session_prompt(
+            "session",
+            None,
+            "draft".into(),
+            "draft".into(),
+            "display".into(),
+            vec![],
+        );
+        let actor = QueueActor {
+            owner: false,
+            verified_id: Some("verified-id"),
+        };
+        let other = QueueActor {
+            owner: false,
+            verified_id: Some("display"),
+        };
+        assert!(!other.can_manage(&item));
+        item.verified_submitter = Some("verified-id".into());
+        assert!(actor.can_manage(&item));
+        assert!(!other.can_manage(&item));
+        let mut row = serde_json::to_value(&item).unwrap();
+        assert!(row.get("verified_submitter").is_none());
+        row["verified_submitter"] = json!("verified-id");
+        let legacy: QueuedOperatorPrompt = serde_json::from_value(row).unwrap();
+        assert!(!actor.can_manage(&legacy));
+        assert!(
+            QueueActor::from(&HubAuthority::Owner {
+                login: "owner".into()
+            })
+            .can_manage(&legacy)
+        );
+    }
+
+    #[test]
+    fn shared_peer_queue_labels_and_legacy_rows_are_owner_managed() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let key = "queue-fixture";
+        state.mark_session_in_flight_from_turns(key, &[]);
+        let (legacy, _) = state.enqueue_session_prompt(
+            key,
+            None,
+            "legacy".into(),
+            "legacy".into(),
+            "ada".into(),
+            vec![],
+        );
+        let mut ids = vec![legacy.id];
+        for token in ["peer-tok-secret", "owner-tok-secret"] {
+            let response = handle_http_request(
+                &state,
+                &HttpRequest::new("POST", format!("/api/v1/sessions/{key}/prompt"))
+                    .with_header("Authorization", format!("Bearer {token}"))
+                    .with_header("X-Fl-Agent", "ada")
+                    .with_json_body(
+                        &json!({"prompt":"original","by":"ada","verified_submitter":"ada"}),
+                    ),
+            );
+            let body = response.json_value().unwrap();
+            assert_eq!(body["queued_prompt"]["by"], "ada", "{body}");
+            assert!(body["queued_prompt"].get("verified_submitter").is_none());
+            let rows = state.session_queue(key);
+            assert_eq!(
+                rows.last().unwrap().verified_submitter.as_deref(),
+                (token == "owner-tok-secret").then_some("lmcfarlin"),
+            );
+            ids.push(body["queued_prompt"]["id"].as_str().unwrap().to_owned());
+        }
+        for id in ids {
+            let url = format!("/api/v1/sessions/{key}/queue/{id}");
+            let before = state.session_queue(key);
+            let mut events = state.subscribe();
+            for (method, suffix) in [
+                ("PATCH", ""),
+                ("PUT", ""),
+                ("DELETE", ""),
+                ("POST", "/send-now"),
+            ] {
+                let response = handle_http_request(
+                    &state,
+                    &HttpRequest::new(method, format!("{url}{suffix}?agent=ada"))
+                        .with_header("Authorization", "Bearer peer-tok-secret")
+                        .with_header("X-Fl-Agent", "ada")
+                        .with_json_body(&json!({"prompt":"replacement","by":"ada"})),
+                );
+                assert_eq!(response.status, 403, "{method} {url}");
+                assert_eq!(state.session_queue(key), before);
+                assert!(events.try_recv().is_err());
+            }
+            for method in ["PATCH", "DELETE"] {
+                let response = handle_http_request(
+                    &state,
+                    &HttpRequest::new(method, &url)
+                        .with_header("Authorization", "Bearer owner-tok-secret")
+                        .with_json_body(&json!({"prompt":"owner edit"})),
+                );
+                assert_eq!(response.status, 200, "{method} {url}");
+            }
+        }
+        assert!(state.session_queue(key).is_empty());
+    }
+
+    #[test]
     fn operator_prompt_queue_send_now_cancel_and_auto_drain_lifecycle() {
         let _queued_delivery = crate::api::stub_queued_delivery_success();
         let tmp = TempDir::new().unwrap();
@@ -5505,7 +6272,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_prompt_mutation_and_send_now_require_owner_or_queuing_peer() {
+    fn queued_prompt_mutation_and_send_now_require_verified_authority() {
         let _queued_delivery = crate::api::stub_queued_delivery_success();
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -5676,7 +6443,7 @@ mod tests {
         assert_eq!(owner_delete.status, 200);
         assert!(queued_prompt_text(&state, &owner_item2).is_none());
 
-        // Peer-queued item: peers can queue; only that peer (and the owner) may act on it.
+        // A shared peer credential establishes a tier only, even with the original label.
         let peer_item = queue_prompt(
             &state,
             "peer-tok-secret",
@@ -5725,46 +6492,33 @@ mod tests {
                 Some("Peer queued prompt (owner edit)")
             );
         }
-        let queuing_patch = call(
-            &state,
-            "PATCH",
-            format!("/api/v1/sessions/ferris/queue/{peer_item}"),
-            "peer-tok-secret",
-            Some("felicia"),
-            Some(json!({ "prompt": "Peer queued prompt (edited)" })),
-        );
-        assert_eq!(queuing_patch.status, 200, "queuing peer PATCH");
-        let queuing_send = call(
+        for (method, suffix) in [("PATCH", ""), ("DELETE", ""), ("POST", "/send-now")] {
+            let response = call(
+                &state,
+                method,
+                format!("/api/v1/sessions/ferris/queue/{peer_item}{suffix}"),
+                "peer-tok-secret",
+                Some("felicia"),
+                Some(json!({ "prompt": "Peer edit" })),
+            );
+            assert_eq!(response.status, 403, "{method}");
+            assert_eq!(crate::api::queued_delivery_calls(), 0);
+            assert_eq!(
+                queued_prompt_text(&state, &peer_item).as_deref(),
+                Some("Peer queued prompt (owner edit)")
+            );
+        }
+        let sent = call(
             &state,
             "POST",
             format!("/api/v1/sessions/ferris/queue/{peer_item}/send-now"),
-            "peer-tok-secret",
-            Some("felicia"),
+            "owner-tok-secret",
+            None,
             None,
         );
-        assert_eq!(
-            queuing_send.status, 200,
-            "queuing peer send-now: {:?}",
-            queuing_send.body
-        );
+        assert_eq!(sent.status, 200);
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
         assert!(queued_prompt_text(&state, &peer_item).is_none());
-
-        let peer_item2 = queue_prompt(
-            &state,
-            "peer-tok-secret",
-            Some("felicia"),
-            "Peer second prompt",
-        );
-        let queuing_delete = call(
-            &state,
-            "DELETE",
-            format!("/api/v1/sessions/ferris/queue/{peer_item2}"),
-            "peer-tok-secret",
-            Some("felicia"),
-            None,
-        );
-        assert_eq!(queuing_delete.status, 200, "queuing peer DELETE");
-        assert!(queued_prompt_text(&state, &peer_item2).is_none());
     }
 
     #[test]
@@ -7565,17 +8319,21 @@ mod tests {
             404
         );
 
+        let mut frames = state.subscribe();
         let first = restart(Some("owner-tok-secret"), "claude%3Abob");
         assert_eq!(
             first.status,
-            200,
+            502,
             "{}",
             String::from_utf8_lossy(&first.body)
         );
         let out = first.json_value().unwrap();
         assert_eq!(out["session_id"], "claude:bob");
         assert_eq!(out["restart_count"], 1);
-        assert_eq!(out["status"], "running");
+        assert_eq!(out["runtime_live"], false);
+        assert_eq!(out["status"], "stopped");
+        assert!(out["error"].is_string());
+        assert!(frames.try_recv().is_err());
         assert!(
             out["prompt"]
                 .as_str()
@@ -7589,6 +8347,7 @@ mod tests {
 
         let listed = get(Some("owner-tok-secret")).json_value().unwrap();
         assert_eq!(listed["sessions"][0]["restart_count"], 2);
+        assert_eq!(listed["sessions"][0]["status"], "stopped");
         assert_eq!(listed["sessions"][1]["restart_count"], 0);
     }
 
@@ -9118,6 +9877,566 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_endpoint_refuses_external_registration_over_unbound_hosted_codex() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _, _| panic!("conflicting binding reached native Stop"));
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!("codex");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        let hosted = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert!(hosted.vendor_session_id.is_none());
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("external".into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.mark_session_in_flight_from_turns("external", &[]);
+        let mut events = state.subscribe();
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/external/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        // A hosted pane dispatch in the test runtime would return 200 / noop-test.
+        assert_eq!(response.status, 502, "{:?}", response.json_value());
+        let receipt = response.json_value().unwrap();
+        assert_eq!(receipt["outcome"], "rejected");
+        assert_eq!(receipt["session_id"], "external");
+        assert_eq!(receipt["vendor"], "codex");
+        assert_eq!(receipt["method"], "codex-app-server");
+        assert_eq!(receipt["interrupted"], false);
+        assert!(receipt["reason"].as_str().unwrap().contains("hosted"));
+        assert_eq!(receipt["error"], receipt["reason"]);
+        assert!(state.is_session_busy_from_turns("external", &[]));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn interrupt_endpoint_clears_only_accepted_generic_dispatch_without_transcript() {
+        for accepted in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            install_route(tmp.path(), "ada", muse_route("ms-ada", Some("muse:ada")));
+            let enqueue = |text: &str| {
+                state
+                    .enqueue_session_prompt(
+                        "ms-ada",
+                        Some("ada".into()),
+                        text.into(),
+                        text.into(),
+                        "owner".into(),
+                        vec![],
+                    )
+                    .0
+            };
+            let first = enqueue("first");
+            let later = enqueue("later");
+            if accepted {
+                let path = tmp
+                    .path()
+                    .join(".local/share/muse/sessions/ms-ada/session.jsonl");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "{}\n").unwrap();
+                discovery::after_next_transcript_read(move || fs::write(path, "{}\n{}\n").unwrap());
+            }
+            let _delivery = api::stub_queued_delivery_success();
+            let _uncertain =
+                (!accepted).then(|| api::stub_queued_delivery_error("uncertain write"));
+            let sent = call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/ms-ada/queue/{}/send-now", first.id),
+                OWNER,
+                &json!({}),
+            );
+            let body = sent.json_value().unwrap();
+            assert_eq!(body["delivered"], accepted, "{body}");
+            if accepted {
+                assert!(
+                    state.prompt_queues.lock().unwrap().in_flight["ms-ada"]
+                        .baseline_turn_count
+                        .is_none()
+                );
+            }
+            let stop = call(
+                &state,
+                "POST",
+                "/api/v1/sessions/ada/interrupt",
+                OWNER,
+                &json!({}),
+            );
+            assert_eq!(stop.status, 200, "{:?}", stop.json_value());
+            assert_eq!(state.is_session_busy_from_turns("ms-ada", &[]), !accepted);
+            let queue = state.session_queue("ms-ada");
+            assert_eq!(queue.last().unwrap().id, later.id);
+            if !accepted {
+                assert_eq!(queue[0].id, first.id);
+                assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Unconfirmed);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_endpoint_keeps_queued_codex_work_when_stopping_a_steered_turn() {
+        use crate::prompt_completion::Completion;
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        let thread = "019d9000-0000-7000-8000-000000000888";
+        let alias = format!("codex-{thread}");
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex(thread.into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.codex_interrupt = Some(|_, _, admit| {
+            admit(Box::new(|| {})).unwrap();
+            fl_core::TurnDeliveryOutcome::Accepted { turn_id: None }
+        });
+        state.mark_codex_prompt_in_flight(&alias, Completion::queued(None, "later", None));
+        state.mark_codex_prompt_in_flight(thread, Completion::steered(None, "active".into()));
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        let guard = state.prompt_queues.lock().unwrap();
+        assert!(!guard.in_flight.contains_key(thread));
+        assert!(
+            guard.in_flight[&alias]
+                .codex_completion
+                .as_ref()
+                .unwrap()
+                .is_queued()
+        );
+    }
+
+    #[test]
+    fn interrupt_endpoint_qualified_registration_survives_duplicate_native_ids() {
+        use fl_core::at::At;
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit("ada", muse_route("shared", Some("muse:ada")), stamp::now());
+        routes.upsert_explicit(
+            "zoe",
+            VendorRoute::codex("shared".into(), None),
+            At::from_unix_millis(1),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.codex_interrupt = Some(|_, thread, admit| {
+            assert_eq!(thread, "shared");
+            admit(Box::new(|| {})).unwrap();
+            fl_core::TurnDeliveryOutcome::Accepted { turn_id: None }
+        });
+        let stop = |target: &str| {
+            call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/{target}/interrupt"),
+                OWNER,
+                &json!({}),
+            )
+        };
+        assert_eq!(stop("muse:zoe").status, 404);
+        let (item, _) = state.enqueue_session_prompt(
+            "shared",
+            Some("ada".into()),
+            "first".into(),
+            "first".into(),
+            "owner".into(),
+            vec![],
+        );
+        let _delivery = api::stub_queued_delivery_success();
+        let sent = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/muse:ada/queue/{}/send-now", item.id),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(sent.json_value().unwrap()["delivered"], true);
+        assert!(state.is_session_busy_from_turns("shared", &[]));
+        let exact = stop("codex:zoe").json_value().unwrap();
+        assert_eq!(exact["session_id"], "shared", "{exact}");
+        assert_eq!(exact["method"], "codex-app-server");
+        assert_eq!(exact["interrupted"], true);
+        assert!(
+            state.is_session_busy_from_turns("shared", &[]),
+            "Stop for Zoe cleared Ada's accepted flight"
+        );
+        assert_eq!(stop("muse:ada").status, 200);
+        assert!(!state.is_session_busy_from_turns("shared", &[]));
+
+        // The same qualification must pin the prompt before summary deduplication.
+        state.mark_session_in_flight_from_turns("shared", &[]);
+        assert_eq!(stop("codex:zoe").status, 200);
+        assert!(state.is_session_busy_from_turns("shared", &[]));
+        let prompt = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/codex:zoe/prompt",
+            PEER,
+            &json!({"prompt":"later"}),
+        );
+        assert_eq!(prompt.json_value().unwrap()["queued"], true);
+        let queue = state.session_queue("shared");
+        let pin = queue[0].registration.as_ref().unwrap();
+        assert_eq!((pin.persona(), pin.vendor()), ("zoe", "codex"));
+    }
+
+    #[test]
+    fn interrupt_endpoint_excludes_registration_writers_during_submission() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("selected".into(), None),
+            fl_exec::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.codex_interrupt = Some(|home, _, admit| {
+            let path = discovery::route_table_path(home).unwrap();
+            let check_fence = || {
+                lifecycle::with_lifecycle_fence(
+                    &lifecycle::LifecycleEnv::new(home),
+                    "ada",
+                    "rebind",
+                    |_| Ok(()),
+                )
+            };
+            // Exact dispatch owns the persona fence. Global route writers must
+            // remain free during initialization and the response wait.
+            assert!(check_fence().is_err());
+            assert!(RouteTable::lock_registration_file(&path).is_ok());
+            admit(Box::new(|| {
+                // A writer racing the very first byte must still find both locks held.
+                assert!(check_fence().is_err());
+                let deadline = Instant::now() + Duration::from_millis(50);
+                assert_eq!(
+                    RouteTable::lock_registration_file_until(&path, deadline)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::TimedOut
+                );
+            }))
+            .unwrap();
+            assert!(check_fence().is_err());
+            assert!(RouteTable::lock_registration_file(&path).is_ok());
+            fl_core::TurnDeliveryOutcome::Accepted { turn_id: None }
+        });
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/selected/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+    }
+
+    #[test]
+    fn interrupt_endpoint_cannot_overtake_legacy_codex_send_now() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _, _| panic!("Stop overtook Send Now"));
+        let thread = "019d9000-0000-7000-8000-000000000888";
+        let legacy = format!("codex-{thread}");
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex(thread.into(), None),
+            fl_exec::stamp::now(),
+        );
+        table.save(Some(&state.route_files().primary())).unwrap();
+        let (item, _) = state.enqueue_session_prompt(
+            &legacy,
+            Some("ada".into()),
+            "next".into(),
+            "next".into(),
+            "owner".into(),
+            vec![],
+        );
+        let (_, sending) = state
+            .claim_queued_for_dispatch(&legacy, &legacy, &item.id, false)
+            .unwrap();
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 409);
+        sending.finish();
+    }
+
+    #[test]
+    fn interrupt_endpoint_keeps_hosted_codex_on_its_pane() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _, _| panic!("hosted Stop must use its own pane"));
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!("codex");
+        let started = spin_up(&state, &body).json_value().unwrap();
+        let thread = started["vendor_session_id"]
+            .as_str()
+            .unwrap_or("019d9000-0000-7000-8000-000000000888");
+        install_route(
+            tmp.path(),
+            "ada",
+            fl_wire::identity::VendorRoute::codex(thread.into(), None),
+        );
+        let unrelated = format!("codex-{thread}");
+        install_route(
+            tmp.path(),
+            &unrelated,
+            muse_route("other", Some("muse:other")),
+        );
+        state.mark_session_in_flight_from_turns(&unrelated, &[]);
+        state.mark_session_in_flight_from_turns(thread, &[]);
+        let resp = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(resp.status, 200, "{:?}", resp.json_value());
+        assert_eq!(resp.json_value().unwrap()["method"], "noop-test");
+        assert!(!state.is_session_busy_from_turns(thread, &[]));
+        assert!(state.is_session_busy_from_turns(&unrelated, &[]));
+    }
+
+    #[tokio::test]
+    async fn interrupt_endpoint_uses_the_exact_external_codex_thread_and_reports_native_outcomes() {
+        for outcome in ["accepted", "rejected", "outcome_unknown"] {
+            check_external_codex_stop(outcome).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_endpoint_rechecks_registration_after_native_initialization() {
+        check_external_codex_stop("replaced").await;
+        check_external_codex_stop("writer_busy").await;
+    }
+
+    #[tokio::test]
+    async fn interrupt_endpoint_holds_send_now_claim_and_preserves_newer_flight() {
+        check_external_codex_stop("superseded").await;
+    }
+
+    async fn check_external_codex_stop(outcome: &'static str) {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        use std::os::unix::net::UnixListener;
+        const THREAD: &str = "019d9000-0000-7000-8000-000000000888";
+        let tmp = TempDir::new().unwrap();
+        let server = HubServer::bind(test_hub_state(&tmp).config)
+            .await
+            .unwrap()
+            .with_codex_interrupt(
+                fl_vendor_adapter_compat::codex::interrupt_external_turn_with_admission,
+            );
+        let state = server.state();
+        let path = state.route_files().primary();
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex(THREAD.into(), None),
+            fl_exec::stamp::now(),
+        );
+        table.save(Some(&path)).unwrap();
+        let socket = tmp
+            .path()
+            .join(".codex")
+            .join(fl_vendor_adapter_compat::codex::CODEX_CONTROL_SOCKET_REL);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let probe = listener.try_clone().unwrap();
+        let check = state.clone();
+        let native = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut pending_writer = None;
+            serve_mock_codex_control_raw(stream, |request| {
+                let id = &request["id"];
+                let reply = match request["method"].as_str().unwrap() {
+                    "initialize" => {
+                        assert!(check.store_lock.try_lock().is_ok());
+                        if outcome == "replaced" {
+                            // Wire commits a successor during connection setup.
+                            let _writer = RouteTable::lock_registration_file(&path).unwrap();
+                            table.upsert_explicit(
+                                "ada",
+                                VendorRoute::codex("successor".into(), None),
+                                fl_exec::stamp::now(),
+                            );
+                            table.save(Some(&path)).unwrap();
+                        } else if outcome == "writer_busy" {
+                            pending_writer =
+                                Some(RouteTable::lock_registration_file(&path).unwrap());
+                        }
+                        json!({"id":id, "result":{}})
+                    }
+                    "turn/interrupt" => {
+                        assert!(check.store_lock.try_lock().is_ok());
+                        assert!(RouteTable::lock_registration_file(&path).is_ok());
+                        assert_eq!(request["params"], json!({"threadId":THREAD}));
+                        match outcome {
+                            "accepted" => json!({"id":id, "result":{}}),
+                            "superseded" => {
+                                let key = format!("codex-{THREAD}");
+                                let (item, _) = check.enqueue_session_prompt(
+                                    &key,
+                                    Some("ada".into()),
+                                    "next".into(),
+                                    "next".into(),
+                                    "owner".into(),
+                                    vec![],
+                                );
+                                assert!(
+                                    check
+                                        .claim_queued_for_dispatch(&key, &key, &item.id, false)
+                                        .is_none()
+                                );
+                                // Even a late observation replacing the marker in the same
+                                // millisecond must survive the older interrupt receipt.
+                                check.mark_session_in_flight_from_turns(THREAD, &[]);
+                                json!({"id":id, "result":{}})
+                            }
+                            "rejected" => {
+                                json!({"id":id, "error":{"code":-32602, "message":"turn gone"}})
+                            }
+                            _ => return None,
+                        }
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                Some(serde_json::to_vec(&reply).unwrap())
+            })
+        });
+        let legacy = format!("codex-{THREAD}");
+        let target = if outcome == "rejected" {
+            legacy.as_str()
+        } else {
+            THREAD
+        };
+        let url = format!("/api/v1/sessions/{target}/interrupt");
+        assert_eq!(call(state, "POST", &url, PEER, &json!({})).status, 403);
+        state.mark_session_in_flight_from_turns(THREAD, &[]);
+        state.mark_session_in_flight_from_turns(&legacy, &[]);
+        let mut events = state.subscribe();
+        let response = call(state, "POST", &url, OWNER, &json!({}));
+        let receipt = response.json_value().unwrap();
+        if matches!(outcome, "replaced" | "writer_busy") {
+            assert_eq!(native.join().unwrap(), ["initialize", "initialized"]);
+            assert_eq!(response.status, 502);
+            assert_eq!(receipt["outcome"], "rejected");
+            assert!(state.is_session_busy_from_turns(THREAD, &[]));
+            assert!(events.try_recv().is_err());
+            return;
+        }
+        let superseded = outcome == "superseded";
+        let outcome = if superseded { "accepted" } else { outcome };
+        assert_eq!(receipt["outcome"], outcome, "{receipt}");
+        assert_eq!(receipt["session_id"], THREAD);
+        assert_eq!(receipt["method"], "codex-app-server");
+        assert_eq!(
+            native.join().unwrap(),
+            ["initialize", "initialized", "turn/interrupt"]
+        );
+        probe.set_nonblocking(true).unwrap();
+        assert_eq!(
+            probe.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let accepted = outcome == "accepted";
+        assert_eq!(receipt["interrupted"], accepted);
+        assert_eq!(
+            state.is_session_busy_from_turns(THREAD, &[]),
+            !accepted || superseded
+        );
+        assert_eq!(state.is_session_busy_from_turns(&legacy, &[]), !accepted);
+        if superseded {
+            let item = &state.session_queue(&legacy)[0];
+            state
+                .claim_queued_for_dispatch(&legacy, &legacy, &item.id, false)
+                .unwrap()
+                .1
+                .finish();
+        }
+        if accepted {
+            assert_eq!(response.status, 200);
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.event, "session.interrupted");
+            assert_eq!(event.data["outcome"], "accepted");
+        } else {
+            assert_eq!(response.status, 502);
+            assert!(receipt["error"].is_string());
+            if outcome == "outcome_unknown" {
+                assert_eq!(receipt["stage"], "turn/interrupt");
+            } else {
+                assert!(receipt["reason"].as_str().unwrap().contains("turn gone"));
+            }
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn interrupt_endpoint_refuses_passive_and_replaced_external_codex_bindings() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.codex_interrupt = Some(|_, _, _| panic!("unverified thread reached the transport"));
+        let route = VendorRoute::codex("selected".into(), None);
+        install_route(tmp.path(), "ada", route.clone());
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/selected/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 502);
+        assert_eq!(response.json_value().unwrap()["outcome"], "rejected");
+
+        // Replacement between selection and admission must send to neither thread, even
+        // if rediscovery returns the selected route from an older scan.
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit("ada", route.clone(), fl_exec::stamp::now());
+        let selected = routes.get("ada").unwrap().clone();
+        let successor = VendorRoute::codex("successor".into(), None);
+        routes.upsert_explicit("ada", successor.clone(), fl_exec::stamp::now());
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        for candidate in [&route, &successor] {
+            let result = session_actions::interrupt_external_codex(
+                &state,
+                &api::lifecycle_env(&state),
+                Some(&selected),
+                candidate,
+                "selected",
+            );
+            assert!(result.is_rejected());
+        }
+    }
+
+    #[test]
     fn interrupt_endpoint_is_502_when_the_route_cannot_be_interrupted() {
         use fl_wire::identity::VendorRoute;
 
@@ -9201,16 +10520,47 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
         assert_eq!(spin_up(&state, &spin_up_body("felicity")).status, 200);
-        install_route(
-            tmp.path(),
-            "felicity",
-            VendorRoute::Claude {
-                pid: 0,
-                session_id: "cs-felicity".into(),
-                socket_path: tmp.path().join("felicity.sock"),
-                key_path: Some(tmp.path().join("felicity.key")),
-            },
+        let hosted = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["felicity"])
+            .unwrap()
+            .unwrap();
+        let native = hosted.vendor_session_id.clone().unwrap();
+        let install_claude = |session_id| {
+            install_route(
+                tmp.path(),
+                "felicity",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id,
+                    socket_path: tmp.path().join("felicity.sock"),
+                    key_path: Some(tmp.path().join("felicity.key")),
+                },
+            );
+        };
+        // Neither a provisional route nor another conversation may borrow this pane.
+        install_claude(String::new());
+        discovery::note_route_file_scan(state.route_files(), Instant::now());
+        let provisional = api::session_route_query(Some("felicity"), "claude-felicity-0")
+            .registration(&state.route_files().load())
+            .unwrap();
+        assert!(!provisional.matches_host(&hosted));
+        let stale = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/felicity/interrupt",
+            OWNER,
+            &json!({}),
         );
+        assert_ne!(stale.status, 200);
+        install_claude("cs-felicity".into());
+        let mismatch = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/felicity/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_ne!(mismatch.status, 200);
+        install_claude(native.clone());
         install_route(
             tmp.path(),
             "agy-1",
@@ -9233,7 +10583,7 @@ mod tests {
         let claude = claude.json_value().unwrap();
         assert_eq!(claude["vendor"], "claude");
         assert_eq!(claude["method"], "noop-test");
-        assert_eq!(claude["session_id"], "cs-felicity");
+        assert_eq!(claude["session_id"], native);
 
         let agy = call(
             &state,
@@ -10067,6 +11417,48 @@ mod tests {
         assert_eq!(list.json_value().unwrap()["sessions"][0]["model"], "sonnet");
     }
 
+    #[test]
+    fn overlapping_model_writes_publish_in_record_order_before_delivery() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
+        install_route(
+            tmp.path(),
+            "ada",
+            fl_wire::identity::VendorRoute::Claude {
+                pid: 0,
+                session_id: "cs-ada".into(),
+                socket_path: tmp.path().join("missing.sock"),
+                key_path: None,
+            },
+        );
+        let req = HttpRequest::new("POST", "/api/v1/sessions/cs-ada/model")
+            .with_json_body(&json!({"model":"first"}));
+        let authority = auth::HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let result = crate::api::handle_post_session_model_with(
+            &state,
+            &authority,
+            "cs-ada",
+            &req,
+            lifecycle::set_hosted_session_model,
+            |_, command| {
+                assert_eq!(command, "/model first");
+                assert!(state.store_lock.try_lock().is_ok());
+                assert!(state.model_overrides.try_lock().is_ok());
+                // The native write reached disk, but its delivery has not returned.
+                set_model(&state, "claude:ada", "second");
+                Ok(())
+            },
+        );
+        assert_eq!(result.status, 200, "{}", error_text(&result));
+        assert_eq!(result.json_value().unwrap()["switched"], true);
+        let list = call(&state, "GET", "/api/v1/hosted-sessions", OWNER, &json!({}));
+        assert_eq!(list.json_value().unwrap()["sessions"][0]["model"], "second");
+        assert_eq!(listed_model(&state, "cs-ada"), "second");
+    }
+
     fn set_model(state: &HubState, target: &str, model: &str) {
         let resp = call(
             state,
@@ -10085,6 +11477,113 @@ mod tests {
             .unwrap()
             .clone();
         sessions.iter().find(|s| s["id"] == id).unwrap()["model"].clone()
+    }
+
+    #[test]
+    fn session_settings_prefer_exact_native_ids_to_case_insensitive_personas() {
+        for native in ["felicia", "Felicia"] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            // The webhook sorts first. A case-folded persona must never hide an exact ID.
+            install_route(
+                tmp.path(),
+                "felicia",
+                webhook_route(&tmp.path().join("felicia.sock")),
+            );
+            install_route(tmp.path(), "zoe", muse_route(native, None));
+            for (setting, body) in [
+                ("model", json!({"model":"model-a"})),
+                ("context-window", json!({"context_window":null})),
+            ] {
+                for (target, expected) in [(native, native), ("FELICIA", "webhook-felicia")] {
+                    let response = call(
+                        &state,
+                        "POST",
+                        &format!("/api/v1/sessions/{target}/{setting}"),
+                        OWNER,
+                        &body,
+                    );
+                    let data = response.json_value().unwrap();
+                    assert_eq!(response.status, 200, "{target}/{setting}: {data}");
+                    assert_eq!(data["session_id"], expected, "{target}/{setting}: {data}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_case_host_cli_model_binds_and_clears_under_the_canonical_vendor() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "ada",
+            fl_wire::identity::VendorRoute::HostCli {
+                vendor: "ClAuDe".into(),
+                session_id: "Native-A".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        );
+        state.set_session_model_override(
+            "ada",
+            session_actions::ModelOverride::new("sonnet".into(), None),
+        );
+        assert_eq!(listed_model(&state, "Native-A"), "sonnet");
+        assert_eq!(
+            state.session_model_override("claude:ada").unwrap().model,
+            "sonnet"
+        );
+        state.clear_session_model_override("Native-A");
+        assert!(state.session_model_override("ada").is_none());
+    }
+
+    #[test]
+    fn model_cleanup_by_webhook_persona_works_before_and_after_a_poll() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(
+            tmp.path(),
+            "felicia",
+            webhook_route(&tmp.path().join("felicia.sock")),
+        );
+        for poll_first in [false, true] {
+            state.set_session_model_override(
+                "felicia",
+                session_actions::ModelOverride::new("model-a".into(), None),
+            );
+            if poll_first {
+                assert_eq!(listed_model(&state, "webhook-felicia"), "model-a");
+            }
+            state.clear_session_model_override("felicia");
+            assert!(state.session_model_override("webhook-felicia").is_none());
+            assert_eq!(listed_model(&state, "webhook-felicia"), Value::Null);
+        }
+    }
+
+    #[test]
+    fn public_model_override_accepts_a_persona_when_no_exact_id_matches() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        state.set_session_model_override(
+            "ada",
+            session_actions::ModelOverride::new("by-persona".into(), None),
+        );
+        install_route(
+            tmp.path(),
+            "ada",
+            webhook_route(&tmp.path().join("ada.sock")),
+        );
+        assert_eq!(listed_model(&state, "webhook-ada"), "by-persona");
+
+        install_route(tmp.path(), "zoe", muse_route("ada", None));
+        state.set_session_model_override(
+            "ada",
+            session_actions::ModelOverride::new("by-id".into(), None),
+        );
+        assert_eq!(listed_model(&state, "ada"), "by-id");
+        assert_eq!(listed_model(&state, "webhook-ada"), "by-persona");
     }
 
     #[test]
@@ -10388,6 +11887,93 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_handback_model_cleanup_tracks_only_the_verified_thread_and_its_slot() {
+        use fl_core::store::AgentRegistry;
+
+        let thread = "10000000-0000-4000-8000-000000000003";
+        for (action, fail) in [
+            ("decommission", false),
+            ("remodel", false),
+            ("remodel", true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let spun = spin_up(
+                &state,
+                &json!({
+                    "persona":"ada", "project":"FerroLoop", "role":"lead",
+                    "vendor":"codex", "model":"gpt-5"
+                }),
+            );
+            assert_eq!(spun.status, 200, "{}", error_text(&spun));
+            // The supervisor already archived this allocation. No live runtime is needed.
+            let store = state.open_store().unwrap();
+            let mut record = lifecycle::get_hosted_session_by_id(&*store, "codex:ada")
+                .unwrap()
+                .unwrap();
+            record.supervisor_transfer = true;
+            record.vendor_session_id = Some(thread.into());
+            lifecycle::persist_hosted_session(&*store, &record, "owner").unwrap();
+            let mut recovery =
+                lifecycle::load_hosted_respawn_state(&*store, &record.session_id).unwrap();
+            recovery.transfer = Some(serde_json::from_value(json!({
+                "generation":record.hydration_generation, "thread":thread,
+                "daemon":{"endpoint":{"config_home":tmp.path(),"socket":tmp.path().join("unused.sock")}},
+                "cleanup":"thread_archived", "prior_routes":{},
+                "assignment":store.agent_by_name("ada").unwrap().unwrap().id,
+            })).unwrap());
+            lifecycle::save_hosted_respawn_state(&*store, &record.session_id, &recovery, "owner")
+                .unwrap();
+            drop(store);
+            install_route(
+                tmp.path(),
+                "ada",
+                fl_wire::identity::VendorRoute::codex(thread.into(), None),
+            );
+            state.set_session_model_override(
+                thread,
+                session_actions::ModelOverride::new("gpt-5.1".into(), None),
+            );
+            assert_eq!(listed_model(&state, thread), "gpt-5.1");
+            assert_eq!(
+                state.session_model_override("codex:ada").unwrap().model,
+                "gpt-5.1"
+            );
+            if fail {
+                lifecycle::FAIL_SPIN_UP_VENDORS.with_borrow_mut(|v| v.push("claude".into()));
+            }
+            let body = if action == "remodel" {
+                json!({"vendor":"claude","model":"sonnet"})
+            } else {
+                json!({"mode":"teardown"})
+            };
+            let response = call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/codex:ada/{action}"),
+                OWNER,
+                &body,
+            );
+            lifecycle::FAIL_SPIN_UP_VENDORS.with_borrow_mut(Vec::clear);
+            if fail {
+                assert_eq!(response.status, 502, "{}", error_text(&response));
+                assert_eq!(response.json_value().unwrap()["outcome"], "restored");
+                for key in [thread, "codex:ada"] {
+                    assert_eq!(state.session_model_override(key).unwrap().model, "gpt-5.1");
+                }
+            } else {
+                assert_eq!(response.status, 200, "{}", error_text(&response));
+                for key in [thread, "codex:ada"] {
+                    assert!(
+                        state.session_model_override(key).is_none(),
+                        "{action} {key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn model_override_is_dropped_on_reset_spin_up_and_teardown() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -10413,6 +11999,19 @@ mod tests {
         lines.join().unwrap();
         assert!(state.session_model_override("webhook-felicia").is_none());
         assert_eq!(listed_model(&state, "webhook-felicia"), Value::Null);
+
+        // A poll can bind the persona to its webhook before the model-less spin-up.
+        for poll_first in [false, true] {
+            state.set_session_model_override(
+                "felicia",
+                session_actions::ModelOverride::new("model-a".into(), None),
+            );
+            if poll_first {
+                assert_eq!(listed_model(&state, "webhook-felicia"), "model-a");
+            }
+            assert_eq!(spin_up(&state, &spin_up_body("felicia")).status, 200);
+            assert!(state.session_model_override("webhook-felicia").is_none());
+        }
 
         // Spin-up again of a persona with an override waiting.
         assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
@@ -10895,7 +12494,7 @@ mod tests {
             fs::write(
                 &bin,
                 format!(
-                    "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"display-message\" ] || [ \"$1\" = \"list-panes\" ]; then\n  echo \"%12\"\nelif [ \"$1\" = \"load-buffer\" ]; then\n  cat > /dev/null\nfi\n",
+                    "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"-S\" ]; then shift 2; fi\nif [ \"$1\" = \"display-message\" ] || [ \"$1\" = \"list-panes\" ]; then\n  echo \"%12\"\nelif [ \"$1\" = \"load-buffer\" ]; then\n  cat > /dev/null\nfi\n",
                     out.display()
                 ),
             )
@@ -10992,6 +12591,113 @@ mod tests {
         let resp = handle_http_request(state, &req);
         assert_eq!(resp.status, 200, "{}", error_text(&resp));
         resp.json_value().unwrap()
+    }
+
+    #[test]
+    fn terminal_plan_refusal_keeps_direct_and_queued_prompts_unsent() {
+        for action in ["direct", "send-now", "drain"] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            // No live targets or native id. The registered planner refuses any fallback.
+            install_route(tmp.path(), "ada", muse_route("", None));
+            let session = "muse-ada";
+            let mut events = state.subscribe();
+            if action != "direct" {
+                state.mark_session_in_flight_from_turns(session, &[]);
+            }
+            let posted = post_prompt(
+                &state,
+                "ada",
+                OWNER,
+                None,
+                &json!({
+                    "prompt": "keep me",
+                    "attachments": [{"name": "note.txt", "data_base64": "aGVsbG8="}]
+                }),
+            );
+            let check_refusal = |receipt: &Value| {
+                assert_eq!(receipt["delivery_stage"], "refused", "{action}: {receipt}");
+                assert_eq!(receipt["refusal_reason"], "plan_refused");
+                assert_eq!(receipt["status"], "delivery_failed");
+                assert_eq!(receipt["delivered"], false);
+                assert_eq!(receipt["is_busy"], false);
+            };
+            if action == "direct" {
+                check_refusal(&posted);
+                assert!(
+                    !std::path::Path::new(posted["attachments"][0]["path"].as_str().unwrap())
+                        .exists()
+                );
+            } else {
+                assert_eq!(posted["queued"], true, "{posted}");
+                let id = posted["prompt_id"].as_str().unwrap();
+                state.clear_session_in_flight(session);
+                let queue = format!("/api/v1/sessions/{session}/queue");
+                if action == "send-now" {
+                    let path = format!("{queue}/{id}/send-now");
+                    let response = call(&state, "POST", &path, OWNER, &Value::Null);
+                    assert_eq!(response.status, 200);
+                    check_refusal(&response.json_value().unwrap());
+                } else {
+                    crate::api::drain_ready_session_queues(&state);
+                }
+                let view = call(&state, "GET", &queue, OWNER, &Value::Null)
+                    .json_value()
+                    .unwrap();
+                let draft = &view["queue"][0];
+                assert_eq!(draft["id"], id, "{view}");
+                assert_eq!(draft["delivery_state"], "refused");
+                assert_eq!(draft["refusal_reason"], "plan_refused");
+                assert_eq!(draft["retained_as_draft"], true);
+                assert_eq!(draft["prompt"], "keep me");
+                assert_eq!(
+                    fs::read(draft["attachments"][0]["path"].as_str().unwrap()).unwrap(),
+                    b"hello"
+                );
+                assert!(state.session_queue(session).is_empty());
+            }
+            assert!(!state.session_in_flight_unconfirmed(session));
+            assert!(!state.is_session_busy_released(session));
+            while let Ok(frame) = events.try_recv() {
+                assert_ne!(frame.event, "prompt_sent", "{action}");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_plan_refusal_on_direct_send_now_reconciles_an_uncertain_flight() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        install_route(tmp.path(), "ada", muse_route("", None));
+        let session = "muse-ada";
+        let transcript =
+            ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), session);
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        state.mark_generic_dispatch(session, None, false, None);
+
+        let send_now = |expected_busy: bool| {
+            assert!(state.session_in_flight_unconfirmed(session));
+            let receipt = post_prompt(
+                &state,
+                "ada",
+                OWNER,
+                None,
+                &json!({"prompt": "send now", "send_now": true}),
+            );
+            assert_eq!(receipt["refusal_reason"], "plan_refused", "{receipt}");
+            assert_eq!(receipt["status"], "delivery_failed");
+            assert_eq!(receipt["is_busy"], expected_busy, "{receipt}");
+            assert_eq!(receipt["in_flight_unconfirmed"], expected_busy, "{receipt}");
+            assert_eq!(state.session_in_flight_unconfirmed(session), expected_busy);
+        };
+
+        // The first reliable read establishes a baseline. Only a later reply completes the send.
+        let prior = json!({"role": "user", "content": "prior prompt"});
+        fs::write(&transcript, format!("{prior}\n")).unwrap();
+        send_now(true);
+        let reply = json!({"role": "assistant", "content": "done"});
+        fs::write(&transcript, format!("{prior}\n{reply}\n")).unwrap();
+        send_now(false);
     }
 
     #[test]
@@ -11093,6 +12799,10 @@ mod tests {
         let session = "thread";
         state.mark_codex_prompt_in_flight(session, Completion::queued(None, "queued", None));
         state.mark_codex_prompt_in_flight(session, Completion::steered(None, "turn".into()));
+        state
+            .claim_interrupt(session, session, None, |_| true)
+            .unwrap()
+            .accept();
         let guard = state.prompt_queues.lock().unwrap();
         assert!(
             guard.in_flight[session]
@@ -11569,6 +13279,44 @@ mod tests {
     }
 
     #[test]
+    fn codex_prompt_completion_late_deferral_refuses_same_thread_replacement() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000007";
+        let legacy = format!("codex-{thread}");
+        state.mark_codex_dispatch_unconfirmed(&legacy);
+        reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+        let accepted = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"next"}));
+        assert_eq!(accepted["queued"], true, "{accepted}");
+        let id = accepted["queued_prompt"]["id"].as_str().unwrap();
+        state.clear_session_in_flight(&legacy);
+        install_route(
+            tmp.path(),
+            "seat",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(tmp.path().join("replacement")),
+            },
+        );
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/queue/{id}/send-now"),
+            OWNER,
+            &Value::Null,
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(crate::api::queued_delivery_calls(), 0, "{response}");
+        assert_eq!(response["delivery_stage"], "refused", "{response}");
+        let drafts = state.session_prompt_queue_view(thread, Some("seat"), true);
+        assert_eq!(drafts[0].prompt, "next");
+        assert!(drafts[0].retained_as_draft);
+    }
+
+    #[test]
     fn codex_prompt_completion_late_direct_deferral_keeps_admission_order() {
         let tmp = TempDir::new().unwrap();
         let state = Arc::new(test_hub_state(&tmp));
@@ -11623,8 +13371,72 @@ mod tests {
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0].prompt, "first native");
         assert_eq!(queued[1].prompt, "concurrent");
+        assert_eq!(queued[1].session_id, thread);
+        assert!(queued[1].persona.is_none());
         assert!(previous.admission_seq < queued[0].admission_seq);
         assert!(queued[0].admission_seq < queued[1].admission_seq);
+
+        let _stub = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let mut events = state.subscribe();
+        for expected in [&previous, &queued[0], &queued[1]] {
+            drain_ready_session_queues(&state);
+            let sent = events.try_recv().unwrap();
+            assert_eq!(sent.event, "prompt_sent", "{:?}", sent.data);
+            assert_eq!(sent.data["prompt_id"], expected.id);
+            assert_eq!(sent.data["persona"], "seat");
+            assert_eq!(sent.data["delivered"], true);
+            assert_eq!(events.try_recv().unwrap().event, "queue_updated");
+            state.clear_session_in_flight(thread);
+        }
+        assert_eq!(crate::api::queued_delivery_calls(), 3);
+        assert!(state.codex_queue_view(thread, &legacy).queue.is_empty());
+    }
+
+    #[test]
+    fn codex_late_binding_keeps_the_persona_in_successful_queue_receipts() {
+        for send_now in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let thread = "73000000-0000-4000-8000-000000000011";
+            let legacy = format!("codex-{thread}");
+            let (item, _) = state.enqueue_session_prompt(
+                &legacy,
+                None,
+                "late".into(),
+                "late".into(),
+                "owner".into(),
+                vec![],
+            );
+            assert!(item.registration.is_none());
+            reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+            let _stub = crate::api::stub_queued_delivery_success();
+            crate::api::reset_queued_delivery_calls();
+            let mut events = state.subscribe();
+            if send_now {
+                let response = call(
+                    &state,
+                    "POST",
+                    &format!("/api/v1/sessions/{legacy}/queue/{}/send-now", item.id),
+                    OWNER,
+                    &Value::Null,
+                )
+                .json_value()
+                .unwrap();
+                assert_eq!(response["delivered"], true, "{response}");
+                assert_eq!(response["persona"], "seat", "{response}");
+            } else {
+                drain_ready_session_queues(&state);
+            }
+            assert!(state.session_queue(&legacy).is_empty());
+            assert_eq!(crate::api::queued_delivery_calls(), 1);
+            for name in ["prompt_sent", "queue_updated"] {
+                let event = events.try_recv().unwrap();
+                assert_eq!(event.event, name);
+                assert_eq!(event.data["session_id"], thread);
+                assert_eq!(event.data["persona"], "seat", "{}", event.data);
+            }
+        }
     }
 
     #[test]
@@ -11645,6 +13457,7 @@ mod tests {
         reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
         let _delivery = crate::api::stub_queued_delivery_success();
         crate::api::reset_queued_delivery_calls();
+        let mut events = state.subscribe();
 
         drain_ready_session_queues(&state);
         assert_eq!(crate::api::queued_delivery_calls(), 0);
@@ -11652,10 +13465,57 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].id, queued.id);
         assert_eq!(retained[0].delivery_state, QueuedDeliveryState::Pending);
+        assert_eq!(retained[0].registration.as_ref().unwrap().persona(), "seat");
+        let update = events.try_recv().unwrap();
+        assert_eq!(update.event, "queue_updated");
+        assert_eq!(update.data["persona"], "seat", "{}", update.data);
         let queues = state.prompt_queues.lock().unwrap();
         assert_eq!(queues.in_flight.len(), 1);
         assert!(queues.in_flight.contains_key(thread));
         assert!(queues.active_queue_sends.is_empty());
+    }
+
+    #[test]
+    fn codex_send_now_late_deferral_reports_the_queued_registration_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000009";
+        let legacy = format!("codex-{thread}");
+        let enqueue = |key| {
+            state
+                .enqueue_session_prompt(
+                    key,
+                    None,
+                    "pending".into(),
+                    "pending".into(),
+                    "ferris".into(),
+                    vec![],
+                )
+                .0
+        };
+        let older = enqueue(&legacy);
+        let (_, active) = state
+            .claim_queued_for_dispatch(&legacy, &legacy, &older.id, false)
+            .unwrap();
+        let item = enqueue(thread);
+        reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+        let mut events = state.subscribe();
+        let _stub = crate::api::stub_queued_delivery_success();
+        let result = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/queue/{}/send-now", item.id),
+            OWNER,
+            &Value::Null,
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(result["delivery_stage"], "held", "{result}");
+        assert_eq!(result["persona"], "seat", "{result}");
+        let update = events.try_recv().unwrap();
+        assert_eq!(update.event, "queue_updated");
+        assert_eq!(update.data["persona"], "seat", "{}", update.data);
+        active.finish();
     }
 
     #[test]
@@ -12153,8 +14013,9 @@ mod tests {
                 .unwrap();
             assert_eq!(frame.data["prompt_id"], id);
             assert_eq!(frame.data["accepted_at"], first["accepted_at"]);
-            if !late {
-                assert_eq!(first["session_id"], thread, "{first}");
+            for receipt in [&first, &frame.data] {
+                assert_eq!(receipt["session_id"], thread, "{receipt}");
+                assert_eq!(receipt["persona"], "seat", "{receipt}");
             }
         }
         if late {
@@ -13530,8 +15391,7 @@ mod tests {
                 .remove_queued_prompt("codex-thread-fixture", &item.id)
                 .is_some()
         );
-        // The queuing peer's authenticated name (no `X-Fl-Agent` in this helper): only it
-        // or the Owner may send this item now, and as Ordinary intent, never steering.
+        // The shared token's default display label is not proof of submission.
         let (peer_item, _) = state.enqueue_session_prompt(
             "codex-thread-fixture",
             Some("freya".into()),
@@ -13549,14 +15409,10 @@ mod tests {
             ),
             PEER,
             &json!({}),
-        )
-        .json_value()
-        .unwrap();
-        assert_eq!(
-            peer_queued["delivery_stage"], "vendor_queued",
-            "{peer_queued}"
         );
-        assert!(fs::read_to_string(&log).unwrap().contains("peer queued"));
+        assert_eq!(peer_queued.status, 403);
+        assert!(!log.exists());
+        assert_eq!(state.session_queue("codex-thread-fixture"), vec![peer_item]);
     }
 
     #[test]
@@ -13718,6 +15574,194 @@ default_target = "wire:felicity"
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn bridge_webhook_codex_receipts_survive_stop_without_a_readable_transcript() {
+        check_bridge_codex_receipts("chan");
+    }
+
+    #[test]
+    fn bridge_webhook_resolves_native_session_id() {
+        check_bridge_codex_receipts("native");
+    }
+
+    #[test]
+    fn bridge_webhook_resolves_legacy_codex_alias() {
+        check_bridge_codex_receipts("legacy");
+    }
+
+    fn check_bridge_codex_receipts(channel: &str) {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        use std::os::unix::fs::PermissionsExt;
+        const THREAD: &str = "019d9000-0000-7000-8000-000000000889";
+        const CHILD: &str = "FL_TEST_BRIDGE_CODEX_QUEUE";
+        // Keep the fake queue executable private to this test process.
+        if std::env::var_os(CHILD).is_none() {
+            let home = TempDir::new().unwrap();
+            let binary = home.path().join("fake-codex");
+            fs::write(
+                &binary,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HOME/calls\"\ntest ! -f \"$HOME/fail\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("CODEX_HOME", home.path().join(".codex"))
+                .env_remove("FL_WIRE_CODEX_CONTROL_SOCK")
+                .env("FL_WIRE_CODEX_BIN", binary)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        for accepted in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = test_hub_state(&tmp);
+            install_wire_bridge_with(
+                tmp.path(),
+                &format!(
+                    r#"channel_routes = {{ native = "session:{THREAD}", legacy = "session:codex-{THREAD}" }}"#
+                ),
+            );
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit(
+                "felicity",
+                VendorRoute::codex(THREAD.into(), None),
+                stamp::now(),
+            );
+            routes.save(Some(&state.route_files().primary())).unwrap();
+            state.codex_interrupt = Some(|_, thread, admit| {
+                assert_eq!(thread, THREAD);
+                admit(Box::new(|| {})).unwrap();
+                fl_core::TurnDeliveryOutcome::Accepted { turn_id: None }
+            });
+            let sessions = tmp.path().join(".codex/sessions/2026/12/07");
+            fs::create_dir_all(&sessions).unwrap();
+            let path = sessions.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl"));
+            let header = json!({"type":"session_meta","payload":{"id":THREAD}});
+            fs::write(&path, format!("{header}\n")).unwrap();
+            // A concurrent append invalidates any post-dispatch transcript baseline.
+            discovery::after_next_transcript_read(move || {
+                use std::io::Write;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"{}\n")
+                    .unwrap();
+            });
+            if !accepted {
+                fs::write(home.join("fail"), "").unwrap();
+            }
+            let state = Arc::new(state);
+            let during_dispatch = state.clone();
+            api::after_next_prompt_dispatch(move || {
+                assert!(
+                    during_dispatch
+                        .claim_interrupt(THREAD, THREAD, None, |_| true)
+                        .is_none()
+                );
+            });
+            let response = call(
+                &state,
+                "POST",
+                "/api/v1/gate/bridges/bridge-hook/webhook",
+                OWNER,
+                &json!({"bridge_id":"ignored","sender_id":"alice","channel_id":channel,"content":"later"}),
+            );
+            let data = response.json_value().unwrap();
+            assert_eq!(data["session_id"], THREAD, "{data}");
+            assert_eq!(data["delivered"], accepted, "{data}");
+            assert_eq!(
+                data["delivery_stage"],
+                if accepted {
+                    "vendor_queued"
+                } else {
+                    "unconfirmed"
+                }
+            );
+            assert!(
+                discovery::read_session_transcript_observation_from_snapshot(
+                    THREAD,
+                    &discovery::DiscoveryStoreSnapshot::default(),
+                    state.route_files()
+                )
+                .is_none()
+            );
+            assert!(
+                state.prompt_queues.lock().unwrap().in_flight[THREAD]
+                    .baseline_turn_count
+                    .is_none()
+            );
+            let stop = call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/{THREAD}/interrupt"),
+                OWNER,
+                &json!({}),
+            );
+            assert_eq!(stop.status, 200, "{:?}", stop.json_value());
+            let queues = state.prompt_queues.lock().unwrap();
+            let flight = queues
+                .in_flight
+                .get(THREAD)
+                .expect("Stop lost bridge evidence");
+            if accepted {
+                assert_eq!(flight.registration.as_ref().unwrap().persona(), "felicity");
+                assert!(
+                    flight
+                        .codex_completion
+                        .as_ref()
+                        .is_some_and(|c| c.is_queued())
+                );
+            } else {
+                assert_eq!(flight.dispatch, ObservedPromptDispatch::CodexUnconfirmed);
+            }
+        }
+        let calls = fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(calls.matches(THREAD).count(), 2, "{calls}");
+    }
+
+    #[test]
+    fn bridge_webhook_rejects_shared_native_id_but_still_resolves_the_named_registration() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let listener = install_claude_tmux_route(tmp.path(), "felicity");
+        install_route(tmp.path(), "ada", muse_route("cs-felicity", None));
+        install_wire_bridge_with(
+            tmp.path(),
+            r#"channel_routes = { native = "session:cs-felicity" }"#,
+        );
+        let post = |channel: &str| {
+            call(
+                &state,
+                "POST",
+                "/api/v1/gate/bridges/bridge-hook/webhook",
+                OWNER,
+                &json!({"bridge_id":"ignored","sender_id":"owner","channel_id":channel,"content":"later"}),
+            ).json_value().unwrap()
+        };
+        let ambiguous = post("native");
+        assert_eq!(ambiguous["delivered"], false, "{ambiguous}");
+        assert!(listener.accept().is_err());
+        let named = post("chan");
+        assert_eq!(named["delivered"], true, "{named}");
+        assert_eq!(socket_from(&listener).as_deref(), Some("bridge"));
+        let guard = state.prompt_queues.lock().unwrap();
+        let pin = guard.in_flight["cs-felicity"]
+            .registration
+            .as_ref()
+            .unwrap();
+        assert_eq!(pin.persona(), "felicity");
     }
 
     #[test]
@@ -14005,12 +16049,19 @@ default_target = "connector:parity:get_thing"
 
     #[test]
     fn wire_send_leaves_guarded_direct_and_group_receipts_pending_without_transport() {
+        for backend in [fl_store::BackendKind::Redb, fl_store::BackendKind::Ferro] {
+            assert_guarded_wire_send(backend);
+        }
+    }
+
+    fn assert_guarded_wire_send(backend: fl_store::BackendKind) {
         use fl_core::agent::{AgentRole, RegisterAgentArgs};
         use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireQueueGuardArm};
         use fl_core::store::{AgentRegistry, MessageStore};
 
         let tmp = TempDir::new().unwrap();
-        let state = test_hub_state(&tmp);
+        let mut state = test_hub_state(&tmp);
+        state.store_backend = Some(backend);
         let socket = tmp.path().join("guarded-wire.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let _socket_fixture = fl_wire::test_isolation::register_unix_socket(&socket).unwrap();
@@ -14031,9 +16082,16 @@ default_target = "connector:parity:get_thing"
                 by: "owner".into(),
             })
             .unwrap();
-        for to in ["recipient", "@all"] {
+        // Direct mail has a separate claim. Hub reserves the first local group
+        // attempt in the initial receipt, before a peer can see the envelope.
+        for (to, reserved) in [("recipient", 0), ("@all", 1)] {
             crate::api::BEFORE_WIRE_DELIVERY_PUSH.with(|hook| {
-                hook.replace(Some(Box::new(|state, receipt| {
+                hook.replace(Some(Box::new(move |state, receipt| {
+                    assert_eq!(
+                        (receipt.status, receipt.attempts),
+                        (DeliveryStatus::Pending, reserved),
+                        "{backend:?} {to} before transport"
+                    );
                     assert_eq!(
                         state
                             .open_store()
@@ -14069,11 +16127,16 @@ default_target = "connector:parity:get_thing"
                     .as_slice(),
                 std::slice::from_ref(&receipt)
             );
-            assert_eq!(
-                (receipt.status, receipt.attempts),
-                (DeliveryStatus::Pending, 0)
-            );
+            // The guard must leave the original journal row as the only event.
+            let journal = store
+                .wire_receipts_after(0)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, row)| row.message_id == receipt.message_id)
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>();
             assert!(store.wire_queue_guarded(&receipt).unwrap());
+            assert_eq!(journal, [receipt], "{backend:?} {to}");
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock

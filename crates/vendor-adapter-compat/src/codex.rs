@@ -19,6 +19,37 @@ use fl_core::vendor_adapter::{
     VendorRuntimeFacts, VendorUpdateStatus,
 };
 
+/// Interrupt only the caller's verified external thread, without queue or terminal fallback.
+pub fn interrupt_external_turn(
+    home: Option<&Path>,
+    thread_id: &str,
+) -> fl_core::TurnDeliveryOutcome {
+    interrupt_external_turn_with_admission(home, thread_id, &|submit| {
+        submit();
+        Ok(())
+    })
+}
+
+type InterruptWrite<'a> = Box<dyn FnOnce() + 'a>;
+
+/// Run the bounded write under the caller's admission fence after initialization.
+pub fn interrupt_external_turn_with_admission(
+    home: Option<&Path>,
+    thread_id: &str,
+    admit: &dyn Fn(InterruptWrite<'_>) -> Result<(), String>,
+) -> fl_core::TurnDeliveryOutcome {
+    match resolve_hosted_control_socket(None, home) {
+        Ok(socket) => ferrohost_adapter_codex::interrupt_codex_turn_with_admission(
+            &socket,
+            thread_id,
+            None,
+            CODEX_RPC_TIMEOUT,
+            admit,
+        ),
+        Err(reason) => fl_core::TurnDeliveryOutcome::Rejected { reason },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CodexHostAdapter {
     rpc_timeout: Duration,

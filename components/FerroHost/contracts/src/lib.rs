@@ -72,7 +72,8 @@ pub use session::{
     TurnDeliveryOutcome,
 };
 pub use terminal_prompt::{
-    HeadlessWireDialect, TerminalPromptFallback, TerminalPromptHeadlessOutput, TerminalPromptMode,
-    TerminalPromptPlan, TerminalPromptRoute, TerminalPromptSubmission,
+    HeadlessWireDialect, TerminalPromptBindings, TerminalPromptFallback,
+    TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptPlan, TerminalPromptRoute,
+    TerminalPromptSubmission,
 };
 pub use transcript_path::validate_project_jsonl_transcript;

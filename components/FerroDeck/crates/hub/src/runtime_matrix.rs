@@ -308,17 +308,23 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// The adapter id discovery gives a session of the CLI runtime `cli`.
+fn session_adapter(cli: &str) -> &str {
+    if cli == "agy" { "antigravity" } else { cli }
+}
+
 fn probe_cli(name: &str, inputs: &ProbeInputs, timeout: Duration) -> CliRuntimeStatus {
     let started = Instant::now();
+    let adapter = session_adapter(name);
     let active_routes = inputs
         .sessions
         .iter()
-        .filter(|s| s.adapter == name && s.source == "route")
+        .filter(|s| s.adapter == adapter && s.source == "route")
         .count();
     let live_sessions = inputs
         .sessions
         .iter()
-        .filter(|s| s.adapter == name && matches!(s.status.as_str(), "active" | "running"))
+        .filter(|s| s.adapter == adapter && matches!(s.status.as_str(), "active" | "running"))
         .count();
     let mut status = CliRuntimeStatus {
         name: name.to_string(),
@@ -1126,6 +1132,9 @@ mod tests {
             session("claude", "attempt", "running"),
             session("claude", "attempt", "succeeded"),
             session("codex", "route", "active"),
+            session("antigravity", "route", "active"),
+            session("antigravity", "attempt", "running"),
+            session("antigravity", "attempt", "succeeded"),
         ];
         let claude = probe_cli("claude", &inp, Duration::from_secs(2));
         assert!(claude.installed);
@@ -1136,6 +1145,9 @@ mod tests {
         assert!(!codex.installed);
         assert!(codex.error.as_deref().unwrap().contains("not found"));
         assert_eq!((codex.active_routes, codex.live_sessions), (1, 1));
+        let agy = probe_cli("agy", &inp, Duration::from_secs(2));
+        assert_eq!(agy.name, "agy");
+        assert_eq!((agy.active_routes, agy.live_sessions), (1, 2));
     }
 
     #[test]

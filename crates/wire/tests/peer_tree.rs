@@ -128,6 +128,7 @@ fn tree_receipts_arriving_after_the_message_relay_and_dispatch_once() {
             deadline_at: None,
         };
         let publish = PeerFrame::Publish {
+            group_offer: false,
             message: message.clone(),
             receipts: vec![],
             direct_delivery_proof: None,
@@ -167,6 +168,7 @@ fn tree_receipts_arriving_after_the_message_relay_and_dispatch_once() {
                 direct_delivery_proofs: Some(vec![]),
             },
             502 => PeerFrame::Publish {
+                group_offer: false,
                 message: message.clone(),
                 receipts: vec![receipt.clone()],
                 direct_delivery_proof: None,

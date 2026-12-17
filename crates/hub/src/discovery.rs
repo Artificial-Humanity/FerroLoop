@@ -369,6 +369,12 @@ pub(crate) mod cost_counters {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Exercise two-file cleanup without changing the process home.
+    pub(crate) static TEST_LEGACY_ROUTES: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The launcher-selected route file and the home used for native session discovery.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RouteFiles<'a> {
@@ -412,6 +418,21 @@ impl<'a> RouteFiles<'a> {
         RouteTable::load(Some(&self.primary()))
     }
 
+    /// Take the persona fence first. Keep the returned writer locks through
+    /// submission only, so a rebind cannot commit after validation but before write.
+    pub(crate) fn locked_snapshot(self) -> std::io::Result<(RouteTable, Vec<std::fs::File>)> {
+        let primary = self.primary();
+        let fallback = self.durable_fallback(&primary);
+        let paths = std::iter::once(&primary)
+            .chain(fallback.as_ref())
+            .collect::<BTreeSet<_>>();
+        let locks = paths
+            .into_iter()
+            .map(|path| RouteTable::lock_registration_file(path))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok((RouteTable::load_for_write(Some(&primary))?, locks))
+    }
+
     /// Include the legacy file for default-path teardown, even when the primary exists.
     pub(crate) fn cleanup_paths(self) -> impl Iterator<Item = PathBuf> {
         let primary = self.primary();
@@ -420,6 +441,8 @@ impl<'a> RouteFiles<'a> {
         .then(fl_wire::identity::legacy_routes_path)
         .flatten()
         .filter(|path| path != &primary);
+        #[cfg(test)]
+        let legacy = TEST_LEGACY_ROUTES.with_borrow(Clone::clone).or(legacy);
         std::iter::once(primary).chain(legacy)
     }
 }
@@ -595,7 +618,8 @@ pub(crate) fn invalidate_route_discovery_cache() {
 }
 
 /// Scan the host like [`scan_route_table`] and save what the scan learned to the route table
-/// file, so the next lookup finds it without a scan. Returns the scanned table.
+/// file, so the next lookup finds it without a scan. Return the effective table,
+/// including registrations that won the merge while discovery was running.
 ///
 /// The file is shared with the live `fl wire daemon`, which saves its whole table by writing a
 /// private temp file and renaming it over the target ([`RouteTable::save`]); the CLI fallback
@@ -610,8 +634,7 @@ pub(crate) fn scan_and_save_route_table(files: RouteFiles<'_>) -> RouteTable {
     let saved = files.load();
     let mut scanned = saved.clone();
     discover_routes_into(&mut scanned, files.home_override);
-    save_route_scan(files, &saved, &scanned, started);
-    scanned
+    save_route_scan(files, &saved, &scanned, started)
 }
 
 /// Scan the host's vendor session files into `routes` (one [`RouteTable::discover_routes`]).
@@ -630,32 +653,41 @@ pub(crate) fn save_route_scan(
     base: &RouteTable,
     scanned: &RouteTable,
     started: Instant,
-) {
-    if scanned.same_routes(base) {
-        // The file already held what the scan found.
+) -> RouteTable {
+    if scanned.entries.len() == base.entries.len()
+        && scanned.entries.iter().all(|(key, entry)| {
+            base.entries
+                .get(key)
+                .is_some_and(|old| old.same_registration_identity(entry))
+        })
+    {
+        // Even an unchanged scan can race a new registration. Do not rewrite
+        // timestamps, but never return the snapshot from before the scan.
         note_route_file_scan(files, started);
-        return;
+        return files.load();
     }
     let path = files.primary();
     let saved = with_route_file_lock(|| {
         let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
-            return false;
+            return None;
         };
         let mut live = match RouteTable::load_for_write(Some(&path)) {
             Ok(table) => table,
             Err(error) => {
                 eprintln!("hub: cannot update route discovery: {error}");
-                return false;
+                return None;
             }
         };
         merge_route_scan(&mut live, base, scanned);
-        live.save(Some(&path)).is_ok()
+        live.save(Some(&path)).ok().map(|()| live)
     });
-    if saved {
+    if saved.is_some() {
         note_route_file_scan(files, started);
     }
     // The hub wrote the route table: the shared scan must not hide it.
     invalidate_route_discovery_cache();
+    // An unpublished candidate is not a registration.
+    saved.unwrap_or_default()
 }
 
 /// When the hub last scanned the host and the route table file then held the scan, per file
@@ -696,6 +728,14 @@ pub(crate) fn saved_routes_fresh(files: RouteFiles<'_>, now: Instant) -> bool {
 pub(crate) fn merge_route_scan(live: &mut RouteTable, base: &RouteTable, scanned: &RouteTable) {
     let mut learned = scanned.clone();
     learned.entries.retain(|key, entry| {
+        if let Some(current) = live.entries.get(key)
+            && !base
+                .entries
+                .get(key)
+                .is_some_and(|prior| prior.same_registration_identity(current))
+        {
+            return false;
+        }
         let unchanged = base
             .entries
             .get(key)
@@ -703,6 +743,39 @@ pub(crate) fn merge_route_scan(live: &mut RouteTable, base: &RouteTable, scanned
         !unchanged || live.entries.contains_key(key)
     });
     live.merge_dispatch_result(base, learned);
+    // A timestamp tie can hide PID reuse or a newly resolved Antigravity
+    // executable. Apply only those observations to the original registration,
+    // never to a replacement published while the scan was running.
+    for (key, entry) in &mut live.entries {
+        let Some(found) = scanned.entries.get(key) else {
+            continue;
+        };
+        if entry.same_registration_identity(found)
+            || !base
+                .entries
+                .get(key)
+                .is_some_and(|old| old.same_registration_identity(entry))
+        {
+            continue;
+        }
+        let mut enriched = entry.clone();
+        if found.pid_start_time.is_some() {
+            enriched.pid_start_time = found.pid_start_time;
+        }
+        if let (
+            VendorRoute::Agy { agentapi_exe, .. },
+            VendorRoute::Agy {
+                agentapi_exe: exe, ..
+            },
+        ) = (&mut enriched.route, &found.route)
+            && agentapi_exe.is_none()
+        {
+            agentapi_exe.clone_from(exe);
+        }
+        if enriched.same_registration_identity(found) {
+            *entry = enriched;
+        }
+    }
 }
 
 /// Serializes every hub writer of the route table file: [`save_route_scan`] and the teardown's
@@ -909,9 +982,16 @@ pub(crate) fn saved_reset_targets(
     snap: &DiscoveryStoreSnapshot,
     files: RouteFiles<'_>,
 ) -> Vec<(String, String, VendorRoute)> {
-    let routes = files.load();
-    let file_decommissioned =
-        fl_wire::identity::load_decommissioned_session_ids(files.home_override);
+    saved_route_winners(snap, files.home_override, files.load())
+}
+
+/// Select owners from the same snapshot a caller uses to inspect duplicate claims.
+pub(crate) fn saved_route_winners(
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+    routes: RouteTable,
+) -> Vec<(String, String, VendorRoute)> {
+    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home_override);
     let mut ordered: Vec<_> = routes.entries.into_iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
@@ -982,7 +1062,7 @@ pub(crate) fn discover_sessions_impl(
         snap,
         files.home_override,
         with_model_info,
-        discovered_route_table(files),
+        &discovered_route_table(files),
         None,
     )
 }
@@ -1001,7 +1081,7 @@ fn route_was_decommissioned(banned: &BTreeSet<String>, route: &VendorRoute) -> b
 }
 
 /// The canonical ID used both for fast resolution and complete discovery.
-fn route_session_id(persona: &str, route: &VendorRoute) -> String {
+pub(crate) fn route_session_id(persona: &str, route: &VendorRoute) -> String {
     match route {
         VendorRoute::Claude {
             pid, session_id, ..
@@ -1036,7 +1116,16 @@ pub(crate) fn lookup_one_route_session(
     files: RouteFiles<'_>,
     requested: &str,
 ) -> Option<DiscoveredSessionSummary> {
-    let routes = discovered_route_table(files);
+    lookup_one_route_session_in(snap, files, requested, &discovered_route_table(files))
+}
+
+/// Keep the registration and summary from a single discovery snapshot.
+pub(crate) fn lookup_one_route_session_in(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    requested: &str,
+    routes: &RouteTable,
+) -> Option<DiscoveredSessionSummary> {
     let mut ordered: Vec<_> = routes.entries.iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
@@ -1049,24 +1138,34 @@ pub(crate) fn lookup_one_route_session(
     });
     let mut seen = BTreeSet::new();
     let requested = requested.trim();
-    let persona = ordered.into_iter().find_map(|(persona, entry)| {
-        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
-            return None;
-        }
-        let id = route_session_id(persona, &entry.route);
-        (seen.insert(id.clone()) && (id == requested || persona == requested))
-            .then(|| persona.clone())
-    })?;
-    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(&persona))
+    let mut named = None;
+    let persona = ordered
+        .into_iter()
+        .find_map(|(persona, entry)| {
+            if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+                return None;
+            }
+            let id = route_session_id(persona, &entry.route);
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            // A later native ID outranks a persona with the same spelling.
+            if persona == requested {
+                named = Some(persona);
+            }
+            (id == requested).then_some(persona)
+        })
+        .or(named)?;
+    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(persona))
         .into_iter()
         .next()
 }
 
-fn discover_sessions_from_routes(
+pub(crate) fn discover_sessions_from_routes(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
     with_model_info: bool,
-    routes: RouteTable,
+    routes: &RouteTable,
     only_persona: Option<&str>,
 ) -> Vec<DiscoveredSessionSummary> {
     let mut out = Vec::new();
@@ -2807,7 +2906,12 @@ pub(crate) fn context_usage_from_sessions(
     }
     let mut tpath_opt = sessions
         .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+        .find(|s| s.id == trimmed)
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|s| s.persona.as_deref() == Some(trimmed))
+        })
         .and_then(|s| s.transcript_path.clone());
 
     if tpath_opt.is_none() {
@@ -3061,8 +3165,9 @@ pub(crate) fn observe_transcript_from_sessions(
         return TranscriptObservation::NoSource;
     }
     let mut observed_source = false;
+    let exact = sessions.iter().any(|s| s.id == trimmed);
     for s in sessions {
-        if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+        if (s.id == trimmed || (!exact && s.persona.as_deref() == Some(trimmed)))
             && let Some(ref tpath) = s.transcript_path
         {
             // Discovery supplies a path only after finding a file. If it disappears,
@@ -12864,7 +12969,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            routes,
+            &routes,
             None,
         );
         let find = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
@@ -12974,7 +13079,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home),
             true,
-            routes,
+            &routes,
             None,
         );
         let grok = sessions
@@ -13078,7 +13183,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            routes,
+            &routes,
             None,
         );
         let find = |id: &str| {
@@ -13156,7 +13261,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            untimestamped_only_routes,
+            &untimestamped_only_routes,
             None,
         );
         let idle = untimestamped_sessions

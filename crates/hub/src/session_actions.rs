@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 pub use ferrohost_claude_terminal::{effort_command, model_command};
 pub use ferrohost_grok_terminal::context_window_command;
+use fl_core::TurnDeliveryOutcome;
 use fl_wire::dispatcher::{plan_interrupt, run_interrupt};
-use fl_wire::identity::VendorRoute;
+use fl_wire::identity::{RouteEntry, VendorRoute};
 
 use crate::discovery::DiscoveredSessionSummary;
 use crate::lifecycle::LifecycleEnv;
@@ -16,6 +17,12 @@ use crate::lifecycle::LifecycleEnv;
 pub const MAX_MODEL_CHARS: usize = 128;
 /// `method` reported when the interrupt was planned but real dispatch is switched off.
 pub const METHOD_NOOP_TEST: &str = "noop-test";
+/// Native Stop passes just the bounded write to admission, after initialization.
+pub type CodexInterrupt = fn(
+    Option<&std::path::Path>,
+    &str,
+    &dyn Fn(Box<dyn FnOnce() + '_>) -> Result<(), String>,
+) -> TurnDeliveryOutcome;
 /// `method` reported when the model was recorded and the vendor CLI was sent `/model <id>`.
 pub const METHOD_OPERATOR_PROMPT: &str = "operator-prompt";
 /// `method` reported when the model was recorded but nothing reached a CLI.
@@ -27,6 +34,547 @@ pub const METHOD_STORED: &str = "stored";
 
 /// A live (model, thinking level) pair as discovery reported it for a session.
 type LivePair = (Option<String>, Option<String>);
+
+/// Model ownership needs only identity, whether it came from a poll or saved routes.
+struct ModelRoute<'a> {
+    id: &'a str,
+    vendor: &'a str,
+    persona: Option<&'a str>,
+}
+
+/// A native ID and a hosted persona with the same spelling can own different choices.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ModelOverrideKey {
+    Id(String),
+    Hosted(String),
+    /// The public string setter can run before discovery knows which kind of key it got.
+    Unqualified(String),
+}
+
+impl ModelOverrideKey {
+    pub(crate) fn hosted(vendor: &str, persona: &str) -> Self {
+        let vendor = fl_wire::identity::canonical_vendor_id(vendor).to_ascii_lowercase();
+        Self::Hosted(format!("{vendor}:{}", persona.to_ascii_lowercase()))
+    }
+
+    fn qualified(key: &str) -> Option<Self> {
+        let (vendor, persona) = key.split_once(':')?;
+        Some(Self::hosted(vendor, persona))
+    }
+
+    /// Bind a public choice once. An exact ID must never become a persona fallback
+    /// when the session later disappears from discovery.
+    fn resolve(&self, sessions: &[ModelRoute<'_>]) -> Option<Self> {
+        let Self::Unqualified(key) = self else {
+            return None;
+        };
+        if sessions.iter().any(|s| s.id == *key) {
+            return Some(Self::Id(key.clone()));
+        }
+        let mut matches = sessions.iter().filter(|s| {
+            s.persona
+                .is_some_and(|name| name.to_ascii_lowercase() == *key)
+        });
+        let session = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        // A persona names the vendor slot even before it has a native ID or
+        // an in-memory choice. A webhook has no vendor identity to bind.
+        Some(if session.vendor == "webhook" {
+            Self::Id(session.id.to_owned())
+        } else {
+            Self::hosted(session.vendor, key)
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PublishedModel {
+    order: u64,
+    choice: ModelOverride,
+    // Public choices can also apply to live sessions without a hosted record.
+    from_record: bool,
+    // Keep the other end of a discovered ID/slot binding on either choice.
+    // An exact choice can be the only one in memory after a Hub restart.
+    alias: Option<ModelOverrideKey>,
+}
+
+/// Persisted settings have one slot per vendor and persona, independent of discovery.
+/// An exact public choice can predate the first sighting of its route. Compare the
+/// original publication order when discovery finally connects the two keys.
+#[derive(Debug, Default)]
+pub(crate) struct ModelOverrides {
+    order: u64,
+    choices: BTreeMap<ModelOverrideKey, PublishedModel>,
+    // The last publication visible to each public clear awaiting discovery.
+    pending_clears: BTreeMap<String, u64>,
+    // The workspace guard serializes remodels. A poll must not consume a
+    // clear while teardown has the affected choices out for possible rollback.
+    remodel_pending: bool,
+}
+
+impl ModelOverrides {
+    fn publish(
+        &mut self,
+        key: ModelOverrideKey,
+        choice: ModelOverride,
+        alias: Option<ModelOverrideKey>,
+    ) {
+        self.order += 1;
+        let from_record = matches!(key, ModelOverrideKey::Hosted(_));
+        let alias = alias.or_else(|| self.choices.get(&key)?.alias.clone());
+        self.choices.insert(
+            key,
+            PublishedModel {
+                order: self.order,
+                choice,
+                from_record,
+                alias,
+            },
+        );
+    }
+
+    pub(crate) fn set(&mut self, key: &str, choice: ModelOverride) {
+        let id = ModelOverrideKey::Id(key.to_owned());
+        let target = if self.choices.contains_key(&id) {
+            id
+        } else {
+            ModelOverrideKey::Unqualified(key.to_owned())
+        };
+        self.publish(target, choice, None);
+    }
+
+    pub(crate) fn set_native(&mut self, id: &str, choice: ModelOverride) {
+        self.publish(ModelOverrideKey::Id(id.to_owned()), choice, None);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.choices.is_empty()
+    }
+
+    pub(crate) fn request_clear(&mut self, key: &str) {
+        if !self.is_empty() || self.remodel_pending {
+            self.pending_clears.insert(key.to_owned(), self.order);
+        }
+    }
+
+    pub(crate) fn has_pending_clears(&self) -> bool {
+        !self.pending_clears.is_empty()
+    }
+
+    fn remove_through(&mut self, key: ModelOverrideKey, through: u64) {
+        if self
+            .choices
+            .get(&key)
+            .is_some_and(|entry| entry.order <= through)
+        {
+            self.choices.remove(&key);
+        }
+    }
+
+    fn remove_native(&mut self, id: &str, through: u64) {
+        self.remove_through(ModelOverrideKey::Id(id.to_owned()), through);
+        self.remove_through(ModelOverrideKey::Unqualified(id.to_owned()), through);
+    }
+
+    pub(crate) fn replace_hosted(
+        &mut self,
+        vendor: &str,
+        persona: &str,
+        native: Option<&str>,
+        choice: Option<ModelOverride>,
+    ) {
+        let key = ModelOverrideKey::hosted(vendor, persona);
+        let native = native
+            .or_else(|| self.native_alias(&key))
+            .map(str::to_owned);
+        self.choices.remove(&key);
+        if let Some(id) = &native {
+            self.remove_native(id, self.order);
+        }
+        self.choices
+            .remove(&ModelOverrideKey::Unqualified(persona.to_ascii_lowercase()));
+        self.choices.remove(&ModelOverrideKey::Unqualified(format!(
+            "{vendor}:{persona}"
+        )));
+        if let Some(choice) = choice {
+            self.publish(key, choice, native.map(ModelOverrideKey::Id));
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, sessions: &[DiscoveredSessionSummary]) {
+        self.resolve_routes(&[], sessions);
+    }
+
+    pub(crate) fn resolve_saved(&mut self, targets: &[(String, String, VendorRoute)]) {
+        self.resolve_routes(targets, &[]);
+    }
+
+    fn resolve_routes(
+        &mut self,
+        targets: &[(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
+    ) {
+        if self.choices.is_empty() && !self.has_pending_clears() {
+            return;
+        }
+        // A saved claim wins for its ID and persona independently. A passive
+        // session with a different ID can still own an exact choice without
+        // rebinding the saved persona to that ID.
+        let saved = targets.iter().map(|(id, name, route)| ModelRoute {
+            id,
+            vendor: route.canonical_vendor(),
+            persona: Some(name),
+        });
+        let discovered = sessions
+            .iter()
+            .filter(|s| !targets.iter().any(|(id, _, _)| s.id == *id))
+            .map(|s| ModelRoute {
+                id: &s.id,
+                vendor: &s.adapter,
+                persona: s.persona.as_deref().filter(|persona| {
+                    !targets
+                        .iter()
+                        .any(|(_, name, _)| persona.eq_ignore_ascii_case(name))
+                }),
+            });
+        self.bind(saved.chain(discovered));
+    }
+
+    /// Only the selected slot's route can name a native override. Queue aliases
+    /// include the bare persona, which may itself be another route's exact ID.
+    pub(crate) fn resolve_hosted<'a>(
+        &mut self,
+        vendor: &str,
+        persona: &str,
+        targets: &'a [(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
+    ) -> Option<&'a str> {
+        self.resolve_routes(targets, sessions);
+        let mut matches = targets.iter().filter_map(|(id, name, route)| {
+            (name.eq_ignore_ascii_case(persona)
+                && (route.canonical_vendor().eq_ignore_ascii_case(vendor)
+                    || matches!(route, VendorRoute::Webhook { .. })))
+            .then_some(id.as_str())
+        });
+        let id = matches.next()?;
+        matches.next().is_none().then_some(id)
+    }
+
+    fn bind<'a>(&mut self, sessions: impl Iterator<Item = ModelRoute<'a>>) {
+        let sessions: Vec<_> = sessions.collect();
+        let resolved: Vec<_> = self
+            .choices
+            .keys()
+            .filter_map(|key| key.resolve(&sessions).map(|typed| (key.clone(), typed)))
+            .collect();
+        for (key, typed) in resolved {
+            if let Some(choice) = self.choices.remove(&key) {
+                self.insert_if_newer(typed, choice);
+            }
+        }
+        // Preserve a missing route, but invalidate both directions on rebind,
+        // even when the new owner has no choice of its own.
+        let mut observed = BTreeMap::new();
+        for session in &sessions {
+            let id = ModelOverrideKey::Id(session.id.to_owned());
+            let hosted = session
+                .persona
+                .map(|name| ModelOverrideKey::hosted(session.vendor, name));
+            if let Some(slot) = &hosted {
+                observed.insert(slot.clone(), Some(id.clone()));
+            }
+            observed.insert(id, hosted);
+        }
+        for (key, entry) in &mut self.choices {
+            if let Some(alias) = observed.get(key) {
+                entry.alias = alias.clone();
+            } else if entry
+                .alias
+                .as_ref()
+                .is_some_and(|other| observed.contains_key(other))
+            {
+                entry.alias = None;
+            }
+        }
+        if !self.remodel_pending {
+            for (key, through) in std::mem::take(&mut self.pending_clears) {
+                self.clear_bound(&key, &sessions, through);
+            }
+        }
+    }
+
+    fn by_persona(&self, name: &str) -> Option<&ModelOverrideKey> {
+        // After restart only the native choice may remember this slot. Count
+        // both ends of the same binding once, but never guess between vendors.
+        let mut matches = self
+            .choices
+            .iter()
+            .flat_map(|(key, entry)| std::iter::once(key).chain(entry.alias.as_ref()))
+            .filter(|key| {
+                matches!(key, ModelOverrideKey::Hosted(id)
+                    if id.split_once(':').is_some_and(|(_, persona)| persona == name))
+            });
+        let key = matches.next()?;
+        matches.all(|other| other == key).then_some(key)
+    }
+
+    fn alias(&self, key: &ModelOverrideKey) -> Option<&ModelOverrideKey> {
+        let mut matches = self
+            .choices
+            .iter()
+            .filter_map(|(other, entry)| (entry.alias.as_ref() == Some(key)).then_some(other));
+        let alias = matches
+            .next()
+            .or_else(|| self.choices.get(key)?.alias.as_ref())?;
+        matches.next().is_none().then_some(alias)
+    }
+
+    fn by_native(&self, id: &str) -> Option<&ModelOverrideKey> {
+        self.alias(&ModelOverrideKey::Id(id.to_owned()))
+    }
+
+    // A remembered ID is usable only if it still points back to this slot alone.
+    fn native_alias(&self, key: &ModelOverrideKey) -> Option<&str> {
+        let ModelOverrideKey::Id(id) = self.alias(key)? else {
+            return None;
+        };
+        (self.by_native(id) == Some(key)).then_some(id.as_str())
+    }
+
+    fn route_slot(&self, vendor: &str, persona: &str) -> Option<ModelOverrideKey> {
+        // Webhooks carry no vendor identity. Keep the unique persona fallback.
+        let key = if vendor == "webhook" {
+            self.by_persona(&persona.to_ascii_lowercase())?.clone()
+        } else {
+            ModelOverrideKey::hosted(vendor, persona)
+        };
+        self.choices.contains_key(&key).then_some(key)
+    }
+
+    // A temporarily missing route can still have an exact choice made since
+    // the last hosted write. Only use the alias already bound by discovery.
+    fn hosted_choice(&self, key: &ModelOverrideKey) -> Option<&PublishedModel> {
+        let hosted = self.choices.get(key);
+        let native = self
+            .native_alias(key)
+            .and_then(|id| self.choices.get(&ModelOverrideKey::Id(id.to_owned())));
+        hosted
+            .into_iter()
+            .chain(native)
+            .max_by_key(|entry| entry.order)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&ModelOverride> {
+        self.choices
+            .get(&ModelOverrideKey::Id(key.to_owned()))
+            .or_else(|| {
+                self.choices
+                    .get(&ModelOverrideKey::Unqualified(key.to_owned()))
+            })
+            .or_else(|| self.hosted_choice(self.by_native(key)?))
+            .or_else(|| self.hosted_choice(&ModelOverrideKey::qualified(key)?))
+            .or_else(|| self.hosted_choice(self.by_persona(&key.to_ascii_lowercase())?))
+            .map(|entry| &entry.choice)
+    }
+
+    pub(crate) fn take_hosted(
+        &mut self,
+        vendor: &str,
+        persona: &str,
+        targets: &[(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
+    ) -> Vec<(ModelOverrideKey, PublishedModel)> {
+        let hosted = ModelOverrideKey::hosted(vendor, persona);
+        let native = self
+            .resolve_hosted(vendor, persona, targets, sessions)
+            .or_else(|| {
+                // Fall back only on route loss, never on ambiguous current claims.
+                self.native_alias(&hosted)
+                    .filter(|id| !targets.iter().any(|(native, _, _)| native == id))
+            });
+        let mut keys = vec![
+            hosted,
+            ModelOverrideKey::Unqualified(persona.to_ascii_lowercase()),
+            ModelOverrideKey::Unqualified(format!("{vendor}:{persona}")),
+        ];
+        if let Some(id) = native {
+            keys.push(ModelOverrideKey::Id(id.to_owned()));
+        }
+        keys.into_iter()
+            .filter_map(|k| self.choices.remove_entry(&k))
+            .collect()
+    }
+
+    // Supervisor handback emits only the allocated thread, never the ordinary
+    // teardown's persona and queue aliases. A replacement route must survive.
+    pub(crate) fn take_supervisor_thread(
+        &mut self,
+        target: &crate::lifecycle::SessionTarget,
+        thread: &str,
+        targets: &[(String, String, VendorRoute)],
+        sessions: &[DiscoveredSessionSummary],
+    ) -> Vec<(ModelOverrideKey, PublishedModel)> {
+        let Some(record) = target
+            .hosted
+            .as_ref()
+            .filter(|r| r.supervisor_transfer && r.vendor_session_id.as_deref() == Some(thread))
+        else {
+            return Vec::new();
+        };
+        self.resolve_routes(targets, sessions);
+        let hosted = ModelOverrideKey::hosted(&record.vendor, &record.persona);
+        let mut keys = vec![
+            ModelOverrideKey::Id(thread.to_owned()),
+            ModelOverrideKey::Unqualified(thread.to_owned()),
+        ];
+        if self.native_alias(&hosted) == Some(thread) {
+            keys.push(hosted);
+        }
+        keys.into_iter()
+            .filter_map(|k| self.choices.remove_entry(&k))
+            .collect()
+    }
+
+    fn clear_bound(&mut self, key: &str, targets: &[ModelRoute<'_>], through: u64) {
+        if let Some(route) = targets.iter().find(|route| route.id == key) {
+            self.clear_route_through(route.vendor, route.persona, key, through);
+            return;
+        }
+        // An exact native ID wins even when another persona has this spelling.
+        let id = ModelOverrideKey::Id(key.to_owned());
+        let mut owner = self.by_native(key).cloned();
+        if owner.is_none() && !self.choices.contains_key(&id) {
+            // A webhook persona binds directly to its native ID, without a hosted slot.
+            let mut named = targets.iter().filter(|route| {
+                route
+                    .persona
+                    .is_some_and(|name| name.eq_ignore_ascii_case(key))
+            });
+            if let (Some(route), None) = (named.next(), named.next()) {
+                self.clear_route_through(route.vendor, route.persona, route.id, through);
+                return;
+            }
+            owner = ModelOverrideKey::qualified(key)
+                .filter(|key| self.hosted_choice(key).is_some())
+                .or_else(|| self.by_persona(&key.to_ascii_lowercase()).cloned());
+        }
+        self.remove_native(key, through);
+        if let Some(hosted) = owner {
+            if let Some(native) = self.native_alias(&hosted).map(str::to_owned) {
+                self.remove_native(&native, through);
+            }
+            self.remove_through(hosted, through);
+        }
+    }
+
+    pub(crate) fn clear_route(&mut self, vendor: &str, persona: &str, id: &str) {
+        self.clear_route_through(vendor, Some(persona), id, self.order);
+    }
+
+    fn clear_route_through(&mut self, vendor: &str, persona: Option<&str>, id: &str, through: u64) {
+        self.remove_native(id, through);
+        if let Some(key) = persona.and_then(|name| self.route_slot(vendor, name)) {
+            self.remove_through(key, through);
+        }
+    }
+
+    fn insert_if_newer(&mut self, key: ModelOverrideKey, choice: PublishedModel) {
+        if self
+            .choices
+            .get(&key)
+            .is_none_or(|old| old.order < choice.order)
+        {
+            self.choices.insert(key, choice);
+        }
+    }
+
+    pub(crate) fn take_for_remodel(
+        &mut self,
+        target: &crate::lifecycle::SessionTarget,
+        cleanup: &crate::lifecycle::TeardownQueueCleanup<'_>,
+        targets: &[(String, String, VendorRoute)],
+    ) -> Vec<(ModelOverrideKey, PublishedModel)> {
+        use crate::lifecycle::TeardownQueueCleanup;
+        let choices = match *cleanup {
+            TeardownQueueCleanup::Started { vendor, persona } => {
+                self.take_hosted(vendor, persona, targets, &[])
+            }
+            TeardownQueueCleanup::Key(key) => {
+                self.take_supervisor_thread(target, key, targets, &[])
+            }
+        };
+        self.remodel_pending |= !choices.is_empty();
+        choices
+    }
+
+    pub(crate) fn finish_remodel(
+        &mut self,
+        choices: Vec<(ModelOverrideKey, PublishedModel)>,
+        restored: bool,
+        targets: &[(String, String, VendorRoute)],
+    ) {
+        if choices.is_empty() {
+            return;
+        }
+        self.remodel_pending = false;
+        if restored {
+            for (key, choice) in choices {
+                self.insert_if_newer(key, choice);
+            }
+        }
+        if self.has_pending_clears() {
+            // Resolve against the original owners before exposing a restored
+            // choice. The cutoff protects any publication after the clear.
+            self.resolve_saved(targets);
+        }
+    }
+
+    /// The same selector drives both the session list and the window check.
+    fn keys_for(
+        &mut self,
+        session: &DiscoveredSessionSummary,
+        allow_hosted: bool,
+    ) -> (Option<ModelOverrideKey>, Option<ModelOverrideKey>) {
+        let id = ModelOverrideKey::Id(session.id.clone());
+        let hosted = session
+            .persona
+            .as_deref()
+            .and_then(|name| self.route_slot(&session.adapter, name))
+            .filter(|key| allow_hosted || !self.choices[key].from_record);
+        if let Some(key) = &hosted
+            && let Some(native) = self.choices.get(&id)
+            && native.order < self.choices[key].order
+        {
+            self.choices.remove(&id);
+        }
+        (self.choices.contains_key(&id).then_some(id), hosted)
+    }
+
+    pub(crate) fn model_for(
+        &mut self,
+        session: Option<&DiscoveredSessionSummary>,
+        record: Option<&crate::lifecycle::HostedSessionRecord>,
+    ) -> Option<String> {
+        let selected = if let Some(session) = session {
+            let (id, hosted) = self.keys_for(session, record.is_some());
+            self.choices.get(&id.or(hosted)?)?
+        } else {
+            let record = record?;
+            self.hosted_choice(&ModelOverrideKey::hosted(&record.vendor, &record.persona))?
+        };
+        Some(selected.choice.model.clone())
+    }
+
+    pub(crate) fn apply(&mut self, sessions: &mut [DiscoveredSessionSummary]) {
+        if self.choices.is_empty() {
+            return;
+        }
+        let keys = sessions.iter().map(|s| self.keys_for(s, true)).collect();
+        apply_model_overrides_by(sessions, &mut self.choices, keys, |entry| &mut entry.choice);
+    }
+}
 
 /// A model the operator chose for a session through `POST /api/v1/sessions/:id/model`.
 /// It lives in memory (see `HubState::set_session_model_override`) and is lost on hub restart.
@@ -106,8 +654,8 @@ pub fn validate_thinking_level(raw: &str) -> Result<String, String> {
 }
 
 /// Put each session's override over what discovery found, and drop an override the vendor has
-/// superseded. An override is keyed by a session id or by a lowercased persona (see
-/// `HubState::set_session_model_override`): a session matches on its id first and its persona
+/// superseded. An override is keyed by a session id or by a lowercased persona:
+/// a session matches on its id first and its persona
 /// second. A session with no override is untouched. An override without a thinking level keeps
 /// the discovered one.
 ///
@@ -140,41 +688,45 @@ pub fn apply_model_overrides(
     }
     // Match every session before any override is removed, so a removed id key does not make its
     // session fall through to a persona key.
-    let keys: Vec<Option<String>> = sessions
+    let keys: Vec<_> = sessions
         .iter()
         .map(|session| {
-            if overrides.contains_key(&session.id) {
-                Some(session.id.clone())
-            } else {
-                session
-                    .persona
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
-                    .filter(|persona| overrides.contains_key(persona))
-            }
+            let id = session.id.clone();
+            let persona = session.persona.as_ref().map(|s| s.to_ascii_lowercase());
+            (
+                overrides.contains_key(&id).then_some(id),
+                persona.filter(|key| overrides.contains_key(key)),
+            )
         })
         .collect();
+    apply_model_overrides_by(sessions, overrides, keys, |choice| choice);
+}
+
+/// Share the overlay and supersession rules with callers of the string-keyed API.
+fn apply_model_overrides_by<K: Ord + Clone, V>(
+    sessions: &mut [DiscoveredSessionSummary],
+    overrides: &mut BTreeMap<K, V>,
+    keys: Vec<(Option<K>, Option<K>)>,
+    choice_of: fn(&mut V) -> &mut ModelOverride,
+) {
     // A persona key is shadowed by the id key of every session that has both. When that id key
     // is dropped the persona key goes with it, unless another session in this call has no id
     // key of its own and so relies on the persona key. Decided before any removal, so the order
     // of the sessions does not matter.
-    let shadowed: Vec<Option<String>> = sessions
+    let shadowed: Vec<_> = keys
         .iter()
-        .zip(&keys)
-        .map(|(session, key)| {
-            let persona = session.persona.as_deref()?.to_ascii_lowercase();
-            let id_matched = key.as_deref() == Some(session.id.as_str());
-            let relied_on = keys.iter().zip(sessions.iter()).any(|(other_key, other)| {
-                other.id != session.id
-                    && other_key.as_deref() == Some(persona.as_str())
-                    && other_key.as_deref() != Some(other.id.as_str())
+        .map(|(id, persona)| {
+            let id = id.as_ref()?;
+            let persona = persona.as_ref()?;
+            let relied_on = keys.iter().any(|(other_id, other_persona)| {
+                other_id.is_none() && other_persona.as_ref() == Some(persona)
             });
-            (id_matched && persona != session.id && overrides.contains_key(&persona) && !relied_on)
-                .then_some(persona)
+            (id != persona && !relied_on).then(|| persona.clone())
         })
         .collect();
+    let keys = keys.into_iter().map(|(id, persona)| id.or(persona));
     // `Some(choice)` is an override still to overlay; `None` is one that was just removed.
-    let mut decided: BTreeMap<String, Option<(String, Option<String>)>> = BTreeMap::new();
+    let mut decided: BTreeMap<K, Option<(String, Option<String>)>> = BTreeMap::new();
     for ((session, key), shadowed) in sessions.iter_mut().zip(keys).zip(shadowed) {
         let Some(key) = key else { continue };
         // A default-model guess is no report from the vendor: treat it as no live model.
@@ -184,7 +736,7 @@ pub fn apply_model_overrides(
             .filter(|m| !m.trim().is_empty() && !session.model_is_default);
         if !decided.contains_key(&key)
             && let Some(live_model) = live_model
-            && let Some(over) = overrides.get_mut(&key)
+            && let Some(over) = overrides.get_mut(&key).map(choice_of)
         {
             let live: LivePair = (Some(live_model.to_string()), session.thinking_level.clone());
             let keep = match over.baseline.clone() {
@@ -215,7 +767,8 @@ pub fn apply_model_overrides(
             Some(choice) => choice.clone(),
             // No session of this override reported a model yet: overlay it untouched.
             None => overrides
-                .get(&key)
+                .get_mut(&key)
+                .map(choice_of)
                 .map(|over| (over.model.clone(), over.thinking_level.clone())),
         };
         if let Some((model, thinking_level)) = choice {
@@ -242,6 +795,136 @@ pub fn route_vendor(route: &VendorRoute) -> &'static str {
         },
         VendorRoute::Webhook { .. } => "webhook",
     }
+}
+
+fn admit_codex_stop(
+    state: &crate::HubState,
+    selected: &RouteEntry,
+) -> Result<Vec<std::fs::File>, String> {
+    let (current, locks) = state
+        .route_files()
+        .locked_snapshot()
+        .map_err(|_| "cannot verify Codex registration".to_string())?;
+    if current.get(&selected.persona).is_some_and(|entry| {
+        entry.persona == selected.persona && entry.same_registration_identity(selected)
+    }) {
+        Ok(locks)
+    } else {
+        Err("Codex thread registration changed".into())
+    }
+}
+
+/// An explicit external registration cannot identify a hosted pane, even when
+/// a legacy hosted record has no native id with which to detect the mismatch.
+pub(crate) fn interrupt_hosted_codex(
+    state: &crate::HubState,
+    env: &LifecycleEnv<'_>,
+    selected: Option<&RouteEntry>,
+    route: &VendorRoute,
+    hosted: &crate::lifecycle::HostedSessionRecord,
+    thread: &str,
+) -> Result<&'static str, String> {
+    use crate::lifecycle::{self, LifecycleError};
+    let selected = selected
+        .filter(|entry| {
+            entry.persona == hosted.persona
+                && &entry.route == route
+                && entry.external_codex_thread_id().is_none()
+                && entry
+                    .registered_hosted_native_id
+                    .as_deref()
+                    .is_none_or(|id| id == thread)
+                && hosted
+                    .vendor_session_id
+                    .as_deref()
+                    .is_none_or(|id| id == thread)
+                && lifecycle::route_entry_matches_unit_provenance(
+                    entry,
+                    &hosted.session_id,
+                    hosted.hydration_generation.as_deref(),
+                )
+        })
+        .ok_or_else(|| "hosted Codex thread registration conflicts with Stop target".to_string())?;
+    lifecycle::with_lifecycle_fence(env, &hosted.persona, "interrupt", |env| {
+        {
+            let store = state.try_open_lifecycle_store()?;
+            let current = lifecycle::get_hosted_session_by_id(&*store, &hosted.session_id)?;
+            if !current.is_some_and(|record| {
+                record.hosted
+                    && lifecycle::is_live_hosted(&record)
+                    && record.persona == hosted.persona
+                    && record.hydration_generation == hosted.hydration_generation
+                    && record.vendor_session_id == hosted.vendor_session_id
+                    && record.tmux_target == hosted.tmux_target
+            }) {
+                return Err(LifecycleError::Conflict(
+                    "hosted Codex thread changed".into(),
+                ));
+            }
+        }
+        // The persona fence protects the pane. Release the global writer locks
+        // before waiting for tmux.
+        drop(admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?);
+        Ok(interrupt_route(env, route, hosted.tmux_target.as_deref()))
+    })
+    .map_err(|err| err.to_string())?
+}
+
+/// A native Stop cannot follow a replacement registration, fall back to a pane, or retry
+/// a possibly submitted RPC. Serialize admission with external rebind for this persona.
+pub(crate) fn interrupt_external_codex(
+    state: &crate::HubState,
+    env: &LifecycleEnv<'_>,
+    selected: Option<&RouteEntry>,
+    route: &VendorRoute,
+    thread: &str,
+) -> TurnDeliveryOutcome {
+    use crate::lifecycle::{self, LifecycleError};
+    let rejected = |reason: &str| TurnDeliveryOutcome::Rejected {
+        reason: reason.into(),
+    };
+    let Some(selected) = selected.filter(|entry| {
+        !thread.is_empty()
+            && thread.trim() == thread
+            && entry.external_codex_thread_id() == Some(thread)
+            && &entry.route == route
+    }) else {
+        return rejected("Stop requires the selected external Codex thread registration");
+    };
+    let Some(interrupt) = state.codex_interrupt else {
+        return rejected("native Codex interrupt is unavailable");
+    };
+    let persona = &selected.persona;
+    // Refuse known stale selections before connecting. Only the post-initialize
+    // check under both fences can admit the write.
+    if !state
+        .route_files()
+        .load()
+        .get(persona)
+        .is_some_and(|entry| entry.same_registration_identity(selected))
+    {
+        return rejected("Codex thread registration changed");
+    }
+    interrupt(env.home_override, thread, &|submit| {
+        lifecycle::with_lifecycle_fence(env, persona, "interrupt", |_| {
+            {
+                let store = state.try_open_lifecycle_store()?;
+                let id = format!("{}:{persona}", ferrohost_codex_route_evidence::VENDOR_ID);
+                if lifecycle::get_hosted_session_by_id(&*store, &id)?
+                    .is_some_and(|record| record.hosted && lifecycle::is_live_hosted(&record))
+                {
+                    return Err(LifecycleError::Conflict(
+                        "Codex thread is now hosted".into(),
+                    ));
+                }
+            }
+            let _registration =
+                admit_codex_stop(state, selected).map_err(LifecycleError::Conflict)?;
+            submit();
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
+    })
 }
 
 /// Interrupt the turn running on `route` and return the `method` label.
@@ -331,6 +1014,58 @@ mod tests {
 
     fn over(model: &str, thinking: Option<&str>) -> ModelOverride {
         ModelOverride::new(model.to_string(), thinking.map(str::to_string))
+    }
+
+    #[test]
+    fn model_cleanup_counts_remembered_and_hosted_owners_once_each() {
+        let mut models = ModelOverrides::default();
+        models.replace_hosted("grok", "zoe", None, Some(over("hosted", None)));
+        models.set("ada", over("native", None));
+        models.resolve(&[session("ada", Some("zoe"))]);
+        models.request_clear("zoe");
+        models.resolve_saved(&[]);
+        assert_eq!(models.get("ada"), Some(&over("native", None)));
+        assert_eq!(models.get("grok:zoe"), Some(&over("hosted", None)));
+
+        models.replace_hosted("claude", "zoe", Some("ada"), Some(over("first", None)));
+        models.set("ada", over("second", None));
+        models.resolve(&[session("ada", Some("zoe"))]);
+        models.request_clear("grok:zoe");
+        models.resolve_saved(&[]);
+        models.request_clear("zoe");
+        models.resolve_saved(&[]);
+        assert!(models.is_empty());
+    }
+
+    #[test]
+    fn model_cleanup_prefers_saved_native_ownership_over_a_stale_persona_scan() {
+        let saved = [(
+            "ada".to_owned(),
+            "zoe".to_owned(),
+            VendorRoute::Grok {
+                session_id: "ada".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        )];
+        for earlier in [session("old", Some("ada")), session("ada", Some("eve"))] {
+            let mut models = ModelOverrides::default();
+            models.set("ada", over("native", None));
+            models.take_hosted("claude", "ada", &saved, &[earlier]);
+            assert_eq!(models.get("grok:zoe"), Some(&over("native", None)));
+        }
+
+        // A distinct passive ID survives without taking over Zoe's saved slot.
+        let mut earlier = session("other", Some("Zoe"));
+        earlier.adapter = "grok".into();
+        let mut models = ModelOverrides::default();
+        models.set("zoe", over("saved", None));
+        models.set("other", over("passive", None));
+        models.take_hosted("claude", "other", &saved, &[earlier]);
+        assert_eq!(models.get("other"), Some(&over("passive", None)));
+        assert_eq!(models.get("ada"), Some(&over("saved", None)));
+        assert_eq!(models.get("grok:zoe"), Some(&over("saved", None)));
     }
 
     #[test]

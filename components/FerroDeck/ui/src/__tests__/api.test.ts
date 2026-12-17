@@ -540,7 +540,7 @@ describe("HubApiClient", () => {
       if (url.includes("/interrupt") && method === "POST") {
         return new Response(
           JSON.stringify({
-            session_id: "sess-ferris-01",
+            session_id: "sess/ferris 01",
             interrupted: true,
             vendor: "claude",
             method: "sigint",
@@ -601,6 +601,7 @@ describe("HubApiClient", () => {
     });
 
     const intRes = await client.interruptSession("sess/ferris 01");
+    expect(intRes.session_id).toBe("sess/ferris 01");
     expect(intRes.interrupted).toBe(true);
     expect(intRes.method).toBe("sigint");
 
@@ -625,7 +626,7 @@ describe("HubApiClient", () => {
       {
         url: "/api/v1/sessions/sess%2Fferris%2001/interrupt",
         method: "POST",
-        body: {},
+        body: { require_exact_native_id: true },
       },
       {
         url: "/api/v1/sessions/sess-ferris-01/model",

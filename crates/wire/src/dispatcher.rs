@@ -39,9 +39,9 @@ use ferrohost_codex_terminal::{
 use ferrohost_contracts::{
     ComposerGeometry, HeadlessWireDialect, ReadinessEvidence, RouteEnvelope,
     ScreenActivityEvidence, ScreenBlockerEvidence, TerminalPromptFallback,
-    TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptSubmission,
-    ansi_stream_styles_ghost_text, cursor_at_ruled_prompt_start, is_horizontal_rule_line,
-    normalize_terminal_screen, strip_dialog_box_prefix,
+    TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptRoute,
+    TerminalPromptSubmission, ansi_stream_styles_ghost_text, cursor_at_ruled_prompt_start,
+    is_horizontal_rule_line, normalize_terminal_screen, strip_dialog_box_prefix,
 };
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_grok_terminal as grok_terminal;
@@ -254,26 +254,11 @@ fn dispatch_to_route_observing_steer_error(
                 observe_steer_error,
             );
         }
-        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
-            route,
-            TerminalPromptMode::Prompt,
-            &format_push_message(msg),
-        )
-        .map(|()| DeliveryStatus::Acked),
-        VendorRoute::HostCli {
-            vendor,
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        } => {
-            let formatted = format_push_message(msg);
-            deliver_to_host_cli_route(
-                vendor,
-                session_id,
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
-                &formatted,
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
+            deliver_legacy_terminal_prompt(
+                route,
+                TerminalPromptMode::Prompt,
+                &format_push_message(msg),
             )
             .map(|()| DeliveryStatus::Acked)
         }
@@ -331,8 +316,8 @@ fn dispatch_codex_wire_message(
 #[derive(Debug)]
 enum WirePushError {
     Push(PushError),
-    /// Direct Claude input evidence, retained even if a later operation refuses input.
-    ClaudeDirectInput {
+    /// Claude input evidence, retained even if a later operation refuses input.
+    ClaudeInput {
         detail: String,
         may_have_written: bool,
     },
@@ -355,7 +340,7 @@ impl WirePushError {
     fn as_str(&self) -> &str {
         match self {
             Self::Push(error) => error.as_str(),
-            Self::ClaudeDirectInput { detail, .. } => detail,
+            Self::ClaudeInput { detail, .. } => detail,
             Self::CodexQueueNotSpawned { message, .. } | Self::CodexQueueUnconfirmed(message) => {
                 message
             }
@@ -371,9 +356,10 @@ impl WirePushError {
 
     fn may_have_submitted(&self) -> bool {
         match self {
-            Self::Push(PushError::NotConnected(_)) | Self::CodexQueueNotSpawned { .. } => false,
+            Self::Push(PushError::NotConnected(_) | PushError::PlanRefused(_))
+            | Self::CodexQueueNotSpawned { .. } => false,
             Self::Push(PushError::Failed(error)) => !is_composer_occupied_zero_keys_error(error),
-            Self::ClaudeDirectInput {
+            Self::ClaudeInput {
                 may_have_written, ..
             } => *may_have_written,
             Self::CodexQueueUnconfirmed(_) => true,
@@ -409,6 +395,8 @@ pub enum PushError {
     /// The receiver was never reached: the webhook socket does not exist or refuses
     /// connections. Nothing was delivered, so the push can go to another route.
     NotConnected(String),
+    /// Terminal planning refused the prompt before input. Do not retry another route.
+    PlanRefused(String),
     /// Any other failure. Part of the delivery may have landed.
     Failed(String),
 }
@@ -416,23 +404,21 @@ pub enum PushError {
 impl PushError {
     pub fn as_str(&self) -> &str {
         match self {
-            Self::NotConnected(e) | Self::Failed(e) => e.as_str(),
+            Self::NotConnected(e) | Self::PlanRefused(e) | Self::Failed(e) => e.as_str(),
         }
     }
 }
 
 impl std::fmt::Display for PushError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotConnected(e) | Self::Failed(e) => f.write_str(e),
-        }
+        f.write_str(self.as_str())
     }
 }
 
 impl From<PushError> for String {
     fn from(e: PushError) -> Self {
         match e {
-            PushError::NotConnected(e) | PushError::Failed(e) => e,
+            PushError::NotConnected(e) | PushError::PlanRefused(e) | PushError::Failed(e) => e,
         }
     }
 }
@@ -457,14 +443,21 @@ pub fn push_to_route_for_recipient(
     }
 }
 
-/// Receipt-backed bridge for inline Wire sends that own their own receipt updates.
-/// `None` leaves the exact receipt pending without charging or trying another route.
+/// A pending receipt alone cannot distinguish these two outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineWireFailure {
+    NotSubmitted,
+    Unconfirmed,
+}
+
+/// Receipt-backed bridge for inline Wire sends. Keep vendor queue acceptance
+/// distinct from acknowledgement. A guard refusal leaves the receipt untouched.
 pub fn push_to_route_for_receipt<T>(
     open_store: impl Fn() -> Result<T, StoreError>,
     route: &VendorRoute,
     receipt: &DeliveryReceipt,
     msg: &WireMessage,
-) -> Option<Result<(), PushError>>
+) -> Option<Result<DeliveryStatus, InlineWireFailure>>
 where
     T: std::ops::Deref,
     T::Target: MessageStore,
@@ -474,35 +467,75 @@ where
     }
     let store = ScopedQueueGuardStore(open_store);
     let guard = ReceiptQueueGuard::new(&store, receipt, queue_guard_format_raise_enabled());
-    guard.check().ok()?;
+    guard.recheck_unwritten().ok()?;
+    let mut preflight_refused = false;
     let result = dispatch_to_route_observing_steer_error(
         route,
         Some(receipt.recipient_name.as_str()),
         msg,
         Some(&guard),
-        |_| {},
+        |err| {
+            preflight_refused = matches!(err, CodexSteerError::Refused { stage, .. } if *stage != CodexSteerStage::Steer);
+        },
     );
     match result {
-        Ok(_) => Some(Ok(())),
+        Ok(status) => Some(Ok(status)),
         Err(error) if error.queue_gate_refused() => None,
-        Err(WirePushError::Push(error)) => Some(Err(error)),
-        Err(error) => Some(Err(PushError::Failed(error.into()))),
+        Err(
+            WirePushError::Push(PushError::NotConnected(_))
+            | WirePushError::CodexQueueNotSpawned { .. }
+            | WirePushError::ClaudeInput {
+                may_have_written: false,
+                ..
+            },
+        ) => Some(Err(InlineWireFailure::NotSubmitted)),
+        Err(_) if preflight_refused => Some(Err(InlineWireFailure::NotSubmitted)),
+        Err(_) => Some(Err(InlineWireFailure::Unconfirmed)),
     }
 }
 
-/// [`dispatch_operator_prompt_to_route`], with a typed error: [`PushError::NotConnected`] when a
-/// webhook receiver could not be reached at all.
-pub fn push_operator_prompt_to_route(
+/// One logical attempt. Only a proven non-submission permits selecting a
+/// different route. Do not hold a Store handle across discovery or transport.
+pub fn deliver_inline_mail<T>(
+    open_store: impl Fn() -> Result<T, StoreError>,
+    route: &VendorRoute,
+    receipt: &DeliveryReceipt,
+    msg: &WireMessage,
+    at: At,
+    reselect: impl FnOnce() -> Option<VendorRoute>,
+) -> Result<Option<DeliveryReceipt>, StoreError>
+where
+    T: std::ops::Deref,
+    T::Target: MessageStore,
+{
+    let push = |target: &VendorRoute| push_to_route_for_receipt(&open_store, target, receipt, msg);
+    let mut outcome = push(route);
+    if matches!(outcome, Some(Err(InlineWireFailure::NotSubmitted)))
+        && let Some(next) = reselect().filter(|next| next != route)
+    {
+        outcome = push(&next);
+    }
+    let Some(result) = outcome else {
+        return Ok(None);
+    };
+    write_dispatch_receipt(
+        &*open_store()?,
+        receipt,
+        true,
+        result.unwrap_or(DeliveryStatus::Pending),
+        // A local group receipt was reserved before publication.
+        msg.to.is_direct(),
+        at,
+    )
+}
+
+/// Compatibility wrapper for callers that only need a diagnostic.
+pub fn dispatch_operator_prompt_to_route(
     route: &VendorRoute,
     sender_name: &str,
     body: &str,
-) -> Result<(), PushError> {
-    match route {
-        VendorRoute::Webhook { socket_path } => {
-            push_webhook_operator_prompt(socket_path, sender_name, body)
-        }
-        _ => dispatch_operator_prompt_to_route(route, sender_name, body).map_err(PushError::Failed),
-    }
+) -> Result<(), String> {
+    push_operator_prompt_to_route(route, sender_name, body).map_err(String::from)
 }
 
 /// Caller-authorized operator intent. Sender labels never grant Send now authority.
@@ -684,8 +717,8 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 /// Push `msg` to a live Claude Code session.
 ///
 /// Try the session's messaging socket first and fall back to its tmux pane while idle.
-/// Once the peer socket or first terminal may have received direct input, preserve its
-/// failure for reconciliation. Group messages retain their existing fallback.
+/// Direct and legacy group mail must stop once the peer socket or first terminal
+/// may have received input. A later composer refusal cannot rule out that write.
 ///
 /// Known limits: a successful socket write counts as delivered without reading any reply from the
 /// session, and a tmux paste into an idle prompt may merge with a half-typed draft the operator
@@ -699,9 +732,9 @@ fn dispatch_to_claude(
     let socket_path = binding.socket_path();
     let key_path = binding.key_path();
     let progress = TerminalInputProgress::default();
-    let tracked_input = msg.to.is_direct().then_some(&progress);
+    let tracked_input = (msg.to.is_direct() || msg.to.is_legacy_group()).then_some(&progress);
     let terminal_error = |detail| match tracked_input {
-        Some(progress) => WirePushError::ClaudeDirectInput {
+        Some(progress) => WirePushError::ClaudeInput {
             detail,
             may_have_written: progress.possibly_written(),
         },
@@ -714,8 +747,8 @@ fn dispatch_to_claude(
     }
     let socket_err = match push_claude_socket(pid, socket_path, key_path, msg) {
         Ok(()) => return Ok(()),
-        Err(PushError::Failed(detail)) if msg.to.is_direct() => {
-            return Err(WirePushError::ClaudeDirectInput {
+        Err(PushError::Failed(detail)) if tracked_input.is_some() => {
+            return Err(WirePushError::ClaudeInput {
                 detail,
                 may_have_written: true,
             });
@@ -1691,11 +1724,47 @@ pub fn deliver_to_live_grok_pane(route: &VendorRoute, text: &str) -> Result<(), 
     deliver_legacy_terminal_prompt(route, TerminalPromptMode::LiveOnly, text)
 }
 
-/// Wire chooses the transcript evidence allowed by the admitted legacy route.
-#[derive(Clone, Copy)]
-enum LegacyPromptTranscript {
-    InferFromTarget,
-    Muse,
+/// Delivery and passive composer checks use the same live endpoint and verification policy.
+enum TerminalPromptSelection<'a> {
+    Live(String, TmuxPasteOptions<'a>),
+    Headless {
+        adapter: &'a dyn TerminalPromptRoute,
+        executable: PathBuf,
+        native_id: String,
+        cwd: Option<&'a Path>,
+        output: TerminalPromptHeadlessOutput,
+    },
+}
+
+impl TerminalPromptSelection<'_> {
+    fn deliver(self, text: &str) -> Result<(), String> {
+        match self {
+            Self::Live(target, opts) => deliver_via_tmux_paste_with_opts(&target, text, opts),
+            Self::Headless {
+                adapter,
+                executable,
+                native_id,
+                cwd,
+                output,
+            } => {
+                let dialect = adapter.headless_dialect().ok_or_else(|| {
+                    format!(
+                        "{} headless wire dialect is not configured",
+                        adapter.vendor_id()
+                    )
+                })?;
+                run_terminal_headless(
+                    adapter.vendor_id(),
+                    dialect,
+                    &executable,
+                    &native_id,
+                    cwd,
+                    text,
+                    output,
+                )
+            }
+        }
+    }
 }
 
 fn deliver_legacy_terminal_prompt(
@@ -1703,36 +1772,63 @@ fn deliver_legacy_terminal_prompt(
     mode: TerminalPromptMode,
     text: &str,
 ) -> Result<(), String> {
-    let (binding, cwd) = route
-        .terminal_prompt_binding()
-        .ok_or_else(|| "route has no terminal prompt binding".to_owned())?;
-    let transcript = match route {
-        VendorRoute::Muse { .. } => LegacyPromptTranscript::Muse,
-        _ => LegacyPromptTranscript::InferFromTarget,
-    };
-    deliver_terminal_prompt(
-        HostVendorAdapterRegistry::global(),
-        &binding,
-        cwd,
-        transcript,
-        mode,
-        text,
-    )
+    select_legacy_terminal_prompt(route, mode)?.deliver(text)
 }
 
-/// The caller has admitted the route. Wire selects a live endpoint and enforces the requested
-/// transport limit before running a native fallback.
-fn deliver_terminal_prompt(
-    registry: &HostVendorAdapterRegistry,
-    route: &RouteEnvelope<serde_json::Value>,
-    cwd: Option<&Path>,
-    transcript: LegacyPromptTranscript,
+fn select_legacy_terminal_prompt(
+    route: &VendorRoute,
     mode: TerminalPromptMode,
-    text: &str,
-) -> Result<(), String> {
-    let adapter = registry
-        .terminal_prompt_route(&route.vendor)
-        .ok_or_else(|| format!("{} terminal prompt route is not configured", route.vendor))?;
+) -> Result<TerminalPromptSelection<'_>, PushError> {
+    let vendor_id = route.canonical_vendor();
+    let planner = HostVendorAdapterRegistry::global().terminal_prompt_route(vendor_id);
+    let mode = if let VendorRoute::HostCli {
+        session_id,
+        tmux_target,
+        tmux_pane,
+        ..
+    } = route
+    {
+        // Only an absent planner permits generic paste. A refusal must be final.
+        if planner.is_none() {
+            let target =
+                live_host_cli_target(session_id, tmux_target.as_deref(), tmux_pane.as_deref())
+                    .ok_or_else(|| {
+                        PushError::Failed("the host_cli route's session is not live".into())
+                    })?;
+            let mut opts = TmuxPasteOptions::verified(false);
+            opts.composer_style = ComposerStyle::for_vendor(vendor_id);
+            return Ok(TerminalPromptSelection::Live(target, opts));
+        }
+        // Discovery can store a pane id here. It does not authorize a headless resume.
+        TerminalPromptMode::LiveOnly
+    } else {
+        mode
+    };
+    let planner = planner.ok_or_else(|| {
+        PushError::PlanRefused(format!(
+            "{vendor_id} terminal prompt route is not configured"
+        ))
+    })?;
+    let (binding, cwd) = route
+        .terminal_prompt_binding()
+        .ok_or_else(|| PushError::PlanRefused("route has no terminal prompt binding".into()))?;
+    // Only a typed Muse route admits native transcript verification.
+    let muse_session = match route {
+        VendorRoute::Muse { session_id, .. } => Some(session_id.as_str()),
+        _ => None,
+    };
+    select_terminal_prompt(planner, binding, cwd, muse_session, mode)
+        .map_err(PushError::PlanRefused)
+}
+
+/// Select a live endpoint and enforce the transport limit without submitting anything.
+fn select_terminal_prompt<'a>(
+    adapter: &'a dyn TerminalPromptRoute,
+    route: RouteEnvelope<serde_json::Value>,
+    cwd: Option<&'a Path>,
+    muse_session: Option<&'a str>,
+    mode: TerminalPromptMode,
+) -> Result<TerminalPromptSelection<'a>, String> {
     let headless_override = if mode == TerminalPromptMode::Prompt {
         adapter
             .headless_override_variable()
@@ -1741,7 +1837,7 @@ fn deliver_terminal_prompt(
         None
     };
     let plan = adapter.plan_prompt(
-        route,
+        &route,
         mode,
         std::env::var_os("FL_WIRE_TMUX_BIN").is_some(),
         headless_override.as_deref(),
@@ -1751,22 +1847,18 @@ fn deliver_terminal_prompt(
         .into_iter()
         .find(|target| tmux_target_alive(target))
     {
-        return match plan.submission {
-            TerminalPromptSubmission::TargetDefault => deliver_via_tmux_paste(&target, text),
-            TerminalPromptSubmission::RuledComposer => {
-                let is_muse_route = matches!(transcript, LegacyPromptTranscript::Muse);
-                deliver_via_tmux_paste_with_opts(
-                    &target,
-                    text,
-                    TmuxPasteOptions {
-                        session_id: route.native_id.as_deref().filter(|_| is_muse_route),
-                        is_muse_route,
-                        composer_style: ComposerStyle::Ruled,
-                        ..TmuxPasteOptions::verified(false)
-                    },
-                )
+        let mut opts = TmuxPasteOptions::verified(false);
+        match plan.submission {
+            TerminalPromptSubmission::TargetDefault => {
+                opts.composer_style = ComposerStyle::for_host_session(&target);
             }
-        };
+            TerminalPromptSubmission::RuledComposer => {
+                opts.composer_style = ComposerStyle::Ruled;
+                opts.is_muse_route = muse_session.is_some();
+                opts.session_id = muse_session.filter(|id| !id.trim().is_empty());
+            }
+        }
+        return Ok(TerminalPromptSelection::Live(target, opts));
     }
     let (executable, output) = match plan.fallback {
         TerminalPromptFallback::Refuse(reason) => return Err(reason.to_owned()),
@@ -1777,24 +1869,15 @@ fn deliver_terminal_prompt(
     };
     let native_id = route
         .native_id
-        .as_deref()
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| format!("{} route has no native session id", adapter.vendor_id()))?;
-    let dialect = adapter.headless_dialect().ok_or_else(|| {
-        format!(
-            "{} headless wire dialect is not configured",
-            adapter.vendor_id()
-        )
-    })?;
-    run_terminal_headless(
-        adapter.vendor_id(),
-        dialect,
-        &executable,
+    Ok(TerminalPromptSelection::Headless {
+        adapter,
+        executable,
         native_id,
         cwd,
-        text,
         output,
-    )
+    })
 }
 
 /// Wire enforces the launch ceiling and child environment. Captured stderr can permit one retry.
@@ -2008,13 +2091,11 @@ fn deliver_to_agy_route(
     Ok(())
 }
 
-fn deliver_to_host_cli_route(
-    vendor: &str,
+fn live_host_cli_target(
     session_id: &str,
     tmux_target: Option<&str>,
     tmux_pane: Option<&str>,
-    text: &str,
-) -> Result<(), String> {
+) -> Option<String> {
     let mut candidates = Vec::new();
     for raw in [tmux_pane, tmux_target, Some(session_id)] {
         if let Some(c) = raw.map(str::trim).filter(|s| !s.is_empty())
@@ -2023,16 +2104,9 @@ fn deliver_to_host_cli_route(
             candidates.push(c.to_string());
         }
     }
-    for target in &candidates {
-        if tmux_target_alive(target) {
-            return deliver_via_tmux_paste_with_style(
-                target,
-                text,
-                ComposerStyle::for_vendor(vendor),
-            );
-        }
-    }
-    Err("the host_cli route's session is not live".to_string())
+    candidates
+        .into_iter()
+        .find(|target| tmux_target_alive(target))
 }
 
 /// `Ok(true)` after `RevertToCascadeStep` and transcript truncation.
@@ -3724,6 +3798,7 @@ fn capture_host_rendered_screen(
     Some(rendered)
 }
 
+#[cfg(test)]
 fn deliver_via_tmux_paste(target: &str, text: &str) -> Result<(), String> {
     let mut opts = TmuxPasteOptions::verified(false);
     opts.composer_style = ComposerStyle::for_host_session(target);
@@ -4034,16 +4109,6 @@ impl ScreenCapture {
 fn deliver_via_tmux_paste_opts(target: &str, text: &str, bracketed: bool) -> Result<(), String> {
     let mut opts = TmuxPasteOptions::verified(bracketed);
     opts.composer_style = ComposerStyle::for_host_session(target);
-    deliver_via_tmux_paste_with_opts(target, text, opts)
-}
-
-fn deliver_via_tmux_paste_with_style(
-    target: &str,
-    text: &str,
-    composer_style: ComposerStyle,
-) -> Result<(), String> {
-    let mut opts = TmuxPasteOptions::verified(false);
-    opts.composer_style = composer_style;
     deliver_via_tmux_paste_with_opts(target, text, opts)
 }
 
@@ -6967,28 +7032,43 @@ pub enum HostedScreenBlocker {
     BlockingDialog,
 }
 
-/// Classifies a rendered screen for a canonical vendor name without sending any input.
-/// A missing result means no blocker was recognized, including for unsupported vendors.
-pub fn classify_hosted_screen_blocker(vendor: &str, contents: &str) -> Option<HostedScreenBlocker> {
-    classify_hosted_screen_blocker_with_registry(
-        HostVendorAdapterRegistry::installed(),
-        vendor,
-        contents,
-    )
+/// Only a supported observation of a nonblank screen can clear a previous blocker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostedScreenEvidence {
+    Unknown,
+    Clear,
+    Blocked(HostedScreenBlocker),
 }
 
-fn classify_hosted_screen_blocker_with_registry(
+/// Return only recognized blockers for callers that do not track previous observations.
+pub fn classify_hosted_screen_blocker(vendor: &str, contents: &str) -> Option<HostedScreenBlocker> {
+    match classify_hosted_screen(vendor, contents) {
+        HostedScreenEvidence::Blocked(blocker) => Some(blocker),
+        HostedScreenEvidence::Unknown | HostedScreenEvidence::Clear => None,
+    }
+}
+
+/// Classify a rendered screen for a canonical vendor name without sending any input.
+pub fn classify_hosted_screen(vendor: &str, contents: &str) -> HostedScreenEvidence {
+    classify_hosted_screen_with_registry(HostVendorAdapterRegistry::installed(), vendor, contents)
+}
+
+fn classify_hosted_screen_with_registry(
     registry: Option<&HostVendorAdapterRegistry>,
     vendor: &str,
     contents: &str,
-) -> Option<HostedScreenBlocker> {
+) -> HostedScreenEvidence {
     let cleaned = normalize_terminal_screen(contents);
     if cleaned.trim().is_empty() {
-        return None;
+        return HostedScreenEvidence::Unknown;
     }
-    let evidence =
-        HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)?;
+    let Some(evidence) =
+        HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)
+    else {
+        return HostedScreenEvidence::Unknown;
+    };
     classify_normalized_screen_blocker(evidence, &cleaned, false)
+        .map_or(HostedScreenEvidence::Clear, HostedScreenEvidence::Blocked)
 }
 
 fn classify_normalized_screen_blocker(
@@ -7107,31 +7187,16 @@ fn screen_with_verified_recovery_paste_masked(
 /// composer still holds non-wire input or an active dialog/menu; and `None` when the route does not
 /// use terminal composer verification or its rendered screen cannot be captured right now.
 pub fn probe_route_composer_ready(route: &VendorRoute) -> Option<bool> {
-    let target = match route {
-        VendorRoute::Muse {
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
+    let (target, style, is_muse_route) = match route {
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
+            let TerminalPromptSelection::Live(target, opts) =
+                select_legacy_terminal_prompt(route, TerminalPromptMode::Prompt).ok()?
+            else {
+                return None;
+            };
+            (target, opts.composer_style, opts.is_muse_route)
         }
-        | VendorRoute::Grok {
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        }
-        | VendorRoute::HostCli {
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        } => tmux_pane
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| tmux_target.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or(session_id.as_str())
-            .to_string(),
-        VendorRoute::Claude { .. } => claude_route_live_pane(route)?,
+        VendorRoute::Claude { .. } => (claude_route_live_pane(route)?, ComposerStyle::Ruled, false),
         VendorRoute::Codex { .. } | VendorRoute::Agy { .. } | VendorRoute::Webhook { .. } => {
             return None;
         }
@@ -7150,24 +7215,17 @@ pub fn probe_route_composer_ready(route: &VendorRoute) -> Option<bool> {
         (contents, cursor, route_keys)
     } else {
         let exact = tmux_exact_target(&target);
-        if !tmux_target_alive_passive(&exact) {
+        if matches!(route, VendorRoute::Claude { .. }) && !tmux_target_alive_passive(&exact) {
             return None;
         }
         let (contents, cursor) = capture_tmux_rendered_screen(&tmux_bin(), &exact)?.into_parts();
         let route_keys = vec![format!("tmux:{exact}"), format!("target:{target}")];
         (contents, cursor, route_keys)
     };
-    let is_muse_route = matches!(route, VendorRoute::Muse { .. });
     if matches!(route, VendorRoute::Claude { .. }) {
         return probe_claude_composer_ready_from_screen(&contents, cursor, &route_keys);
     }
-    probe_composer_ready_from_screen(
-        &contents,
-        cursor,
-        &route_keys,
-        ComposerStyle::for_route(route),
-        is_muse_route,
-    )
+    probe_composer_ready_from_screen(&contents, cursor, &route_keys, style, is_muse_route)
 }
 
 /// Claude-aware probe: a footer `esc to interrupt` (below the bottom rule,
@@ -7621,18 +7679,19 @@ fn dispatch_bound_claude_prompt(
     })
 }
 
-pub fn dispatch_operator_prompt_to_route(
+/// Only a missing webhook connection permits rediscovery. Planning refusals are final.
+pub fn push_operator_prompt_to_route(
     route: &VendorRoute,
     sender_name: &str,
     body: &str,
-) -> Result<(), String> {
+) -> Result<(), PushError> {
     match route {
         VendorRoute::Claude {
             pid,
             session_id,
             socket_path,
             key_path,
-        } => {
+        } => (|| {
             if *pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
                 return Err(format!("claude pid {pid} is no longer running"));
             }
@@ -7698,7 +7757,8 @@ pub fn dispatch_operator_prompt_to_route(
 
             send_claude_socket_prompt(socket_path, peer_token, sender_name, body)
                 .map_err(String::from)
-        }
+        })()
+        .map_err(PushError::Failed),
         VendorRoute::Agy {
             conversation_id,
             ls_address,
@@ -7726,31 +7786,26 @@ pub fn dispatch_operator_prompt_to_route(
                 title,
                 &delivered_body,
             )
+            .map_err(PushError::Failed)
         }
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
             deliver_to_codex_route(binding, body, false)
                 .map(|_| ())
-                .map_err(|error| error.to_string())
+                .map_err(|error| PushError::Failed(error.to_string()))
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
-            deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
+            select_legacy_terminal_prompt(route, TerminalPromptMode::Prompt)?
+                .deliver(body)
+                .map_err(PushError::Failed)
         }
-        VendorRoute::HostCli {
-            vendor,
-            session_id,
-            tmux_target,
-            tmux_pane,
-            ..
-        } => deliver_to_host_cli_route(
-            vendor,
-            session_id,
-            tmux_target.as_deref(),
-            tmux_pane.as_deref(),
-            &prefixed_operator_body(sender_name, body),
-        ),
+        VendorRoute::HostCli { .. } => {
+            select_legacy_terminal_prompt(route, TerminalPromptMode::LiveOnly)?
+                .deliver(&prefixed_operator_body(sender_name, body))
+                .map_err(PushError::Failed)
+        }
         VendorRoute::Webhook { socket_path } => {
-            push_webhook_operator_prompt(socket_path, sender_name, body).map_err(String::from)
+            push_webhook_operator_prompt(socket_path, sender_name, body)
         }
     }
 }
@@ -7963,7 +8018,7 @@ pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(
     + 'a;
 
 pub(crate) fn write_dispatch_receipt(
-    store: &impl MessageStore,
+    store: &(impl MessageStore + ?Sized),
     receipt: &DeliveryReceipt,
     exact: bool,
     status: DeliveryStatus,
@@ -8368,7 +8423,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         routes.discover_routes(home_override, now.clone());
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
-    let admit_direct = admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard);
+    let group_claim = msg.to.is_legacy_group() && report.required_receipt_id.is_some();
+    let admit_direct =
+        admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard || group_claim);
     let mut updated = Vec::new();
     let mut attempted = false;
     #[cfg(test)]
@@ -8481,24 +8538,27 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 } else {
                     FailureStage::TransportError
                 });
-                // Keep discovery and the admission recheck even when an uncertain direct Codex
-                // submission or possible direct Claude input rules out another push.
-                let uncertain_direct_submission = msg.to.is_direct()
-                    && ((may_have_sent_keys && matches!(&entry.route, VendorRoute::Codex { .. }))
-                        || matches!(
-                            err,
-                            WirePushError::ClaudeDirectInput {
-                                may_have_written: true,
-                                ..
-                            }
-                        ));
-                if recovery.is_none()
-                    && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
+                // Keep discovery and the admission recheck even when a possible
+                // submission rules out another push.
+                let uncertain_submission = may_have_sent_keys
+                    && (matches!(err, WirePushError::ClaudeInput { .. })
+                        || (msg.to.is_direct()
+                            && matches!(&entry.route, VendorRoute::Codex { .. })));
+                // A group worker's `now` is the enqueue time. Date the replacement
+                // at the scan, before admission can wait on a registration writer.
+                let refreshed = if recovery.is_some() {
+                    false
+                } else if group_claim && !may_have_sent_keys {
+                    routes.refresh_group_persona(&entry, home_override, crate::daemon::now_at())
+                } else {
+                    routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
+                };
+                if refreshed
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
                     && admit_direct.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
                     })
-                    && !uncertain_direct_submission
+                    && !uncertain_submission
                 {
                     let slot = report.record_call_started(&fresh);
                     fresh_entry = fresh;
@@ -8559,18 +8619,18 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             }
         }
         attempted = true;
-        let (target_status, increment_attempts) = match pushed {
-            Ok(status) => (status, true),
+        let (target_status, zero_key_composer_hold) = match pushed {
+            Ok(status) => (status, false),
             Err(ref err) => (
                 DeliveryStatus::Pending,
-                may_have_sent_keys || !is_composer_occupied_zero_keys_error(err.as_str()),
+                !may_have_sent_keys && is_composer_occupied_zero_keys_error(err.as_str()),
             ),
         };
         let receipt_update = write_receipt(
             &rcpt,
             guard.armed.get() || report.required_receipt_id.is_some(),
             target_status,
-            increment_attempts,
+            !zero_key_composer_hold,
             now.clone(),
         );
         let exact_pending = exact_direct_receipt
@@ -8606,7 +8666,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         }
         match receipt_update {
             Ok(Some(new_rcpt)) => {
-                report.composer_held_without_keys |= !increment_attempts;
+                if zero_key_composer_hold {
+                    report.zero_key_composer_receipt = Some(new_rcpt.clone());
+                }
                 updated.push(new_rcpt);
             }
             Ok(None) => report.record_failure(FailureStage::ReceiptWriteMissing),
@@ -8629,6 +8691,9 @@ thread_local! {
 /// treats a set tmux bin as permission to use tmux.
 #[cfg(test)]
 pub(crate) static TMUX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) use tests::occupied_claude_terminal;
 
 #[cfg(test)]
 mod tests {
@@ -10737,9 +10802,8 @@ mod tests {
 
     #[test]
     fn injected_prompt_route_uses_the_shared_executor_and_live_only_fence() {
-        use ferrohost_contracts::{TerminalPromptPlan, TerminalPromptRoute};
+        use ferrohost_contracts::TerminalPromptPlan;
         use std::ffi::OsStr;
-        use std::sync::Arc;
 
         #[derive(Debug)]
         struct FixtureRoute(PathBuf);
@@ -10793,26 +10857,19 @@ mod tests {
             "fixture-terminal.sh",
             &format!("printf '%s\\n' \"$@\" > \"{}\"", marker.display()),
         );
-        let adapter = Arc::new(FixtureRoute(command));
-        let registry = HostVendorAdapterRegistry::default()
-            .with_terminal_prompt_routes([adapter as Arc<dyn TerminalPromptRoute>]);
+        let adapter = FixtureRoute(command);
         let route = RouteEnvelope {
             vendor: "terminal-fixture".into(),
             native_id: Some("native-id".into()),
             payload: serde_json::json!({ "destination": "%12" }),
         };
+        let deliver = |mode| {
+            select_terminal_prompt(&adapter, route.clone(), None, None, mode)?.deliver("hello")
+        };
 
         {
             let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &live_tmux);
-            deliver_terminal_prompt(
-                &registry,
-                &route,
-                None,
-                LegacyPromptTranscript::InferFromTarget,
-                TerminalPromptMode::Prompt,
-                "hello",
-            )
-            .unwrap();
+            deliver(TerminalPromptMode::Prompt).unwrap();
         }
         assert!(
             fs::read_to_string(tmux_out)
@@ -10823,26 +10880,10 @@ mod tests {
         assert!(!marker.exists());
 
         let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &dead_tmux);
-        let error = deliver_terminal_prompt(
-            &registry,
-            &route,
-            None,
-            LegacyPromptTranscript::InferFromTarget,
-            TerminalPromptMode::LiveOnly,
-            "hello",
-        )
-        .unwrap_err();
+        let error = deliver(TerminalPromptMode::LiveOnly).unwrap_err();
         assert_eq!(error, "the route has no live terminal");
         assert!(!marker.exists());
-        deliver_terminal_prompt(
-            &registry,
-            &route,
-            None,
-            LegacyPromptTranscript::InferFromTarget,
-            TerminalPromptMode::Prompt,
-            "hello",
-        )
-        .unwrap();
+        deliver(TerminalPromptMode::Prompt).unwrap();
         assert_eq!(fs::read_to_string(marker).unwrap(), "native-id\nhello\n");
     }
 
@@ -10945,6 +10986,23 @@ mod tests {
 
     thread_local! {
         static FAIL_CLAUDE_PEER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn occupied_claude_terminal(dir: &Path, fail_peer_write: bool) -> impl Drop {
+        let tmux = write_script(
+            dir,
+            "occupied-tmux",
+            &format!(
+                r#"echo "$*" >> '{}/tmux.out'
+case "$1" in
+    display-message|list-panes) echo '%12' ;;
+    capture-pane) printf '────────────────────────\n❯ operator draft\n────────────────────────\n' ;;
+esac"#,
+                dir.display()
+            ),
+        );
+        FAIL_CLAUDE_PEER_WRITE.with(|fail| fail.set(fail_peer_write));
+        EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux)
     }
 
     pub(super) fn claude_peer_write_failure(
@@ -11306,7 +11364,7 @@ mod tests {
                         guard,
                         native_refusal,
                     );
-                    if let Err(WirePushError::ClaudeDirectInput {
+                    if let Err(WirePushError::ClaudeInput {
                         may_have_written, ..
                     }) = &result
                     {
@@ -25021,7 +25079,7 @@ exit 1"#,
     }
 
     #[test]
-    fn hosted_readiness_dispatch_prefers_composed_evidence_and_keeps_stock_fallback() {
+    fn hosted_readiness_dispatch_distinguishes_unsupported_and_empty_evidence() {
         use crate::vendor_adapter::{Adapter, Launch, LaunchSpec, Screen, TerminalLaunch};
         use FenceRecoveryOutcome::{BlankScreen, DialogWaiting, SeatBusy, UnsupportedRoute};
         use std::sync::Arc;
@@ -25093,9 +25151,8 @@ exit 1"#,
             ]
             .map(|fixture| Arc::new(fixture) as Arc<dyn TerminalLaunch>),
         );
-        let status = |vendor, screen| {
-            classify_hosted_screen_blocker_with_registry(Some(&registry), vendor, screen)
-        };
+        let status =
+            |vendor, screen| classify_hosted_screen_with_registry(Some(&registry), vendor, screen);
         let gate = |vendor, screen| {
             retained_fence_screen_gate_with_registry(Some(&registry), vendor, screen)
         };
@@ -25103,9 +25160,14 @@ exit 1"#,
         let codex_onboarding = "Welcome to Codex\n> 1. Sign in with ChatGPT";
         assert_eq!(
             status("codex", codex_onboarding),
-            Some(HostedScreenBlocker::VendorSignIn)
+            HostedScreenEvidence::Unknown
         );
-        assert_eq!(status("codex-fixture", codex_onboarding), None);
+        assert_eq!(gate("codex", codex_onboarding), Err(UnsupportedRoute));
+        assert_eq!(
+            status("codex-fixture", codex_onboarding),
+            HostedScreenEvidence::Unknown
+        );
+        assert_eq!(status("grok", "Thinking…"), HostedScreenEvidence::Clear);
         assert_eq!(gate("grok", "Thinking…"), Ok(()));
         assert_eq!(
             gate("unsupported-fixture", "Sign in to continue"),
@@ -25113,14 +25175,29 @@ exit 1"#,
         );
         assert_eq!(gate("unregistered", ""), Err(UnsupportedRoute));
         assert_eq!(gate("screen-fixture", "\x1b[0m \r"), Err(BlankScreen));
-        assert_eq!(status("screen-fixture", "ordinary capture"), None);
+        assert_eq!(
+            status("screen-fixture", "ordinary capture"),
+            HostedScreenEvidence::Clear
+        );
         assert_eq!(gate("screen-fixture", "ordinary capture"), Err(SeatBusy));
         let corroborated = "\x1b[1m❯ 1. Allow once\r\n  2. Deny\x1b[0m";
         assert_eq!(
             status("screen-fixture", corroborated),
-            Some(HostedScreenBlocker::BlockingDialog)
+            HostedScreenEvidence::Blocked(HostedScreenBlocker::BlockingDialog)
         );
         assert_eq!(gate("screen-fixture", corroborated), Err(DialogWaiting));
+
+        // A replacement can explicitly retain stock readiness without replacing its launch.
+        let inherited =
+            registry.with_readiness_screens([Arc::new(CodexTerminalAdapter) as Arc<dyn Screen>]);
+        assert_eq!(
+            classify_hosted_screen_with_registry(Some(&inherited), "codex", codex_onboarding),
+            HostedScreenEvidence::Blocked(HostedScreenBlocker::VendorSignIn)
+        );
+        assert_eq!(
+            retained_fence_screen_gate_with_registry(Some(&inherited), "codex", codex_onboarding),
+            Err(FenceRecoveryOutcome::VendorSignIn)
+        );
     }
 
     #[test]
@@ -26328,7 +26405,7 @@ exit 1"#,
             updated[0].attempts, 1,
             "a subsequent zero-key hold must preserve the first attempt"
         );
-        assert!(!report.composer_held_without_keys);
+        assert!(report.zero_key_composer_receipt.is_none());
     }
 
     #[test]

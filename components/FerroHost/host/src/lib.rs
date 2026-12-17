@@ -29,6 +29,8 @@ mod survivor_registry;
 
 use std::collections::HashMap;
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,14 +48,14 @@ pub use refusal::ContainmentRefusal;
 use session::{Session, SessionParts};
 use survivor_registry::{clean_stale_publish_temps, load_registry, publish, registry_path};
 
-pub use child::{CleanupReport, DescendantExit};
+pub use child::{CleanupReport, DescendantExit, DescendantExitHistory};
 pub use identity::{
     LeaderAnchor, ProcessIdentity, check_pidfd_support, process_identity,
     set_pidfd_kill_unavailable, set_pidfd_probe_unavailable, signal_anchored_group,
 };
 pub use limits::{
-    CLEANUP_DEADLINE, HANDOFF_TIMEOUT, HOSTED_LEADER_EXIT_GRACE, STARTUP_CLEANUP_DEADLINE,
-    TERM_GRACE,
+    CLEANUP_DEADLINE, HANDOFF_TIMEOUT, HOSTED_LEADER_EXIT_GRACE, MAX_DESCENDANT_EXITS,
+    STARTUP_CLEANUP_DEADLINE, TERM_GRACE,
 };
 pub use refusal::refusal;
 pub use survivor_registry::{
@@ -95,7 +97,11 @@ impl std::fmt::Debug for Host {
     }
 }
 
-type ThreadJoin = (Option<(String, u64)>, JoinHandle<()>);
+struct ThreadJoin {
+    epoch: Option<(String, u64)>,
+    handle: JoinHandle<()>,
+    supervisor_reaper: bool,
+}
 
 pub(crate) struct HostInner {
     build_info: fl_host_proto::HostBuildInfo,
@@ -104,6 +110,10 @@ pub(crate) struct HostInner {
     registry: Mutex<Registry>,
     pub(crate) sessions: Mutex<HashMap<String, Arc<Session>>>,
     joins: Mutex<Vec<ThreadJoin>>,
+    #[cfg(unix)]
+    wake_status_workers: UnixStream,
+    #[cfg(unix)]
+    status_worker_wake: UnixStream,
     spawn_gate: Mutex<()>,
     retention: Mutex<retention::Retention>,
     exit_evidence: Mutex<exit_evidence::ExitEvidenceCache>,
@@ -374,6 +384,8 @@ impl Host {
             .map_err(|_| HostError::Protocol("retention admission".into()))?;
         let exit_evidence = exit_evidence::ExitEvidenceCache::new(&reliable_budget)
             .map_err(|_| HostError::Protocol("exit evidence admission".into()))?;
+        #[cfg(unix)]
+        let (wake_status_workers, status_worker_wake) = UnixStream::pair()?;
         let host = Self {
             runtime: Some(runtime),
             inner: Arc::new(HostInner {
@@ -385,6 +397,10 @@ impl Host {
                 registry: Mutex::new(registry),
                 sessions: Mutex::new(HashMap::new()),
                 joins: Mutex::new(Vec::new()),
+                #[cfg(unix)]
+                wake_status_workers,
+                #[cfg(unix)]
+                status_worker_wake,
                 spawn_gate: Mutex::new(()),
                 retention: Mutex::new(retention),
                 exit_evidence: Mutex::new(exit_evidence),
@@ -525,6 +541,11 @@ impl Host {
         for session in &sessions {
             let _ = session.wait_cleanup(deadline.saturating_duration_since(Instant::now()));
         }
+        #[cfg(unix)]
+        let _ = self
+            .inner
+            .wake_status_workers
+            .shutdown(std::net::Shutdown::Write);
         // Historical epochs can still own blocked pipe readers after same-name
         // replacement. Cancel every retained epoch before joining its threads.
         for output in &outputs {
@@ -537,8 +558,22 @@ impl Host {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner()),
         );
-        for (_, join) in joins {
-            let _ = join.join();
+        for worker in joins {
+            if worker.supervisor_reaper {
+                while !worker.handle.is_finished() {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                }
+                if !worker.handle.is_finished() {
+                    // This worker owns only its Child. Late exit still gets reaped,
+                    // even if the embedded Host has already closed its endpoint.
+                    continue;
+                }
+            }
+            let _ = worker.handle.join();
         }
         self.inner
             .writers
@@ -837,7 +872,6 @@ impl Host {
             })
             .with_hosted_owner(hosted_owner.as_deref()),
         );
-        session.set_supervisor(supervised.child);
         this.sessions
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -849,6 +883,7 @@ impl Host {
             supervised.status,
             supervised.stdout,
             supervised.stderr,
+            supervised.child,
         );
         Ok(SessionHandle { inner: session })
     }
@@ -860,6 +895,7 @@ impl Host {
         status: File,
         stdout: File,
         stderr: File,
+        mut child: std::process::Child,
     ) {
         let host = Arc::clone(this);
         let watched = Arc::clone(&session);
@@ -868,12 +904,9 @@ impl Host {
         this.spawn_epoch_thread(&session, move || session::pump_stdout(stdout, pumped));
         let pumped = Arc::clone(&session);
         this.spawn_epoch_thread(&session, move || session::pump_stderr(stderr, pumped));
-        let waited = Arc::clone(&session);
         // The status thread owns cleanup reports. This thread only reaps the supervisor.
-        this.spawn_epoch_thread(&session, move || {
-            if let Some(mut child) = waited.take_supervisor() {
-                let _ = child.wait();
-            }
+        this.spawn_tracked_thread(Some(&session), true, move || {
+            let _ = child.wait();
         });
     }
 
@@ -1018,22 +1051,18 @@ impl HostInner {
     fn reap_threads(&self) {
         let mut joins = self.joins.lock().unwrap_or_else(|err| err.into_inner());
         let mut running = Vec::new();
-        for (key, join) in joins.drain(..) {
-            if join.is_finished() {
-                let _ = join.join();
+        for worker in joins.drain(..) {
+            if worker.handle.is_finished() {
+                let _ = worker.handle.join();
             } else {
-                running.push((key, join));
+                running.push(worker);
             }
         }
         *joins = running;
     }
 
     pub(crate) fn spawn_thread(&self, work: impl FnOnce() + Send + 'static) {
-        self.reap_threads();
-        self.joins
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .push((None, std::thread::spawn(work)));
+        self.spawn_tracked_thread(None, false, work);
     }
 
     pub(crate) fn spawn_epoch_thread(
@@ -1041,14 +1070,24 @@ impl HostInner {
         session: &Session,
         work: impl FnOnce() + Send + 'static,
     ) {
+        self.spawn_tracked_thread(Some(session), false, work);
+    }
+
+    fn spawn_tracked_thread(
+        &self,
+        session: Option<&Session>,
+        supervisor_reaper: bool,
+        work: impl FnOnce() + Send + 'static,
+    ) {
         self.reap_threads();
         self.joins
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .push((
-                Some((session.session.as_str().to_owned(), session.epoch)),
-                std::thread::spawn(work),
-            ));
+            .push(ThreadJoin {
+                epoch: session.map(|session| (session.session.as_str().to_owned(), session.epoch)),
+                handle: std::thread::spawn(work),
+                supervisor_reaper,
+            });
     }
 
     // Called under spawn_gate. Output is reclaimable only after EOF, successful
@@ -1074,7 +1113,7 @@ impl HostInner {
                     && self.authority.can_retire(key)
                     && !joins
                         .iter()
-                        .any(|(running, _)| running.as_ref() == Some(*key))
+                        .any(|worker| worker.epoch.as_ref() == Some(*key))
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -1083,13 +1122,13 @@ impl HostInner {
             if output.completed_pty()
                 && !joins
                     .iter()
-                    .any(|(running, _)| running.as_ref() == Some(key))
+                    .any(|worker| worker.epoch.as_ref() == Some(key))
             {
                 self.authority.compact_completed_pty(key, || {
                     output.completed_pty()
                         && !joins
                             .iter()
-                            .any(|(running, _)| running.as_ref() == Some(key))
+                            .any(|worker| worker.epoch.as_ref() == Some(key))
                 });
             }
         }
@@ -1352,12 +1391,13 @@ fn unix_status(status: File, session: Arc<Session>, host: Arc<HostInner>) {
 
 #[cfg(unix)]
 fn unix_status_log(
-    mut status: File,
+    status: File,
     session: Arc<Session>,
     host: Arc<HostInner>,
     sink: &mut dyn std::io::Write,
 ) {
-    while let Ok(Some(line)) = child::unix::read_line_blocking(&mut status) {
+    let mut reader = child::unix::status_reader(status, &host.status_worker_wake);
+    while let Ok(Some(line)) = child::unix::read_status_line(&mut reader) {
         let Ok(message) = protocol::from_line::<protocol::SupervisorMsg>(&line) else {
             continue;
         };

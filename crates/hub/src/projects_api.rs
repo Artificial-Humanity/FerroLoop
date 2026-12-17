@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 
 use crate::api::{HttpRequest, HttpResponse, hub_home_dir, percent_decode};
 use crate::auth::HubAuthority;
+use crate::lifecycle::TeardownQueueCleanup;
 use crate::project_delete::{
-    DeleteActor, DeleteContext, DeleteError, DeleteRequest, delete_project_in,
+    DeleteActor, DeleteContext, DeleteError, DeleteRequest, delete_project_with_cleanup,
     locate_workspace_roots,
 };
 use crate::project_hierarchy::HierarchyProjection;
@@ -461,20 +462,51 @@ pub(crate) fn handle_delete_project(
         workspace_roots: &workspace_roots,
         lifecycle: &env,
     };
-    let result = delete_project_in(
+    // Discover passive native IDs before taking the deletion fences. The
+    // workspace guard must be gone before the vendor directories are scanned.
+    let mut open = open_workspace(state);
+    let sessions = if body.decommission_agents {
+        let snap = match open() {
+            Ok(store) => crate::discovery::snapshot_discovery_names(&store),
+            Err(e) => return init_error_response(&e),
+        };
+        crate::discovery::lookup_sessions(&snap, state.route_files())
+    } else {
+        Vec::new()
+    };
+    // Refresh saved owners under the workspace guard before teardown removes routes.
+    let model_targets = std::cell::RefCell::new(Vec::new());
+    let result = delete_project_with_cleanup(
         &slug,
         &body,
         DeleteActor::Owner(authority.actor_name()),
         &ctx,
         home.clone(),
         || {
-            state
-                .open_store()
-                .map_err(|e| InitError::Failed(format!("workspace store: {e}")))
+            let store = open()?;
+            if body.decommission_agents {
+                *model_targets.borrow_mut() = state.saved_model_targets(&store);
+            }
+            Ok(store)
         },
-        |key| {
-            state.clear_session_prompt_queue(key);
-            state.clear_session_model_override(key);
+        |target, cleanup| match cleanup {
+            TeardownQueueCleanup::Started { vendor, persona } => {
+                state.model_overrides().take_hosted(
+                    vendor,
+                    persona,
+                    &model_targets.borrow(),
+                    &sessions,
+                );
+            }
+            TeardownQueueCleanup::Key(key) => {
+                state.clear_session_prompt_queue(key);
+                state.model_overrides().take_supervisor_thread(
+                    target,
+                    key,
+                    &model_targets.borrow(),
+                    &sessions,
+                );
+            }
         },
     );
     match result {

@@ -28,6 +28,8 @@ pub const HOSTED_EXIT_EVIDENCE_FEATURE: u64 = 64;
 pub const RENDERED_CURSOR_STYLE_FEATURE: u64 = 128;
 /// Opt-in, read-only check for a running, writable, owned stream.
 pub const WRITABLE_SESSION_OWNER_FEATURE: u64 = 256;
+/// Opt-in raw capture for an exact host instance and session epoch.
+pub const EXACT_RAW_CAPTURE_FEATURE: u64 = 512;
 pub const MAX_HOSTED_EXIT_TAIL_BYTES: usize = 4 * 1024;
 pub const MAX_HOSTED_EXIT_TAIL_LINES: usize = 40;
 // The tail may double under JSON escaping. The validated StreamId, integers
@@ -521,8 +523,13 @@ pub enum ExtensionRequest {
         lease: ControllerLease,
         bytes: RawInput,
     },
+    /// Capture the current launch for this name.
     CaptureOutput {
         session: SessionId,
+        max_bytes: u32,
+    },
+    CaptureStreamOutput {
+        stream: StreamId,
         max_bytes: u32,
     },
     CaptureRendered {
@@ -578,7 +585,9 @@ impl ExtensionRequest {
             Self::Write { bytes, .. } if bytes.as_slice().len() > MAX_RAW_INPUT => {
                 return Err(HostError::EventTooLarge);
             }
-            Self::CaptureOutput { max_bytes, .. } if *max_bytes as usize > MAX_RAW_INPUT => {
+            Self::CaptureOutput { max_bytes, .. } | Self::CaptureStreamOutput { max_bytes, .. }
+                if *max_bytes as usize > MAX_RAW_INPUT =>
+            {
                 return Err(HostError::EventTooLarge);
             }
             Self::Resize { cols, rows, .. } => validate_pty_geometry(*cols, *rows)?,
@@ -626,6 +635,7 @@ pub struct SessionSummary {
     pub mode: SessionMode,
     pub state: ChildState,
     pub acked: u64,
+    /// Resumable journal position on hosts that seal the published output tail.
     pub latest: u64,
     pub input: InputState,
 }

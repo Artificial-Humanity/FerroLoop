@@ -4,13 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { HubApiClient } from "../api/client";
 import { HubWsClient } from "../api/ws";
-import {
-  ChatPane,
-  formatModelOptionLabel,
-  getVendorModelOptions,
-  MUSE_MODEL_OPTIONS,
-} from "../components/ChatPane";
+import { ChatPane } from "../components/ChatPane";
+import { mockOperatorCatalogs } from "./fixtures/operatorCatalogs";
 import { SettingsModal } from "../components/SettingsModal";
+
+mockOperatorCatalogs();
 
 describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () => {
   beforeEach(() => {
@@ -22,6 +20,68 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
   });
 
   describe("Record 47 — Session Interrupt / Stop Execution Control with Accidental-Click Guard", () => {
+    it("disables Stop for a persona alone and submits only the selected native ID", async () => {
+      const apiClient = new HubApiClient({ fetchImpl: async () => Response.json({
+        session_id: "Native", interrupted: true, vendor: "grok", method: "tmux",
+      }) });
+      const interrupt = vi.spyOn(apiClient, "interruptSession");
+      const { rerender } = render(<ChatPane agentName="ferris" turns={[]} apiClient={apiClient} />);
+      const stop = screen.getByTestId("interrupt-session-btn");
+      expect(stop).toBeDisabled();
+      fireEvent.click(stop);
+      expect(screen.queryByTestId("interrupt-confirm-btn")).toBeNull();
+      expect(interrupt).not.toHaveBeenCalled();
+
+      rerender(<ChatPane agentName="ferris" sessionId="Native" turns={[]} apiClient={apiClient} />);
+      fireEvent.click(screen.getByTestId("interrupt-session-btn"));
+      await act(async () => { fireEvent.click(screen.getByTestId("interrupt-confirm-btn")); });
+      expect(interrupt).toHaveBeenCalledExactlyOnceWith("Native");
+      expect(screen.getByText("Stopped session")).toBeInTheDocument();
+    });
+
+    it("rejects an unrelated direct-client receipt without clearing busy or refreshing", async () => {
+      const apiClient = new HubApiClient({ fetchImpl: async (input) => Response.json(
+        String(input).endsWith("/interrupt")
+          ? { session_id: "other", interrupted: true, vendor: "grok", method: "tmux" }
+          : { session_id: "Native", turns: [], is_busy: true },
+      ) });
+      const refresh = vi.fn();
+      render(<ChatPane agentName="ferris" sessionId="Native" apiClient={apiClient} onRefresh={refresh} />);
+      await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy"));
+      fireEvent.click(screen.getByTestId("interrupt-session-btn"));
+      await act(async () => { fireEvent.click(screen.getByTestId("interrupt-confirm-btn")); });
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
+      expect(screen.queryByText("Stopped session")).toBeNull();
+      expect(screen.getByRole("alert")).toHaveTextContent(/confirm/i);
+      expect(refresh).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["grok-Native", "grok", "Native", undefined, true],
+      ["agy-Native", "antigravity", "Native", undefined, true],
+      ["agy-Native", "antigravity", "Native", "Native", true],
+      ["antigravity-Native", "antigravity", "Native", undefined, false],
+      ["Native", "other", "Native", "Native", true],
+      ["other-Native", "other", "Native", undefined, false],
+      ["other-Native", "grok", "Native", "Native", false],
+      ["grok-Native", "muse", "Native", "Native", false],
+      ["grok-Native", "muse", "Native", undefined, false],
+      ["grok-Native", "grok", "native", undefined, false],
+      ["grok-Native", "grok", "Native", "grok-Native", false],
+      ["grok-Native", "muse", "grok-Native", "grok-Native", true],
+    ] as const)("checks %s against %s receipt %s with discovered ID %s", async (target, vendor, id, nativeId, accepted) => {
+      const onInterruptSession = vi.fn().mockResolvedValue({
+        session_id: id, vendor, method: "noop-test", interrupted: true,
+      });
+      render(<ChatPane agentName="ferris" sessionId={target} turns={[]} onInterruptSession={onInterruptSession}
+        sessionSettings={nativeId ? { sessionId: nativeId, adapter: vendor, model: null, thinkingLevel: null } : undefined}
+      />);
+      fireEvent.click(screen.getByTestId("interrupt-session-btn"));
+      await act(async () => { fireEvent.click(screen.getByTestId("interrupt-confirm-btn")); });
+      expect(Boolean(screen.queryByText("Stopped session"))).toBe(accepted);
+      if (!accepted) expect(screen.getByRole("alert")).toHaveTextContent(/confirm/i);
+    });
+
     it("arms for 3 seconds on first click without firing, cancels or auto-disarms after 3s, and fires only on Confirm Stop", async () => {
       vi.useFakeTimers();
       const onInterruptSession = vi.fn().mockResolvedValue({
@@ -87,192 +147,17 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
   });
 
   describe("Records 48 & 57 — Per-Agent Model & Thinking Level Selector in AgentSettingsModal", () => {
-    it("offers accurate ai-lab-0 vendor model options, respects availableModels, and preserves custom session.model", () => {
-      expect(getVendorModelOptions("claude")).toEqual([
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-4-5",
-      ]);
-      expect(getVendorModelOptions("antigravity")).toEqual([
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b",
-      ]);
-      expect(getVendorModelOptions("agy")).toEqual([
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b",
-      ]);
-      expect(getVendorModelOptions("codex")).toEqual([
-        "gpt-6.1-terra",
-        "gpt-6.1-sol",
-        "gpt-6-astra",
-        "gpt-6-sol",
-        "gpt-6-luna",
-      ]);
-      expect(getVendorModelOptions("grok")).toEqual([
-        "grok-4.7",
-        "grok-4.7-build-fast",
-        "grok-4.6",
-        "grok-4.5",
-      ]);
-      expect(getVendorModelOptions("muse")).toEqual([
-        "muse-wonder-full-1.0",
-        "muse-wonder-1.0",
-        "muse-spark-1.3",
-      ]);
-      expect(MUSE_MODEL_OPTIONS).toEqual([
-        {
-          value: "muse-wonder-full-1.0",
-          label: "Muse Wonder Full (muse-wonder-full-1.0)",
-        },
-        {
-          value: "muse-wonder-1.0",
-          label: "Muse Wonder (muse-wonder-1.0)",
-        },
-        {
-          value: "muse-spark-1.3",
-          label: "Muse Spark (muse-spark-1.3)",
-        },
-      ]);
-      expect(formatModelOptionLabel("muse-wonder-full-1.0")).toBe(
-        "Muse Wonder Full (muse-wonder-full-1.0)",
-      );
-      expect(formatModelOptionLabel("muse-wonder-1.0")).toBe(
-        "Muse Wonder (muse-wonder-1.0)",
-      );
-      expect(formatModelOptionLabel("muse-spark-1.3")).toBe(
-        "Muse Spark (muse-spark-1.3)",
-      );
-      expect(formatModelOptionLabel("gpt-6.1-terra")).toBe(
-        "Codex Terra 6.1 (gpt-6.1-terra)",
-      );
-      expect(formatModelOptionLabel("gpt-6.1-sol")).toBe(
-        "Codex Sol 6.1 (gpt-6.1-sol)",
-      );
-      expect(
-        getVendorModelOptions("codex", null, ["gpt-6-astra", "gpt-6-sol"]),
-      ).toEqual(["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol"]);
-      expect(getVendorModelOptions("unknown")).toEqual([]);
-      expect(getVendorModelOptions(null)).toEqual([]);
-      expect(getVendorModelOptions("unknown", "gemini-4-argon")).toEqual([]);
-      expect(getVendorModelOptions("muse", "gemini-4-argon")).toEqual([
-        "muse-wonder-full-1.0",
-        "muse-wonder-1.0",
-        "muse-spark-1.3",
-      ]);
-      expect(getVendorModelOptions("unknown", "muse-spark-1.3")).toEqual([
-        "muse-wonder-full-1.0",
-        "muse-wonder-1.0",
-        "muse-spark-1.3",
-      ]);
-      expect(getVendorModelOptions("claude", "claude-custom-preview")).toEqual([
-        "claude-custom-preview",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-4-5",
-      ]);
-      expect(
-        getVendorModelOptions("codex", "gpt-6.1-terra", [
-          "gpt-6.1-terra",
-          "gpt-6.1-sol",
-        ]),
-      ).toEqual(["gpt-6.1-terra", "gpt-6.1-sol"]);
-    });
+    it("shows an unknown current model without picking a catalog default", async () => {
+      render(<ChatPane agentName="fenris" adapter="muse" model={null}
+        sessionId="sess-fenris-01" turns={[]} agentSettingsOpen />);
 
-    it("never falls back to gemini-4-argon in AgentSettingsModal for unknown or muse adapters and renders Muse 1.4.14 option labels", () => {
-      const { rerender } = render(
-        <ChatPane
-          agentName="fenris"
-          agentDisplayName="Fenris"
-          adapter="unknown"
-          model={null}
-          thinkingLevel="high"
-          sessionId="sess-fenris-01"
-          turns={[]}
-          agentSettingsOpen={true}
-        />,
-      );
-
-      expect(screen.getByTestId("agent-settings-modal")).toBeInTheDocument();
-      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "default (high)",
-      );
-      expect(screen.getByTestId("chat-active-model-badge")).not.toHaveTextContent(
-        "gemini-4-argon",
-      );
-      const unknownSelect = screen.getByTestId(
-        "session-model-select",
-      ) as HTMLSelectElement;
-      expect(unknownSelect.value).toBe("");
-      expect(
-        Array.from(unknownSelect.options).map((o) => o.value),
-      ).not.toContain("gemini-4-argon");
-
-      // When adapter resolves to muse (with model={null}), selects muse-wonder-full-1.0 and renders Muse 1.4.14 labels
-      rerender(
-        <ChatPane
-          agentName="fenris"
-          agentDisplayName="Fenris"
-          adapter="muse"
-          model={null}
-          thinkingLevel="high"
-          sessionId="sess-fenris-01"
-          turns={[]}
-          agentSettingsOpen={true}
-        />,
-      );
-
-      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "muse · muse-wonder-full-1.0 (high)",
-      );
-      const museSelect = screen.getByTestId(
-        "session-model-select",
-      ) as HTMLSelectElement;
-      expect(museSelect.value).toBe("muse-wonder-full-1.0");
-      expect(
-        Array.from(museSelect.options).map((o) => ({
-          value: o.value,
-          label: o.textContent,
-        })),
-      ).toEqual([
-        {
-          value: "muse-wonder-full-1.0",
-          label: "Muse Wonder Full (muse-wonder-full-1.0)",
-        },
-        {
-          value: "muse-wonder-1.0",
-          label: "Muse Wonder (muse-wonder-1.0)",
-        },
-        {
-          value: "muse-spark-1.3",
-          label: "Muse Spark (muse-spark-1.3)",
-        },
+      const select = screen.getByTestId<HTMLSelectElement>("session-model-select");
+      await waitFor(() => expect(select).toBeEnabled());
+      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent("muse · Unknown");
+      expect(select.value).toBe("");
+      expect(Array.from(select.options, (option) => option.value)).toEqual([
+        "", "muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3",
       ]);
-
-      // Preserves explicit session.model on Muse agent
-      rerender(
-        <ChatPane
-          agentName="fenris"
-          agentDisplayName="Fenris"
-          adapter="muse"
-          model="muse-spark-1.3"
-          thinkingLevel="high"
-          sessionId="sess-fenris-01"
-          turns={[]}
-          agentSettingsOpen={true}
-        />,
-      );
-      expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "muse · muse-spark-1.3 (high)",
-      );
-      expect(
-        (screen.getByTestId("session-model-select") as HTMLSelectElement).value,
-      ).toBe("muse-spark-1.3");
     });
 
     it("renders session-model-select and session-thinking-select inside AgentSettingsModal and calls onSetSessionModel on change", async () => {
@@ -329,6 +214,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       expect(select.value).toBe("gemini-4-argon");
       expect(thinkingSelect.value).toBe("high");
 
+      await waitFor(() => expect(select).toBeEnabled());
       fireEvent.change(select, { target: { value: "gemini-3.8-flash" } });
 
       await waitFor(() => {

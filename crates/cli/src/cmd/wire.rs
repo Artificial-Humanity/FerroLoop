@@ -2578,15 +2578,48 @@ fn vendor_hook_output(event: HookEvent, persona: &str, items: &[WireInboxItem]) 
     ))
 }
 
+// A direct lifecycle resume can start Claude without an outer Owner registry
+// guard. The running record keeps its confirmed generation but has no PID
+// until spawn returns. This only decides whether to wait, never authorization.
+fn claude_resume_pid_pending(store: &AnyStore, claim: &HostedClaudeHook) -> bool {
+    use fl_hub::lifecycle::{HydrationStatus, STATUS_RUNNING, get_hosted_session_by_id};
+
+    let Some(persona) = fl_wire::identity::normalize_persona(&claim.persona) else {
+        return false;
+    };
+    let vendor = ferrohost_claude_route_evidence::VENDOR_ID;
+    let Ok(Some(record)) = get_hosted_session_by_id(store, &format!("{vendor}:{persona}")) else {
+        return false;
+    };
+    record.hosted
+        && record.status == STATUS_RUNNING
+        && record.vendor == vendor
+        && record.persona.eq_ignore_ascii_case(&persona)
+        && record.hydration_status == HydrationStatus::Confirmed
+        && record.hydration_dispatched
+        && record.hydration_generation.as_deref() == Some(&claim.generation)
+        && record.vendor_session_id.as_deref() == Some(&claim.native_session_id)
+        && !record.runtime_spawned
+        && record.pid.is_none()
+        && record.pid_start_time.is_none()
+}
+
 fn execute_hosted_claude_hook(
     env: &StateEnv<'_>,
     claim: HostedClaudeHook,
     route: Option<VendorRoute>,
     wait_for_startup: bool,
 ) -> Result<Vec<WireInboxItem>, String> {
-    let (store, assignments) =
-        open_registration_registry(env, wait_for_startup.then_some(claim.generation.as_str()))
-            .map_err(|(_, error)| error)?;
+    let (store, assignments) = open_registration_registry(
+        env,
+        wait_for_startup.then_some(claim.generation.as_str()),
+        |store| {
+            cfg!(target_os = "linux")
+                && wait_for_startup
+                && claude_resume_pid_pending(store, &claim)
+        },
+    )
+    .map_err(|(_, error)| error)?;
     let home = std::env::var_os("HOME").ok_or("could not resolve the hosted Claude home")?;
     claim.verify(&store, std::process::id(), None, Path::new(&home))?;
     if let Some(route) = route {
@@ -2911,6 +2944,7 @@ fn registration_error(error: StoreError) -> (i32, String) {
 fn open_registration_registry(
     env: &StateEnv<'_>,
     generation: Option<&str>,
+    launch_pending: impl Fn(&AnyStore) -> bool,
 ) -> Result<(AnyStore, RegistryAuthorityGuard), (i32, String)> {
     const STARTUP_WAIT: Duration = Duration::from_secs(5);
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -2919,7 +2953,8 @@ fn open_registration_registry(
         .open_for_scope(Some(&StateScope::Workspace))
         .map_err(|error| (1, error))?;
     let error = match RegistryAuthorityGuard::acquire(&store, false) {
-        Ok(guard) => return Ok((store, guard)),
+        Ok(guard) if !launch_pending(&store) => return Ok((store, guard)),
+        Ok(_) => RegistryAuthorityError::Busy,
         Err(error) => error,
     };
     if !matches!(error, RegistryAuthorityError::Busy)
@@ -2928,8 +2963,8 @@ fn open_registration_registry(
         return Err((1, error.to_string()));
     }
 
-    // A hosted agent can start before the Owner finishes its launch. Drop the store while
-    // waiting, so the Owner can continue registration and publish the final hosted record.
+    // Release both the store and shared guard between attempts so the launcher
+    // can publish the final record. One deadline covers both kinds of contention.
     let path = store.registry_path().map_err(registration_error)?;
     let kind = store.kind();
     drop(store);
@@ -2941,6 +2976,7 @@ fn open_registration_registry(
         }
         match RegistryAuthorityGuard::acquire_for_bound_file(path.clone(), kind, false) {
             Ok(guard) => match guard.try_reopen_store() {
+                Ok(store) if launch_pending(&store) => {}
                 Ok(store) if Instant::now() < deadline => return Ok((store, guard)),
                 Ok(_) => return Err((1, RegistryAuthorityError::Busy.to_string())),
                 Err(RegistryAuthorityError::Store(error)) if fl_store::is_redb_busy(&error) => {}
@@ -3016,7 +3052,7 @@ fn execute_register_with_hydration_env_output(
 
     // Route publication is an external effect of the checked assignment. Hold the
     // workspace guard until publication, registration and hydration acknowledgement finish.
-    let (store, assignments) = open_registration_registry(env, fence_generation)?;
+    let (store, assignments) = open_registration_registry(env, fence_generation, |_| false)?;
 
     let captured_session_id = captured_route
         .as_ref()

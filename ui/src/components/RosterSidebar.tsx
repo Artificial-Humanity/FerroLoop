@@ -1655,8 +1655,11 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
                                 aria-label={`Settings for ${record.display_name}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  onSelectAgent(record.name_key);
-                                  onOpenAgentSettings?.(record.name_key);
+                                  if (onOpenAgentSettings) {
+                                    onOpenAgentSettings(record.name_key);
+                                  } else if (!isSelected) {
+                                    onSelectAgent(record.name_key);
+                                  }
                                 }}
                                 style={{
                                   border: "none",

@@ -206,6 +206,15 @@ impl RegistrationBinding {
     pub(crate) fn persona(&self) -> &str {
         &self.persona
     }
+    pub(crate) fn same_registration(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.persona == other.persona
+            && self.native_id == other.native_id
+            && self.matches_entry(&other.entry)
+    }
+    pub(crate) fn matches_entry(&self, entry: &RouteEntry) -> bool {
+        self.entry.persona == entry.persona && self.entry.same_registration_identity(entry)
+    }
     pub(crate) fn native_session(&self) -> &str {
         &self.native_id
     }

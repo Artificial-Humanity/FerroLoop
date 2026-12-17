@@ -1,3 +1,5 @@
+import { canonicalVendorId, parseVendorCatalogResponse, parseVendorsResponse } from "./vendors";
+import type { VendorCatalogResponse, VendorSummary } from "../types/api";
 import {
   DEFAULT_CLOUD_ADAPTERS_CONFIG,
   DEFAULT_HUB_SETTINGS,
@@ -28,6 +30,7 @@ import {
   type PrMergeRequest,
   type PrMergeResponse,
   type PromptAttachment,
+  type PromptRecoveryItem,
   type PromptRequest,
   type PromptResponse,
   type PrReviewRequest,
@@ -691,6 +694,13 @@ export interface HubApiClientOptions {
   storageKey?: string;
 }
 
+const tokenListeners = new Set<() => void>();
+
+export function subscribeToTokenChanges(listener: () => void): () => void {
+  tokenListeners.add(listener);
+  return () => { tokenListeners.delete(listener); };
+}
+
 export class HubApiClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
@@ -727,6 +737,7 @@ export class HubApiClient {
 
   public setToken(token: string | null): void {
     const clean = token && token.trim().length > 0 ? token.trim() : null;
+    const previous = this.getToken();
     this.memoryToken = clean;
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -739,6 +750,7 @@ export class HubApiClient {
     } catch {
       // Ignore storage errors.
     }
+    if (previous !== clean) tokenListeners.forEach((listener) => listener());
   }
 
   public async request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -863,6 +875,20 @@ export class HubApiClient {
     );
   }
 
+  public async getVendors(signal?: AbortSignal): Promise<VendorSummary[]> {
+    return parseVendorsResponse(await this.request<unknown>("/api/v1/vendors", { signal })).vendors;
+  }
+
+  public async getVendorCatalog(vendorId: string, signal?: AbortSignal): Promise<VendorCatalogResponse> {
+    const id = canonicalVendorId(vendorId);
+    // URL parsing would otherwise remove these dot segments before the request.
+    if (!id || id === "." || id === "..") throw new Error("A vendor id is required");
+    return parseVendorCatalogResponse(
+      await this.request<unknown>(`/api/v1/vendors/${encodeURIComponent(id)}/catalog`, { signal }),
+      id,
+    );
+  }
+
   public async getSessions(): Promise<{ sessions: DiscoveredSessionSummary[] }> {
     return this.request<{ sessions: DiscoveredSessionSummary[] }>("/api/v1/sessions");
   }
@@ -877,6 +903,48 @@ export class HubApiClient {
     return this.request<SessionQueueResponse>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
     );
+  }
+
+  public async getPromptRecovery(signal?: AbortSignal): Promise<PromptRecoveryItem[]> {
+    const { items } = await this.request<{ items?: PromptRecoveryItem[] }>("/api/v1/prompt-recovery", {
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+    if (!Array.isArray(items) || items.some((item) => !item ||
+      typeof item.id !== "string" || !item.id || item.id === "." || item.id === ".." ||
+      typeof item.session_id !== "string" || (item.kind !== "queued" && item.kind !== "direct") ||
+      typeof item.delivery_state !== "string" || (item.prompt !== undefined && typeof item.prompt !== "string")) ||
+      new Set(items.map((item) => item.id)).size !== items.length) {
+      throw new Error("Invalid prompt recovery list");
+    }
+    return items;
+  }
+
+  public async dismissPromptRecovery(id: string): Promise<void> {
+    if (!id || id === "." || id === "..") throw new Error("Invalid prompt recovery ID");
+    await this.request(`/api/v1/prompt-recovery/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      redirect: "error",
+    });
+  }
+
+  public async getQueuedPromptAttachment(url: string): Promise<Blob> {
+    const prefix = "/api/v1/attachments/";
+    const name = url.startsWith(prefix) ? url.slice(prefix.length) : "";
+    if (!name || name === "." || name === ".." || /[/\\]/.test(name)) {
+      throw new Error("Invalid queued attachment reference");
+    }
+    const headers = new Headers();
+    const token = this.getToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const response = await this.fetchImpl(`${this.baseUrl}${prefix}${encodeURIComponent(name)}`, {
+      headers,
+      credentials: "same-origin",
+      redirect: "error",
+    });
+    if (!response.ok) throw new HubApiError(response.status, "Queued attachment unavailable");
+    return response.blob();
   }
 
   public async clearSession(
@@ -921,7 +989,7 @@ export class HubApiClient {
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/interrupt`,
       {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({ require_exact_native_id: true }),
       },
     );
   }

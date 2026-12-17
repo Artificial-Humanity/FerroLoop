@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use fl_wire::dispatcher::{plan_interrupt, run_interrupt};
-use fl_wire::identity::VendorRoute;
+use fl_wire::dispatcher::{InterruptPlan, plan_interrupt, run_interrupt};
+use fl_wire::identity::{RouteTable, VendorRoute};
 
+use crate::PromptRoute;
 use crate::discovery::DiscoveredSessionSummary;
-use crate::lifecycle::LifecycleEnv;
+use crate::lifecycle::{self, HostedSessionRecord, LifecycleEnv};
 
 /// Longest model id the model endpoint accepts.
 pub const MAX_MODEL_CHARS: usize = 128;
@@ -25,6 +26,167 @@ pub const METHOD_OVERRIDE_ONLY: &str = "override-only";
 pub struct ModelOverride {
     pub model: String,
     pub thinking_level: Option<String>,
+}
+
+impl ModelOverride {
+    fn apply(&self, session: &mut DiscoveredSessionSummary) {
+        session.model = Some(self.model.clone());
+        if self.thinking_level.is_some() {
+            session.thinking_level.clone_from(&self.thinking_level);
+        }
+    }
+}
+
+/// Keep the caller-visible lookup key separate from the identity that owns the choice.
+/// In particular a mixed-case alias and the exact ID replace the same map entry.
+#[derive(Debug)]
+struct BoundModel {
+    key: String,
+    owner: Option<(String, String)>,
+    registration: Option<PromptRoute>,
+    choice: ModelOverride,
+}
+
+impl BoundModel {
+    fn matches(&self, session: &DiscoveredSessionSummary, routes: &RouteTable) -> bool {
+        let Some((vendor, name)) = &self.owner else {
+            return true;
+        };
+        session.adapter == *vendor
+            && session
+                .persona
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(name))
+            && self
+                .registration
+                .as_deref()
+                .zip(routes.get(name))
+                .is_some_and(|(expected, current)| {
+                    lifecycle::same_registration(expected, &current.route)
+                })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ModelOverrides {
+    native: BTreeMap<String, BoundModel>,
+    // A hosted run can precede its first registration. Keep sibling vendors separate.
+    pending: BTreeMap<(String, String), ModelOverride>,
+}
+
+impl ModelOverrides {
+    pub(crate) fn set_native(
+        &mut self,
+        id: &str,
+        key: &str,
+        owner: Option<(&str, &str)>,
+        route: Option<&VendorRoute>,
+        choice: ModelOverride,
+    ) {
+        let owner =
+            owner.map(|(vendor, persona)| (vendor.to_owned(), persona.to_ascii_lowercase()));
+        if let Some(owner) = &owner {
+            self.pending.remove(owner);
+            // A rotated ID takes over its persona's alias. A namesake's exact ID
+            // can have the same spelling but belongs to a different persona.
+            if key == owner.1 {
+                self.native.retain(|_, entry| {
+                    entry.key != key || entry.owner.as_ref().is_none_or(|(_, name)| name != key)
+                });
+            }
+        }
+        self.native.insert(
+            id.to_owned(),
+            BoundModel {
+                key: key.to_owned(),
+                owner,
+                registration: route.map(|r| PromptRoute {
+                    route: std::sync::Arc::new(r.clone()),
+                    pane: None,
+                }),
+                choice,
+            },
+        );
+    }
+
+    pub(crate) fn set_pending(&mut self, vendor: &str, persona: &str, choice: ModelOverride) {
+        let owner = (vendor.to_owned(), persona.to_ascii_lowercase());
+        self.native
+            .retain(|_, entry| entry.owner.as_ref() != Some(&owner));
+        self.pending.insert(owner, choice);
+    }
+
+    fn unique_pending(&self, persona: &str) -> Option<(&str, &ModelOverride)> {
+        let mut matches = self.pending.iter().filter(|((_, name), _)| name == persona);
+        let ((vendor, _), choice) = matches.next()?;
+        matches.next().is_none().then_some((vendor, choice))
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn webhook_choice(
+        &self,
+        persona: &str,
+        hosted: &[HostedSessionRecord],
+    ) -> Option<(&str, &ModelOverride)> {
+        let (vendor, choice) = self.unique_pending(persona)?;
+        // A sibling vendor can be live without having a pending choice of its own.
+        let mut owners = hosted.iter().filter(|record| {
+            lifecycle::is_live_hosted(record) && record.persona.eq_ignore_ascii_case(persona)
+        });
+        (owners.next()?.vendor == vendor && owners.next().is_none()).then_some((vendor, choice))
+    }
+
+    pub(crate) fn retire_pending(&mut self, vendor: String, persona: &str) {
+        self.pending.remove(&(vendor, persona.to_ascii_lowercase()));
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&ModelOverride> {
+        self.native
+            .get(key)
+            .filter(|entry| entry.key == key)
+            .or_else(|| self.native.values().find(|entry| entry.key == key))
+            .map(|entry| &entry.choice)
+            .or_else(|| self.unique_pending(key).map(|(_, choice)| choice))
+    }
+
+    pub(crate) fn clear(&mut self, key: &str) {
+        self.native
+            .retain(|id, entry| id != key && entry.key != key);
+        self.pending
+            .retain(|(_, name), _| !name.eq_ignore_ascii_case(key));
+    }
+
+    pub(crate) fn apply(
+        &self,
+        sessions: &mut [DiscoveredSessionSummary],
+        routes: &RouteTable,
+        hosted: &[HostedSessionRecord],
+    ) {
+        if self.native.is_empty() && self.pending.is_empty() {
+            return;
+        }
+        for session in sessions {
+            if let Some(entry) = self.native.get(&session.id)
+                && entry.matches(session, routes)
+            {
+                entry.choice.apply(session);
+            } else if let Some(name) = &session.persona {
+                let persona = name.to_ascii_lowercase();
+                let pending = if session.adapter == "webhook" {
+                    self.webhook_choice(&persona, hosted)
+                        .map(|(_, choice)| choice)
+                } else {
+                    self.pending.get(&(session.adapter.clone(), persona))
+                };
+                if let Some(choice) = pending {
+                    choice.apply(session);
+                }
+            }
+        }
+    }
 }
 
 /// A model id the endpoint accepts: trimmed, non-empty, one line, at most
@@ -55,10 +217,8 @@ pub fn validate_thinking_level(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Put each session's override over what discovery found. An override is keyed by a session id
-/// or by a lowercased persona (see `HubState::set_session_model_override`): a session matches on
-/// its id first and its persona second. A session with no override is untouched. An override
-/// without a thinking level keeps the discovered one.
+/// Apply a caller-supplied, unqualified map to a single discovery snapshot. Hub state
+/// uses `ModelOverrides` to retain ownership across snapshots.
 pub fn apply_model_overrides(
     sessions: &mut [DiscoveredSessionSummary],
     overrides: &BTreeMap<String, ModelOverride>,
@@ -66,18 +226,20 @@ pub fn apply_model_overrides(
     if overrides.is_empty() {
         return;
     }
+    // A native ID can also be another session's persona. Its choice belongs only to the ID.
+    let mut by_persona: BTreeMap<_, _> = overrides.iter().collect();
+    for session in sessions.iter() {
+        by_persona.remove(&session.id);
+    }
     for session in sessions {
         let found = overrides.get(&session.id).or_else(|| {
             session
                 .persona
                 .as_deref()
-                .and_then(|persona| overrides.get(&persona.to_ascii_lowercase()))
+                .and_then(|persona| by_persona.get(&persona.to_ascii_lowercase()).copied())
         });
         if let Some(over) = found {
-            session.model = Some(over.model.clone());
-            if over.thinking_level.is_some() {
-                session.thinking_level = over.thinking_level.clone();
-            }
+            over.apply(session);
         }
     }
 }
@@ -94,6 +256,11 @@ pub fn route_vendor(route: &VendorRoute) -> &'static str {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAST_INTERRUPT: std::cell::Cell<Option<VendorRoute>> = const { std::cell::Cell::new(None) };
+}
+
 /// Interrupt the turn running on `route` and return the `method` label.
 ///
 /// The plan is built first, so a route that cannot be interrupted is an error in every mode.
@@ -104,7 +271,35 @@ pub fn interrupt_route(
     route: &VendorRoute,
     tmux_fallback: Option<&str>,
 ) -> Result<&'static str, String> {
-    let plan = plan_interrupt(route, tmux_fallback)?;
+    #[cfg(test)]
+    LAST_INTERRUPT.set(Some(route.clone()));
+    let mut plan = plan_interrupt(route, tmux_fallback)?;
+    // Wire can also try a reusable window. Stop needs the selected pane
+    // even when the window is still live or the pane has disappeared.
+    if let InterruptPlan::TmuxKey { targets, .. } = &mut plan {
+        let pane = match route {
+            VendorRoute::Muse {
+                tmux_pane,
+                tmux_target,
+                ..
+            }
+            | VendorRoute::Grok {
+                tmux_pane,
+                tmux_target,
+                ..
+            } => tmux_pane.as_deref().or(tmux_target.as_deref()),
+            _ => tmux_fallback,
+        };
+        let pane = pane
+            .map(str::trim)
+            .filter(|value| {
+                value.strip_prefix('%').is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })
+            .ok_or_else(|| "no registered tmux pane for the session".to_string())?;
+        targets.retain(|target| target == pane);
+    }
     if !env.spawn_runtime {
         return Ok(METHOD_NOOP_TEST);
     }

@@ -999,6 +999,105 @@ fn hosted_claude_hook_waits_for_exact_owner_launch_and_acks_once() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn hosted_claude_hook_waits_for_local_resume_pid_publication() {
+    check_local_resume_pid_publication(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hosted_claude_hook_rechecks_generation_after_local_resume_pid_publication() {
+    check_local_resume_pid_publication(true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_local_resume_pid_publication(replaced: bool) {
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_hub::lifecycle::{HydrationStatus, persist_hosted_session};
+    use fl_store::registry_authority::RegistryAuthorityGuard;
+    use fl_wire::identity::RouteTable;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixListener;
+
+    let env = TestEnv::new();
+    let db = env.root.join("fl.fls");
+    let store = fl_store::open_store(&db).unwrap();
+    let (mut record, message) = claude_hosted_fixture(&store, false);
+    record.hydration_status = HydrationStatus::Confirmed;
+    let socket = env.root.join(format!("{}.sock", std::process::id()));
+    let _listener = UnixListener::bind(&socket).unwrap();
+
+    // Direct lifecycle restart stages this same generation before spawning. There
+    // is no outer Owner guard to hold SessionStart until the PID is published.
+    let mut staged = record.clone();
+    staged.runtime_spawned = false;
+    staged.pid = None;
+    staged.pid_start_time = None;
+    staged.runtime_leader_pid = None;
+    persist_hosted_session(&store, &staged, "owner").unwrap();
+    let generation = staged.hydration_generation.as_deref().unwrap();
+    let native_id = staged.vendor_session_id.as_deref().unwrap();
+
+    // Observe the hook releasing its first registry guard so the first lookup
+    // necessarily sees the staged record, however fast or slow the child is.
+    drop(RegistryAuthorityGuard::acquire(&store, false).unwrap());
+    let lock = env.root.join("fl.fls.agent-authority.lock");
+    let lock = std::ffi::CString::new(lock.as_os_str().as_encoded_bytes()).unwrap();
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(fd >= 0);
+    let watch = unsafe { OwnedFd::from_raw_fd(fd) };
+    assert!(
+        unsafe { libc::inotify_add_watch(watch.as_raw_fd(), lock.as_ptr(), libc::IN_CLOSE_WRITE) }
+            >= 0
+    );
+    let child = start_claude_hook(&env, Some(generation), native_id, Some(&socket), Some(&db));
+    let mut event = libc::pollfd {
+        fd: watch.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut event, 1, 5000) }, 1);
+    assert_eq!(event.revents, libc::POLLIN);
+    assert!(!env.routes_file.exists());
+    assert_eq!(
+        store.list_wire_receipts(&message).unwrap()[0].status,
+        DeliveryStatus::Pending
+    );
+
+    if replaced {
+        record.hydration_generation = Some(fl_hub::lifecycle::next_hydration_generation());
+    }
+    persist_hosted_session(&store, &record, "owner").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    if replaced {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({})
+        );
+        assert!(!env.routes_file.exists());
+        assert_eq!(
+            store.list_wire_receipts(&message).unwrap()[0].status,
+            DeliveryStatus::Pending
+        );
+        return;
+    }
+    let table = RouteTable::load(Some(&env.routes_file));
+    assert_eq!(
+        table
+            .get("feira")
+            .and_then(|entry| entry.registered_hosted_launch("feira")),
+        Some(("claude:feira", generation)),
+        "{output:?}"
+    );
+    assert_eq!(
+        store.list_wire_receipts(&message).unwrap()[0].status,
+        DeliveryStatus::Acked
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn hosted_claude_hook_refuses_cancelled_launch_and_wrong_evidence() {
     use fl_core::MessageStore;
     use fl_core::ferrowire::DeliveryStatus;

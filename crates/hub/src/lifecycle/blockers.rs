@@ -9,7 +9,7 @@ use fl_host_proto::{
     SessionMode, SessionSummary, StreamId,
 };
 use fl_watch::{HostedBlock, HostedBlockReason};
-use fl_wire::dispatcher::{HostedScreenBlocker, classify_hosted_screen_blocker};
+use fl_wire::dispatcher::{HostedScreenBlocker, HostedScreenEvidence, classify_hosted_screen};
 
 use super::{DEFAULT_NODE_ID, HostedSessionRecord, HydrationStatus, STATUS_RUNNING};
 
@@ -39,15 +39,15 @@ enum ScreenEvidence {
 
 impl ScreenEvidence {
     fn classify(vendor: &str, contents: &str) -> Self {
-        match classify_hosted_screen_blocker(vendor, contents) {
-            Some(HostedScreenBlocker::VendorSignIn) => {
+        match classify_hosted_screen(vendor, contents) {
+            HostedScreenEvidence::Blocked(HostedScreenBlocker::VendorSignIn) => {
                 Self::Blocked(HostedBlockReason::VendorSignIn)
             }
-            Some(HostedScreenBlocker::BlockingDialog) => {
+            HostedScreenEvidence::Blocked(HostedScreenBlocker::BlockingDialog) => {
                 Self::Blocked(HostedBlockReason::BlockingDialog)
             }
-            None if contents.trim().is_empty() => Self::Unknown,
-            None => Self::Clear,
+            HostedScreenEvidence::Unknown => Self::Unknown,
+            HostedScreenEvidence::Clear => Self::Clear,
         }
     }
 }
@@ -598,12 +598,20 @@ mod tests {
             reason: HostedBlockReason::VendorSignIn,
             observed_at_ms: 1100,
         });
-        let blank = ScreenEvidence::classify("codex", " \n");
-        assert_eq!(
-            next_reason(&record, Some(&observe(blank)), now),
-            Some(HostedBlockReason::VendorSignIn)
-        );
+        for (vendor, contents) in [
+            ("codex", " \n"),
+            ("ollama", "No readiness provider for this capture"),
+            ("codex", "\x1b[0m \r"),
+        ] {
+            let screen = ScreenEvidence::classify(vendor, contents);
+            assert_eq!(screen, ScreenEvidence::Unknown, "{vendor}: {contents:?}");
+            assert_eq!(
+                next_reason(&record, Some(&observe(screen)), now),
+                Some(HostedBlockReason::VendorSignIn)
+            );
+        }
         let ready = ScreenEvidence::classify("codex", "› Ready for a prompt");
+        assert_eq!(ready, ScreenEvidence::Clear);
         assert_eq!(next_reason(&record, Some(&observe(ready)), now - 1), None);
         assert_eq!(
             next_reason(&record, Some(&observe(ready)), now),

@@ -527,24 +527,31 @@ describe("Track D UI Follow-ups — Wave C F-3 & FerroDeck UI Audit O-3, O-4, O-
       expect(getSendBtn().disabled).toBe(true);
       expect(getSendBtn()).toHaveTextContent(/Sending/i);
 
-      // Resolve Agent A's send
       await act(async () => {
-        pendingA.resolve({ queued: false });
+        pendingA.resolve({
+          session_id: "sess-a",
+          delivered: true,
+          delivery_stage: "transport_accepted",
+          effective_body: "Stale receipt for Alpha",
+        });
         await pendingA.promise;
       });
-      expect(getComposer().value).toBe("");
+      expect(getComposer()).toHaveValue("Prompt for Alpha");
+      expect(screen.queryByText("Stale receipt for Alpha")).not.toBeInTheDocument();
     });
 
     it("guards standalone apiClient post-await turn and queue mutations when the target switched", async () => {
       const sendDeferred = deferred<{
-        status: string;
-        queued: boolean;
+        session_id: string;
+        delivered: boolean;
+        delivery_stage: string;
         effective_body: string;
         is_busy: boolean;
         queue: Array<{ id: string; prompt: string; created_at: string }>;
       }>();
 
       const mockApiClient = {
+        getToken: vi.fn(() => null),
         listSlashCommands: vi.fn(async () => ({ commands: [] })),
         getSessionTranscript: vi.fn(async (targetId: string) => ({
           session_id: targetId,
@@ -599,8 +606,9 @@ describe("Track D UI Follow-ups — Wave C F-3 & FerroDeck UI Audit O-3, O-4, O-
       // Now resolve Agent A's sendSessionPrompt with Agent A's optimistic turn and queue
       await act(async () => {
         sendDeferred.resolve({
-          status: "delivered",
-          queued: false,
+          session_id: "sess-a",
+          delivered: true,
+          delivery_stage: "transport_accepted",
           effective_body: "Alpha standalone message",
           is_busy: true,
           queue: [{ id: "q-alpha-1", prompt: "Alpha queued item", created_at: "now" }],

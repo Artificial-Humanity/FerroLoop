@@ -48,6 +48,7 @@ impl Default for ConnectOptions {
 }
 
 enum ClientIo {
+    Closed,
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
     #[cfg(windows)]
@@ -90,10 +91,12 @@ impl ClientCorrelator {
 
 pub struct AsyncHostClient {
     io: ClientIo,
+    frame_reader: auth::IdleFrameReader,
     major: u16,
     minor: u16,
     extension_features: Option<u64>,
     correlator: ClientCorrelator,
+    pending_response: Option<crate::RequestId>,
     frame_timeout: Duration,
     write_timeout: Duration,
     mode: SessionMode,
@@ -109,8 +112,16 @@ impl std::fmt::Debug for AsyncHostClient {
     }
 }
 
+fn closed_connection() -> HostError {
+    HostError::Protocol("host connection is closed".into())
+}
+
 fn pty_spawn_unsupported(error: &HostError) -> bool {
-    matches!(error, HostError::Unsupported { .. }) || error.to_string().contains("Unsupported")
+    match error {
+        HostError::Unsupported { .. } => true,
+        HostError::RpcOutcomeUnknown { .. } => false,
+        _ => error.to_string().contains("Unsupported"),
+    }
 }
 
 // Optional guard installed before wire test processes start. Production and other test
@@ -200,14 +211,13 @@ impl AsyncHostClient {
         Ok(client)
     }
 
+    /// A cancelled response wait leaves the request outstanding. Recover it
+    /// with `read_response` before sending another request on this connection.
+    /// An unrecoverable send or response failure reports `HostError::RpcOutcomeUnknown`.
     pub async fn request(&mut self, request: HostRequest) -> Result<HostResponse, HostError> {
-        if !self.correlator.outstanding.is_empty() {
-            return Err(HostError::Protocol(
-                "split responses are still outstanding".into(),
-            ));
-        }
         let id = request.request_id();
-        self.write_request(&request).await?;
+        self.send_request(&request, false).await?;
+        self.pending_response = Some(id);
         let response = self.read_response().await?;
         if response.request_id() != id {
             return Err(HostError::Protocol("response id does not match".into()));
@@ -217,9 +227,28 @@ impl AsyncHostClient {
 
     /// Writes one request and tracks its ID until `read_response` completes it.
     pub async fn write_request(&mut self, request: &HostRequest) -> Result<(), HostError> {
+        self.send_request(request, true).await
+    }
+
+    async fn send_request(
+        &mut self,
+        request: &HostRequest,
+        allow_pipeline: bool,
+    ) -> Result<(), HostError> {
         if !matches!(self.mode, SessionMode::Rpc) {
             return Err(HostError::Protocol(
                 "stream connection accepts no RPC".into(),
+            ));
+        }
+        if matches!(self.io, ClientIo::Closed) {
+            return Err(self.rpc_error(closed_connection()));
+        }
+        if let Some(request_id) = self.pending_response {
+            return Err(HostError::ResponsePending { request_id });
+        }
+        if !allow_pipeline && !self.correlator.outstanding.is_empty() {
+            return Err(HostError::Protocol(
+                "split responses are still outstanding".into(),
             ));
         }
         if !crate::supports_message(self.minor, request.op_name()) {
@@ -230,7 +259,14 @@ impl AsyncHostClient {
         let frame = encode_request_for_minor(self.minor, request)?;
         self.correlator.submit(request.request_id().0)?;
         let deadline = Instant::now() + self.write_timeout;
-        write_client(&mut self.io, &frame, deadline).await
+        // A dropped write can have transmitted only a frame prefix. Own the
+        // transport in this future until the complete frame is written.
+        let mut io = std::mem::replace(&mut self.io, ClientIo::Closed);
+        write_client(&mut io, &frame, deadline)
+            .await
+            .map_err(|source| self.rpc_error(source))?;
+        self.io = io;
+        Ok(())
     }
 
     /// Next response frame. Pair with `write_request` when more than one request is in flight.
@@ -240,9 +276,60 @@ impl AsyncHostClient {
                 "stream connection accepts no RPC".into(),
             ));
         }
-        let response = read_response_io(&mut self.io, self.frame_timeout, self.minor).await?;
-        self.correlator.complete(response.request_id().0)?;
+        let frame = self
+            .read_frame()
+            .await
+            .map_err(|source| self.rpc_error(source))?;
+        let response = decode_response_for_minor(self.minor, &frame).and_then(|response| {
+            self.correlator.complete(response.request_id().0)?;
+            Ok(response)
+        });
+        let response = match response {
+            Ok(response) => response,
+            Err(source) if !self.correlator.outstanding.is_empty() => {
+                self.close_transport();
+                return Err(self.rpc_error(source));
+            }
+            Err(source) => return Err(source),
+        };
+        if self.pending_response == Some(response.request_id()) {
+            self.pending_response = None;
+        }
         Ok(response)
+    }
+
+    async fn read_frame(&mut self) -> Result<crate::Frame, HostError> {
+        let reader = &mut self.frame_reader;
+        let timeout = self.frame_timeout;
+        let result = match &mut self.io {
+            ClientIo::Closed => return Err(closed_connection()),
+            #[cfg(unix)]
+            ClientIo::Unix(stream) => reader.read(stream, timeout).await,
+            #[cfg(windows)]
+            ClientIo::Pipe(stream) => reader.read(stream, timeout).await,
+            #[cfg(test)]
+            ClientIo::Mem(stream) => reader.read(stream, timeout).await,
+        };
+        if result.is_err() {
+            self.close_transport();
+        }
+        result
+    }
+
+    fn close_transport(&mut self) {
+        self.io = ClientIo::Closed;
+        self.frame_reader = auth::IdleFrameReader::default();
+    }
+
+    fn rpc_error(&self, source: HostError) -> HostError {
+        let Some(&first_request_id) = self.correlator.outstanding.first() else {
+            return source;
+        };
+        HostError::RpcOutcomeUnknown {
+            first_request_id: crate::RequestId(first_request_id),
+            pending_count: self.correlator.outstanding.len(),
+            source: Box::new(source),
+        }
     }
 
     pub fn negotiated(&self) -> (u16, u16) {
@@ -809,20 +896,33 @@ impl AsyncHostClient {
         let features = self.require_rendered_pty().await?;
         let styled = include_cursor_style && features & crate::RENDERED_CURSOR_STYLE_FEATURE != 0;
         let request = if styled {
-            crate::ExtensionRequest::CaptureRenderedCursorStyle { stream }
+            crate::ExtensionRequest::CaptureRenderedCursorStyle {
+                stream: stream.clone(),
+            }
         } else {
-            crate::ExtensionRequest::CaptureRendered { stream }
+            crate::ExtensionRequest::CaptureRendered {
+                stream: stream.clone(),
+            }
         };
-        match self.diagnosed_extension_request(request).await? {
-            crate::ExtensionResponse::RenderedCapture { screen } if !styled => Ok((screen, None)),
+        let (screen, dim_suffix_line) = match self.diagnosed_extension_request(request).await? {
+            crate::ExtensionResponse::RenderedCapture { screen } if !styled => (screen, None),
             crate::ExtensionResponse::RenderedCursorStyleCapture {
                 screen,
                 dim_suffix_line,
-            } if styled => Ok((screen, dim_suffix_line)),
-            other => Err(HostError::Protocol(format!(
-                "capture_rendered refused: {other:?}"
-            ))),
+            } if styled => (screen, dim_suffix_line),
+            crate::ExtensionResponse::Refused { code } => {
+                return Err(HostError::CaptureRefused { stream, code });
+            }
+            _ => {
+                return Err(HostError::Protocol(
+                    "rendered capture response required".into(),
+                ));
+            }
+        };
+        if screen.stream != stream {
+            return Err(HostError::StaleEpoch { stream });
         }
+        Ok((screen, dim_suffix_line))
     }
 
     pub async fn resize_session(
@@ -852,6 +952,33 @@ impl AsyncHostClient {
         }
     }
 
+    /// Capture raw output from this exact launch, including retained output.
+    pub async fn capture_stream_output(
+        &mut self,
+        stream: crate::StreamId,
+        max_bytes: u32,
+    ) -> Result<String, HostError> {
+        if self.extension_features().await? & crate::EXACT_RAW_CAPTURE_FEATURE == 0 {
+            return Err(HostError::Unsupported {
+                subject: "exact raw capture",
+            });
+        }
+        match self
+            .extension_request(crate::ExtensionRequest::CaptureStreamOutput {
+                stream: stream.clone(),
+                max_bytes,
+            })
+            .await?
+        {
+            crate::ExtensionResponse::CapturedOutput { text } => Ok(text),
+            crate::ExtensionResponse::Refused { code } => {
+                Err(HostError::CaptureRefused { stream, code })
+            }
+            _ => Err(HostError::Protocol("raw capture response required".into())),
+        }
+    }
+
+    /// Capture raw output from whichever launch is current for this name.
     pub async fn capture_output(
         &mut self,
         session: crate::SessionId,
@@ -871,9 +998,16 @@ impl AsyncHostClient {
         }
     }
 
+    /// Returns the underlying Unix stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an interrupted write or a terminal RPC or framing failure
+    /// has closed the transport.
     #[cfg(unix)]
     pub fn into_stream(self) -> tokio::net::UnixStream {
         match self.io {
+            ClientIo::Closed => panic!("host connection is closed"),
             ClientIo::Unix(stream) => stream,
             #[cfg(test)]
             ClientIo::Mem(_) => panic!("memory client has no unix stream"),
@@ -911,9 +1045,16 @@ impl AsyncHostClient {
         Ok(ExtensionEventStream { client: self })
     }
 
+    /// Returns the underlying Windows named pipe.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an interrupted write or a terminal RPC or framing failure
+    /// has closed the transport.
     #[cfg(windows)]
     pub fn into_pipe(self) -> tokio::net::windows::named_pipe::NamedPipeClient {
         match self.io {
+            ClientIo::Closed => panic!("host connection is closed"),
             ClientIo::Pipe(pipe) => pipe,
             #[cfg(test)]
             ClientIo::Mem(_) => panic!("memory client has no pipe"),
@@ -928,10 +1069,12 @@ impl AsyncHostClient {
     ) -> Self {
         Self {
             io: ClientIo::Pipe(pipe),
+            frame_reader: auth::IdleFrameReader::default(),
             major,
             minor,
             extension_features: None,
             correlator: ClientCorrelator::new(),
+            pending_response: None,
             frame_timeout: FRAME_READ_TIMEOUT,
             write_timeout: WRITE_TIMEOUT,
             mode: SessionMode::Rpc,
@@ -1140,22 +1283,64 @@ impl BlockingHostClient {
             .block_on(self.inner.resize_session(stream, lease, cols, rows))
     }
 
-    /// Capture the selected PTY's rendered screen when available.
-    /// If there is no PTY stream or rendering fails, return raw output with the caller's byte cap.
+    /// Capture a selected PTY, or explicitly read the current launch by name
+    /// when no stream is supplied.
     pub fn capture_rendered_or_raw(
         &mut self,
         pty_stream: Option<crate::StreamId>,
         session: crate::SessionId,
         max_bytes: u32,
     ) -> Result<String, HostError> {
-        if let Some(stream) = pty_stream
-            && let Ok(screen) = self.capture_rendered(stream)
-        {
-            return Ok(screen.contents);
+        match pty_stream {
+            Some(stream) if stream.session == session => {
+                self.capture_stream_rendered_or_raw(stream, max_bytes)
+            }
+            Some(_) => Err(HostError::Protocol(
+                "capture stream and session did not match".into(),
+            )),
+            None => self.capture_output(session, max_bytes),
         }
-        self.capture_output(session, max_bytes)
     }
 
+    /// Prefer an exact rendered PTY snapshot. If rendering is unavailable,
+    /// capture raw output from the same stream.
+    pub fn capture_stream_rendered_or_raw(
+        &mut self,
+        stream: crate::StreamId,
+        max_bytes: u32,
+    ) -> Result<String, HostError> {
+        use crate::ExtensionRefusal as F;
+        match self.capture_rendered(stream.clone()) {
+            Ok(screen) => Ok(screen.contents),
+            Err(
+                HostError::Unsupported { .. }
+                | HostError::CaptureRefused {
+                    code:
+                        F::Unsupported
+                        | F::UnsupportedSchema
+                        | F::WrongMode
+                        | F::SnapshotNotReady
+                        | F::ProjectionUnavailable
+                        | F::ResourceLimit
+                        | F::Io,
+                    ..
+                },
+            ) => self.capture_stream_output(stream, max_bytes),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Blocking counterpart of `AsyncHostClient::capture_stream_output`.
+    pub fn capture_stream_output(
+        &mut self,
+        stream: crate::StreamId,
+        max_bytes: u32,
+    ) -> Result<String, HostError> {
+        self.runtime
+            .block_on(self.inner.capture_stream_output(stream, max_bytes))
+    }
+
+    /// Capture raw output from whichever launch is current for this name.
     pub fn capture_output(
         &mut self,
         session: crate::SessionId,
@@ -1171,7 +1356,7 @@ pub struct ExtensionEventStream {
 }
 impl ExtensionEventStream {
     pub async fn next_frame(&mut self) -> Result<crate::ExtensionFrame, HostError> {
-        let frame = read_idle_client(&mut self.client.io, self.client.frame_timeout).await?;
+        let frame = self.client.read_frame().await?;
         crate::decode_extension_frame(self.client.minor, &frame)
     }
 }
@@ -1184,8 +1369,7 @@ pub struct HostEventStream {
 impl HostEventStream {
     pub async fn next(&mut self) -> Result<HostEvent, HostError> {
         loop {
-            let frame = match read_idle_client(&mut self.client.io, self.client.frame_timeout).await
-            {
+            let frame = match self.client.read_frame().await {
                 Ok(frame) => frame,
                 Err(err) => {
                     self.lines.discard_chain();
@@ -1302,10 +1486,12 @@ async fn drive_unix(
     .await?;
     Ok(AsyncHostClient {
         io: ClientIo::Unix(stream),
+        frame_reader: auth::IdleFrameReader::default(),
         major,
         minor,
         extension_features: None,
         correlator: ClientCorrelator::new(),
+        pending_response: None,
         frame_timeout: FRAME_READ_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
         mode: SessionMode::Rpc,
@@ -1334,32 +1520,13 @@ async fn write_client(
     deadline: Instant,
 ) -> Result<(), HostError> {
     match io {
+        ClientIo::Closed => Err(HostError::Protocol("host connection is closed".into())),
         #[cfg(unix)]
         ClientIo::Unix(stream) => auth::write_frame_async(stream, frame, deadline).await,
         #[cfg(windows)]
         ClientIo::Pipe(stream) => auth::write_frame_async(stream, frame, deadline).await,
         #[cfg(test)]
         ClientIo::Mem(stream) => auth::write_frame_async(stream, frame, deadline).await,
-    }
-}
-
-async fn read_response_io(
-    io: &mut ClientIo,
-    timeout: Duration,
-    minor: u16,
-) -> Result<HostResponse, HostError> {
-    let frame = read_idle_client(io, timeout).await?;
-    decode_response_for_minor(minor, &frame)
-}
-
-async fn read_idle_client(io: &mut ClientIo, timeout: Duration) -> Result<crate::Frame, HostError> {
-    match io {
-        #[cfg(unix)]
-        ClientIo::Unix(stream) => auth::read_frame_idle(stream, timeout).await,
-        #[cfg(windows)]
-        ClientIo::Pipe(stream) => auth::read_frame_idle(stream, timeout).await,
-        #[cfg(test)]
-        ClientIo::Mem(stream) => auth::read_frame_idle(stream, timeout).await,
     }
 }
 
@@ -1385,10 +1552,12 @@ mod tests {
         let events = HostEventStream {
             client: AsyncHostClient {
                 io: ClientIo::Mem(client),
+                frame_reader: auth::IdleFrameReader::default(),
                 major: 1,
                 minor: 0,
                 extension_features: None,
                 correlator: ClientCorrelator::new(),
+                pending_response: None,
                 frame_timeout: Duration::from_secs(2),
                 write_timeout: Duration::from_secs(2),
                 mode: SessionMode::Stream,
@@ -1411,7 +1580,8 @@ mod tests {
 
         let (mut inner, mut server) = memory_rpc();
         inner.minor = 1;
-        inner.extension_features = Some(crate::RENDERED_PTY_FEATURE);
+        inner.extension_features =
+            Some(crate::RENDERED_PTY_FEATURE | crate::EXACT_RAW_CAPTURE_FEATURE);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1453,8 +1623,8 @@ mod tests {
                 },
             ),
             (
-                ExtensionRequest::CaptureOutput {
-                    session: session.clone(),
+                ExtensionRequest::CaptureStreamOutput {
+                    stream: stream.clone(),
                     max_bytes: 19,
                 },
                 ExtensionResponse::CapturedOutput {
@@ -1554,6 +1724,11 @@ mod tests {
         assert!(!pty_spawn_unsupported(&HostError::Protocol(
             "unsupported".into(),
         )));
+        assert!(!pty_spawn_unsupported(&HostError::RpcOutcomeUnknown {
+            first_request_id: crate::RequestId(1),
+            pending_count: 1,
+            source: Box::new(HostError::Io("Unsupported".into())),
+        }));
         assert!(!pty_spawn_unsupported(&HostError::Auth));
     }
 
@@ -1704,7 +1879,14 @@ mod tests {
                 .spawn_terminal_session(terminal_spec(), true)
                 .await
                 .unwrap_err();
-            assert!(matches!(error, HostError::Io(_)));
+            assert!(matches!(
+                error,
+                HostError::RpcOutcomeUnknown {
+                    first_request_id: crate::RequestId(1),
+                    pending_count: 1,
+                    source,
+                } if matches!(*source, HostError::Io(_))
+            ));
         };
         let daemon = async {
             let mut spec = terminal_spec();
@@ -2185,6 +2367,264 @@ mod tests {
         .unwrap()
     }
 
+    fn mutation(id: u64) -> HostRequest {
+        HostRequest::Send {
+            id: crate::RequestId(id),
+            session: SessionId::new("s").unwrap(),
+            expected_epoch: SessionEpoch(1),
+            lease: crate::ControllerLease(1),
+            line: "one submission".into(),
+        }
+    }
+
+    fn sent(id: u64) -> HostResponse {
+        HostResponse::Sent {
+            id: crate::RequestId(id),
+            outcome: crate::SendOutcome::Written,
+        }
+    }
+
+    async fn cancel_pending<T>(future: impl std::future::Future<Output = T>) {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(_) => panic!("operation finished before cancellation"),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_split_reads_keep_fragmented_header_and_body() {
+        let (mut client, mut server) = memory_rpc();
+        client.write_request(&list(1)).await.unwrap();
+        client.write_request(&list(2)).await.unwrap();
+        let mut response = Vec::new();
+        write_one(&mut response, &listed(2));
+        server.write_all(&response[..2]).await.unwrap();
+        cancel_pending(client.read_response()).await;
+        server.write_all(&response[2..7]).await.unwrap();
+        cancel_pending(client.read_response()).await;
+        server.write_all(&response[7..]).await.unwrap();
+        send(&mut server, &listed(1)).await;
+        for id in [2, 1] {
+            assert_eq!(
+                client.read_response().await.unwrap().request_id(),
+                crate::RequestId(id)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_combined_rpc_requires_recovering_the_original_response() {
+        let (mut client, mut server) = memory_rpc();
+        let request = mutation(1);
+        let reply = sent(1);
+        let mut response = Vec::new();
+        write_one(
+            &mut response,
+            &crate::frame::encode_response(&reply).unwrap(),
+        );
+        server.write_all(&response[..7]).await.unwrap();
+        cancel_pending(client.request(request.clone())).await;
+        let pending = HostError::ResponsePending {
+            request_id: crate::RequestId(1),
+        };
+        assert_eq!(client.request(list(2)).await.unwrap_err(), pending);
+        assert_eq!(client.write_request(&list(2)).await.unwrap_err(), pending);
+
+        server.write_all(&response[7..]).await.unwrap();
+        assert_eq!(client.read_response().await.unwrap(), reply);
+        send(&mut server, &listed(2)).await;
+        assert_eq!(
+            client.request(list(2)).await.unwrap().request_id(),
+            crate::RequestId(2)
+        );
+
+        drop(client);
+        let mut submitted = Vec::new();
+        server.read_to_end(&mut submitted).await.unwrap();
+        let mut submitted = submitted.as_slice();
+        for expected in [request, list(2)] {
+            let frame = crate::read_frame(&mut submitted).unwrap();
+            assert_eq!(crate::decode_request(&frame).unwrap(), expected);
+        }
+        assert!(submitted.is_empty(), "a request was sent twice");
+    }
+
+    #[tokio::test]
+    async fn cancelling_partial_request_write_closes_the_transport() {
+        let (mut client, _) = memory_rpc();
+        let (left, mut server) = tokio::io::duplex(8);
+        client.io = ClientIo::Mem(left);
+        cancel_pending(client.write_request(&list(1))).await;
+        let mut submitted = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), server.read_to_end(&mut submitted))
+            .await
+            .expect("client did not close the interrupted transport")
+            .unwrap();
+        assert_eq!(submitted.len(), 8, "fixture must interrupt a partial write");
+        assert!(matches!(
+            client.request(list(2)).await.unwrap_err(),
+            HostError::RpcOutcomeUnknown {
+                first_request_id: crate::RequestId(1),
+                pending_count: 1,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_write_timeout_reports_unknown_on_the_failing_request() {
+        let (mut client, _) = memory_rpc();
+        let (left, mut server) = tokio::io::duplex(8);
+        client.io = ClientIo::Mem(left);
+        client.write_timeout = Duration::from_millis(20);
+        assert_eq!(
+            client.request(mutation(1)).await.unwrap_err(),
+            HostError::RpcOutcomeUnknown {
+                first_request_id: crate::RequestId(1),
+                pending_count: 1,
+                source: Box::new(HostError::FrameTimeout),
+            }
+        );
+        assert!(matches!(
+            client.request(mutation(2)).await.unwrap_err(),
+            HostError::RpcOutcomeUnknown {
+                first_request_id: crate::RequestId(1),
+                pending_count: 1,
+                ..
+            }
+        ));
+        let mut submitted = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), server.read_to_end(&mut submitted))
+            .await
+            .expect("failed write did not close the transport")
+            .unwrap();
+        assert_eq!(submitted.len(), 8, "only the original prefix may be sent");
+    }
+
+    #[tokio::test]
+    async fn cancelled_event_reads_keep_frames_and_line_reassembly() {
+        let (mut events, mut server) = memory_stream();
+        let sid = SessionId::new("s").unwrap();
+        send(
+            &mut server,
+            &line_fragment(&sid, SessionEpoch(1), 1, true, b"first").unwrap(),
+        )
+        .await;
+        let mut bytes = Vec::new();
+        write_one(
+            &mut bytes,
+            &line_fragment(&sid, SessionEpoch(1), 1, false, b"second").unwrap(),
+        );
+        server.write_all(&bytes[..2]).await.unwrap();
+        cancel_pending(events.next()).await;
+        server.write_all(&bytes[2..8]).await.unwrap();
+        cancel_pending(events.next()).await;
+        server.write_all(&bytes[8..]).await.unwrap();
+        assert!(matches!(
+            events.next().await.unwrap(),
+            HostEvent::Line { seq: 1, bytes, .. } if bytes == b"firstsecond"
+        ));
+
+        let (events, mut server) = memory_stream();
+        let mut stream = ExtensionEventStream {
+            client: events.client,
+        };
+        stream.client.minor = 1;
+        let notice = crate::ExtensionFrame::Notice {
+            code: crate::ExtensionRefusal::Busy,
+        };
+        let mut bytes = Vec::new();
+        write_one(
+            &mut bytes,
+            &crate::encode_extension_frame(1, &notice).unwrap(),
+        );
+        server.write_all(&bytes[..8]).await.unwrap();
+        cancel_pending(stream.next_frame()).await;
+        server.write_all(&bytes[8..]).await.unwrap();
+        assert_eq!(stream.next_frame().await.unwrap(), notice);
+    }
+
+    #[tokio::test]
+    async fn idle_event_read_has_no_frame_timeout() {
+        let (mut events, mut server) = memory_stream();
+        events.client.frame_timeout = Duration::from_millis(20);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), events.next())
+                .await
+                .is_err()
+        );
+        send(&mut server, &control_frame()).await;
+        assert!(matches!(
+            events.next().await.unwrap(),
+            HostEvent::Control(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn response_timeout_after_cancellation_reports_unknown_without_resubmission() {
+        let (mut client, mut server) = memory_rpc();
+        client.frame_timeout = Duration::from_millis(20);
+        let mut bytes = Vec::new();
+        write_one(
+            &mut bytes,
+            &crate::frame::encode_response(&sent(1)).unwrap(),
+        );
+        server.write_all(&bytes[..5]).await.unwrap();
+        let request = mutation(1);
+        cancel_pending(client.request(request.clone())).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        server.write_all(&bytes[5..]).await.unwrap();
+        assert_eq!(
+            client.read_response().await.unwrap_err(),
+            HostError::RpcOutcomeUnknown {
+                first_request_id: crate::RequestId(1),
+                pending_count: 1,
+                source: Box::new(HostError::FrameTimeout),
+            }
+        );
+        assert!(matches!(
+            client.request(mutation(2)).await.unwrap_err(),
+            HostError::RpcOutcomeUnknown {
+                first_request_id: crate::RequestId(1),
+                pending_count: 1,
+                ..
+            }
+        ));
+        let mut submitted = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), server.read_to_end(&mut submitted))
+            .await
+            .expect("failed response did not close the transport")
+            .unwrap();
+        let mut submitted = submitted.as_slice();
+        let frame = crate::read_frame(&mut submitted).unwrap();
+        assert_eq!(crate::decode_request(&frame).unwrap(), request);
+        assert!(submitted.is_empty(), "a second request was sent");
+    }
+
+    #[tokio::test]
+    async fn invalid_rpc_reply_reports_oldest_pending_id_and_count() {
+        for invalid in [control_frame(), listed(99)] {
+            let expected_cause = decode_response_for_minor(crate::PROTO_MINOR, &invalid)
+                .err()
+                .unwrap_or_else(|| HostError::Protocol("response id refused".into()));
+            let (mut client, mut server) = memory_rpc();
+            client.write_request(&mutation(2)).await.unwrap();
+            client.write_request(&mutation(4)).await.unwrap();
+            send(&mut server, &invalid).await;
+            assert_eq!(
+                client.read_response().await.unwrap_err(),
+                HostError::RpcOutcomeUnknown {
+                    first_request_id: crate::RequestId(2),
+                    pending_count: 2,
+                    source: Box::new(expected_cause),
+                }
+            );
+            assert!(matches!(client.io, ClientIo::Closed));
+        }
+    }
+
     async fn split_regression(client: &mut AsyncHostClient, server: &mut tokio::io::DuplexStream) {
         assert!(
             client.write_request(&list(0)).await.is_err(),
@@ -2286,10 +2726,21 @@ mod tests {
         assert!(client.write_request(&oversized).await.is_err());
         client.write_request(&list(1)).await.unwrap();
         drop(server);
-        assert!(client.write_request(&list(2)).await.is_err());
         assert!(matches!(
-            client.write_request(&list(2)).await,
-            Err(HostError::Protocol(_))
+            client.write_request(&list(2)).await.unwrap_err(),
+            HostError::RpcOutcomeUnknown {
+                first_request_id: crate::RequestId(1),
+                pending_count: 2,
+                source,
+            } if matches!(*source, HostError::Io(_))
+        ));
+        assert!(matches!(
+            client.write_request(&list(3)).await.unwrap_err(),
+            HostError::RpcOutcomeUnknown {
+                first_request_id: crate::RequestId(1),
+                pending_count: 2,
+                ..
+            }
         ));
     }
 
@@ -2385,10 +2836,12 @@ mod extension_client_tests {
         let (left, mut right) = tokio::io::duplex(64 * 1024);
         let mut client = AsyncHostClient {
             io: ClientIo::Mem(left),
+            frame_reader: auth::IdleFrameReader::default(),
             major: 1,
             minor: 0,
             extension_features: None,
             correlator: ClientCorrelator::new(),
+            pending_response: None,
             frame_timeout: Duration::from_secs(1),
             write_timeout: Duration::from_secs(1),
             mode: SessionMode::Rpc,
@@ -2427,10 +2880,12 @@ mod extension_client_tests {
             let (left, mut right) = tokio::io::duplex(64 * 1024);
             let mut client = AsyncHostClient {
                 io: ClientIo::Mem(left),
+                frame_reader: auth::IdleFrameReader::default(),
                 major: 1,
                 minor: 1,
                 extension_features: None,
                 correlator: ClientCorrelator::new(),
+                pending_response: None,
                 frame_timeout: Duration::from_secs(1),
                 write_timeout: Duration::from_secs(1),
                 mode: SessionMode::Rpc,

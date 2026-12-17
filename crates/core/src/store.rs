@@ -25,7 +25,10 @@ use crate::state::{
     StateSyncCursor, UpsertStateArgs,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub fn check_wire_queue_guard_batch(len: usize) -> Result<(), StoreError> {
     if len > crate::ferrowire::WIRE_QUEUE_GUARD_BATCH_LIMIT {
@@ -1259,6 +1262,19 @@ pub trait MessageStore {
         ))
     }
 
+    /// Reserve the first transport attempt for exact live group offers in one
+    /// write. The returned Pending receipts already record attempt one.
+    fn claim_wire_group_deliveries(
+        &self,
+        _message: &WireMessage,
+        _offered: &[DeliveryReceipt],
+        _at: &At,
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        Err(StoreError::InvalidState(
+            "atomic Wire group delivery is unsupported".into(),
+        ))
+    }
+
     /// Export messages after `after_seq` for peer catch-up and `fl/state` sync.
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
 
@@ -1317,6 +1333,39 @@ pub trait MessageStore {
         self.import_wire_batch(messages, receipts)
     }
 
+    /// Import peer journal data with current direct-delivery evidence. A proof
+    /// describes its exact envelope and is independent of receipt journal offsets.
+    fn import_peer_wire_batch(
+        &self,
+        messages: &[WireMessage],
+        receipts: &[DeliveryReceipt],
+        proofs: &[DeliveryReceipt],
+        queued_at: At,
+    ) -> Result<WireImportReport, StoreError> {
+        let mut proved = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        let mut combined = Cow::Borrowed(receipts);
+        for proof in proofs {
+            if !proof.is_unattempted()
+                || !messages
+                    .iter()
+                    .any(|message| message.id == proof.message_id && message.to.is_direct())
+            {
+                continue;
+            }
+            if !proved.insert(proof.message_id.clone()) {
+                repeated.insert(proof.message_id.clone());
+            }
+            if !receipts.contains(proof) {
+                combined.to_mut().push(proof.clone());
+            }
+        }
+        for id in repeated {
+            proved.remove(&id);
+        }
+        self.import_wire_batch_with_delivery(messages, &combined, Some(queued_at), &proved)
+    }
+
     /// Delete transient (`durable == false`) messages whose receipts are all `Acked` or
     /// `Expired` and whose `created_at < before`, as well as terminal `durable == true`
     /// messages whose age at `before` is at least [`crate::ferrowire::DURABLE_WIRE_RETENTION_MS`].
@@ -1330,6 +1379,82 @@ pub trait MessageStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+
+    /// Atomically store a socket group send and its final ownership partition,
+    /// including a history-only decision. Never fall back to a deferred send.
+    fn send_wire_partitioned_group(
+        &self,
+        _args: SendWireArgs,
+        _selection: &crate::ferrowire::WireGroupSelection,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        Err(StoreError::Backend(
+            "atomic Wire group selection is unsupported".into(),
+        ))
+    }
+
+    /// Accept inline mail without delegating a direct attempt to a peer.
+    fn send_wire_for_publication(
+        &self,
+        args: SendWireArgs,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        use crate::ferrowire::WireHubDelivery;
+        let delivery = if args.to.is_direct() {
+            WireHubDelivery::Inline
+        } else {
+            WireHubDelivery::Group(BTreeSet::new())
+        };
+        self.send_wire_from_hub(args, &delivery)
+    }
+
+    /// Commit the delivery owner, exact receipts and independent publication
+    /// intent with the envelope. A direct peer grant excludes a local claim.
+    fn send_wire_from_hub(
+        &self,
+        args: SendWireArgs,
+        delivery: &crate::ferrowire::WireHubDelivery,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_from_hub_checked(args, delivery, None)
+    }
+
+    /// For an agent ID, bind the ownership decision to the registry name
+    /// (or unresolved ID) used to select its route.
+    fn send_wire_from_hub_checked(
+        &self,
+        _args: SendWireArgs,
+        _delivery: &crate::ferrowire::WireHubDelivery,
+        _expected_name: Option<&str>,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        Err(StoreError::Backend(
+            "atomic Wire publication is unsupported".into(),
+        ))
+    }
+
+    /// Local envelopes the daemon has yet to announce. This grants no transport claim.
+    fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn clear_wire_publication(&self, _id: &MessageId) -> Result<(), StoreError> {
+        Err(StoreError::Backend(
+            "Wire publication is unsupported".into(),
+        ))
+    }
+
+    /// Hub receipt updates awaiting live relay, keyed by the last local journal
+    /// write. A newer write must survive completion of an earlier relay.
+    fn list_wire_receipt_publications(&self) -> Result<Vec<(MessageId, u64)>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn clear_wire_receipt_publication(
+        &self,
+        _id: &MessageId,
+        _revision: u64,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend(
+            "Wire receipt publication is unsupported".into(),
+        ))
+    }
 
     /// Accept a direct message atomically with a marker for possible hosted recovery.
     /// A live inline caller may claim the marker for an external recipient; restarted
@@ -1353,12 +1478,23 @@ pub trait MessageStore {
                 message_id,
                 queued_at,
                 hosted: None,
+                group: None,
             })
             .collect())
     }
 
+    /// Compare and change a live group reservation. A stale selection loses.
+    fn change_wire_group_admission(
+        &self,
+        _id: &MessageId,
+        _change: crate::ferrowire::WireGroupChange<'_>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     /// Capture pending direct peer proofs in the Store snapshot that sees their
-    /// exact receipt and still-unclaimed guard.
+    /// exact receipt, still-unclaimed guard, and any potentially attempted
+    /// alternate receipt for the same persona.
     fn wire_unattempted_delivery_proofs(
         &self,
         _messages: &[&MessageId],

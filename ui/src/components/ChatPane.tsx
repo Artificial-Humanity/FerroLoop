@@ -1,14 +1,21 @@
 import { QueueAge } from "./QueueAge";
+import { useSessionSettingsScope, type SessionSettingsSelection } from "../hooks/useSessionSettingsScope";
 import React from "react";
 import { HubApiError, type HubApiClient } from "../api/client";
 import {
   DEFAULT_SLASH_COMMANDS,
   codexSendNowReceipt,
   composerHoldDetail,
+  hasPromptDeliveryAcceptance,
   isPromptDeliveryFailure,
+  isPromptQueued,
+  isSyntheticSessionId,
+  promptReceiptMatchesTarget,
+  unconfirmedPromptReceipt,
   normalizeHydrationStatus,
   normalizeHydrationWarnings,
   promptDeliveryStatus,
+  UNCONFIRMED_PROMPT_DELIVERY,
   type ClearSessionMode,
   type DecommissionMode,
   type HubAuthority,
@@ -38,8 +45,12 @@ import {
 } from "../lib/transcriptReadGuard";
 import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
 import {
+  findRestoredParkedPrompt,
   parkedPromptDraftScope,
   readParkedPromptDrafts,
+  readRestoredParkedPrompt,
+  saveRestoredParkedPrompt,
+  stageParkedPromptRestore,
   writeParkedPromptDraft,
   type ParkedPromptDraft,
 } from "../lib/parkedPromptDrafts";
@@ -607,59 +618,6 @@ export const EncapsulatedWorkBlock: React.FC<EncapsulatedWorkBlockProps> = ({
   );
 };
 
-export const MUSE_MODEL_OPTIONS: ReadonlyArray<{
-  value: string;
-  label: string;
-}> = [
-  {
-    value: "muse-wonder-full-1.0",
-    label: "Muse Wonder Full (muse-wonder-full-1.0)",
-  },
-  {
-    value: "muse-wonder-1.0",
-    label: "Muse Wonder (muse-wonder-1.0)",
-  },
-  {
-    value: "muse-spark-1.3",
-    label: "Muse Spark (muse-spark-1.3)",
-  },
-];
-
-export const CODEX_MODEL_OPTIONS: ReadonlyArray<{
-  value: string;
-  label: string;
-}> = [
-  {
-    value: "gpt-6.1-terra",
-    label: "Codex Terra 6.1 (gpt-6.1-terra)",
-  },
-  {
-    value: "gpt-6.1-sol",
-    label: "Codex Sol 6.1 (gpt-6.1-sol)",
-  },
-  {
-    value: "gpt-6-astra",
-    label: "gpt-6-astra",
-  },
-  {
-    value: "gpt-6-sol",
-    label: "gpt-6-sol",
-  },
-  {
-    value: "gpt-6-luna",
-    label: "gpt-6-luna",
-  },
-];
-
-export function formatModelOptionLabel(modelId: string): string {
-  const trimmed = (modelId ?? "").trim();
-  const museMatch = MUSE_MODEL_OPTIONS.find((m) => m.value === trimmed);
-  if (museMatch) return museMatch.label;
-  const codexMatch = CODEX_MODEL_OPTIONS.find((m) => m.value === trimmed);
-  if (codexMatch) return codexMatch.label;
-  return trimmed;
-}
-
 export function isAntigravityAdapter(adapter?: string | null): boolean {
   const normalized = (adapter ?? "").trim().toLowerCase();
   return (
@@ -668,35 +626,6 @@ export function isAntigravityAdapter(adapter?: string | null): boolean {
     normalized === "argon" ||
     normalized === "gemini"
   );
-}
-
-/**
- * True when an Antigravity model id requires an explicit thinking level (`low`, `medium`, `high`)
- * rather than already carrying an effort suffix or having only a single effort variant in
- * `availableModels`.
- */
-export function agyModelRequiresThinkingLevel(
-  modelId?: string | null,
-  availableModels?: string[] | null,
-): boolean {
-  const lower = (modelId ?? "").trim().toLowerCase();
-  if (!lower) return true;
-  for (const suffix of ["-low", "-medium", "-high"]) {
-    if (lower.endsWith(suffix) && lower.length > suffix.length) {
-      return false;
-    }
-  }
-  if (Array.isArray(availableModels) && availableModels.length > 0) {
-    const variants = availableModels
-      .map((m) => (m ?? "").trim().toLowerCase())
-      .filter((m) =>
-        ["-low", "-medium", "-high"].some((s) => m === `${lower}${s}`),
-      );
-    if (variants.length === 1) {
-      return false;
-    }
-  }
-  return true;
 }
 
 /** Lower-cased, trimmed adapter name with the antigravity aliases folded into "antigravity". */
@@ -727,60 +656,6 @@ export function resolveSessionVendor(
   const rawAdapter = (adapter ?? "").trim();
   if (rawAdapter && rawAdapter.toLowerCase() !== "unknown") return rawAdapter;
   return inferVendorFromModel(modelId) ?? "";
-}
-
-export function getVendorModelOptions(
-  adapter?: string | null,
-  currentModel?: string | null,
-  availableModels?: string[] | null,
-): string[] {
-  const trimmedCurrent = (currentModel ?? "").trim();
-  const normalized = resolveSessionVendor(adapter, trimmedCurrent).toLowerCase();
-
-  let base: string[];
-  if (Array.isArray(availableModels) && availableModels.length > 0) {
-    base = [...availableModels];
-    if (normalized === "codex" || normalized.startsWith("codex-")) {
-      const topCodex = ["gpt-6.1-terra", "gpt-6.1-sol"].filter(
-        (id) => !base.includes(id),
-      );
-      if (topCodex.length > 0) {
-        base = [...topCodex, ...base];
-      }
-    }
-  } else if (isAntigravityAdapter(normalized)) {
-    base = [
-      "gemini-4-argon",
-      "gemini-3.8-flash",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "gpt-oss-120b",
-    ];
-  } else if (normalized === "claude" || normalized.startsWith("claude-")) {
-    base = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
-  } else if (normalized === "codex" || normalized.startsWith("codex-")) {
-    base = CODEX_MODEL_OPTIONS.map((m) => m.value);
-  } else if (normalized === "grok" || normalized.startsWith("grok-")) {
-    base = ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"];
-  } else if (normalized === "muse" || normalized.startsWith("muse-")) {
-    base = MUSE_MODEL_OPTIONS.map((m) => m.value);
-  } else {
-    base = [];
-  }
-
-  const isStaleAntigravityFallback =
-    !isAntigravityAdapter(normalized) &&
-    trimmedCurrent.toLowerCase().startsWith("gemini-") &&
-    (!Array.isArray(availableModels) || !availableModels.includes(trimmedCurrent));
-
-  if (
-    trimmedCurrent &&
-    !isStaleAntigravityFallback &&
-    !base.includes(trimmedCurrent)
-  ) {
-    return [trimmedCurrent, ...base];
-  }
-  return base;
 }
 
 /** Rough fixed cost of system prompt plus tool definitions per session. */
@@ -1018,12 +893,14 @@ export const sessionDraftMemory = new Map<string, SessionDraft>();
 export const sessionSendErrors = new Map<string, string>();
 // Receipts can arrive after selection changes or the submitting pane unmounts.
 // Retain their stage with the submitted target, just like drafts and pending sends.
-export const sessionDeliveryReceipts = new Map<string, {
-  stage: PromptResponse["delivery_stage"];
-  text: string;
+interface SessionDeliveryReceipt {
+  stage?: PromptResponse["delivery_stage"];
+  text?: string;
+  error?: string;
   promptId?: string;
   diagnosticScope?: string;
-}>();
+}
+export const sessionDeliveryReceipts = new Map<string, SessionDeliveryReceipt>();
 /** A prompt held because the vendor composer holds non-wire input or a dialog (#496). Zero keys were sent, so it is known not to have landed and stays retryable. */
 export function isComposerHeldPrompt(item: QueuedOperatorPrompt): boolean {
   return item.hold_reason === "composer_occupied"
@@ -1115,13 +992,10 @@ function PromptQueueDiagnostics({
 // A lost Send Now reply must also hold its queue item against another click.
 const unconfirmedQueuedPrompts = new Map<string, Set<string>>();
 const deliveryReceiptListeners = new Set<() => void>();
-function recordUnconfirmedDelivery(target: string, promptId?: string) {
-  if (promptId) {
-    const ids = unconfirmedQueuedPrompts.get(target) ?? new Set<string>();
-    ids.add(promptId);
-    unconfirmedQueuedPrompts.set(target, ids);
-  }
-  recordPromptDelivery(target, { session_id: target, delivery_stage: "unconfirmed" });
+function fenceQueuedPrompt(target: string, promptId: string) {
+  const ids = unconfirmedQueuedPrompts.get(target) ?? new Set<string>();
+  ids.add(promptId);
+  unconfirmedQueuedPrompts.set(target, ids);
 }
 
 function isKnownPromptRefusal(error: unknown): boolean {
@@ -1154,13 +1028,34 @@ const draftListeners = new Set<
 function notifyDraft(target: string, draft: SessionDraft | null, error?: string) {
   for (const listener of draftListeners) listener(target, draft, error);
 }
-function saveSessionDraft(target: string, draft: SessionDraft) {
-  sessionDraftMemory.set(target, draft);
+const RESTORED_DRAFT_PREFIX = "\0restored.";
+const RESTORED_QUEUE_DRAFT_PREFIX = "\0queue-restore.";
+
+function restoredQueueDraftKey(storageKey: string, target: string): string {
+  return RESTORED_QUEUE_DRAFT_PREFIX + JSON.stringify([storageKey, target]);
+}
+
+function restoredQueueDraftAddress(key: string): [storageKey: string, target: string] | null {
+  return key.startsWith(RESTORED_QUEUE_DRAFT_PREFIX)
+    ? JSON.parse(key.slice(RESTORED_QUEUE_DRAFT_PREFIX.length)) as [string, string]
+    : null;
+}
+
+function saveSessionDraft(target: string, draft: SessionDraft, requireStorage = false): boolean {
   try {
-    window.localStorage.setItem(DRAFT_STORAGE_PREFIX + target, draft.promptText);
+    const queueRestore = restoredQueueDraftAddress(target);
+    if (queueRestore) {
+      const [key, restoredTo] = queueRestore;
+      saveRestoredParkedPrompt(key, { ...draft, restoredTo });
+    } else {
+      const stored = target.startsWith(RESTORED_DRAFT_PREFIX) ? JSON.stringify(draft) : draft.promptText;
+      window.localStorage.setItem(DRAFT_STORAGE_PREFIX + target, stored);
+    }
   } catch {
-    // Storage is optional; the in-memory draft still survives target switches.
+    if (requireStorage) return false;
   }
+  sessionDraftMemory.set(target, draft);
+  return true;
 }
 
 export const DRAFT_STORAGE_PREFIX = "ferrodeck.draft.";
@@ -1170,10 +1065,21 @@ function loadSessionDraft(targetKey: string): SessionDraft {
   if (cached) {
     return cached;
   }
+  const queueRestore = restoredQueueDraftAddress(targetKey);
+  if (queueRestore) {
+    const draft = readRestoredParkedPrompt(queueRestore[0]);
+    return { promptText: draft?.promptText ?? "", attachments: draft?.attachments ?? [] };
+  }
   let storedText = "";
   try {
     if (targetKey && typeof window !== "undefined" && window.localStorage) {
       storedText = window.localStorage.getItem(DRAFT_STORAGE_PREFIX + targetKey) ?? "";
+      if (storedText && targetKey.startsWith(RESTORED_DRAFT_PREFIX) && storedText.startsWith("{")) {
+        const draft = JSON.parse(storedText) as Partial<SessionDraft>;
+        if (typeof draft.promptText === "string" && Array.isArray(draft.attachments)) {
+          return { promptText: draft.promptText, attachments: draft.attachments };
+        }
+      }
     }
   } catch {
     // Ignore storage errors.
@@ -1188,14 +1094,25 @@ function clearSessionDraft(targetKey: string): void {
   sessionDraftMemory.delete(targetKey);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.removeItem(DRAFT_STORAGE_PREFIX + targetKey);
+      const queueRestore = restoredQueueDraftAddress(targetKey);
+      window.localStorage.removeItem(queueRestore?.[0] ?? DRAFT_STORAGE_PREFIX + targetKey);
     }
   } catch {
     // Ignore storage errors.
   }
 }
 
-function selectSessionDraft(target: string, restoredKey: string | null): { key: string; draft: SessionDraft } {
+function selectSessionDraft(
+  target: string,
+  restoredKey: string | null,
+  recoveryScope: string | null,
+  session: string,
+): { key: string; draft: SessionDraft } {
+  const queueRestore = recoveryScope ? findRestoredParkedPrompt(recoveryScope, session) : null;
+  if (queueRestore) {
+    const key = restoredQueueDraftKey(queueRestore, session);
+    return { key, draft: loadSessionDraft(key) };
+  }
   if (restoredKey) {
     const draft = loadSessionDraft(restoredKey);
     if (draft.promptText || draft.attachments.length) return { key: restoredKey, draft };
@@ -1286,6 +1203,7 @@ export interface ChatPaneProps {
     mode: DecommissionMode,
   ) => Promise<DecommissionSessionResponse | unknown> | void;
   onInterruptSession?: () => Promise<InterruptSessionResponse | unknown> | void;
+  sessionSettings?: SessionSettingsSelection;
   onSetSessionModel?: (
     model: string,
     thinkingLevel?: string | null,
@@ -1335,7 +1253,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   adapter,
   model = null,
   thinkingLevel = null,
-  availableModels = null,
   executionMode,
   hydrationStatus,
   hydrationDispatched,
@@ -1377,6 +1294,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onUpdateQueued,
   onDecommissionSession,
   onInterruptSession,
+  sessionSettings,
   onSetSessionModel,
   onOpenArtifact,
   onOpenHelpTopic,
@@ -1387,7 +1305,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const readGuard = React.useRef(createTranscriptReadGuard()).current;
   const token = apiClient?.getToken();
   const principal = authority?.tier === "owner" ? authority.login : authority?.agent;
-  const identityRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, agentName, sessionId });
+  const appAuthEpoch = getPromptAuthEpoch?.();
+  const identity = { apiClient, token, tier: authority?.tier, principal, agentName, sessionId, appAuthEpoch };
+  const identityRef = React.useRef(identity);
   const getAuthEpochRef = React.useRef(getPromptAuthEpoch);
   getAuthEpochRef.current = getPromptAuthEpoch;
   const ownerRef = React.useRef<TranscriptReadOwner>({
@@ -1396,7 +1316,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const resetPendingRef = React.useRef(false);
   const previousIdentity = identityRef.current;
   const authChanged = previousIdentity.apiClient !== apiClient || previousIdentity.token !== token ||
-    previousIdentity.tier !== authority?.tier || previousIdentity.principal !== principal;
+    previousIdentity.tier !== authority?.tier || previousIdentity.principal !== principal ||
+    previousIdentity.appAuthEpoch !== appAuthEpoch;
   const selectionChanged = previousIdentity.agentName !== agentName || previousIdentity.sessionId !== sessionId;
   if (authChanged || selectionChanged) {
     resetPendingRef.current = false;
@@ -1408,7 +1329,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       agentKey: agentName || "",
       sessionId: sessionId || null,
     };
-    identityRef.current = { apiClient, token, tier: authority?.tier, principal, agentName, sessionId };
+    identityRef.current = identity;
   }
   const owner = ownerRef.current;
   const [snapshot, setSnapshotState] = React.useState<TranscriptSnapshot | null>(null);
@@ -1514,8 +1435,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const recoveryScope = authority?.tier === "owner" && apiClient && targetSessionOrAgent
     ? parkedPromptDraftScope(apiClient.getBaseUrl(), authority.login, agentName?.trim().toLowerCase() || targetSessionOrAgent)
     : null;
-  const restoredDraftKey = recoveryScope ? `\0restored.${recoveryScope}${encodeURIComponent(targetSessionOrAgent)}` : null;
-  const [draftKey, setDraftKey] = React.useState(() => selectSessionDraft(defaultDraftKey, restoredDraftKey).key);
+  const restoredDraftKey = recoveryScope ? `${RESTORED_DRAFT_PREFIX}${recoveryScope}${encodeURIComponent(targetSessionOrAgent)}` : null;
+  const selectDraft = () => selectSessionDraft(defaultDraftKey, restoredDraftKey, recoveryScope, targetSessionOrAgent);
+  const [draftKey, setDraftKey] = React.useState(() => selectDraft().key);
   const [promptText, setPromptText] = React.useState(() => loadSessionDraft(draftKey).promptText);
   const [alwaysSendNow, setAlwaysSendNow] = React.useState<boolean>(() =>
     readInitialAlwaysSendNow(),
@@ -1526,7 +1448,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const draftIdentity = restoredDraftKey ?? defaultDraftKey;
   const [previousDraftIdentity, setPreviousDraftIdentity] = React.useState(draftIdentity);
   if (previousDraftIdentity !== draftIdentity) {
-    const { key, draft } = selectSessionDraft(defaultDraftKey, restoredDraftKey);
+    const { key, draft } = selectDraft();
     setPreviousDraftIdentity(draftIdentity);
     setDraftKey(key);
     setPromptText(draft.promptText);
@@ -1538,18 +1460,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   // still belongs to the agent/session they were started for.
   const currentTargetRef = React.useRef<string>(targetSessionOrAgent);
   currentTargetRef.current = targetSessionOrAgent;
-  const modelTargetGeneration = React.useRef(0);
-  const modelTargetRef = React.useRef(targetSessionOrAgent);
-  if (modelTargetRef.current !== targetSessionOrAgent) {
-    modelTargetRef.current = targetSessionOrAgent;
-    modelTargetGeneration.current += 1;
-  }
   React.useEffect(() => {
-    setSwitchingModel(false);
-    setModelSwitchFeedback(null);
+    setCompacting(false);
     setCompactFeedback(null);
     setSubmitError(null);
-  }, [targetSessionOrAgent]);
+  }, [targetSessionOrAgent, owner.authEpoch, owner.selectionEpoch]);
   const [promptUpdates, refreshPendingPrompts] = React.useReducer((n: number) => n + 1, 0);
   React.useEffect(() => {
     pendingPromptListeners.add(refreshPendingPrompts);
@@ -1562,7 +1477,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     };
   }, []);
   const submitting = Boolean(targetSessionOrAgent && pendingPrompts.has(targetSessionOrAgent));
-  const deliveryReceipt = sessionDeliveryReceipts.get(targetSessionOrAgent);
+  const receiptTarget = JSON.stringify([
+    apiClient?.getBaseUrl(), apiClient?.getPrincipalKey?.(), authority?.tier,
+    authority?.tier === "owner" ? authority.login : authority?.agent,
+    appAuthEpoch ?? owner.authEpoch, targetSessionOrAgent,
+  ]);
+  const exactQueueTarget = Boolean(sessionId && !isSyntheticSessionId(sessionId));
+  const queueReceiptTarget = JSON.stringify([
+    receiptTarget, exactQueueTarget ? null : owner.selectionEpoch,
+  ]);
+  const queueReceipt = sessionDeliveryReceipts.get(queueReceiptTarget);
+  const deliveryReceipt = queueReceipt?.text ? queueReceipt : sessionDeliveryReceipts.get(receiptTarget);
   const deliveryStatus = deliveryReceipt?.text;
   const promptDiagnosticScope = JSON.stringify([queueDiagnosticScope ?? owner, apiClient?.getPrincipalKey?.()]);
   const receiptPromptId = deliveryReceipt?.diagnosticScope === promptDiagnosticScope ? deliveryReceipt?.promptId : undefined;
@@ -1616,21 +1541,24 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const isActivelyWorking = isWorking ?? (effectiveIsBusy && !effectiveInFlightUnconfirmed);
   const activityLabel = isActivelyWorking ? "Busy · Working"
     : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
+  const canManageQueue = authority?.tier === "owner";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);
   const queueEpochEvidence = queueEpoch ?? (metadataMatches ? internalQueueEpoch : undefined);
-  const effectiveQueue = observedQueue.filter((item) => !item.retained_as_draft).map((item) =>
+  const effectiveQueue = observedQueue.filter((item) => !item.retained_as_draft || !canManageQueue).map((item) =>
     // A composer-held prompt is known not to have landed, so a lost-reply fence must not mask it as unconfirmed (#496).
     isComposerHeldPrompt(item) ? item :
-    unconfirmedQueuedPrompts.get(targetSessionOrAgent)?.has(item.id)
+    unconfirmedQueuedPrompts.get(queueReceiptTarget)?.has(item.id)
       ? { ...item, delivery_state: "unconfirmed" as const } : item,
   );
   const effectiveLoading = loading || (turns === undefined && (!readStateMatches || internalLoading));
   const effectiveError = error ?? (readStateMatches ? internalError : null);
 
   // Async callbacks retain their dispatch owner; they cannot borrow a later render's authority.
-  const isCurrentOperation = () => mountedRef.current && !resetPendingRef.current &&
-    sameTranscriptOwner(owner, ownerRef.current) && identityRef.current.apiClient === apiClient &&
+  const isCurrentAuthentication = () => appAuthEpoch !== null && appAuthEpoch === getAuthEpochRef.current?.() &&
+    owner.authEpoch === ownerRef.current.authEpoch && identityRef.current.apiClient === apiClient &&
     apiClient?.getToken() === token;
+  const isCurrentOperation = () => mountedRef.current && !resetPendingRef.current &&
+    sameTranscriptOwner(owner, ownerRef.current) && isCurrentAuthentication();
 
   const parkedDrafts = React.useMemo(() => recoveryScope ? readParkedPromptDrafts(recoveryScope) : [], [recoveryScope, promptUpdates]);
   const retainedDrafts: ParkedPromptDraft[] = !recoveryScope || !queueEpochEvidence ? [] : observedQueue
@@ -1786,30 +1714,33 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     onCloseAgentSettings?.();
   }, [onCloseAgentSettings]);
 
-  const [selectedModel, setSelectedModel] = React.useState<string>(
-    () =>
-      (model && model.trim()) ||
-      getVendorModelOptions(adapter, model, availableModels)[0] ||
-      "",
+  const settingsSessionId = sessionSettings ? sessionSettings.sessionId : sessionId;
+  const settingsAdapter = sessionSettings ? sessionSettings.adapter : adapter;
+  const settingsModel = sessionSettings ? sessionSettings.model : model;
+  const settingsThinking = sessionSettings ? sessionSettings.thinkingLevel : thinkingLevel;
+  const settingsTarget = settingsSessionId || agentName || "";
+  const settingsRequest = useSessionSettingsScope(
+    settingsSessionId, agentName, apiClient, authority, getPromptAuthEpoch,
   );
-  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState<string>(
-    () => (thinkingLevel && thinkingLevel.trim().toLowerCase()) || "",
+  const [selectedModel, setSelectedModel] = React.useState(() => (settingsModel ?? "").trim());
+  const [selectedThinkingLevel, setSelectedThinkingLevel] = React.useState(
+    () => (settingsThinking ?? "").trim(),
   );
 
-  React.useEffect(() => {
-    const trimmed = (model ?? "").trim();
-    if (trimmed) {
-      setSelectedModel(trimmed);
-    } else {
-      const opts = getVendorModelOptions(adapter, model, availableModels);
-      setSelectedModel(opts[0] ?? "");
-    }
-  }, [model, adapter, availableModels, targetSessionOrAgent]);
+  React.useLayoutEffect(() => {
+    setSwitchingModel(false);
+    setModelSwitchFeedback(null);
+    setCompactFeedback(null);
+    setSubmitError(null);
+  }, [settingsRequest.scope]);
 
-  React.useEffect(() => {
-    const trimmedThinking = (thinkingLevel ?? "").trim().toLowerCase();
-    setSelectedThinkingLevel(trimmedThinking);
-  }, [thinkingLevel, targetSessionOrAgent]);
+  React.useLayoutEffect(() => {
+    setSelectedModel((settingsModel ?? "").trim());
+  }, [settingsModel, settingsRequest.scope]);
+
+  React.useLayoutEffect(() => {
+    setSelectedThinkingLevel((settingsThinking ?? "").trim());
+  }, [settingsThinking, settingsRequest.scope]);
 
   React.useEffect(() => {
     if (slashCommands) {
@@ -2014,9 +1945,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     nextModel: string,
     nextThinkingLevel?: string,
   ) => {
-    const requestTarget = targetSessionOrAgent;
-    const requestGeneration = modelTargetGeneration.current;
-    const isCurrent = () => currentTargetRef.current === requestTarget && modelTargetGeneration.current === requestGeneration;
+    const isCurrent = settingsRequest.isCurrent;
+    if (!settingsTarget || !nextModel || switchingModel || !isCurrent()) return;
     const showModelFeedback = (message: string | null) => {
       setCompactFeedback(message);
       setModelSwitchFeedback(message);
@@ -2025,24 +1955,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const prevThinking = selectedThinkingLevel;
     const rawThinking =
       nextThinkingLevel !== undefined ? nextThinkingLevel : selectedThinkingLevel;
-    const effectiveThinking = (rawThinking ?? "").trim().toLowerCase();
+    const effectiveThinking = (rawThinking ?? "").trim();
     const thinkingArg = effectiveThinking || undefined;
-    if (
-      isAntigravityAdapter(resolveSessionVendor(adapter, nextModel)) &&
-      !effectiveThinking &&
-      agyModelRequiresThinkingLevel(nextModel, availableModels)
-    ) {
-      setSelectedModel(nextModel);
-      const message = "Choose a thinking level to switch this Antigravity model.";
-      showModelFeedback(message);
-      setSubmitError(message);
-      return;
-    }
     setSelectedModel(nextModel);
     setSelectedThinkingLevel(effectiveThinking);
-    if (!targetSessionOrAgent || !nextModel || switchingModel) {
-      return;
-    }
     setSwitchingModel(true);
     showModelFeedback(null);
     setSubmitError(null);
@@ -2052,7 +1968,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         result = await onSetSessionModel(nextModel, thinkingArg);
       } else if (apiClient) {
         result = await apiClient.setSessionModel(
-          targetSessionOrAgent,
+          settingsTarget,
           nextModel,
           thinkingArg,
         );
@@ -2346,58 +2262,59 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
   };
 
+  const needsCodexSteeringReceipt = adapter === "codex" && authority?.tier !== "peer";
   const handleCompactContext = async () => {
-    if (!canCompact) {
-      return;
-    }
+    if (!canCompact) return;
     const submittedTarget = targetSessionOrAgent;
     setCompacting(true);
     setCompactFeedback(null);
     setSubmitError(null);
-    // Best effort only: a missing checkpoint must not block compaction.
-    if (apiClient) {
-      try {
-        await apiClient.createStateCheckpoint({
-          summary: "Pre-compaction automatic checkpoint from FerroDeck",
-        });
-      } catch {
-        // Ignore checkpoint failures.
-      }
-    }
-    const payload: PromptRequest = { prompt: "/compact", send_now: true };
     try {
-      if (onSendPrompt) {
-        await onSendPrompt(submittedTarget, payload);
-      } else if (apiClient) {
-        const res = await apiClient.sendSessionPrompt(submittedTarget, payload);
-        if (isCurrentOperation()) {
-          adoptPromptMetadata(res);
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-          if (!res.queued && res.status !== "queued") {
-            const content = res.effective_body || payload.prompt;
-            appendConfirmedPrompt(content);
-          }
-          void fetchTranscript();
-        }
-      } else {
-        throw new Error("No message route is configured for this session.");
+      // A checkpoint is best-effort. Do not dispatch if selection changes while it runs.
+      await apiClient?.createStateCheckpoint({
+        summary: "Pre-compaction automatic checkpoint from FerroDeck",
+      }).catch(() => {});
+      if (!isCurrentOperation()) return;
+      const payload: PromptRequest = { prompt: "/compact", send_now: true };
+      const response = onSendPrompt
+        ? (await onSendPrompt(submittedTarget, payload)) as PromptResponse | undefined
+        : await apiClient?.sendSessionPrompt(submittedTarget, payload);
+      if (!isCurrentOperation()) return;
+      if (!promptReceiptMatchesTarget(submittedTarget, sessionId, response)) {
+        setCompactFeedback(UNCONFIRMED_PROMPT_DELIVERY);
+        return;
       }
-      if (isCurrentOperation()) {
-        setCompactFeedback("Sent /compact");
+      const receipt = needsCodexSteeringReceipt
+        ? codexSendNowReceipt(submittedTarget, response)
+        : response;
+      if (receipt && receipt.delivery_stage !== "unconfirmed" && !onSendPrompt) {
+        adoptPromptMetadata(receipt);
+        if (hasPromptDeliveryAcceptance(receipt)) appendConfirmedPrompt(receipt.effective_body || payload.prompt);
+        void fetchTranscript();
+      }
+      if (isPromptDeliveryFailure(receipt)) {
+        setSubmitError(promptDeliveryStatus(receipt) || receipt?.delivery_error || "Compaction was refused.");
+        return;
+      }
+      const accepted = hasPromptDeliveryAcceptance(receipt);
+      setCompactFeedback(promptDeliveryStatus(receipt) ?? (
+        isPromptQueued(receipt) ? "Queued /compact"
+          : !accepted ? UNCONFIRMED_PROMPT_DELIVERY
+            : receipt?.delivery_stage === "compaction_accepted" ? "Compaction accepted."
+              : "Sent /compact"
+      ));
+      if (accepted) {
         scrollToBottom("smooth");
-        requestAnimationFrame(() => scrollToBottom("smooth"));
+        requestAnimationFrame(() => { if (isCurrentOperation()) scrollToBottom("smooth"); });
       }
     } catch (err) {
       if (isCurrentOperation()) {
-        setSubmitError(err instanceof Error ? err.message : "Failed to send /compact");
+        setSubmitError(isKnownPromptRefusal(err)
+          ? (err as Error).message
+          : UNCONFIRMED_PROMPT_DELIVERY);
       }
     } finally {
-      setCompacting(false);
+      if (isCurrentOperation()) setCompacting(false);
     }
   };
 
@@ -2731,8 +2648,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       !pendingPrompts.has(targetSessionOrAgent) && !pendingAttachmentReads.has(draftKey);
     if (restore && ((!sessionId && draft.epoch !== "local") || !composerAvailable())) return;
     setRecovering(true);
+    setSubmitError(null);
     try {
-      const stagedAttachments = restore && draft.retainedByHub
+      const deletesHubRow = draft.recovery === "session_replaced" || draft.recovery === "refused";
+      const stagedAttachments = restore && deletesHubRow
         ? readParkedPromptDrafts(recoveryScope)
           .find((item) => item.id === draft.id && item.epoch === draft.epoch)?.attachments
         : undefined;
@@ -2746,18 +2665,28 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         files = restored.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
       }
       if (!accepts() || (restore && !composerAvailable())) return;
-      if (restore && draft.retainedByHub) {
-        // A DELETE can succeed even if its reply is lost or the composer changes while waiting.
-        writeParkedPromptDraft(recoveryScope, { ...draft, attachments: files, retainedByHub: undefined });
+      let restoredComposerKey = restoredDraftKey;
+      if (restore && deletesHubRow) {
+        if (files.length !== (draft.attachmentCount ?? draft.files.length)) {
+          throw new Error("Could not recover every attachment. The draft was kept. Try again.");
+        }
+        const storageKey = stageParkedPromptRestore(recoveryScope, { ...draft, attachments: files });
+        if (!storageKey) {
+          throw new Error("Could not save the complete draft in this browser. The queued draft was kept.");
+        }
+        restoredComposerKey = restoredQueueDraftKey(storageKey, targetSessionOrAgent);
         refreshPendingPrompts();
       }
-      if (draft.recovery === "session_replaced" || draft.recovery === "refused") {
+      if (deletesHubRow) {
         try {
           if (draft.retainedByHub && onCancelQueued) {
             await onCancelQueued(draft.id);
           } else {
             const target = draft.retainedByHub ? targetSessionOrAgent : draft.sessionId;
             const response = await apiClient.cancelQueuedPrompt(target, draft.id);
+            if (!promptReceiptMatchesTarget(target, target, response)) {
+              throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+            }
             if (accepts() && !onCancelQueued && target === targetSessionOrAgent) {
               adoptPromptMetadata(response);
               setInternalQueue(response.queue);
@@ -2770,16 +2699,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (!accepts() || (restore && !composerAvailable())) return;
       if (restore) {
         const restored = { promptText: draft.text, attachments: files };
-        saveSessionDraft(restoredDraftKey, restored);
+        const saved = saveSessionDraft(restoredComposerKey, restored, deletesHubRow);
+        if (deletesHubRow && !saved) {
+          setSubmitError("Could not save the restored composer. A complete recovery copy is available below.");
+          return;
+        }
         draftRef.current = restored;
-        currentDraftKeyRef.current = restoredDraftKey;
-        setDraftKey(restoredDraftKey);
-        notifyDraft(restoredDraftKey, restored);
+        currentDraftKeyRef.current = restoredComposerKey;
+        setDraftKey(restoredComposerKey);
+        notifyDraft(restoredComposerKey, restored);
         if (files.length !== (draft.attachmentCount ?? draft.files.length)) {
           setSubmitError("Reattach any unavailable files before sending this draft.");
         }
       }
-      writeParkedPromptDraft(recoveryScope, draft, true);
+      if (!restore || !deletesHubRow) writeParkedPromptDraft(recoveryScope, draft, true);
       refreshPendingPrompts();
       onRefresh?.();
     } catch (error) {
@@ -2800,77 +2733,73 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
-    if (!targetSessionOrAgent) return;
+    if (!canManageQueue || !targetSessionOrAgent || !isCurrentAuthentication() || (!onSendQueuedNow && !apiClient)) return;
     const submittedTarget = targetSessionOrAgent;
     const authEpoch = getAuthEpochRef.current?.();
-    // Composer-held prompts are known not to have landed; Send Now goes through the hub send-now endpoint, which re-runs the clean-composer check and fails closed over non-wire input (#496).
+    // Composer-held prompts are known not to have landed and remain retryable.
     const heldItem = effectiveQueue.find((queued) => queued.id === promptId);
-    if (!heldItem || !isComposerHeldPrompt(heldItem)) {
-      if (unconfirmedQueuedPrompts.get(submittedTarget)?.has(promptId)) return;
-    }
-    const codexSendNow = adapter === "codex" && authority?.tier !== "peer";
+    if ((!heldItem || !isComposerHeldPrompt(heldItem)) &&
+      unconfirmedQueuedPrompts.get(queueReceiptTarget)?.has(promptId)) return;
+
+    const receipt: SessionDeliveryReceipt = {};
+    sessionDeliveryReceipts.set(queueReceiptTarget, receipt);
+    const remember = (result: SessionDeliveryReceipt) => {
+      const current = isCurrentOperation();
+      if (!isCurrentAuthentication() || (!exactQueueTarget && !current)) return;
+      if (result.stage === "unconfirmed") fenceQueuedPrompt(queueReceiptTarget, promptId);
+      if (sessionDeliveryReceipts.get(queueReceiptTarget) === receipt) Object.assign(receipt, result);
+      if (current || (mountedRef.current && exactQueueTarget && currentTargetRef.current === submittedTarget)) {
+        refreshPendingPrompts();
+      }
+    };
+    const markUnconfirmed = () => remember({ stage: "unconfirmed", text: UNCONFIRMED_PROMPT_DELIVERY });
     let response: PromptResponse | undefined;
-    let attempted = false;
+    setSubmitError(null);
+    refreshPendingPrompts();
     try {
-      setSubmitError(null);
-      sessionSendErrors.delete(submittedTarget);
-      setSendErrorsByTarget((prev) => {
-        const next = { ...prev };
-        delete next[submittedTarget];
-        return next;
-      });
-      if (onSendQueuedNow) {
-        attempted = true;
-        response = (await onSendQueuedNow(promptId)) as PromptResponse | undefined;
-        const res = codexSendNow ? codexSendNowReceipt(submittedTarget, response) : response;
-        if (isPromptDeliveryFailure(res)) {
-          throw new Error(res?.delivery_error || "Queued message delivery could not be confirmed");
-        }
-        if (codexSendNow && res?.delivery_stage === "unconfirmed") recordUnconfirmedDelivery(submittedTarget, promptId);
-        else recordPromptDelivery(submittedTarget, res);
-      } else if (apiClient) {
-        attempted = true;
-        response = await apiClient.sendQueuedPromptNow(submittedTarget, promptId);
-        const res = codexSendNow ? codexSendNowReceipt(submittedTarget, response) : response;
-        if (isCurrentOperation()) {
-          adoptPromptMetadata(res);
-          if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
-          }
-          if (typeof res.is_busy === "boolean") {
-            setInternalIsBusy(res.is_busy);
-          }
-        }
-        if (isPromptDeliveryFailure(res)) {
-          throw new Error(res.delivery_error || "Queued message delivery could not be confirmed");
-        }
-        if (codexSendNow && res.delivery_stage === "unconfirmed") recordUnconfirmedDelivery(submittedTarget, promptId);
-        else recordPromptDelivery(submittedTarget, res);
-        if (isCurrentOperation()) {
-          const content = res.effective_body || res.prompt;
-          if (content && res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
-            appendConfirmedPrompt(content);
-          }
-        }
-      }
-      if (response?.delivered === true && response.delivery_stage === "transport_accepted") updateParkedBackup(promptId, authEpoch);
-      if (isCurrentOperation()) {
-        scrollToBottom("smooth");
-      }
-    } catch (err) {
-      if (codexSendNow && attempted && !isPromptDeliveryFailure(response) && !isKnownPromptRefusal(err)) {
-        recordUnconfirmedDelivery(submittedTarget, promptId);
+      const rawResponse = (await (onSendQueuedNow
+        ? onSendQueuedNow(promptId)
+        : apiClient?.sendQueuedPromptNow(submittedTarget, promptId))) as PromptResponse | undefined;
+      if (!promptReceiptMatchesTarget(submittedTarget, sessionId, rawResponse)) {
+        markUnconfirmed();
         return;
       }
-      if (codexSendNow && attempted) recordPromptRefusal(submittedTarget);
-      const message = err instanceof Error ? err.message : "Failed to send queued message";
-      sessionSendErrors.set(defaultDraftKey, message);
-      notifyDraft(defaultDraftKey, null, message);
+      response = adapter === "codex" ? codexSendNowReceipt(submittedTarget, rawResponse) : rawResponse;
+      if (response && !onSendQueuedNow && isCurrentOperation()) {
+        adoptPromptMetadata(response);
+        if (Array.isArray(response.queue)) setInternalQueue(response.queue);
+        if (typeof response.is_busy === "boolean") setInternalIsBusy(response.is_busy);
+      }
+      if (isPromptDeliveryFailure(response)) {
+        throw new Error(response?.delivery_error || "Queued message delivery was refused");
+      }
+      if (response?.delivery_stage === "unconfirmed" ||
+        (!hasPromptDeliveryAcceptance(response) && !isPromptQueued(response) && response?.delivery_stage !== "held")) {
+        markUnconfirmed();
+        return;
+      }
+      remember({ stage: response?.delivery_stage, text: promptDeliveryStatus(response) ?? undefined });
+      if (!isCurrentOperation()) return;
+
+      if (response && !onSendQueuedNow) {
+        const content = response.effective_body || response.prompt;
+        if (content && hasPromptDeliveryAcceptance(response)) appendConfirmedPrompt(content);
+      }
+      if (response?.delivered === true && response.delivery_stage === "transport_accepted") {
+        updateParkedBackup(promptId, authEpoch);
+      }
+      scrollToBottom("smooth");
+    } catch (err) {
+      if (!isPromptDeliveryFailure(response) && !isKnownPromptRefusal(err)) {
+        markUnconfirmed();
+      } else {
+        remember({ error: err instanceof Error ? err.message : "Failed to send queued message" });
+      }
     }
   };
 
   const handleCancelQueued = async (promptId: string) => {
-    if (!targetSessionOrAgent) return;
+    if (!canManageQueue || !targetSessionOrAgent) return;
     const authEpoch = getAuthEpochRef.current?.();
     const item = effectiveQueue.find((queued) => queued.id === promptId);
     if (item?.delivery_state === "unconfirmed" && !(item && isComposerHeldPrompt(item)) && !window.confirm(
@@ -2886,6 +2815,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         await onCancelQueued(promptId);
       } else if (apiClient) {
         const res = await apiClient.cancelQueuedPrompt(submittedTarget, promptId);
+        if (!promptReceiptMatchesTarget(submittedTarget, sessionId, res)) {
+          throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+        }
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
@@ -2896,7 +2828,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           }
         }
       }
-      unconfirmedQueuedPrompts.get(submittedTarget)?.delete(promptId);
+      if (isCurrentOperation()) unconfirmedQueuedPrompts.get(queueReceiptTarget)?.delete(promptId);
       updateParkedBackup(promptId, authEpoch);
     } catch (err) {
       if (isCurrentOperation()) {
@@ -2909,7 +2841,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const handleSaveEditedQueued = async (promptId: string) => {
     const trimmed = editingQueueText.trim();
-    if (!targetSessionOrAgent || !trimmed) return;
+    if (!canManageQueue || !targetSessionOrAgent || !trimmed) return;
     const submittedTarget = targetSessionOrAgent;
     const authEpoch = getAuthEpochRef.current?.();
     try {
@@ -2921,6 +2853,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           promptId,
           trimmed,
         );
+        if (!promptReceiptMatchesTarget(submittedTarget, sessionId, res)) {
+          throw new Error(UNCONFIRMED_PROMPT_DELIVERY);
+        }
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
@@ -3002,6 +2937,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
     const pending: PendingPrompt = { content, attachments: submittedDraft.attachments, matchingBefore, draftKey: submittedDraftKey };
     pendingPrompts.set(submittedTarget, pending);
+    sessionDeliveryReceipts.delete(queueReceiptTarget);
     notifyPendingPrompts();
     setSubmitError(null);
     sessionSendErrors.delete(defaultDraftKey);
@@ -3017,7 +2953,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setPromptText("");
     setAttachments([]);
     scrollToBottom("smooth");
-    const codexSendNow = adapter === "codex" && authority?.tier !== "peer" && payload.send_now === true;
+    const codexSendNow = needsCodexSteeringReceipt && payload.send_now === true;
     let res: PromptResponse | undefined;
     let attempted = false;
     try {
@@ -3032,10 +2968,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       } else {
         throw new Error("No prompt connection is available");
       }
-      if (codexSendNow) res = codexSendNowReceipt(submittedTarget, res);
-      if (res?.delivery_stage === "held" && !sameSubmissionAuth()) return;
-      const wasQueued = Boolean(res && (res.queued || res.status === "queued"));
-      const deliveryFailed = !wasQueued && isPromptDeliveryFailure(res);
+      if (!promptReceiptMatchesTarget(submittedTarget, sessionId, res)) {
+        res = unconfirmedPromptReceipt(submittedTarget);
+      } else if (codexSendNow) {
+        res = codexSendNowReceipt(submittedTarget, res);
+      }
+      if (!sameSubmissionAuth()) return;
+      const wasQueued = isPromptQueued(res);
+      const deliveryFailed = isPromptDeliveryFailure(res);
       const queuedItem = res?.queued_prompt;
       const epoch = res?.queue_epoch;
       const backupParked = wasQueued && Boolean(recoveryScope && epoch && queuedItem?.claude_terminal && queuedItem.session_id === res?.session_id) &&
@@ -3050,12 +2990,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }
       if (
         isCurrentOperation() && !onSendPrompt && apiClient && res &&
-        (!deliveryFailed || res.delivery_stage === "held")
+        res.delivery_stage !== "unconfirmed" && (!deliveryFailed || res.delivery_stage === "held")
       ) {
         adoptPromptMetadata(res);
         if (Array.isArray(res.queue)) setInternalQueue(res.queue);
         if (typeof res.is_busy === "boolean") setInternalIsBusy(res.is_busy);
-        if (!wasQueued && res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
+        if (hasPromptDeliveryAcceptance(res)) {
           const body = res.effective_body || payload.prompt;
           appendConfirmedPrompt(body, matchingBefore, content);
         }
@@ -3068,8 +3008,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           : "";
         throw new Error(detail ? `${message} ${detail}` : message);
       }
-      recordPromptDelivery(submittedTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined);
-      if (mountedRef.current && currentTargetRef.current === submittedTarget && !wasQueued) {
+      if (!hasPromptDeliveryAcceptance(res) && !wasQueued && res?.delivery_stage !== "held") {
+        if (sameSubmissionAuth()) recordPromptDelivery(receiptTarget, unconfirmedPromptReceipt(submittedTarget));
+      } else {
+        recordPromptDelivery(receiptTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined);
+      }
+      if (isCurrentOperation() && hasPromptDeliveryAcceptance(res)) {
         scrollToBottom("smooth");
         requestAnimationFrame(() => scrollToBottom("smooth"));
       }
@@ -3081,11 +3025,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         return;
       }
       if (codexSendNow && attempted && !isPromptDeliveryFailure(res) && !isKnownPromptRefusal(err)) {
-        recordUnconfirmedDelivery(submittedTarget);
+        recordPromptDelivery(receiptTarget, unconfirmedPromptReceipt(submittedTarget));
         return;
       }
       if ((codexSendNow && attempted) || res?.delivery_stage === "held") {
-        recordPromptRefusal(submittedTarget);
+        recordPromptRefusal(receiptTarget);
       }
       const message = err instanceof Error ? err.message : "Failed to send message";
       sessionSendErrors.set(submittedDraftKey, message);
@@ -4394,7 +4338,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </button>
           </div>
         ))}
-        {(submitError || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]) && (
+        {(submitError || queueReceipt?.error || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]) && (
           <div
             role="alert"
             style={{
@@ -4402,12 +4346,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               color: "#FCA5A5",
             }}
           >
-            {submitError || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]}
+            {submitError || queueReceipt?.error || sendErrorsByTarget[draftKey] || sendErrorsByTarget[defaultDraftKey]}
           </div>
         )}
 
         {effectiveInFlightUnconfirmed && (
-          <div role="status" className="fd-composer-unconfirmed-warning">Previous send could not be confirmed. Check the session before sending queued messages.{effectiveQueue.some((item) => !item.delivery_state || item.delivery_state === "pending") && (onSendQueuedNow || apiClient) && " Send Now sends that item immediately and may overlap the previous turn."}</div>
+          <div role="status" className="fd-composer-unconfirmed-warning">Previous send could not be confirmed. Check the session before sending queued messages.{canManageQueue && effectiveQueue.some((item) => !item.delivery_state || item.delivery_state === "pending") && (onSendQueuedNow || apiClient) && " Send Now sends that item immediately and may overlap the previous turn."}</div>
         )}
 
         {effectiveQueue.length > 0 && (
@@ -4437,7 +4381,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
               {effectiveQueue.map((item, idx) => {
-                const isEditing = editingQueueId === item.id;
+                const isEditing = canManageQueue && editingQueueId === item.id;
                 const isHeld = isComposerHeldPrompt(item);
                 const sendNowDisabled = isHeld
                   ? item.delivery_state === "sending"
@@ -4538,42 +4482,44 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             {item.attachments.length} file{item.attachments.length === 1 ? "" : "s"}
                           </span>
                         )}
-                        <button
-                          type="button"
-                          className="fd-btn"
-                          data-testid={`queued-edit-${item.id}`}
-                          disabled={Boolean(item.delivery_state && item.delivery_state !== "pending")}
-                          onClick={() => {
-                            setEditingQueueId(item.id);
-                            setEditingQueueText(item.prompt);
-                          }}
-                          style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
-                          title="Edit queued message"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          className="fd-btn fd-btn-primary"
-                          data-testid={`queued-send-now-${item.id}`}
-                          disabled={sendNowDisabled}
-                          onClick={() => void handleSendQueuedNow(item.id)}
-                          style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
-                        >
-                          Send Now
-                        </button>
-                        <button
-                          type="button"
-                          className="fd-btn"
-                          aria-label="Remove"
-                          data-testid={`queued-cancel-${item.id}`}
-                          disabled={deleteDisabled}
-                          onClick={() => void handleCancelQueued(item.id)}
-                          style={{ fontSize: "11px", padding: "2px 6px", height: "24px" }}
-                          title="Remove from queue"
-                        >
-                          ✕
-                        </button>
+                        {canManageQueue && <>
+                          <button
+                            type="button"
+                            className="fd-btn"
+                            data-testid={`queued-edit-${item.id}`}
+                            disabled={Boolean(item.delivery_state && item.delivery_state !== "pending")}
+                            onClick={() => {
+                              setEditingQueueId(item.id);
+                              setEditingQueueText(item.prompt);
+                            }}
+                            style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
+                            title="Edit queued message"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="fd-btn fd-btn-primary"
+                            data-testid={`queued-send-now-${item.id}`}
+                            disabled={sendNowDisabled}
+                            onClick={() => void handleSendQueuedNow(item.id)}
+                            style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
+                          >
+                            Send Now
+                          </button>
+                          <button
+                            type="button"
+                            className="fd-btn"
+                            aria-label="Remove"
+                            data-testid={`queued-cancel-${item.id}`}
+                            disabled={deleteDisabled}
+                            onClick={() => void handleCancelQueued(item.id)}
+                            style={{ fontSize: "11px", padding: "2px 6px", height: "24px" }}
+                            title="Remove from queue"
+                          >
+                            ✕
+                          </button>
+                        </>}
                       </>
                     )}
                   </div>
@@ -5256,25 +5202,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         agentProject={agentProject}
         agentExtraAreas={agentExtraAreas}
         areas={areas}
-        adapter={adapter}
-        sessionId={sessionId}
+        adapter={settingsAdapter}
+        sessionId={settingsSessionId}
+        requireKnownSettingsAdapter={Boolean(sessionSettings?.sessionId)}
+        getSessionSettingsAuthEpoch={getPromptAuthEpoch}
         selectedModel={selectedModel}
         selectedThinkingLevel={selectedThinkingLevel}
-        availableModels={availableModels}
         switchingModel={switchingModel}
         modelSwitchFeedback={modelSwitchFeedback}
-        onModelValidation={(message) => {
-          setCompactFeedback(null);
-          setSubmitError(null);
-          setModelSwitchFeedback(message);
-        }}
         onChangeModelAndThinking={(nextModel, nextThinking) =>
           void handleChangeModelAndThinking(nextModel, nextThinking)
         }
         contextEstimate={contextEstimate}
         quotaUsage={effectiveQuotaUsage}
         livenessState={livenessState}
-        executionMode={executionMode}
+        executionMode={sessionSettings ? sessionSettings.executionMode : executionMode}
         turnCount={filteredTurns.length}
         canCompact={canCompact}
         compacting={compacting}

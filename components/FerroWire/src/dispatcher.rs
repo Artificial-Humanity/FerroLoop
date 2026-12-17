@@ -1,5 +1,6 @@
 //! Native vendor push dispatcher for Claude Code, Antigravity, Codex, and Webhook routes (spec §3.2).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use fl_core::at::At;
 use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage};
+use fl_core::iri::Iri;
 use fl_core::store::MessageStore;
 
 use crate::identity::{RouteTable, VendorRoute, resolve_agy_exe, resolve_claude_key_path};
@@ -42,6 +44,27 @@ pub fn format_push_message(msg: &WireMessage) -> String {
 }
 
 pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), String> {
+    dispatch_with_evidence(route, msg).map_err(|error| match error {
+        DispatchFailure::WebhookConnect(reason) | DispatchFailure::Uncertain(reason) => reason,
+    })
+}
+
+pub(crate) enum DispatchFailure {
+    WebhookConnect(String),
+    Uncertain(String),
+}
+
+// A vendor error or a failed write cannot rule out a partial submission.
+impl From<String> for DispatchFailure {
+    fn from(reason: String) -> Self {
+        Self::Uncertain(reason)
+    }
+}
+
+pub(crate) fn dispatch_with_evidence(
+    route: &VendorRoute,
+    msg: &WireMessage,
+) -> Result<(), DispatchFailure> {
     match route {
         VendorRoute::Claude {
             pid,
@@ -50,7 +73,7 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
             ..
         } => {
             if *pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
-                return Err(format!("claude pid {pid} is no longer running"));
+                return Err(format!("claude pid {pid} is no longer running").into());
             }
             let (kpath, key_json) = read_claude_key(*pid, socket_path, key_path.as_deref())?;
             let peer_token = key_json
@@ -84,7 +107,6 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 .write_all(payload.as_bytes())
                 .and_then(|()| stream.flush())
                 .map_err(|e| format!("failed to write to claude socket: {e}"))?;
-            Ok(())
         }
         VendorRoute::Agy {
             conversation_id,
@@ -113,11 +135,11 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 agentapi_exe,
                 &title,
                 &delivered_body,
-            )
+            )?;
         }
         VendorRoute::Codex { thread_id, cwd } => {
             let formatted = format_push_message(msg);
-            deliver_to_codex_route(thread_id, cwd.as_ref(), &formatted)
+            deliver_to_codex_route(thread_id, cwd.as_ref(), &formatted)?;
         }
         VendorRoute::Muse {
             session_id,
@@ -132,7 +154,7 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 tmux_target.as_deref(),
                 tmux_pane.as_deref(),
                 &formatted,
-            )
+            )?;
         }
         VendorRoute::Grok {
             session_id,
@@ -147,14 +169,14 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 tmux_target.as_deref(),
                 tmux_pane.as_deref(),
                 &formatted,
-            )
+            )?;
         }
         VendorRoute::Webhook { socket_path } => {
             let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-                format!(
+                DispatchFailure::WebhookConnect(format!(
                     "failed to connect to webhook socket {}: {e}",
                     socket_path.display()
-                )
+                ))
             })?;
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let mut line =
@@ -164,9 +186,9 @@ pub fn dispatch_to_route(route: &VendorRoute, msg: &WireMessage) -> Result<(), S
                 .write_all(line.as_bytes())
                 .and_then(|()| stream.flush())
                 .map_err(|e| format!("failed to write to webhook socket: {e}"))?;
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Serialises tests that point `FL_WIRE_CODEX_BIN` (process-global) at a fake `codex`.
@@ -1571,9 +1593,9 @@ pub fn dispatch_operator_prompt_to_route(
     }
 }
 
-/// Attempt push delivery for all pending recipients of `msg` on this host,
-/// updating `store` receipts (`Acked` on verified push, `Pending` with `attempts + 1` on failure)
-/// and returning any modified `DeliveryReceipt`s.
+/// Push pending mail and return the changed receipts. Direct delivery must
+/// claim the persisted first-delivery admission before transport. Group
+/// delivery can retry up to `MAX_DELIVER`.
 pub fn dispatch_message_for_store<S: MessageStore>(
     store: &S,
     routes: &mut RouteTable,
@@ -1581,12 +1603,31 @@ pub fn dispatch_message_for_store<S: MessageStore>(
     msg: &WireMessage,
     now: At,
 ) -> Vec<DeliveryReceipt> {
+    dispatch_selected_receipts(store, routes, home_override, msg, now, None)
+}
+
+pub(crate) fn dispatch_selected_receipts<S: MessageStore>(
+    store: &S,
+    routes: &mut RouteTable,
+    home_override: Option<&Path>,
+    msg: &WireMessage,
+    now: At,
+    selected: Option<&BTreeSet<Iri>>,
+) -> Vec<DeliveryReceipt> {
+    // Group pushes use a live offer reserved by the daemon before transport.
+    if msg.to.is_group() {
+        return Vec::new();
+    }
     routes.discover_routes(home_override, now.clone());
     let Ok(receipts) = store.list_wire_receipts(&msg.id) else {
         return Vec::new();
     };
+    let direct = msg.to.is_direct();
     let mut updated = Vec::new();
     for rcpt in receipts {
+        if selected.is_some_and(|selected| !selected.contains(&rcpt.recipient_id)) {
+            continue;
+        }
         if matches!(rcpt.status, DeliveryStatus::Acked | DeliveryStatus::Expired) {
             continue;
         }
@@ -1596,17 +1637,31 @@ pub fn dispatch_message_for_store<S: MessageStore>(
         let Some(entry) = routes.get(&rcpt.recipient_name).cloned() else {
             continue;
         };
+        if direct && !matches!(store.claim_wire_delivery(&rcpt), Ok(true)) {
+            continue;
+        }
         let target_status = match dispatch_to_route(&entry.route, msg) {
             Ok(()) => DeliveryStatus::Acked,
             Err(_) => DeliveryStatus::Pending,
         };
-        if let Ok(Some(new_rcpt)) = store.update_wire_receipt(
-            &msg.id,
-            &rcpt.recipient_name,
-            target_status,
-            true,
-            now.clone(),
-        ) {
+        let result = if direct || selected.is_some() {
+            store.update_wire_receipt_for_recipient_id(
+                &msg.id,
+                &rcpt.recipient_id,
+                target_status,
+                true,
+                now.clone(),
+            )
+        } else {
+            store.update_wire_receipt(
+                &msg.id,
+                &rcpt.recipient_name,
+                target_status,
+                true,
+                now.clone(),
+            )
+        };
+        if let Ok(Some(new_rcpt)) = result {
             updated.push(new_rcpt);
         }
     }
@@ -1660,7 +1715,7 @@ mod tests {
 
         let store = MemStore::default();
         let (msg, _) = store
-            .send_wire(SendWireArgs {
+            .send_wire_awaiting_daemon(SendWireArgs {
                 id: None,
                 sender_id: None,
                 sender_name: "test-sender".into(),
@@ -1717,13 +1772,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_push_increments_attempts_and_stops_at_max_deliver() {
+    fn failed_direct_push_consumes_the_first_delivery_admission() {
         let tmp = TempDir::new().unwrap();
         let dead_sock = tmp.path().join("dead.sock");
 
         let store = MemStore::default();
         let (msg, _) = store
-            .send_wire(SendWireArgs {
+            .send_wire_awaiting_daemon(SendWireArgs {
                 id: None,
                 sender_id: None,
                 sender_name: "test-sender".into(),
@@ -1762,7 +1817,86 @@ mod tests {
 
         let rcpts = store.list_wire_receipts(&msg.id).unwrap();
         assert_eq!(rcpts[0].status, DeliveryStatus::Pending);
-        assert_eq!(rcpts[0].attempts, MAX_DELIVER);
+        assert_eq!(rcpts[0].attempts, 1);
+    }
+
+    #[test]
+    fn direct_push_records_the_attempt_on_the_claimed_receipt() {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::ferrowire::fallback_agent_iri;
+        use fl_core::store::AgentRegistry;
+        use fl_store::RedbStore;
+
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("webhook.sock");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let store = RedbStore::open(&tmp.path().join("wire.redb")).unwrap();
+        let recipient = "test-recipient";
+        let queued_at = At::from_unix_millis(10);
+        let agent = store
+            .register_agent(RegisterAgentArgs {
+                display_name: recipient.into(),
+                email: None,
+                project: "fixture".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: queued_at.clone(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let (message, receipts) = store
+            .send_wire_awaiting_daemon(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "test-sender".into(),
+                sender_host: None,
+                to: WireAddress::AgentName(recipient.into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "delivery".into(),
+                body: "hello".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: queued_at.clone(),
+            })
+            .unwrap();
+        let [claimed] = receipts.as_slice() else {
+            panic!("a direct message must have one initial receipt");
+        };
+        assert_eq!(claimed.recipient_id, agent.id.0);
+        let fallback = DeliveryReceipt {
+            recipient_id: fallback_agent_iri(recipient),
+            ..claimed.clone()
+        };
+        assert!(fallback.recipient_id < claimed.recipient_id);
+        assert!(
+            store
+                .import_wire_batch(&[], std::slice::from_ref(&fallback))
+                .unwrap()
+                .is_clean()
+        );
+
+        let mut routes = RouteTable::default();
+        routes.upsert(recipient, VendorRoute::Webhook { socket_path }, queued_at);
+        let attempted_at = At::from_unix_millis(20);
+        let updated = dispatch_message_for_store(
+            &store,
+            &mut routes,
+            Some(tmp.path()),
+            &message,
+            attempted_at.clone(),
+        );
+
+        let expected = claimed.with_status_update(DeliveryStatus::Acked, true, attempted_at);
+        assert_eq!(updated.as_slice(), std::slice::from_ref(&expected));
+        assert_eq!(
+            store.list_wire_receipts(&message.id).unwrap(),
+            [fallback, expected]
+        );
     }
 
     #[test]

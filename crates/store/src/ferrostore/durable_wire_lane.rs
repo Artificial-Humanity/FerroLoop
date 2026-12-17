@@ -214,7 +214,7 @@ impl DurableWireLaneIndex {
                 if direct_row.is_none()
                     && collection == doc::WIRE_AWAITING_DAEMON
                     && docs.get(doc::WIRE_MESSAGES, id).is_some()
-                    && At::deserialize(raw).is_ok()
+                    && crate::ferrowire::DaemonMarker::deserialize(raw).is_ok()
                 {
                     continue;
                 }

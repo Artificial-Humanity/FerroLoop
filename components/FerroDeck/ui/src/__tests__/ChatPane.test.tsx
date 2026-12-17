@@ -140,7 +140,7 @@ describe("ChatPane", () => {
   });
 
   it("submits prompt via Send Prompt button and Ctrl+Enter, then clears input", async () => {
-    const onSendPrompt = vi.fn(async () => {});
+    const onSendPrompt = vi.fn(async () => ({ session_id: "sess-ferris-01", delivered: true }));
 
     const { rerender } = render(
       <ChatPane
@@ -328,7 +328,7 @@ describe("ChatPane", () => {
   });
 
   it("attaches a file via prompt-file-input, shows attachment chip, and submits attachments in PromptRequest", async () => {
-    const onSendPrompt = vi.fn(async () => {});
+    const onSendPrompt = vi.fn(async () => ({ session_id: "sess-ferris-01", delivered: true }));
 
     render(
       <ChatPane
@@ -663,7 +663,7 @@ describe("ChatPane", () => {
     ];
 
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="ferris"
         agentDisplayName="Ferris"
         adapter="antigravity"
@@ -868,7 +868,7 @@ describe("ChatPane", () => {
   it("allows editing a queued message in-place before it leaves the queue", async () => {
     const onUpdateQueued = vi.fn().mockResolvedValue(undefined);
     render(
-      <ChatPane
+      <ChatPane authority={{ tier: "owner", login: "owner" }}
         agentName="ferris"
         agentDisplayName="Ferris"
         adapter="antigravity"
@@ -1385,7 +1385,7 @@ describe("Resizable chat composer (Record 57)", () => {
     expect(textarea.style.height).toBe("72px");
   });
 
-  it("resets selectedModel to opts[0] when switching from a Claude agent to an Antigravity agent with model={null}", () => {
+  it("reports an unknown model when switching between agents with no model value", () => {
     const { rerender } = render(
       <ChatPane
         agentName="felicity"
@@ -1398,7 +1398,7 @@ describe("Resizable chat composer (Record 57)", () => {
     );
 
     expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-      "claude · claude-opus-5-5 (high)",
+      "claude · Unknown",
     );
 
     rerender(
@@ -1413,11 +1413,11 @@ describe("Resizable chat composer (Record 57)", () => {
     );
 
     expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-      "antigravity · gemini-4-argon (high)",
+      "antigravity · Unknown",
     );
 
     const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
-    expect(select.value).toBe("gemini-4-argon");
+    expect(select.value).toBe("");
   });
 
   it("renders docked since-last-prompt-bar with activity summary, expands step details, and scrolls to prompt turn on jump", () => {

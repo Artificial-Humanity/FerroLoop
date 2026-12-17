@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSessionSettingsScope } from "./hooks/useSessionSettingsScope";
 import "./styles/tokens.css";
 import { HubApiClient, HubApiError } from "./api/client";
 import { HubWsClient } from "./api/ws";
@@ -30,7 +31,7 @@ import {
   executeScopedBulkSessionAction,
 } from "./components/SettingsModal";
 import { SpinUpAgentModal } from "./components/SpinUpAgentModal";
-import { TerminalPane } from "./components/TerminalPane";
+import { TerminalPane, type QuickCommandDraft } from "./components/TerminalPane";
 import { VaultGatePane } from "./components/VaultGatePane";
 import { FerroStatePane } from "./components/FerroStatePane";
 import { FerroWatchPane } from "./components/FerroWatchPane";
@@ -61,6 +62,8 @@ import {
 } from "./lib/accessibility";
 import {
   DEFAULT_WORKSPACE_AGENTS,
+  hasPromptDeliveryAcceptance,
+  requireInterruptConfirmation,
   type AgentLivenessItem,
   type AgentRecord,
   type AuthSessionResponse,
@@ -142,10 +145,22 @@ export {
   type ThemeMode,
 };
 
+interface PromptSelection {
+  client: HubApiClient;
+  token: string | null;
+  authority: HubAuthority | null;
+  authGeneration: number;
+  registrationGeneration?: number;
+  agentKey: string;
+  explicitSession: string | null;
+  sessionId: string | null;
+}
+
 export interface OptimisticPrompt {
   content: string;
   sentAt: number;
   agentKey?: string;
+  sessionId?: string | null;
 }
 
 export const OPTIMISTIC_PROMPT_TTL_MS = 60_000;
@@ -168,13 +183,15 @@ export function pruneOptimisticPrompts(
   turns: TranscriptTurn[],
   nowMs: number = Date.now(),
   currentAgentKey?: string | null,
+  currentSessionId?: string | null,
 ): OptimisticPrompt[] {
   const activeKey = (currentAgentKey ?? "").trim().toLowerCase();
   return prompts.filter((p) => {
     if (!p || !p.content?.trim()) return false;
     if (nowMs - p.sentAt > OPTIMISTIC_PROMPT_TTL_MS) return false;
     const promptKey = (p.agentKey ?? "").trim().toLowerCase();
-    const matchesActive = !activeKey || !promptKey || promptKey === activeKey;
+    const matchesActive = (!activeKey || !promptKey || promptKey === activeKey) &&
+      (currentSessionId === undefined || p.sessionId === undefined || p.sessionId === currentSessionId);
     if (matchesActive && isPromptOnDisk(turns, p.content)) {
       return false;
     }
@@ -193,6 +210,7 @@ export function preserveOptimisticTurn(
   optimistic: OptimisticPrompt | OptimisticPrompt[] | null | undefined,
   nowMs: number = Date.now(),
   currentAgentKey?: string | null,
+  currentSessionId?: string | null,
 ): TranscriptTurn[] {
   const rawList: OptimisticPrompt[] = Array.isArray(optimistic)
     ? optimistic
@@ -211,6 +229,7 @@ export function preserveOptimisticTurn(
     if (activeKey && itemKey && itemKey !== activeKey) {
       continue;
     }
+    if (currentSessionId !== undefined && item.sessionId !== undefined && item.sessionId !== currentSessionId) continue;
     if (isPromptOnDisk(turns, item.content)) {
       continue;
     }
@@ -395,7 +414,46 @@ export const App: React.FC<AppProps> = ({
   const wsClient = propWsClient ?? wsClientRef.current;
 
   // Auth & Pairing State
-  const [authority, setAuthority] = useState<HubAuthority | null>(null);
+  const [authority, setAuthorityState] = useState<HubAuthority | null>(null);
+  const [workflows, setWorkflows] = useState<WorkflowDef[]>([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
+  const [stats, setStats] = useState<HubStatsResponse | null>(null);
+  const authenticatedPaneRef = useRef<{ generation: number; quickCommandDraft: QuickCommandDraft }>({
+    generation: 0,
+    quickCommandDraft: { input: "", message: "" },
+  });
+  const workflowClientRef = useRef(apiClient);
+  workflowClientRef.current = apiClient;
+  const workflowAuthRef = useRef<{ client: HubApiClient; token: string | null; principal: string } | null>(null);
+  const clearWorkflowAndTerminal = useCallback(() => {
+    setWorkflows([]);
+    setWorkflowRuns([]);
+    setStats(null);
+    authenticatedPaneRef.current = {
+      generation: authenticatedPaneRef.current.generation + 1,
+      quickCommandDraft: { input: "", message: "" },
+    };
+  }, []);
+  const setAuthority = useCallback((next: HubAuthority | null) => {
+    if (workflowClientRef.current !== apiClient) return;
+    const owner = workflowAuthRef.current;
+    const token = apiClient.getToken();
+    const principal = next?.tier === "owner" ? `owner:${next.login}`
+      : next?.tier === "peer" ? `peer:${next.agent ?? ""}` : null;
+    if (owner && (owner.client !== apiClient || owner.token !== token || owner.principal !== principal)) {
+      clearWorkflowAndTerminal();
+      workflowAuthRef.current = null;
+    }
+    if (principal !== null && !workflowAuthRef.current) {
+      workflowAuthRef.current = { client: apiClient, token, principal };
+    }
+    setAuthorityState(next);
+  }, [apiClient, clearWorkflowAndTerminal]);
+
+  const workflowOwner = workflowAuthRef.current;
+  if (workflowOwner && (workflowOwner.client !== apiClient || workflowOwner.token !== apiClient.getToken())) {
+    setAuthority(null);
+  }
   const [pairingOpen, setPairingOpen] = useState<boolean>(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [nodesModalOpen, setNodesModalOpen] = useState<boolean>(false);
@@ -655,9 +713,58 @@ export const App: React.FC<AppProps> = ({
     useState<SessionQuotaUsage | null>(null);
   const optimisticPromptRef = useRef<OptimisticPrompt[]>([]);
   const refreshInFlightRef = useRef<boolean>(false);
-  const tornDownTargetsRef = useRef<Set<string>>(new Set());
+  // Native IDs are opaque. Only a bare-persona fallback is case insensitive.
+  const tornDownSessionIds = useRef(new Set<string>());
+  const tornDownPersonas = useRef(new Set<string>());
+  const visibleSessions = useCallback((list: DiscoveredSessionSummary[]) =>
+    list.filter(({ id }) => !tornDownSessionIds.current.has(id)), []);
+  const transcriptTarget = useCallback((sessionId: string | null | undefined, persona: string) => {
+    if (sessionId) return tornDownSessionIds.current.has(sessionId) ? null : sessionId;
+    return tornDownPersonas.current.has(persona.trim().toLowerCase()) ? null : persona;
+  }, []);
   const loggedOutRef = useRef<boolean>(false);
-  const pairInFlightRef = useRef<Promise<AuthSessionResponse> | null>(null);
+  // Cookie-backed sign-in can change the principal without changing the token.
+  const authGenerationRef = useRef(0);
+  const explicitAuthClientRef = useRef<HubApiClient | null>(null);
+  const getSessionSettingsAuthEpoch = useCallback(
+    () => loggedOutRef.current || explicitAuthClientRef.current !== null ? null : authGenerationRef.current,
+    [],
+  );
+  const selectionRef = useRef<PromptSelection | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const editedQueueSelections = useRef(new WeakSet<PromptSelection>());
+  const queueObservationRef = useRef(0);
+  const ownsAuthentication = useCallback((selection: PromptSelection) =>
+    mountedRef.current && !loggedOutRef.current && selection.client === workflowClientRef.current &&
+    selection.authority === selectionRef.current?.authority && selection.authGeneration === authGenerationRef.current &&
+    explicitAuthClientRef.current !== selection.client && selection.token === selection.client.getToken(), []);
+  const ownsSelection = useCallback((selection: PromptSelection | null) =>
+    Boolean(selection && selectionRef.current === selection && ownsAuthentication(selection) &&
+      selection.agentKey === selectedAgentNameRef.current.trim().toLowerCase() &&
+      selection.explicitSession === selectedSessionIdRef.current), [ownsAuthentication]);
+  const updateQueue = useCallback((
+    observation: { queue?: unknown; is_busy?: unknown },
+    selection: PromptSelection | null,
+  ) => {
+    if (!ownsSelection(selection)) return;
+    if (!Array.isArray(observation.queue) && typeof observation.is_busy !== "boolean") return;
+    queueObservationRef.current += 1;
+    if (Array.isArray(observation.queue)) setSessionQueue(observation.queue as QueuedOperatorPrompt[]);
+    if (typeof observation.is_busy === "boolean") setIsSessionBusy(observation.is_busy);
+  }, [ownsSelection]);
+  const startupClientRef = useRef<HubApiClient | null>(null);
+  const [startupAttempt, setStartupAttempt] = useState(0);
+  const urlPairRef = useRef<{
+    client: HubApiClient;
+    generation: number;
+    request: Promise<AuthSessionResponse>;
+  } | null>(null);
+  const isCurrentAuthOperation = useCallback((generation: number) =>
+    generation === authGenerationRef.current && apiClient === workflowClientRef.current, [apiClient]);
   const [lastSeenAssistantTurnIndex, setLastSeenAssistantTurnIndex] =
     useState<Record<string, number>>(readInitialLastSeenAssistantTurn);
   const [backgroundTranscripts, setBackgroundTranscripts] = useState<
@@ -711,7 +818,7 @@ export const App: React.FC<AppProps> = ({
   );
 
   const recordOptimisticPrompt = useCallback(
-    (content: string, agentKey?: string | null, sentAt: number = Date.now()) => {
+    (content: string, agentKey: string | null, sessionId: string | null, sentAt: number = Date.now()) => {
       const trimmed = (content || "").trim();
       if (!trimmed) return;
       const normalizedKey = (agentKey ?? "").trim().toLowerCase();
@@ -722,13 +829,14 @@ export const App: React.FC<AppProps> = ({
         (p) =>
           p.content.trim() === trimmed &&
           (p.agentKey ?? "").trim().toLowerCase() === normalizedKey &&
-          Math.abs(sentAt - p.sentAt) < 3_000,
+          p.sessionId === sessionId && Math.abs(sentAt - p.sentAt) < 3_000,
       );
       if (!duplicate) {
         current.push({
           content,
           sentAt,
           agentKey: normalizedKey || undefined,
+          sessionId,
         });
       }
       optimisticPromptRef.current = current;
@@ -776,12 +884,14 @@ export const App: React.FC<AppProps> = ({
       optimisticPromptRef.current,
       nowMs,
       activeKey,
+      selectionRef.current?.sessionId ?? null,
     );
     optimisticPromptRef.current = pruneOptimisticPrompts(
       optimisticPromptRef.current,
       turns,
       nowMs,
       activeKey,
+      selectionRef.current?.sessionId ?? null,
     );
     setTranscriptTurns(merged);
   }, []);
@@ -792,10 +902,7 @@ export const App: React.FC<AppProps> = ({
   const [prs, setPrs] = useState<PullRequestItem[]>([]);
 
   const [wireMessages, setWireMessages] = useState<WireInboxItem[]>([]);
-  const [workflows, setWorkflows] = useState<WorkflowDef[]>([]);
-  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [architecture, setArchitecture] = useState<ArchitectureResponse | null>(null);
-  const [stats, setStats] = useState<HubStatsResponse | null>(null);
 
   const [loading, setLoading] = useState<boolean>(false);
 
@@ -873,7 +980,7 @@ export const App: React.FC<AppProps> = ({
           setAgents(agentsRes.agents);
         }
         if (agentsRes.routes) {
-          setRoutes(agentsRes.routes);
+          setRoutes(visibleSessions(agentsRes.routes));
         }
       }
       if (livenessRes?.liveness) {
@@ -885,13 +992,13 @@ export const App: React.FC<AppProps> = ({
     } catch {
       // Ignore background refresh errors
     }
-  }, [apiClient]);
+  }, [apiClient, visibleSessions]);
 
   // Refresh background agents' transcripts only when their session stamp
   // moved, so roster badges track new assistant output without refetching
   // every window on every poll.
   const scanBackgroundTranscripts = useCallback(
-    async (list: DiscoveredSessionSummary[]) => {
+    async (list: DiscoveredSessionSummary[], canApply = () => !loggedOutRef.current) => {
       // Read through the ref so this callback stays referentially stable;
       // see the WebSocket effect, which depends on it.
       const selectedKey = selectedAgentNameRef.current.trim().toLowerCase();
@@ -909,7 +1016,7 @@ export const App: React.FC<AppProps> = ({
         const bgRes = await apiClient
           .getSessionTranscript(session.id)
           .catch(() => null);
-        if (loggedOutRef.current) {
+        if (!canApply()) {
           return;
         }
         if (bgRes) {
@@ -934,93 +1041,59 @@ export const App: React.FC<AppProps> = ({
   // A refresh requested while one is in flight is coalesced into a single
   // trailing run instead of being dropped (a dropped post-send or post-switch
   // refresh leaves the transcript stale until the next poll tick).
-  const refreshQueuedRef = useRef<{ override: string | null | undefined } | null>(null);
+  const refreshQueuedRef = useRef<{ override: string | null | undefined; acceptsResult?: () => boolean } | null>(null);
   const refreshSessionsAndTranscriptRef = useRef<
-    (sessionOverride?: string | null) => Promise<void>
+    (sessionOverride?: string | null, acceptsResult?: () => boolean) => Promise<void>
   >(async () => {});
 
   const refreshSessionsAndTranscript = useCallback(
-    async (sessionOverride?: string | null) => {
-      if (loggedOutRef.current) {
+    async (sessionOverride?: string | null, acceptsResult?: () => boolean) => {
+      const generation = authGenerationRef.current;
+      const token = apiClient.getToken();
+      const authorityAtRequest = selectionRef.current?.authority;
+      const isCurrent = () => mountedRef.current && isCurrentAuthOperation(generation) &&
+        !loggedOutRef.current && explicitAuthClientRef.current !== apiClient &&
+        apiClient.getToken() === token && selectionRef.current?.authority === authorityAtRequest &&
+        (acceptsResult?.() ?? true);
+      if (!isCurrent()) {
         return;
       }
       if (refreshInFlightRef.current) {
-        refreshQueuedRef.current = { override: sessionOverride };
+        refreshQueuedRef.current = { override: sessionOverride, acceptsResult };
         return;
       }
       refreshInFlightRef.current = true;
       try {
         const requestedAgentName = selectedAgentNameRef.current;
         const requestedAgentKey = requestedAgentName.trim().toLowerCase();
-        const requestedSessionId = selectedSessionIdRef.current;
+        const selection = selectionRef.current;
+        const observedQueue = queueObservationRef.current;
+        const requestedSessionId = selection?.sessionId;
         const sessRes = await apiClient.getSessions().catch(() => null);
-        if (loggedOutRef.current) {
-          return;
-        }
-        const rawList = sessRes?.sessions ?? [];
-        const list = rawList.filter(
-          (s) =>
-            !tornDownTargetsRef.current.has(s.id.toLowerCase()) &&
-            !tornDownTargetsRef.current.has((s.persona ?? "").toLowerCase()),
-        );
+        // A session list can outlive a roster selection within the same authenticated Hub.
+        if (!isCurrent()) return;
+        const list = visibleSessions(sessRes?.sessions ?? []);
         if (sessRes) {
           setSessions(list);
         }
-        void scanBackgroundTranscripts(list);
-        const rawTargetId =
-          sessionOverride === null
-            ? null
-            : (sessionOverride ?? requestedSessionId ?? requestedAgentName);
-        const targetId =
-          rawTargetId &&
-          !tornDownTargetsRef.current.has(rawTargetId.trim().toLowerCase()) &&
-          !tornDownTargetsRef.current.has(requestedAgentKey)
-            ? rawTargetId
-            : null;
+        if (!acceptsResult) void scanBackgroundTranscripts(list, isCurrent);
+        if (!ownsSelection(selection)) return;
+        const sessionId = sessionOverride ?? requestedSessionId;
+        const targetId = sessionOverride === null ? null : transcriptTarget(sessionId, requestedAgentName);
         if (targetId) {
           const trRes = await apiClient.getSessionTranscript(targetId).catch(() => null);
-          if (loggedOutRef.current) {
-            return;
-          }
-          if (trRes) {
-            const targetPersona =
-              list.find((session) => session.id === targetId)?.persona ??
-              (list.some(
-                (session) =>
-                  (session.persona ?? "").toLowerCase() ===
-                  targetId.toLowerCase(),
-              )
-                ? targetId
-                : requestedAgentKey);
-            if (trRes.turns) {
-              recordTranscript(targetPersona, trRes.turns);
-            }
-            if (trRes.context_usage !== undefined) {
-              recordAgentContextUsage(targetPersona, trRes.context_usage);
-            }
-            recordAgentBusy(
-              targetPersona,
-              typeof trRes.is_busy === "boolean"
-                ? trRes.is_busy
-                : hasTrailingIncompleteWork(trRes.turns ?? []),
-            );
-            const stillSameTarget =
-              selectedAgentNameRef.current.trim().toLowerCase() === requestedAgentKey &&
-              selectedSessionIdRef.current === requestedSessionId &&
-              targetPersona.trim().toLowerCase() === selectedAgentNameRef.current.trim().toLowerCase();
-            if (stillSameTarget) {
-              if (trRes.turns) {
-                applyTranscriptTurns(trRes.turns);
-              }
-              setSessionContextUsage(trRes.context_usage ?? null);
-              setSessionQuotaUsage(trRes.quota_usage ?? null);
-              if (typeof trRes.is_busy === "boolean") {
-                setIsSessionBusy(trRes.is_busy);
-              }
-              if (Array.isArray(trRes.queue)) {
-                setSessionQueue(trRes.queue);
-              }
-            }
+          if (!isCurrent() || !ownsSelection(selection) || !transcriptTarget(sessionId, requestedAgentName)) return;
+          if (trRes && (!selection?.sessionId || (
+            targetId === selection.sessionId && trRes.session_id === selection.sessionId
+          ))) {
+            if (trRes.turns) recordTranscript(requestedAgentKey, trRes.turns);
+            if (trRes.context_usage !== undefined) recordAgentContextUsage(requestedAgentKey, trRes.context_usage);
+            recordAgentBusy(requestedAgentKey, typeof trRes.is_busy === "boolean"
+              ? trRes.is_busy : hasTrailingIncompleteWork(trRes.turns ?? []));
+            if (trRes.turns) applyTranscriptTurns(trRes.turns);
+            setSessionContextUsage(trRes.context_usage ?? null);
+            setSessionQuotaUsage(trRes.quota_usage ?? null);
+            if (queueObservationRef.current === observedQueue) updateQueue(trRes, selection);
           }
         }
       } catch {
@@ -1030,7 +1103,7 @@ export const App: React.FC<AppProps> = ({
         const queued = refreshQueuedRef.current;
         if (queued) {
           refreshQueuedRef.current = null;
-          void refreshSessionsAndTranscriptRef.current(queued.override);
+          void refreshSessionsAndTranscriptRef.current(queued.override, queued.acceptsResult);
         }
       }
     },
@@ -1039,34 +1112,61 @@ export const App: React.FC<AppProps> = ({
     [
       apiClient,
       applyTranscriptTurns,
+      visibleSessions,
+      transcriptTarget,
       scanBackgroundTranscripts,
       recordTranscript,
       recordAgentBusy,
       recordAgentContextUsage,
+      isCurrentAuthOperation,
+      ownsSelection,
+      updateQueue,
     ],
   );
   refreshSessionsAndTranscriptRef.current = refreshSessionsAndTranscript;
 
-  const refreshWorkflows = useCallback(async () => {
-    try {
-      const [wfRes, runsRes, statsRes] = await Promise.all([
-        apiClient.getWorkflows().catch(() => null),
-        apiClient.getWorkflowRuns().catch(() => null),
-        apiClient.getStats().catch(() => null),
-      ]);
-      if (wfRes?.workflows) {
-        setWorkflows(wfRes.workflows);
-      }
-      if (runsRes?.runs) {
-        setWorkflowRuns(runsRes.runs);
-      }
-      if (statsRes) {
-        setStats(statsRes);
-      }
-    } catch {
-      // Ignore
+  const workflowSnapshotRef = useRef({ requested: 0, definitions: 0, runs: 0, stats: 0 });
+  const applyWorkflowSnapshot = useCallback((
+    sequence: number,
+    definitions: WorkflowDef[] | undefined,
+    runs: WorkflowRun[] | undefined,
+    stats: HubStatsResponse | null,
+  ) => {
+    const snapshot = workflowSnapshotRef.current;
+    if (definitions && sequence > snapshot.definitions) {
+      snapshot.definitions = sequence;
+      setWorkflows(definitions);
     }
-  }, [apiClient]);
+    if (runs && sequence > snapshot.runs) {
+      snapshot.runs = sequence;
+      setWorkflowRuns(runs);
+    }
+    if (stats && sequence > snapshot.stats) {
+      snapshot.stats = sequence;
+      setStats(stats);
+    }
+  }, []);
+
+  const ownsWorkflowSnapshot = useCallback((owner: typeof workflowAuthRef.current) =>
+    owner !== null && owner === workflowAuthRef.current && owner.client === apiClient &&
+    apiClient === workflowClientRef.current && owner.token === apiClient.getToken() &&
+    urlPairRef.current?.client !== apiClient && explicitAuthClientRef.current !== apiClient &&
+    !loggedOutRef.current, [apiClient]);
+
+  const refreshWorkflows = useCallback(async () => {
+    const owner = workflowAuthRef.current;
+    if (!ownsWorkflowSnapshot(owner)) return;
+    const generation = authGenerationRef.current;
+    const sequence = ++workflowSnapshotRef.current.requested;
+    const [wfRes, runsRes, statsRes] = await Promise.all([
+      apiClient.getWorkflows().catch(() => null),
+      apiClient.getWorkflowRuns().catch(() => null),
+      apiClient.getStats().catch(() => null),
+    ]);
+    if (isCurrentAuthOperation(generation) && ownsWorkflowSnapshot(owner)) {
+      applyWorkflowSnapshot(sequence, wfRes?.workflows, runsRes?.runs, statsRes);
+    }
+  }, [apiClient, isCurrentAuthOperation, ownsWorkflowSnapshot, applyWorkflowSnapshot]);
 
   const refreshNodes = useCallback(async () => {
     try {
@@ -1077,8 +1177,16 @@ export const App: React.FC<AppProps> = ({
     }
   }, [apiClient]);
 
-  const loadAllInitialState = useCallback(async () => {
-    loggedOutRef.current = false;
+  const loadAllInitialState = useCallback(async (isCurrentBootstrap?: () => boolean) => {
+    const generation = authGenerationRef.current;
+    const clientToken = apiClient.getToken();
+    const canApply = () =>
+      mountedRef.current && isCurrentAuthOperation(generation) && !loggedOutRef.current &&
+      apiClient.getToken() === clientToken && selectionRef.current?.client === apiClient &&
+      explicitAuthClientRef.current !== apiClient && (isCurrentBootstrap?.() ?? true);
+    if (!canApply()) return;
+    const workflowOwner = workflowAuthRef.current;
+    const workflowSequence = ++workflowSnapshotRef.current.requested;
     setLoading(true);
     try {
       const [
@@ -1108,6 +1216,7 @@ export const App: React.FC<AppProps> = ({
         apiClient.fetchNodes().catch(() => null),
         apiClient.getSettings().catch(() => null),
       ]);
+      if (!canApply()) return;
 
       if (settingsRes?.timezone) {
         setActiveTimeZone(settingsRes.timezone);
@@ -1117,20 +1226,22 @@ export const App: React.FC<AppProps> = ({
         setNodes(nodesRes);
       }
 
+      const initialRoutes = agentsRes?.routes && visibleSessions(agentsRes.routes);
+      const initialSessions = sessionsRes?.sessions && visibleSessions(sessionsRes.sessions);
       if (agentsRes) {
         if (agentsRes.agents && agentsRes.agents.length > 0) {
           setAgents(agentsRes.agents);
         }
-        if (agentsRes.routes) {
-          setRoutes(agentsRes.routes);
+        if (initialRoutes) {
+          setRoutes(initialRoutes);
         }
       }
       if (livenessRes?.liveness) {
         setLiveness(livenessRes.liveness);
       }
-      if (sessionsRes?.sessions) {
-        setSessions(sessionsRes.sessions);
-        void scanBackgroundTranscripts(sessionsRes.sessions);
+      if (initialSessions) {
+        setSessions(initialSessions);
+        void scanBackgroundTranscripts(initialSessions, canApply);
       }
       if (worktreesRes?.worktrees) {
         setWorktrees(worktreesRes.worktrees);
@@ -1143,71 +1254,55 @@ export const App: React.FC<AppProps> = ({
       if (wireRes?.messages) {
         setWireMessages(wireRes.messages);
       }
-      if (workflowsRes?.workflows) {
-        setWorkflows(workflowsRes.workflows);
-      }
-      if (runsRes?.runs) {
-        setWorkflowRuns(runsRes.runs);
+      if (ownsWorkflowSnapshot(workflowOwner)) {
+        applyWorkflowSnapshot(workflowSequence, workflowsRes?.workflows, runsRes?.runs, statsRes);
       }
       if (archRes) {
         setArchitecture(archRes);
       }
-      if (statsRes) {
-        setStats(statsRes);
-      }
 
-      const initialAgentName = selectedAgentNameRef.current;
-      const initialKey = initialAgentName.trim().toLowerCase();
-      const initialSessionId = selectedSessionIdRef.current;
-      const matchedSessionId =
-        initialSessionId ??
-        sessionsRes?.sessions?.find((s) => (s.persona ?? "").toLowerCase() === initialKey)?.id ??
-        agentsRes?.routes?.find((r) => (r.persona ?? "").toLowerCase() === initialKey)?.id ??
-        initialAgentName;
-      if (
-        matchedSessionId &&
-        !tornDownTargetsRef.current.has(matchedSessionId.trim().toLowerCase()) &&
-        !tornDownTargetsRef.current.has(initialKey)
-      ) {
-        const trRes = await apiClient.getSessionTranscript(matchedSessionId).catch(() => null);
-        if (
-          trRes &&
-          !loggedOutRef.current &&
-          !tornDownTargetsRef.current.has(matchedSessionId.trim().toLowerCase()) &&
-          !tornDownTargetsRef.current.has(initialKey)
-        ) {
-          recordTranscript(initialAgentName, trRes.turns ?? []);
-          if (trRes.context_usage !== undefined) {
-            recordAgentContextUsage(initialAgentName, trRes.context_usage);
-          }
-          recordAgentBusy(
-            initialAgentName,
-            typeof trRes.is_busy === "boolean"
-              ? trRes.is_busy
-              : hasTrailingIncompleteWork(trRes.turns ?? []),
-          );
-          if (
-            selectedAgentNameRef.current.trim().toLowerCase() === initialKey &&
-            selectedSessionIdRef.current === initialSessionId
-          ) {
-            applyTranscriptTurns(trRes.turns ?? []);
-            setSessionQueue(trRes.queue ?? []);
-            setIsSessionBusy(Boolean(trRes.is_busy));
-            setSessionContextUsage(trRes.context_usage ?? null);
-            setSessionQuotaUsage(trRes.quota_usage ?? null);
-          }
-        }
+      const selection = selectionRef.current;
+      if (!selection || !ownsSelection(selection)) return;
+      const observedQueue = queueObservationRef.current;
+      const { agentKey, sessionId } = selection;
+      const matchedSessionId = sessionId ??
+        initialSessions?.find((session) => session.persona?.toLowerCase() === agentKey)?.id ??
+        initialRoutes?.find((route) => route.persona?.toLowerCase() === agentKey)?.id;
+      const targetId = transcriptTarget(matchedSessionId, agentKey);
+      if (!targetId) return;
+      const transcript = await apiClient.getSessionTranscript(targetId).catch(() => null);
+      if (!transcript || !canApply() || !ownsSelection(selection) ||
+        (sessionId && transcript.session_id && transcript.session_id !== sessionId) ||
+        !transcriptTarget(matchedSessionId, agentKey)) return;
+
+      recordTranscript(agentKey, transcript.turns ?? []);
+      if (transcript.context_usage !== undefined) {
+        recordAgentContextUsage(agentKey, transcript.context_usage);
       }
+      recordAgentBusy(agentKey, transcript.is_busy ?? hasTrailingIncompleteWork(transcript.turns ?? []));
+      applyTranscriptTurns(transcript.turns ?? []);
+      if (queueObservationRef.current === observedQueue) {
+        updateQueue({ queue: transcript.queue ?? [], is_busy: Boolean(transcript.is_busy) }, selection);
+      }
+      setSessionContextUsage(transcript.context_usage ?? null);
+      setSessionQuotaUsage(transcript.quota_usage ?? null);
     } finally {
-      setLoading(false);
+      if (canApply()) setLoading(false);
     }
   }, [
     apiClient,
     applyTranscriptTurns,
+    visibleSessions,
+    transcriptTarget,
+    ownsSelection,
+    updateQueue,
     scanBackgroundTranscripts,
     recordTranscript,
     recordAgentBusy,
     recordAgentContextUsage,
+    isCurrentAuthOperation,
+    ownsWorkflowSnapshot,
+    applyWorkflowSnapshot,
   ]);
 
   // Startup URL pairing check + Auth session check + initial load
@@ -1215,6 +1310,11 @@ export const App: React.FC<AppProps> = ({
     let cancelled = false;
 
     const bootstrap = async () => {
+      let generation = authGenerationRef.current;
+      const isCurrent = () => !cancelled && isCurrentAuthOperation(generation) &&
+        !loggedOutRef.current && explicitAuthClientRef.current !== apiClient;
+      if (!isCurrent()) return;
+      startupClientRef.current = apiClient;
       if (typeof window !== "undefined" && window.location) {
         const params = new URLSearchParams(window.location.search);
         const pairCode = params.get("pair") || params.get("code");
@@ -1233,18 +1333,23 @@ export const App: React.FC<AppProps> = ({
               window.location.hash || ""
             }`,
           );
-          pairInFlightRef.current = apiClient.pair({ code: pairCode.trim() });
+          generation = ++authGenerationRef.current;
+          urlPairRef.current = {
+            client: apiClient,
+            generation,
+            request: apiClient.pair({ code: pairCode.trim() }),
+          };
         }
       }
 
       // The in-flight pairing lives in a ref so a remounted bootstrap run
       // (which no longer sees the code in the URL) still waits for it rather
       // than racing getAuthSession ahead of the session cookie.
-      const pendingPair = pairInFlightRef.current;
-      if (pendingPair) {
+      const pendingPair = urlPairRef.current;
+      if (pendingPair?.client === apiClient && pendingPair.generation === generation) {
         try {
-          const pairRes = await pendingPair;
-          if (!cancelled) {
+          const pairRes = await pendingPair.request;
+          if (isCurrent()) {
             if (pairRes.authority) {
               setAuthority(pairRes.authority);
             }
@@ -1252,36 +1357,41 @@ export const App: React.FC<AppProps> = ({
             wsClient.connect();
           }
         } catch (err) {
-          if (!cancelled) {
+          if (isCurrent()) {
             setPairingError(err instanceof Error ? err.message : "Pairing code rejected");
             setPairingOpen(true);
           }
         } finally {
-          if (pairInFlightRef.current === pendingPair) {
-            pairInFlightRef.current = null;
+          if (urlPairRef.current === pendingPair) {
+            urlPairRef.current = null;
           }
         }
       }
 
+      if (!isCurrent()) return;
       try {
         const authRes = await apiClient.getAuthSession();
-        if (!cancelled) {
+        if (isCurrent()) {
           if (authRes.authenticated && authRes.authority) {
             setAuthority(authRes.authority);
           } else {
+            setAuthority(null);
             setPairingOpen(true);
           }
         }
       } catch (err) {
-        if (!cancelled) {
-          if (err instanceof HubApiError && err.status === 401) {
-            setPairingOpen(true);
-          }
+        if (isCurrent() && err instanceof HubApiError && err.status === 401) {
+          setAuthority(null);
+          setPairingOpen(true);
         }
       }
 
-      if (!cancelled) {
-        await loadAllInitialState();
+      if (isCurrent()) {
+        try {
+          await loadAllInitialState(isCurrent);
+        } finally {
+          if (isCurrent()) startupClientRef.current = null;
+        }
       }
     };
 
@@ -1290,7 +1400,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, wsClient, loadAllInitialState]);
+  }, [apiClient, wsClient, isCurrentAuthOperation, loadAllInitialState, setAuthority, startupAttempt]);
 
   // Connect WebSocket and subscribe to wire, session, and workflow channels
   useEffect(() => {
@@ -1301,58 +1411,39 @@ export const App: React.FC<AppProps> = ({
     const unsubWire = wsClient.subscribe("wire", () => {
       void refreshWireAndRoster();
     });
+    const subscribedClient = apiClient;
     const unsubSession = wsClient.subscribe("session", (frame) => {
-      if (
-        frame?.event === "prompt_sent" &&
-        frame.data &&
-        typeof frame.data === "object"
-      ) {
+      const selection = selectionRef.current;
+      if (selection?.client !== subscribedClient || !selection.authority || !ownsSelection(selection)) return;
+      if ((frame?.event === "prompt_sent" || frame?.event === "queue_updated") &&
+        frame.data && typeof frame.data === "object") {
         const data = frame.data as Record<string, unknown>;
-        const rawContent = (
-          typeof data.effective_body === "string" && data.effective_body.trim()
-            ? data.effective_body
-            : typeof data.prompt === "string"
-              ? data.prompt
-              : ""
-        ).trim();
-        const rawPersona =
-          typeof data.persona === "string"
-            ? data.persona.trim().toLowerCase()
-            : "";
-        const rawSessionId =
-          typeof data.session_id === "string" ? data.session_id.trim() : "";
-        const activeKey = selectedAgentNameRef.current.trim().toLowerCase();
-        const targetAgentKey =
-          rawPersona ||
-          (rawSessionId && rawSessionId === selectedSessionIdRef.current
-            ? activeKey
-            : "");
-        if (rawContent) {
-          recordOptimisticPrompt(rawContent, targetAgentKey || activeKey);
-          if (!targetAgentKey || targetAgentKey === activeKey) {
-            setTranscriptTurns((prev) =>
-              preserveOptimisticTurn(
-                prev,
-                optimisticPromptRef.current,
-                Date.now(),
-                activeKey,
-              ),
-            );
+        const sessionId = typeof data.session_id === "string" ? data.session_id.trim() : "";
+        const persona = typeof data.persona === "string" ? data.persona.trim().toLowerCase() : "";
+        const matches = sessionId
+          ? sessionId === selection.sessionId && (!persona || persona === selection.agentKey)
+          : !selection.sessionId && Boolean(persona) && persona === selection.agentKey;
+        if (matches) {
+          if (frame.event === "prompt_sent" && hasPromptDeliveryAcceptance(data)) {
+            const content = typeof data.effective_body === "string" && data.effective_body.trim()
+              ? data.effective_body : typeof data.prompt === "string" ? data.prompt : "";
+            recordOptimisticPrompt(content, selection.agentKey, selection.sessionId);
+            setTranscriptTurns((previous) => preserveOptimisticTurn(
+              previous, optimisticPromptRef.current, Date.now(), selection.agentKey, selection.sessionId,
+            ));
           }
-        }
-        if (!targetAgentKey || targetAgentKey === activeKey) {
-          if (Array.isArray(data.queue)) {
-            setSessionQueue(data.queue as QueuedOperatorPrompt[]);
-          }
-          if (typeof data.is_busy === "boolean") {
-            setIsSessionBusy(data.is_busy);
-          }
+          // After an edit or removal, buffered frames cannot supersede a fresh queue read.
+          if (!editedQueueSelections.current.has(selection)) updateQueue(data, selection);
         }
       }
       void refreshSessionsAndTranscript();
     });
     const unsubWorkflow = wsClient.subscribe("workflow", () => {
       void refreshWorkflows();
+    });
+    const unsubSystem = wsClient.subscribe("system", (frame) => {
+      // The Hub's connected frame arrives after its broadcast subscription starts.
+      if (frame.event === "connected" || frame.event === "resync_required") void refreshWorkflows();
     });
 
     try {
@@ -1366,9 +1457,10 @@ export const App: React.FC<AppProps> = ({
       unsubWire();
       unsubSession();
       unsubWorkflow();
+      unsubSystem();
       wsClient.disconnect();
     };
-  }, [wsClient, apiClient, refreshWireAndRoster, refreshSessionsAndTranscript, refreshWorkflows]);
+  }, [wsClient, apiClient, refreshWireAndRoster, refreshSessionsAndTranscript, refreshWorkflows, ownsSelection, recordOptimisticPrompt, updateQueue]);
 
   // Load worktree diff when selectedWorktreeId changes
   useEffect(() => {
@@ -1406,23 +1498,21 @@ export const App: React.FC<AppProps> = ({
     );
   }, [agents, selectedAgentName]);
 
+  // A spin-up can reuse either key before a pending teardown returns.
+  const spinUps = useRef({ generation: 0, personas: new Map<string, number>(), ids: new Map<string, number>() });
   const [spunUpByAgent, setSpunUpByAgent] = useState<
     Record<
       string,
-      { adapter: string; model: string | null; sessionId: string | null }
+      { adapter: string; model: string | null; sessionId: string | null; thinkingLevel?: string | null }
     >
   >({});
 
   const activeSession = useMemo(() => {
     const key = (selectedAgent?.name_key ?? "").toLowerCase();
     if (selectedSessionId) {
-      const explicit = sessions.find((s) => s.id === selectedSessionId);
-      if (
-        explicit &&
-        (!key || !explicit.persona || explicit.persona.toLowerCase() === key)
-      ) {
-        return explicit;
-      }
+      const explicit = sessions.find((session) => session.id === selectedSessionId);
+      return explicit && (!key || !explicit.persona || explicit.persona.toLowerCase() === key)
+        ? explicit : null;
     }
     if (!key) {
       return null;
@@ -1452,6 +1542,18 @@ export const App: React.FC<AppProps> = ({
     [liveness, activeAgentKey],
   );
   const activeSpunUp = activeAgentKey ? spunUpByAgent[activeAgentKey] : undefined;
+  const exactSessionId = selectedSessionId ?? activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  const registrationGeneration = exactSessionId ? spinUps.current.ids.get(exactSessionId) : undefined;
+  const activeToken = apiClient.getToken();
+  const priorSelection = selectionRef.current;
+  if (!priorSelection || priorSelection.client !== apiClient || priorSelection.token !== activeToken ||
+    priorSelection.authority !== authority || priorSelection.authGeneration !== authGenerationRef.current ||
+    priorSelection.agentKey !== activeAgentKey || priorSelection.registrationGeneration !== registrationGeneration ||
+    priorSelection.explicitSession !== selectedSessionId || priorSelection.sessionId !== exactSessionId) {
+    selectionRef.current = { client: apiClient, token: activeToken, authority, authGeneration: authGenerationRef.current,
+      agentKey: activeAgentKey, explicitSession: selectedSessionId, sessionId: exactSessionId, registrationGeneration };
+  }
+
   const activeAdapter = useMemo(() => {
     const candidates = [
       activeSession?.adapter,
@@ -1486,19 +1588,42 @@ export const App: React.FC<AppProps> = ({
     }
     return null;
   }, [activeSession, activeRoute, activeSpunUp]);
+  // The explicit selection can precede discovery, for example after launching a session.
+  const settingsSessionId = selectedSessionId ?? activeSession?.id ?? activeSpunUp?.sessionId ?? null;
+  const settingsDiscovered = sessions.find((session) => session.id === settingsSessionId);
+  const settingsRoute = routes.find((route) => route.id === settingsSessionId);
+  const settingsLaunch = activeSpunUp?.sessionId === settingsSessionId ? activeSpunUp : undefined;
+  const settingsAdapter = [settingsDiscovered?.adapter, settingsRoute?.adapter, settingsLaunch?.adapter]
+    .find((candidate) => candidate?.trim() && candidate.trim().toLowerCase() !== "unknown");
+  const sessionSettings = {
+    sessionId: settingsSessionId,
+    adapter: settingsSessionId ? settingsAdapter ?? null : activeAdapter,
+    model: settingsSessionId
+      ? settingsDiscovered?.model || settingsRoute?.model || settingsLaunch?.model || null
+      : activeModel,
+    thinkingLevel: settingsDiscovered?.thinking_level !== undefined
+      ? settingsDiscovered.thinking_level
+      : settingsRoute?.thinking_level !== undefined
+        ? settingsRoute.thinking_level
+        : settingsLaunch?.thinkingLevel ?? null,
+    executionMode: settingsSessionId
+      ? settingsDiscovered?.execution_mode ?? settingsRoute?.execution_mode
+      : activeRoute?.execution_mode,
+  };
+  // App applies token transitions through its pairing and bootstrap flow.
+  const settingsRequest = useSessionSettingsScope(
+    settingsSessionId, selectedAgent?.name_key, apiClient, authority, getSessionSettingsAuthEpoch, false,
+  );
 
   const prevLoadedAgentKeyRef = useRef<string>("");
 
-  // Load transcript when activeSession or selectedAgentName changes
+  // A fresh registration can reuse the selected session ID.
   useEffect(() => {
     const nextAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (
-      loggedOutRef.current ||
-      !targetId ||
-      tornDownTargetsRef.current.has(targetId.trim().toLowerCase()) ||
-      (nextAgentKey && tornDownTargetsRef.current.has(nextAgentKey))
-    ) {
+    const selection = selectionRef.current;
+    const observedQueue = queueObservationRef.current;
+    const targetId = transcriptTarget(selection?.sessionId, selectedAgent?.name_key ?? "");
+    if (loggedOutRef.current || !targetId) {
       prevLoadedAgentKeyRef.current = nextAgentKey;
       setTranscriptTurns([]);
       setSessionQueue([]);
@@ -1517,7 +1642,7 @@ export const App: React.FC<AppProps> = ({
       setIsSessionBusy(false);
       setSessionContextUsage(null);
       setSessionQuotaUsage(null);
-    } else if (selectedSessionIdRef.current !== null) {
+    } else {
       setTranscriptTurns([]);
       setSessionQueue([]);
       setIsSessionBusy(false);
@@ -1527,7 +1652,8 @@ export const App: React.FC<AppProps> = ({
     apiClient
       .getSessionTranscript(targetId)
       .then((res) => {
-        if (!cancelled && !loggedOutRef.current) {
+        if (!cancelled && ownsSelection(selection) && transcriptTarget(selection?.sessionId, nextAgentKey) &&
+          (!selection?.sessionId || res.session_id === selection.sessionId)) {
           applyTranscriptTurns(res.turns ?? []);
           recordTranscript(selectedAgent?.name_key, res.turns ?? []);
           recordAgentBusy(
@@ -1536,8 +1662,9 @@ export const App: React.FC<AppProps> = ({
               ? res.is_busy
               : hasTrailingIncompleteWork(res.turns ?? []),
           );
-          setSessionQueue(res.queue ?? []);
-          setIsSessionBusy(Boolean(res.is_busy));
+          if (observedQueue === queueObservationRef.current) {
+            updateQueue({ queue: res.queue ?? [], is_busy: Boolean(res.is_busy) }, selection);
+          }
           setSessionContextUsage(res.context_usage ?? null);
           if (res.context_usage !== undefined) {
             recordAgentContextUsage(selectedAgent?.name_key, res.context_usage);
@@ -1546,7 +1673,7 @@ export const App: React.FC<AppProps> = ({
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && ownsSelection(selection) && observedQueue === queueObservationRef.current) {
           setTranscriptTurns([]);
           setSessionQueue([]);
           setIsSessionBusy(false);
@@ -1557,7 +1684,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, activeSession?.id, selectedAgent?.name_key, authority?.tier, applyTranscriptTurns, recordTranscript, recordAgentContextUsage]);
+  }, [apiClient, exactSessionId, registrationGeneration, selectedAgent?.name_key, authority, applyTranscriptTurns, recordTranscript, recordAgentBusy, recordAgentContextUsage, ownsSelection, updateQueue, transcriptTarget]);
 
   // The hub emits no WebSocket event for raw transcript.jsonl appends, so
   // poll the active transcript while the chat is on screen.
@@ -1648,34 +1775,58 @@ export const App: React.FC<AppProps> = ({
     [transcriptsByAgent, lastSeenAssistantTurnIndex, wireMessages],
   );
 
-  const handlePairWithCode = async (code: string) => {
+  const beginExplicitAuth = () => {
+    const generation = ++authGenerationRef.current;
+    explicitAuthClientRef.current = apiClient;
+    urlPairRef.current = null;
     setPairingError(null);
-    const res = await apiClient.pair({ code });
-    if (res.authority) {
-      setAuthority(res.authority);
-    }
-    wsClient.setToken(apiClient.getToken());
-    wsClient.connect();
-    setPairingOpen(false);
-    await loadAllInitialState();
+    setLoading(false);
+    return {
+      complete: (next?: HubAuthority) => {
+        if (!isCurrentAuthOperation(generation)) return null;
+        explicitAuthClientRef.current = null;
+        startupClientRef.current = null;
+        loggedOutRef.current = false;
+        setAuthority(next ?? null);
+        wsClient.setToken(apiClient.getToken());
+        wsClient.connect();
+        setPairingOpen(false);
+        return loadAllInitialState();
+      },
+      finish: () => {
+        if (isCurrentAuthOperation(generation) && explicitAuthClientRef.current === apiClient) {
+          explicitAuthClientRef.current = null;
+          if (startupClientRef.current === apiClient && !loggedOutRef.current) {
+            // The failed sign-in superseded startup. Check the current session again.
+            setStartupAttempt((attempt) => attempt + 1);
+          } else {
+            void refreshWorkflows();
+          }
+        }
+      },
+    };
   };
 
-  const handlePairWithToken = async (token: string) => {
-    setPairingError(null);
-    const res = await apiClient.pair({ token });
-    if (res.authority) {
-      setAuthority(res.authority);
+  const handlePair = async (credential: { code?: string; token?: string }) => {
+    const operation = beginExplicitAuth();
+    try {
+      const res = await apiClient.pair(credential);
+      await operation.complete(res.authority);
+    } finally {
+      operation.finish();
     }
-    wsClient.setToken(apiClient.getToken());
-    wsClient.connect();
-    setPairingOpen(false);
-    await loadAllInitialState();
   };
 
   const handleLogout = async () => {
+    const generation = ++authGenerationRef.current;
+    explicitAuthClientRef.current = null;
+    startupClientRef.current = null;
+    urlPairRef.current = null;
     loggedOutRef.current = true;
-    await apiClient.logout().catch(() => {});
+    setLoading(false);
     setAuthority(null);
+    await apiClient.logout().catch(() => {});
+    if (!isCurrentAuthOperation(generation)) return;
     wsClient.setToken(null);
     wsClient.disconnect();
     // Drop everything fetched under the old identity so the next principal
@@ -1698,92 +1849,79 @@ export const App: React.FC<AppProps> = ({
     setWorktrees([]);
     setWorktreeDiff(null);
     setPrs([]);
-    setWorkflows([]);
-    setWorkflowRuns([]);
     setArchitecture(null);
-    setStats(null);
     setNodes([]);
     setAgentSettingsOpen(false);
     setPairingOpen(true);
   };
 
+  const matchesPromptReceipt = (selection: PromptSelection, sessionId?: string) =>
+    ownsSelection(selection) && (!selection.sessionId || !sessionId || selection.sessionId === sessionId);
+
+  const showAcceptedPrompt = (content: string, selection: PromptSelection) => {
+    recordOptimisticPrompt(content, selection.agentKey, selection.sessionId);
+    setTranscriptTurns((previous) => preserveOptimisticTurn(
+      previous, optimisticPromptRef.current, Date.now(), selection.agentKey, selection.sessionId,
+    ));
+  };
+
   const handleSendPrompt = async (targetId: string, payload: PromptRequest) => {
-    const res = await apiClient.sendSessionPrompt(targetId, payload);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
+    const selection = selectionRef.current;
+    const receipt = await apiClient.sendSessionPrompt(targetId, payload);
+    if (selection && matchesPromptReceipt(selection, receipt.session_id)) {
+      updateQueue(receipt, selection);
+      if (hasPromptDeliveryAcceptance(receipt)) {
+        showAcceptedPrompt(receipt.effective_body || payload.prompt, selection);
+      }
+      void refreshSessionsAndTranscript();
     }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
-    }
-    if (!res.queued && res.status !== "queued") {
-      const content = res.effective_body || payload.prompt;
-      const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
-        .trim()
-        .toLowerCase();
-      recordOptimisticPrompt(content, agentKey);
-      setTranscriptTurns((prev) =>
-        preserveOptimisticTurn(
-          prev,
-          optimisticPromptRef.current,
-          Date.now(),
-          selectedAgentNameRef.current,
-        ),
-      );
-    }
-    void refreshSessionsAndTranscript(targetId);
-    return res;
+    return receipt;
   };
 
   const handleSendQueuedNow = async (promptId: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) return;
-    const res = await apiClient.sendQueuedPromptNow(targetId, promptId);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
+    const selection = selectionRef.current;
+    const targetId = selection?.sessionId || selection?.agentKey;
+    if (!selection || selection.authority?.tier !== "owner" || !ownsSelection(selection) || !targetId) return;
+    const receipt = await apiClient.sendQueuedPromptNow(targetId, promptId);
+    if (matchesPromptReceipt(selection, receipt.session_id)) {
+      updateQueue(receipt, selection);
+      const content = receipt.effective_body || receipt.prompt;
+      if (content && hasPromptDeliveryAcceptance(receipt)) showAcceptedPrompt(content, selection);
+      void refreshSessionsAndTranscript();
     }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
+    return receipt;
+  };
+
+  const reconcileQueueMutation = async (selection: PromptSelection, sessionId?: string) => {
+    if (!matchesPromptReceipt(selection, sessionId)) return;
+    const target = selection.sessionId || sessionId || selection.agentKey;
+    const observationId = ++queueObservationRef.current;
+    const response = await apiClient.getSessionQueue(target).catch(() => null);
+    if (response && response.session_id === target && observationId === queueObservationRef.current) {
+      updateQueue(response, selection);
+    } else if (!response && ownsSelection(selection)) {
+      void refreshSessionsAndTranscript();
     }
-    const content = res.effective_body || res.prompt;
-    if (content) {
-      const agentKey = (selectedAgent?.name_key ?? selectedAgentName)
-        .trim()
-        .toLowerCase();
-      recordOptimisticPrompt(content, agentKey);
-      setTranscriptTurns((prev) =>
-        preserveOptimisticTurn(
-          prev,
-          optimisticPromptRef.current,
-          Date.now(),
-          selectedAgentNameRef.current,
-        ),
-      );
-    }
-    void refreshSessionsAndTranscript(targetId);
   };
 
   const handleCancelQueued = async (promptId: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) return;
-    const res = await apiClient.cancelQueuedPrompt(targetId, promptId);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
-    }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
-    }
+    const selection = selectionRef.current;
+    const targetId = selection?.sessionId || selection?.agentKey;
+    if (!selection || selection.authority?.tier !== "owner" || !ownsSelection(selection) || !targetId) return;
+    editedQueueSelections.current.add(selection);
+    const receipt = await apiClient.cancelQueuedPrompt(targetId, promptId);
+    void reconcileQueueMutation(selection, receipt.session_id);
+    return receipt;
   };
 
   const handleUpdateQueued = async (promptId: string, prompt: string) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) return;
-    const res = await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
-    if (Array.isArray(res.queue)) {
-      setSessionQueue(res.queue);
-    }
-    if (typeof res.is_busy === "boolean") {
-      setIsSessionBusy(res.is_busy);
-    }
+    const selection = selectionRef.current;
+    const targetId = selection?.sessionId || selection?.agentKey;
+    if (!selection || selection.authority?.tier !== "owner" || !ownsSelection(selection) || !targetId) return;
+    editedQueueSelections.current.add(selection);
+    const receipt = await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
+    void reconcileQueueMutation(selection, receipt.session_id);
+    return receipt;
   };
 
   const handleReviewPr = async (number: number, payload: PrReviewRequest) => {
@@ -1813,9 +1951,13 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleSpinUpSession = async (req: SpinUpSessionRequest) => {
+    const selection = selectionRef.current;
     const res = await apiClient.spinUpSession(req);
+    if (!selection || !ownsAuthentication(selection)) return res;
+    const generation = ++spinUps.current.generation;
     const personaKey = (res.persona || req.persona || "").trim().toLowerCase();
     if (personaKey) {
+      spinUps.current.personas.set(personaKey, generation);
       setSpunUpByAgent((prev) => ({
         ...prev,
         [personaKey]: {
@@ -1826,15 +1968,16 @@ export const App: React.FC<AppProps> = ({
       }));
     }
     if (req.persona) {
-      tornDownTargetsRef.current.delete(req.persona.trim().toLowerCase());
+      tornDownPersonas.current.delete(req.persona.trim().toLowerCase());
     }
     if (res.persona) {
-      tornDownTargetsRef.current.delete(res.persona.trim().toLowerCase());
+      tornDownPersonas.current.delete(res.persona.trim().toLowerCase());
       selectedAgentNameRef.current = res.persona;
       setSelectedAgentName(res.persona);
     }
     if (res.session_id) {
-      tornDownTargetsRef.current.delete(res.session_id.trim().toLowerCase());
+      spinUps.current.ids.set(res.session_id, generation);
+      tornDownSessionIds.current.delete(res.session_id);
       selectedSessionIdRef.current = res.session_id;
       setSelectedSessionId(res.session_id);
     }
@@ -1845,25 +1988,55 @@ export const App: React.FC<AppProps> = ({
     return res;
   };
 
+  const actionSelection = selectionRef.current;
+  const sessionActionTarget = () => {
+    // A newly registered session can have an exact ID before discovery lists it.
+    const target = exactSessionId ?? selectedAgent?.name_key;
+    if (!target || !ownsSelection(actionSelection) ||
+      (selectedSessionId && !activeSession && activeSpunUp?.sessionId !== selectedSessionId)) {
+      throw new Error("The selected session is no longer available. Select a session and try again.");
+    }
+    return target;
+  };
+
   const handleDecommissionSession = async (mode: DecommissionMode) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) {
-      throw new Error("No active session selected to decommission.");
-    }
-    if (mode === "teardown") {
-      tornDownTargetsRef.current.add(targetId.trim().toLowerCase());
-      if (activeSession?.id) {
-        tornDownTargetsRef.current.add(activeSession.id.trim().toLowerCase());
-      }
-      if (selectedAgent?.name_key) {
-        tornDownTargetsRef.current.add(
-          selectedAgent.name_key.trim().toLowerCase(),
-        );
-      }
-    }
+    const targetId = sessionActionTarget();
+    const generation = spinUps.current.generation;
     const res = await apiClient.decommissionSession(targetId, mode);
+    if (!actionSelection || !ownsAuthentication(actionSelection)) return res;
+    const agentKey = actionSelection.agentKey;
     if (mode === "teardown") {
-      const agentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
+      // A native target can return the hosted vendor:persona registration.
+      // Do not infer any other same-persona session from that receipt.
+      const removed = new Set<string>();
+      if (exactSessionId) removed.add(exactSessionId);
+      if (res.session_id && (!res.persona || res.persona.trim().toLowerCase() === agentKey) &&
+        (!exactSessionId || res.session_id === activeSpunUp?.sessionId ||
+          (settingsAdapter && res.session_id === `${settingsAdapter}:${agentKey}`))) {
+        removed.add(res.session_id);
+      }
+      for (const id of removed) {
+        if ((spinUps.current.ids.get(id) ?? 0) <= generation) tornDownSessionIds.current.add(id);
+      }
+      setSessions(visibleSessions);
+      setRoutes(visibleSessions);
+      if ((spinUps.current.personas.get(agentKey) ?? 0) > generation) return res;
+      if (agentKey) {
+        tornDownPersonas.current.add(agentKey);
+        if (activeSpunUp?.sessionId && removed.has(activeSpunUp.sessionId)) {
+          setSpunUpByAgent((prev) => {
+            if (prev[agentKey]?.sessionId !== activeSpunUp.sessionId) return prev;
+            const next = { ...prev };
+            delete next[agentKey];
+            return next;
+          });
+        }
+      }
+    }
+    // The registration belongs to the Hub. The transcript and controls
+    // belong to the selection that initiated teardown.
+    if (!ownsSelection(actionSelection)) return res;
+    if (mode === "teardown") {
       if (agentKey) {
         delete backgroundTranscriptsRef.current[agentKey];
         setBackgroundTranscripts((prev) => {
@@ -1898,14 +2071,16 @@ export const App: React.FC<AppProps> = ({
   };
 
   const handleInterruptSession = async () => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
-    if (!targetId) {
-      throw new Error("No active session selected to interrupt.");
+    if (!exactSessionId?.trim()) {
+      throw new Error("Select a session to stop.");
     }
+    const targetId = sessionActionTarget();
     const res = await apiClient.interruptSession(targetId);
+    if (!ownsSelection(actionSelection)) return res;
+    requireInterruptConfirmation(targetId, res, exactSessionId, sessionSettings.adapter);
     setIsSessionBusy(false);
-    recordAgentBusy(selectedAgent?.name_key, false);
-    await refreshSessionsAndTranscript(targetId);
+    recordAgentBusy(activeAgentKey, false);
+    await refreshSessionsAndTranscript(targetId, () => ownsSelection(actionSelection));
     return res;
   };
 
@@ -1913,20 +2088,22 @@ export const App: React.FC<AppProps> = ({
     model: string,
     thinkingLevel?: string | null,
   ) => {
-    const targetId = activeSession?.id || selectedAgent?.name_key;
+    const targetId = settingsSessionId || selectedAgent?.name_key;
     if (!targetId) {
       throw new Error("No active session selected to update model.");
     }
+    if (!settingsRequest.isCurrent()) return;
     const res = await apiClient.setSessionModel(targetId, model, thinkingLevel);
-    const matchesTarget = (sess: DiscoveredSessionSummary) =>
-      sess.id === targetId ||
-      (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
+    if (!settingsRequest.isCurrent()) return;
+    const matchesTarget = (sess: DiscoveredSessionSummary) => settingsSessionId
+      ? sess.id === settingsSessionId
+      : (sess.persona ?? "").toLowerCase() === targetId.toLowerCase();
     const updatedModel = res.model || model;
     const updatedThinking =
       res.thinking_level !== undefined ? res.thinking_level : thinkingLevel;
     setSessions((prev) =>
       prev.map((sess) =>
-        matchesTarget(sess)
+        settingsRequest.isCurrent() && matchesTarget(sess)
           ? {
               ...sess,
               model: updatedModel,
@@ -1937,9 +2114,23 @@ export const App: React.FC<AppProps> = ({
           : sess,
       ),
     );
+    if (settingsSessionId && settingsLaunch?.sessionId === settingsSessionId) {
+      setSpunUpByAgent((previous) => {
+        const launch = previous[activeAgentKey];
+        if (!settingsRequest.isCurrent() || launch?.sessionId !== settingsSessionId) return previous;
+        return {
+          ...previous,
+          [activeAgentKey]: {
+            ...launch,
+            model: updatedModel,
+            ...(updatedThinking !== undefined ? { thinkingLevel: updatedThinking } : {}),
+          },
+        };
+      });
+    }
     setRoutes((prev) =>
       prev.map((sess) =>
-        matchesTarget(sess)
+        settingsRequest.isCurrent() && matchesTarget(sess)
           ? {
               ...sess,
               model: updatedModel,
@@ -1950,7 +2141,7 @@ export const App: React.FC<AppProps> = ({
           : sess,
       ),
     );
-    await refreshSessionsAndTranscript(targetId);
+    await refreshSessionsAndTranscript(targetId, settingsRequest.isCurrent);
     return res;
   };
 
@@ -1995,6 +2186,7 @@ export const App: React.FC<AppProps> = ({
                     optimisticPromptRef.current,
                     Date.now(),
                     nextKey,
+                    null,
                   ),
                 );
                 setSessionQueue([]);
@@ -2113,6 +2305,8 @@ export const App: React.FC<AppProps> = ({
       case "terminal":
         return (
           <TerminalPane
+            key={authenticatedPaneRef.current.generation}
+            quickCommandDraft={authenticatedPaneRef.current.quickCommandDraft}
             authority={authority}
             sessionId={activeSession?.id ?? selectedAgent?.name_key ?? "shell"}
             cwd={activeSession?.cwd ?? null}
@@ -2123,6 +2317,7 @@ export const App: React.FC<AppProps> = ({
       case "hub":
         return (
           <HubDrawer
+            key={authenticatedPaneRef.current.generation}
             workflows={workflows}
             workflowRuns={workflowRuns}
             architecture={architecture}
@@ -2167,7 +2362,9 @@ export const App: React.FC<AppProps> = ({
             executionMode={
               activeSession?.execution_mode ?? activeRoute?.execution_mode
             }
-            sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+            sessionId={exactSessionId}
+            registrationGeneration={registrationGeneration}
+            authority={authority}
             turns={transcriptTurns}
             contextUsage={sessionContextUsage}
             quotaUsage={sessionQuotaUsage ?? activeSession?.quota_usage ?? null}
@@ -2185,6 +2382,9 @@ export const App: React.FC<AppProps> = ({
             onUpdateQueued={handleUpdateQueued}
             onDecommissionSession={handleDecommissionSession}
             onInterruptSession={handleInterruptSession}
+            sessionSettings={sessionSettings}
+            settingsAuthority={authority}
+            getSessionSettingsAuthEpoch={getSessionSettingsAuthEpoch}
             onSetSessionModel={handleSetSessionModel}
             onOpenArtifact={handleOpenArtifact}
             onOpenHelpTopic={(topic) => {
@@ -2259,12 +2459,14 @@ export const App: React.FC<AppProps> = ({
           switchedAgent = true;
           selectedAgentNameRef.current = nameKey;
           selectedSessionIdRef.current = null;
+          setSelectedSessionId(null);
           setTranscriptTurns(
             preserveOptimisticTurn(
               backgroundTranscriptsRef.current[nextKey] ?? [],
               optimisticPromptRef.current,
               Date.now(),
               nextKey,
+              null,
             ),
           );
           setSessionQueue([]);
@@ -2273,7 +2475,6 @@ export const App: React.FC<AppProps> = ({
           setSessionQuotaUsage(null);
         }
         setSelectedAgentName(nameKey);
-        setSelectedSessionId(null);
       }
       if (!splitView && activeTab !== "chat") {
         setActiveTab("chat");
@@ -2439,6 +2640,7 @@ export const App: React.FC<AppProps> = ({
                   optimisticPromptRef.current,
                   Date.now(),
                   nextKey,
+                  null,
                 ),
               );
               setSessionQueue([]);
@@ -2503,7 +2705,9 @@ export const App: React.FC<AppProps> = ({
             executionMode={
               activeSession?.execution_mode ?? activeRoute?.execution_mode
             }
-            sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
+            sessionId={exactSessionId}
+            registrationGeneration={registrationGeneration}
+            authority={authority}
             turns={transcriptTurns}
             contextUsage={sessionContextUsage}
             quotaUsage={sessionQuotaUsage ?? activeSession?.quota_usage ?? null}
@@ -2524,6 +2728,9 @@ export const App: React.FC<AppProps> = ({
             onUpdateQueued={handleUpdateQueued}
             onDecommissionSession={handleDecommissionSession}
             onInterruptSession={handleInterruptSession}
+            sessionSettings={sessionSettings}
+            settingsAuthority={authority}
+            getSessionSettingsAuthEpoch={getSessionSettingsAuthEpoch}
             onSetSessionModel={handleSetSessionModel}
             onOpenArtifact={handleOpenArtifact}
             onOpenHelpTopic={(topic) => {
@@ -2590,17 +2797,9 @@ export const App: React.FC<AppProps> = ({
       <PairingModal
         isOpen={pairingOpen}
         onClose={() => setPairingOpen(false)}
-        onPairWithCode={handlePairWithCode}
-        onPairWithToken={handlePairWithToken}
-        onAuthenticated={(auth) => {
-          if (auth) {
-            setAuthority(auth);
-          }
-          wsClient.setToken(apiClient.getToken());
-          wsClient.connect();
-          setPairingOpen(false);
-          void loadAllInitialState();
-        }}
+        onPairWithCode={(code) => handlePair({ code })}
+        onPairWithToken={(token) => handlePair({ token })}
+        onBeginLogin={beginExplicitAuth}
         apiClient={apiClient}
         error={pairingError}
       />
@@ -2615,6 +2814,7 @@ export const App: React.FC<AppProps> = ({
         nodes={nodes}
         onSpinUp={handleSpinUpSession}
         apiClient={apiClient}
+        catalogAuthScope={settingsRequest.scope}
       />
 
       <SettingsModal

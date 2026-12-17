@@ -508,6 +508,103 @@ pub(super) fn run_contracts() {
     fl_core::conformance::wire_queue_guard_store(fresh_remote);
 }
 
+fn run_remote_group_publication() {
+    use super::tests_wire::receipt_snapshot_args;
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::ferrowire::{
+        DeliveryStatus, WireAddress, WireGroupAdmission, WireGroupChange, WireGroupSelection,
+        WireGroupStage, WireHubDelivery,
+    };
+    use fl_core::{AgentRegistry, At, MessageStore};
+
+    let (store, _server) = fresh_remote();
+    store
+        .register_agent(RegisterAgentArgs {
+            display_name: "recipient".into(),
+            email: None,
+            project: "mail".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(1),
+            by: "test".into(),
+        })
+        .unwrap();
+    let mut args = receipt_snapshot_args(2);
+    args.to = WireAddress::All;
+    let (message, rows) = store
+        .send_wire_from_hub(args, &WireHubDelivery::Group(BTreeSet::new()))
+        .unwrap();
+    let id = &message.id;
+    let row = &rows[0];
+    let original = WireGroupAdmission::pending(&message, &rows, WireGroupStage::Hub);
+    let mut remote = WireGroupAdmission::pending(&message, &[], WireGroupStage::Local);
+    remote.remote.insert(
+        row.recipient_id.clone(),
+        (row.recipient_name.clone(), "peer".into()),
+    );
+    let change = |op| assert!(store.change_wire_group_admission(id, op).unwrap());
+    change(WireGroupChange::Reserve {
+        expected: Some(&original),
+        local: &remote,
+    });
+    store.clear_wire_publication(id).unwrap();
+    change(WireGroupChange::Accepted("peer"));
+    store
+        .update_wire_receipt(
+            id,
+            "recipient",
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(3),
+        )
+        .unwrap()
+        .unwrap();
+    let updates = store.list_wire_receipt_publications().unwrap();
+    assert_eq!(&updates[0].0, id);
+    store
+        .clear_wire_receipt_publication(id, updates[0].1)
+        .unwrap();
+    assert!(store.list_wire_receipt_publications().unwrap().is_empty());
+    assert!(store.list_wire_publications().unwrap().is_empty());
+
+    let mut args = receipt_snapshot_args(4);
+    args.to = WireAddress::All;
+    let (message, rows) = store.send_wire_awaiting_daemon(args).unwrap();
+    let original = WireGroupAdmission::pending(&message, &rows, WireGroupStage::Daemon);
+    let local = WireGroupAdmission::pending(&message, &rows, WireGroupStage::Local);
+    for change in [
+        WireGroupChange::Reserve {
+            expected: Some(&original),
+            local: &local,
+        },
+        WireGroupChange::Claim(&rows[0], None),
+        WireGroupChange::RestoreZero(&rows[0]),
+        WireGroupChange::Expire(&local),
+    ] {
+        assert!(
+            store
+                .change_wire_group_admission(&message.id, change)
+                .unwrap()
+        );
+    }
+    assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+
+    let mut args = receipt_snapshot_args(5);
+    args.to = WireAddress::All;
+    let selection = WireGroupSelection {
+        queued_at: args.at.clone(),
+        local: BTreeSet::new(),
+        remote: BTreeMap::from([("recipient".into(), "peer".into())]),
+    };
+    let (message, rows) = store.send_wire_partitioned_group(args, &selection).unwrap();
+    assert_eq!(
+        store.list_wire_delivery_admissions().unwrap()[0].group,
+        Some(selection.partition(&message, &rows, None))
+    );
+}
+
 fn run_legacy_remote_receipt_updates_and_prune() {
     use super::tests_auth::{Net, psk_auth};
     use super::tests_wire::receipt_snapshot_args;
@@ -743,6 +840,54 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
             .unwrap();
     }
 
+    {
+        use super::tests_wire::receipt_snapshot_args;
+        use fl_core::At;
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::ferrowire::{DeliveryReceipt, WireAddress};
+        use fl_core::store::{AgentRegistry, MessageStore};
+
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Recipient".into(),
+                email: None,
+                project: "wire-retry".into(),
+                role: AgentRole::Assistant,
+                extra_areas: Vec::new(),
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(20),
+                by: "test".into(),
+            })
+            .unwrap();
+        let mut args = receipt_snapshot_args(21);
+        args.to = WireAddress::All;
+        let (message, offered) = store.send_wire(args).unwrap();
+        let [receipt] = offered.as_slice() else {
+            panic!("expected one group receipt, got {offered:?}");
+        };
+        assert!(receipt.is_unattempted());
+
+        let claim_at = At::from_unix_millis(22);
+        let claimed = store
+            .claim_wire_group_deliveries(&message, &offered, &claim_at)
+            .unwrap();
+        assert_eq!(
+            claimed,
+            [DeliveryReceipt {
+                attempts: 1,
+                updated_at: claim_at.clone(),
+                ..receipt.clone()
+            }]
+        );
+        assert!(
+            store
+                .claim_wire_group_deliveries(&message, &offered, &claim_at)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let redb = crate::RedbStore::open(&dir.path().join("src.redb")).unwrap();
     fl_core::store::Catalog::add_project(&redb, "/migrated").unwrap();
@@ -762,6 +907,7 @@ fn every_remote_write_body_runs_twice_to_the_same_ops() {
     run_contracts();
     run_public_writes();
     run_legacy_remote_receipt_updates_and_prune();
+    run_remote_group_publication();
     let twice = twice.borrow();
     assert!(
         twice.mismatches.is_empty(),

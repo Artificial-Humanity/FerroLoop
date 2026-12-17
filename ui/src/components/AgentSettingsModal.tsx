@@ -1,9 +1,12 @@
 import { AreaBadge, areaReferenceIndex, CoverageChips } from "./AreaCoverage";
+import { useSessionSettingsScope } from "../hooks/useSessionSettingsScope";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { HubApiClient, HubApiError } from "../api/client";
 import { effectsRecord } from "../api/ruleSets";
 import { roleLabel, roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
 import { useRuleSets } from "../hooks/useRuleSets";
+import { useVendorCatalog } from "../hooks/useVendors";
+import { SessionModelOptions } from "./SessionModelOptions";
 import type { AreaRecord, HubAuthority, ProjectSummary, SessionQuotaUsage } from "../types/api";
 import { projectChoices } from "../hooks/useProjects";
 import {
@@ -22,16 +25,12 @@ import {
   type RecastConflictState,
 } from "./SettingsModal";
 import {
-  formatModelOptionLabel,
   contextWindowSourceTitle,
   formatContextMax,
   contextAtCompactThreshold,
   formatTokenCount,
-  getVendorModelOptions,
   resolveSessionVendor,
   canonicalAdapter,
-  isAntigravityAdapter,
-  agyModelRequiresThinkingLevel,
   type EstimatedContextUsage,
 } from "./ChatPane";
 import {
@@ -136,13 +135,6 @@ export function formatExecutionMode(mode?: string | null): string {
   if (!raw) return "Unknown";
   return EXECUTION_MODE_LABELS[raw.toLowerCase()] ?? raw;
 }
-
-export const THINKING_LEVEL_OPTIONS = [
-  { value: "low", label: "Fast" },
-  { value: "medium", label: "Balanced" },
-  { value: "high", label: "High — Default" },
-  { value: "xhigh", label: "Maximum Reasoning" },
-] as const;
 
 export const CANONICAL_DESIRED_MCP_SERVERS = [
   "fl-state",
@@ -353,7 +345,8 @@ export interface AgentSettingsModalProps {
   availableModels?: string[] | null;
   switchingModel?: boolean;
   modelSwitchFeedback?: string | null;
-  onModelValidation?: (message: string) => void;
+  requireKnownSettingsAdapter?: boolean;
+  getSessionSettingsAuthEpoch?: () => number | null;
   onChangeModelAndThinking: (nextModel: string, nextThinkingLevel: string) => void;
   contextEstimate: EstimatedContextUsage;
   /**
@@ -428,11 +421,11 @@ function vendorDisplayName(vendor: string): string {
 export type AgentSettingsTabId = "overview" | "permissions" | "runtime";
 
 interface FetchedSessionState {
+  scope: ReturnType<typeof useSessionSettingsScope>["scope"];
   executionMode: string | null;
   adapter: string | null;
   model: string | null;
   thinkingLevel: string | null;
-  availableModels: string[] | null;
   quotaUsage: SessionQuotaUsage | null;
   status: string | null;
   /** Prop values in effect when the fetch was issued. */
@@ -496,10 +489,10 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   sessionId,
   selectedModel,
   selectedThinkingLevel,
-  availableModels,
   switchingModel = false,
   modelSwitchFeedback,
-  onModelValidation,
+  requireKnownSettingsAdapter = false,
+  getSessionSettingsAuthEpoch,
   onChangeModelAndThinking,
   contextEstimate,
   quotaUsage,
@@ -579,7 +572,6 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   const [contextWindowSending, setContextWindowSending] = useState(false);
   const [contextWindowNotice, setContextWindowNotice] =
     useState<ContextWindowNotice | null>(null);
-  const [pendingAgyModel, setPendingAgyModel] = useState<string | null>(null);
   const contextWindowSelectRef = useRef<HTMLSelectElement | null>(null);
   const contextWindowRequestRef = useRef(0);
   const contextWindowRefocusRef = useRef(false);
@@ -591,7 +583,6 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     setContextWindowPick(null);
     setContextWindowSending(false);
     setContextWindowNotice(null);
-    setPendingAgyModel(null);
   }, [isOpen, sessionId, agentName, selectedModel, selectedThinkingLevel]);
   useEffect(() => {
     // The hub reported a different window: follow the server from here on.
@@ -647,7 +638,12 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   // (the operator switched it, even while the request was in flight) or the
   // operator changes it in this modal; it then keeps showing the prop until the
   // modal reopens, the target changes or a new fetch is issued.
-  const [fetchedSession, setFetchedSession] = useState<FetchedSessionState | null>(null);
+  const settingsRequest = useSessionSettingsScope(
+    sessionId, agentName, apiClient, authority, getSessionSettingsAuthEpoch,
+  );
+  const { scope: settingsScope, isCurrent: settingsCurrent } = settingsRequest;
+  const [fetched, setFetchedSession] = useState<FetchedSessionState | null>(null);
+  const fetchedSession = isOpen && fetched?.scope === settingsScope ? fetched : null;
   const [overridden, setOverridden] = useState<OverrideLatch>(NO_OVERRIDES);
   const latestPropsRef = useRef<SessionPropSnapshot & { apiClient?: HubApiClient }>({
     adapter,
@@ -692,25 +688,27 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       staleAcrossPoolSwitch: false,
     };
     setOverridden((prev) => (prev === NO_OVERRIDES ? prev : NO_OVERRIDES));
-    if (!isOpen || !canFetchSessions || !client || (!sessionId && !agentName)) {
+    if (!isOpen || !canFetchSessions || !client || !settingsCurrent() || (!sessionId && !agentName)) {
       return;
     }
     let cancelled = false;
     Promise.resolve()
-      .then(() => client.getSessions())
+      .then(() => !cancelled && settingsCurrent() ? client.getSessions() : undefined)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || !settingsCurrent()) return;
         const sessions = res?.sessions ?? [];
         const wanted = agentName?.trim().toLowerCase();
-        const match =
-          (sessionId ? sessions.find((s) => s.id === sessionId) : undefined) ??
-          (wanted ? sessions.find((s) => s.persona?.trim().toLowerCase() === wanted) : undefined);
+        const match = sessionId
+          ? sessions.find((s) => s.id === sessionId)
+          : wanted
+            ? sessions.find((s) => s.persona?.trim().toLowerCase() === wanted)
+            : undefined;
         setFetchedSession({
+          scope: settingsScope,
           executionMode: match?.execution_mode ?? null,
           adapter: match?.adapter ?? null,
           model: match?.model ?? null,
           thinkingLevel: match?.thinking_level ?? null,
-          availableModels: match?.available_models ?? null,
           quotaUsage: match?.quota_usage ?? null,
           status: match?.status ?? null,
           props: propsAtRequest,
@@ -720,7 +718,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, canFetchSessions, sessionId, agentName]);
+  }, [isOpen, canFetchSessions, sessionId, agentName, settingsScope, settingsCurrent]);
   // Declared after the fetch effect so that a new fetch resets the snapshot
   // before this compares against it.
   useEffect(() => {
@@ -794,26 +792,17 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     !isOverridden("adapter", adapter)
       ? rawFetchedAdapter
       : rawPropAdapter;
-  const knownAdapter = resolveSessionVendor(chosenAdapter, rawSelectedModel);
-  const effectiveAdapter = knownAdapter || chosenAdapter || null;
-  const effectiveAvailableModels =
-    fetchedSession?.availableModels && fetchedSession.availableModels.length > 0
-      ? fetchedSession.availableModels
-      : availableModels;
-  const candidateModel = rawSelectedModel;
-  const isStaleAntigravityModel =
-    !isAntigravityAdapter(knownAdapter) &&
-    candidateModel.toLowerCase().startsWith("gemini-") &&
-    (!Array.isArray(effectiveAvailableModels) ||
-      !effectiveAvailableModels.includes(candidateModel));
-  const sanitizedCurrentModel = isStaleAntigravityModel ? "" : candidateModel;
-  const modelOptions = getVendorModelOptions(
-    knownAdapter || effectiveAdapter,
-    sanitizedCurrentModel,
-    effectiveAvailableModels,
+  const knownAdapter = resolveSessionVendor(
+    chosenAdapter, requireKnownSettingsAdapter ? null : rawSelectedModel,
   );
-  const effectiveModel = sanitizedCurrentModel || modelOptions[0] || "";
-  const shownModel = pendingAgyModel || effectiveModel;
+  const effectiveAdapter = knownAdapter || chosenAdapter || null;
+  const catalogClient = typeof apiClient?.getVendorCatalog === "function" ? apiClient : undefined;
+  const modelCatalog = useVendorCatalog(
+    isOpen && knownAdapter && (catalogClient || !apiClient) ? canonicalAdapter(knownAdapter) : null,
+    catalogClient,
+    settingsScope,
+  );
+  const effectiveModel = rawSelectedModel;
   const isQuotaOverridden =
     overridden.quotaUsage ||
     !sameModalQuotaUsage(
@@ -890,12 +879,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   const effectiveThinkingLevel =
     fetchedFor("thinkingLevel", selectedThinkingLevel, fetchedSession?.thinkingLevel) ??
     selectedThinkingLevel;
-  const effectiveThinking = (effectiveThinkingLevel ?? "").trim().toLowerCase();
-  const isAgySession = isAntigravityAdapter(knownAdapter || effectiveAdapter);
-  const agyThinkingRequired =
-    isAgySession &&
-    !effectiveThinking &&
-    agyModelRequiresThinkingLevel(shownModel, effectiveAvailableModels);
+  const effectiveThinking = (effectiveThinkingLevel ?? "").trim();
   const contextVendor = canonicalAdapter(knownAdapter);
   const offeredContextWindows = contextEstimate.offeredWindows ?? [];
   const contextWindowEditable =
@@ -1014,18 +998,6 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       }
     }
   };
-  const baseThinkingOptions: ReadonlyArray<{ value: string; label: string }> =
-    isAgySession
-      ? THINKING_LEVEL_OPTIONS.map((opt) =>
-          opt.value === "high" ? { value: "high", label: "High" } : opt,
-        )
-      : THINKING_LEVEL_OPTIONS;
-  const thinkingOptions: ReadonlyArray<{ value: string; label: string }> =
-    !effectiveThinking
-      ? [{ value: "", label: "Select a thinking level" }, ...baseThinkingOptions]
-      : !baseThinkingOptions.some((opt) => opt.value === effectiveThinking)
-        ? [{ value: effectiveThinking, label: effectiveThinking }, ...baseThinkingOptions]
-        : baseThinkingOptions;
   const effectiveExecutionMode =
     fetchedFor("executionMode", executionMode, fetchedSession?.executionMode) ??
     (executionMode !== undefined ? executionMode : null);
@@ -1415,7 +1387,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                   {effectiveAdapter && effectiveAdapter.toLowerCase() !== "unknown"
                     ? `${effectiveAdapter} · `
                     : ""}
-                  {shownModel || "default"}
+                  {effectiveModel || "Unknown"}
                   {effectiveThinking ? ` (${effectiveThinking})` : " (unknown)"}
                 </span>
               </div>
@@ -1439,128 +1411,25 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                 gap: "10px",
               }}
             >
-              <div style={{ minWidth: 0 }}>
-                <label
-                  htmlFor="fd-agent-settings-model"
-                  style={{
-                    display: "block",
-                    fontSize: "11px",
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                    marginBottom: "4px",
-                    textTransform: "uppercase",
-                  }}
-                >
-                  Session Model
-                </label>
-                <select
-                  id="fd-agent-settings-model"
-                  aria-label="Session Model"
-                  data-testid="session-model-select"
-                  className="fd-select fd-mono"
-                  disabled={!targetSessionOrAgent || switchingModel}
-                  value={shownModel}
-                  onChange={(e) => {
-                    const nextModel = e.target.value;
-                    setOverridden((prev) => (prev.model ? prev : { ...prev, model: true }));
-                    if (
-                      isAgySession &&
-                      !effectiveThinking &&
-                      agyModelRequiresThinkingLevel(nextModel, effectiveAvailableModels)
-                    ) {
-                      setPendingAgyModel(nextModel);
-                      onModelValidation?.("Choose a thinking level to switch this Antigravity model.");
-                      return;
-                    }
-                    setPendingAgyModel(null);
-                    onChangeModelAndThinking(nextModel, effectiveThinking);
-                  }}
-                  style={{
-                    width: "100%",
-                    minWidth: 0,
-                    maxWidth: "100%",
-                    boxSizing: "border-box",
-                  }}
-                >
-                  {modelOptions.length === 0 && (
-                    <option value="">Default (runtime default)</option>
-                  )}
-                  {modelOptions.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {formatModelOptionLabel(opt)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div style={{ minWidth: 0 }}>
-                <label
-                  htmlFor="fd-agent-settings-thinking"
-                  style={{
-                    display: "block",
-                    fontSize: "11px",
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                    marginBottom: "4px",
-                    textTransform: "uppercase",
-                  }}
-                >
-                  Thinking Level
-                </label>
-                <select
-                  id="fd-agent-settings-thinking"
-                  aria-label="Thinking Level"
-                  data-testid="session-thinking-select"
-                  className="fd-select fd-mono"
-                  disabled={!targetSessionOrAgent || switchingModel}
-                  value={effectiveThinking}
-                  onChange={(e) => {
-                    const nextThinking = e.target.value;
-                    if (!nextThinking) {
-                      return;
-                    }
-                    setOverridden((prev) =>
-                      prev.thinkingLevel ? prev : { ...prev, thinkingLevel: true },
-                    );
-                    const modelToApply = pendingAgyModel || effectiveModel;
-                    setPendingAgyModel(null);
-                    onChangeModelAndThinking(modelToApply, nextThinking);
-                  }}
-                  style={{
-                    width: "100%",
-                    minWidth: 0,
-                    maxWidth: "100%",
-                    boxSizing: "border-box",
-                  }}
-                >
-                  {thinkingOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value} disabled={opt.value === ""}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div
-                role="status"
-                aria-live="polite"
-                data-testid="model-switch-feedback"
-                style={{ gridColumn: "1 / -1", color: "var(--text-secondary)", fontSize: "12px" }}
-              >
-                {modelSwitchFeedback}
-              </div>
-              {agyThinkingRequired && !pendingAgyModel && (
-                <div
-                  data-testid="agy-thinking-required-hint"
-                  style={{
-                    gridColumn: "1 / -1",
-                    fontSize: "11.5px",
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  Choose a thinking level to switch this Antigravity model.
-                </div>
-              )}
-
+              <SessionModelOptions
+                key={settingsRequest.generation}
+                catalog={modelCatalog.catalog}
+                loading={modelCatalog.loading}
+                error={modelCatalog.error}
+                model={effectiveModel}
+                effort={effectiveThinking}
+                disabled={!targetSessionOrAgent || switchingModel}
+                feedback={modelSwitchFeedback ?? null}
+                onChange={(nextModel, nextEffort) => {
+                  if (!settingsCurrent()) return;
+                  setOverridden((prev) => ({
+                    ...prev,
+                    model: prev.model || nextModel !== effectiveModel,
+                    thinkingLevel: prev.thinkingLevel || nextEffort !== effectiveThinking,
+                  }));
+                  onChangeModelAndThinking(nextModel, nextEffort);
+                }}
+              />
               <div
                 data-testid="context-window-row"
                 style={{ minWidth: 0 }}

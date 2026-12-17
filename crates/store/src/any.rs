@@ -1487,12 +1487,19 @@ delegate! {
         fn list_wire_receipts(&self, message_id: &MessageId) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn update_wire_receipt(&self, message_id: &MessageId, recipient: &str, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
         fn update_wire_receipt_for_recipient_id(&self, message_id: &MessageId, recipient_id: &Iri, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
+        fn claim_wire_group_deliveries(&self, message: &WireMessage, offered: &[DeliveryReceipt], at: &At) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
         fn wire_receipts_after(&self, after_seq: u64) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
         fn wire_receipt_snapshot_after(&self, after_seq: u64) -> Result<WireReceiptSnapshot, StoreError>;
         fn import_wire_batch(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt]) -> Result<WireImportReport, StoreError>;
         fn import_wire_batch_with_delivery(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt], queued_at: Option<At>, proved: &std::collections::BTreeSet<MessageId>) -> Result<WireImportReport, StoreError>;
         fn send_wire_recover_hosted(&self, args: SendWireArgs, queued_at: At) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn list_wire_receipt_publications(&self) -> Result<Vec<(MessageId, u64)>, StoreError>;
+        fn clear_wire_receipt_publication(&self, id: &MessageId, revision: u64) -> Result<(), StoreError>;
+        fn send_wire_from_hub_checked(&self, args: SendWireArgs, delivery: &fl_core::ferrowire::WireHubDelivery, expected_name: Option<&str>) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn list_wire_publications(&self) -> Result<Vec<MessageId>, StoreError>;
+        fn clear_wire_publication(&self, id: &MessageId) -> Result<(), StoreError>;
+        fn change_wire_group_admission(&self, id: &MessageId, change: fl_core::ferrowire::WireGroupChange<'_>) -> Result<bool, StoreError>;
         fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError>;
         fn wire_unattempted_delivery_proofs(&self, messages: &[&MessageId]) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn wire_guarded_delivery_messages(&self, messages: &[&MessageId]) -> Result<std::collections::BTreeSet<MessageId>, StoreError>;
@@ -1507,6 +1514,7 @@ delegate! {
         fn claim_wire_delivery_after_ack(&self, selected: &WireMessage, receipt: &DeliveryReceipt, runtime: &WireDeliveryRuntime, admission: &WireQueueTailAdmission) -> Result<WireQueueTailClaim, StoreError>;
         fn prune_wire(&self, before: At) -> Result<usize, StoreError>;
         fn send_wire_awaiting_daemon(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn send_wire_partitioned_group(&self, args: SendWireArgs, selection: &fl_core::ferrowire::WireGroupSelection) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
         fn mark_wire_awaiting_daemon(&self, message_id: &MessageId, queued_at: At) -> Result<(), StoreError>;
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;
         fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError>;

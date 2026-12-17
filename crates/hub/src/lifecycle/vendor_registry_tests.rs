@@ -359,9 +359,12 @@ fn teardown_and_restart_of_an_api_session_touch_no_tmux_session() {
     let env = env_with(&home, &fake, &ProvisionedKeys);
     spin(&store, &env, "ada", "kimi-api").unwrap();
 
-    let restarted = restart_hosted_session(&store, &env, "kimi-api:ada", "owner").unwrap();
-    assert_eq!(restarted.record.restart_count, 1);
-    assert!(!restarted.record.runtime_spawned && restarted.record.tmux_target.is_none());
+    let before = record(&store, "kimi-api:ada");
+    assert!(matches!(
+        restart_hosted_session(&store, &env, "kimi-api:ada", "owner"),
+        Err(LifecycleError::Conflict(_))
+    ));
+    assert_eq!(record(&store, "kimi-api:ada"), before);
 
     let target = SessionTarget::resolve(&store, "kimi-api:ada", None).unwrap();
     let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();

@@ -214,6 +214,16 @@ impl HubServer {
         self
     }
 
+    /// Install the native transport for Stop on a verified external Codex thread.
+    #[must_use]
+    pub fn with_codex_interrupt(
+        mut self,
+        interrupt: crate::session_actions::CodexInterrupt,
+    ) -> Self {
+        self.state.codex_interrupt = Some(interrupt);
+        self
+    }
+
     /// Make [`HubServer::serve`] reconcile the host's restored tmux panes with the agent registry
     /// and tell each active agent once per boot that the host restarted (see
     /// [`crate::boot_reconcile`]). Off by default: it reads the host's tmux and route table, so
@@ -681,7 +691,15 @@ async fn handle_websocket_session(
                         Ok(frame) => {
                             write_ws_json(&mut writer, &frame).await?;
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            // Only this subscriber lost events. Ask it to refresh its snapshots
+                            // before forwarding the remaining stream.
+                            write_ws_json(&mut writer, &HubWsFrame {
+                                channel: "system".into(),
+                                event: "resync_required".into(),
+                                data: json!({ "missed": missed }),
+                            }).await?;
+                        }
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
                 }

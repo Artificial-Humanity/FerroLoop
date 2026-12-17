@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from "react";
+import type { HubAuthority } from "../types/api";
+import { useSessionSettingsScope } from "../hooks/useSessionSettingsScope";
 import { HubApiClient, HubApiError } from "../api/client";
 import type { SessionQuotaUsage } from "../types/api";
+import { useVendorCatalog } from "../hooks/useVendors";
+import { SessionModelOptions } from "./SessionModelOptions";
 import { PinIcon, togglePinnedAgent, usePinnedState } from "./RosterSidebar";
 import {
   CANONICAL_PROJECTS,
@@ -12,9 +16,7 @@ import {
   type RecastConflictState,
 } from "./SettingsModal";
 import {
-  formatModelOptionLabel,
   formatTokenCount,
-  getVendorModelOptions,
   inferVendorFromModel,
   isAntigravityAdapter,
   type EstimatedContextUsage,
@@ -111,13 +113,6 @@ export function formatExecutionMode(mode?: string | null): string {
   if (!raw) return "Unknown";
   return EXECUTION_MODE_LABELS[raw.toLowerCase()] ?? raw;
 }
-
-export const THINKING_LEVEL_OPTIONS = [
-  { value: "low", label: "low (Fast)" },
-  { value: "medium", label: "medium (Balanced)" },
-  { value: "high", label: "high (Default)" },
-  { value: "xhigh", label: "xhigh (Maximum Reasoning)" },
-] as const;
 
 export const CANONICAL_DESIRED_MCP_SERVERS = [
   "fl-state",
@@ -325,6 +320,9 @@ export interface AgentSettingsModalProps {
   selectedThinkingLevel: string;
   availableModels?: string[] | null;
   switchingModel?: boolean;
+  requireKnownSettingsAdapter?: boolean;
+  getSessionSettingsAuthEpoch?: () => number | null;
+  settingsAuthority?: HubAuthority | null;
   onChangeModelAndThinking: (nextModel: string, nextThinkingLevel: string) => void;
   contextEstimate: EstimatedContextUsage;
   /**
@@ -371,8 +369,10 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   sessionId,
   selectedModel,
   selectedThinkingLevel,
-  availableModels,
   switchingModel = false,
+  requireKnownSettingsAdapter = false,
+  getSessionSettingsAuthEpoch,
+  settingsAuthority,
   onChangeModelAndThinking,
   contextEstimate,
   executionMode,
@@ -433,19 +433,27 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     setPostureActionStatus(null);
     setActiveTab(initialTab);
   }, [isOpen, agentName, agentProject, agentRole, initialTab]);
-  const [fetchedExecutionMode, setFetchedExecutionMode] = useState<string | null>(null);
-  const [fetchedAdapter, setFetchedAdapter] = useState<string | null>(null);
-  const [fetchedModel, setFetchedModel] = useState<string | null>(null);
-  const [fetchedAvailableModels, setFetchedAvailableModels] = useState<string[] | null>(null);
+  const settingsRequest = useSessionSettingsScope(
+    sessionId, agentName, apiClient, settingsAuthority, getSessionSettingsAuthEpoch,
+  );
+  const { scope: settingsScope, isCurrent: settingsCurrent } = settingsRequest;
+  const [fetched, setFetched] = useState<{
+    scope: ReturnType<typeof useSessionSettingsScope>["scope"];
+    executionMode: string | null;
+    adapter: string | null;
+    model: string | null;
+    thinkingLevel: string | null;
+  } | null>(null);
+  const fetchedSession = isOpen && fetched?.scope === settingsScope
+    ? fetched
+    : null;
   useEffect(() => {
-    setFetchedExecutionMode(null);
-    setFetchedAdapter(null);
-    setFetchedModel(null);
-    setFetchedAvailableModels(null);
+    setFetched(null);
     const needsAdapter = !adapter || adapter.trim().toLowerCase() === "unknown";
     if (
       !isOpen ||
-      (executionMode !== undefined && !needsAdapter) ||
+      (executionMode !== undefined && !needsAdapter && !requireKnownSettingsAdapter) ||
+      !settingsCurrent() ||
       !apiClient ||
       (!sessionId && !agentName) ||
       typeof apiClient.getSessions !== "function"
@@ -454,24 +462,29 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     }
     let cancelled = false;
     Promise.resolve()
-      .then(() => apiClient.getSessions())
+      .then(() => !cancelled && settingsCurrent() ? apiClient.getSessions() : undefined)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || !settingsCurrent()) return;
         const sessions = res?.sessions ?? [];
         const wanted = agentName?.trim().toLowerCase();
-        const match =
-          (sessionId ? sessions.find((s) => s.id === sessionId) : undefined) ??
-          (wanted ? sessions.find((s) => s.persona?.trim().toLowerCase() === wanted) : undefined);
-        setFetchedExecutionMode(match?.execution_mode ?? null);
-        setFetchedAdapter(match?.adapter ?? null);
-        setFetchedModel(match?.model ?? null);
-        setFetchedAvailableModels(match?.available_models ?? null);
+        const match = sessionId
+          ? sessions.find((s) => s.id === sessionId)
+          : wanted
+            ? sessions.find((s) => s.persona?.trim().toLowerCase() === wanted)
+            : undefined;
+        setFetched({
+          scope: settingsScope,
+          executionMode: match?.execution_mode ?? null,
+          adapter: match?.adapter ?? null,
+          model: match?.model ?? null,
+          thinkingLevel: match?.thinking_level ?? null,
+        });
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [isOpen, executionMode, adapter, apiClient, sessionId, agentName]);
+  }, [isOpen, executionMode, adapter, apiClient, sessionId, agentName, requireKnownSettingsAdapter, settingsScope, settingsCurrent]);
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -489,42 +502,26 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, recastModalOpen, recasting, onClose]);
 
-  if (!isOpen) {
-    return null;
-  }
-
   const displayTarget = agentDisplayName || agentName || sessionId || "Agent";
   const agentKey = (agentName || displayTarget).trim().toLowerCase();
   const targetSessionOrAgent = sessionId || agentName || "";
   const rawPropAdapter = (adapter ?? "").trim();
-  const rawFetchedAdapter = (fetchedAdapter ?? "").trim();
+  const rawFetchedAdapter = (fetchedSession?.adapter ?? "").trim();
   const rawSelectedModel = (selectedModel ?? "").trim();
-  const rawFetchedModel = (fetchedModel ?? "").trim();
+  const rawFetchedModel = (fetchedSession?.model ?? "").trim();
   const knownAdapter =
     rawPropAdapter && rawPropAdapter.toLowerCase() !== "unknown"
       ? rawPropAdapter
       : rawFetchedAdapter && rawFetchedAdapter.toLowerCase() !== "unknown"
         ? rawFetchedAdapter
-        : inferVendorFromModel(rawSelectedModel || rawFetchedModel) ?? "";
+        : requireKnownSettingsAdapter ? "" : inferVendorFromModel(rawSelectedModel || rawFetchedModel) ?? "";
   const effectiveAdapter = knownAdapter || rawPropAdapter || rawFetchedAdapter || null;
-  const effectiveAvailableModels =
-    Array.isArray(availableModels) && availableModels.length > 0
-      ? availableModels
-      : fetchedAvailableModels;
-  const candidateModel = rawSelectedModel || rawFetchedModel;
-  const isStaleAntigravityModel =
-    !isAntigravityAdapter(knownAdapter) &&
-    candidateModel.toLowerCase().startsWith("gemini-") &&
-    (!Array.isArray(effectiveAvailableModels) ||
-      !effectiveAvailableModels.includes(candidateModel));
-  const sanitizedCurrentModel = isStaleAntigravityModel ? "" : candidateModel;
-  const modelOptions = getVendorModelOptions(
-    knownAdapter || effectiveAdapter,
-    sanitizedCurrentModel,
-    effectiveAvailableModels,
-  );
-  const effectiveModel = sanitizedCurrentModel || modelOptions[0] || "";
-  const effectiveThinking = (selectedThinkingLevel || "high").trim().toLowerCase();
+  const vendorId = isAntigravityAdapter(knownAdapter) ? "antigravity" : knownAdapter;
+  const { catalog, loading, error } = useVendorCatalog(isOpen ? vendorId || null : null, apiClient, settingsScope);
+  const effectiveModel = rawSelectedModel || rawFetchedModel;
+  const effectiveThinking = (selectedThinkingLevel || fetchedSession?.thinkingLevel || "").trim();
+
+  if (!isOpen) return null;
 
   const handleRecastSubmit = async (confirmOverrides = false) => {
     if (recasting || !agentKey) return;
@@ -574,13 +571,8 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       setRecasting(false);
     }
   };
-  const thinkingOptions: ReadonlyArray<{ value: string; label: string }> =
-    effectiveThinking &&
-    !THINKING_LEVEL_OPTIONS.some((opt) => opt.value === effectiveThinking)
-      ? [{ value: effectiveThinking, label: effectiveThinking }, ...THINKING_LEVEL_OPTIONS]
-      : THINKING_LEVEL_OPTIONS;
   const effectiveExecutionMode =
-    executionMode !== undefined ? executionMode : fetchedExecutionMode;
+    executionMode !== undefined ? executionMode : fetchedSession?.executionMode;
   const executionModeKey = (effectiveExecutionMode ?? "").trim().toLowerCase();
   const executionModeIsYolo = executionModeKey === "yolo";
 
@@ -845,8 +837,8 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                   {effectiveAdapter && effectiveAdapter.toLowerCase() !== "unknown"
                     ? `${effectiveAdapter} · `
                     : ""}
-                  {effectiveModel || "default"}
-                  {selectedThinkingLevel ? ` (${selectedThinkingLevel})` : ""}
+                  {effectiveModel || "Unknown"}
+                  {effectiveThinking ? ` (${effectiveThinking})` : ""}
                 </span>
               </div>
               {typeof turnCount === "number" && (
@@ -869,72 +861,18 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                 gap: "10px",
               }}
             >
-              <div>
-                <label
-                  htmlFor="fd-agent-settings-model"
-                  style={{
-                    display: "block",
-                    fontSize: "11px",
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                    marginBottom: "4px",
-                    textTransform: "uppercase",
-                  }}
-                >
-                  Session Model
-                </label>
-                <select
-                  id="fd-agent-settings-model"
-                  aria-label="Session Model"
-                  data-testid="session-model-select"
-                  className="fd-select fd-mono"
-                  disabled={!targetSessionOrAgent || switchingModel}
-                  value={effectiveModel}
-                  onChange={(e) => onChangeModelAndThinking(e.target.value, effectiveThinking)}
-                  style={{ width: "100%" }}
-                >
-                  {modelOptions.length === 0 && (
-                    <option value="">Default (runtime default)</option>
-                  )}
-                  {modelOptions.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {formatModelOptionLabel(opt)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="fd-agent-settings-thinking"
-                  style={{
-                    display: "block",
-                    fontSize: "11px",
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                    marginBottom: "4px",
-                    textTransform: "uppercase",
-                  }}
-                >
-                  Thinking Level
-                </label>
-                <select
-                  id="fd-agent-settings-thinking"
-                  aria-label="Thinking Level"
-                  data-testid="session-thinking-select"
-                  className="fd-select fd-mono"
-                  disabled={!targetSessionOrAgent || switchingModel}
-                  value={effectiveThinking}
-                  onChange={(e) => onChangeModelAndThinking(effectiveModel, e.target.value)}
-                  style={{ width: "100%" }}
-                >
-                  {thinkingOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <SessionModelOptions
+                key={settingsRequest.generation}
+                catalog={catalog}
+                loading={loading}
+                error={error}
+                model={effectiveModel}
+                effort={effectiveThinking}
+                disabled={!targetSessionOrAgent || switchingModel}
+                onChange={(nextModel, nextEffort) => {
+                  if (settingsCurrent()) onChangeModelAndThinking(nextModel, nextEffort);
+                }}
+              />
             </div>
 
             {/* Context Meter & Execution Mode */}

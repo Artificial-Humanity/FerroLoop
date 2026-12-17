@@ -2,21 +2,14 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use ferrohost_contracts::{
-    Adapter, HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback,
+    Adapter, HeadlessWireDialect, RouteEnvelope, TerminalPromptBindings, TerminalPromptFallback,
     TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptPlan, TerminalPromptRoute,
     TerminalPromptSubmission,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::VENDOR_ID;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TerminalBindings<'a> {
-    tmux_target: Option<&'a str>,
-    tmux_pane: Option<&'a str>,
-}
 
 /// Muse prefers the named terminal target over the pane ID. Callers filter the raw hints.
 pub fn ordered_terminal_targets<'a>(
@@ -33,15 +26,12 @@ pub fn terminal_prompt_envelope(
     tmux_target: Option<&str>,
     tmux_pane: Option<&str>,
 ) -> RouteEnvelope<Value> {
-    let bindings = TerminalBindings {
+    TerminalPromptBindings {
         tmux_target,
         tmux_pane,
-    };
-    RouteEnvelope {
-        vendor: VENDOR_ID.to_owned(),
-        native_id: (!session_id.trim().is_empty()).then(|| session_id.to_owned()),
-        payload: serde_json::to_value(bindings).expect("terminal bindings are strings"),
+        host_session: None,
     }
+    .envelope(VENDOR_ID, session_id)
 }
 
 #[derive(Debug)]
@@ -72,7 +62,7 @@ impl TerminalPromptRoute for MuseTerminalPromptRoute {
         if route.vendor != self.vendor_id() || !route.payload.is_object() {
             return Err("invalid muse terminal route".into());
         }
-        let bindings = TerminalBindings::deserialize(&route.payload)
+        let bindings = TerminalPromptBindings::deserialize(&route.payload)
             .map_err(|_| "invalid muse terminal route".to_owned())?;
         let live_only = mode == TerminalPromptMode::LiveOnly;
         let mut targets = Vec::new();
@@ -80,6 +70,7 @@ impl TerminalPromptRoute for MuseTerminalPromptRoute {
             for target in ordered_terminal_targets(bindings.tmux_target, bindings.tmux_pane)
                 .into_iter()
                 .flatten()
+                .chain(bindings.host_session.filter(|_| live_only))
                 .map(str::trim)
                 .filter(|target| !target.is_empty())
             {

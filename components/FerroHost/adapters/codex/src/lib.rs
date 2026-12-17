@@ -9,10 +9,10 @@ mod startup;
 
 pub use app_server::{
     CODEX_CONTROL_SOCKET_REL, CODEX_RPC_TIMEOUT, CodexThreadReadiness, archive_codex_target,
-    archive_codex_thread, interrupt_codex_turn, preflight_hosted_codex_daemon,
-    probe_codex_launch_auth, probe_codex_thread_readiness, probe_codex_thread_readiness_evidence,
-    resolve_codex_control_socket, resolve_hosted_control_socket, steer_codex_turn,
-    submit_codex_turn,
+    archive_codex_thread, interrupt_codex_turn, interrupt_codex_turn_with_admission,
+    preflight_hosted_codex_daemon, probe_codex_launch_auth, probe_codex_thread_readiness,
+    probe_codex_thread_readiness_evidence, resolve_codex_control_socket,
+    resolve_hosted_control_socket, steer_codex_turn, submit_codex_turn,
 };
 pub use catalog::CodexCatalogAdapter;
 pub use doctor::CodexVersionAdapter;

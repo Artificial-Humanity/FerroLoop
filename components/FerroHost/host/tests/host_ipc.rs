@@ -743,6 +743,149 @@ fn stale_epoch_cannot_write_to_respawn() {
 }
 
 #[test]
+fn exact_raw_capture_cannot_read_a_same_name_replacement() {
+    let daemon = Daemon::start(DaemonOpts { chunk: None });
+    let mut rpc = daemon.rpc();
+    let mut capture = daemon.rpc().inner;
+    let name = "same-name-capture";
+    let wait_for_capture = |client: &mut BlockingHostClient, stream: &StreamId, marker: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = client.capture_stream_output(stream.clone(), 256).unwrap();
+            if output.contains(marker) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {marker}: {output:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let old_epoch = epoch_of(&rpc.spawn(name, &["echo"]));
+    let old = capture.list_sessions().unwrap().remove(0).stream;
+    assert_eq!(old.epoch, SessionEpoch(old_epoch));
+    let old_lease = rpc.claim(name, old_epoch).unwrap();
+    assert_eq!(
+        rpc.send(name, old_epoch, old_lease, "old marker"),
+        SendOutcome::Written
+    );
+    wait_for_capture(&mut capture, &old, "old marker");
+
+    let events = EventLog::subscribe(&daemon.paths.endpoint, Some(name));
+    rpc.kill(name, old_epoch, Some(old_lease)).unwrap();
+    events.wait_until(Duration::from_secs(5), |events| {
+        controls(events)
+            .iter()
+            .any(|event| matches!(event, ControlEvent::CleanupComplete { .. }))
+    });
+
+    let new_epoch = epoch_of(&rpc.spawn(name, &["echo"]));
+    let new = capture
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|session| session.stream.epoch == SessionEpoch(new_epoch))
+        .unwrap()
+        .stream;
+    assert_ne!(old.epoch, new.epoch);
+    let new_lease = rpc.claim(name, new_epoch).unwrap();
+    assert_eq!(
+        rpc.send(name, new_epoch, new_lease, "new marker"),
+        SendOutcome::Written
+    );
+    wait_for_capture(&mut capture, &new, "new marker");
+
+    assert!(
+        capture
+            .capture_output(sid(name), 256)
+            .unwrap()
+            .contains("new marker")
+    );
+    match capture.capture_stream_output(old, 256) {
+        Ok(output) => {
+            assert!(output.contains("old marker"), "{output:?}");
+            assert!(!output.contains("new marker"), "{output:?}");
+        }
+        Err(HostError::CaptureRefused {
+            code: Refuse::StaleEpoch,
+            ..
+        }) => {}
+        other => panic!("unexpected old stream capture: {other:?}"),
+    }
+    let mut foreign = new;
+    foreign.host = fl_host_proto::HostInstance::new([0; 16]);
+    assert!(matches!(
+        capture.capture_stream_output(foreign, 256),
+        Err(HostError::CaptureRefused {
+            code: Refuse::WrongInstance,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn raw_capture_bounds_encoded_output_and_keeps_the_connection_open() {
+    let daemon = Daemon::start(DaemonOpts { chunk: None });
+    let mut rpc = daemon.rpc();
+    let mut client = daemon.rpc().inner;
+    let limit = fl_host_proto::MAX_RAW_INPUT as u32;
+    let mut collected = Vec::new();
+    for mode in ["escaped", "printable"] {
+        rpc.spawn(mode, &["raw-capture-output", mode]);
+        let stream = client
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.stream.session.as_str() == mode)
+            .unwrap()
+            .stream;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.capture_stream_output(stream.clone(), 2).unwrap() != "!\n" {
+            assert!(Instant::now() < deadline, "waiting for {mode} output");
+            thread::sleep(Duration::from_millis(10));
+        }
+        collected.push(stream);
+    }
+    let escaped = &collected[0];
+    let printable = &collected[1];
+
+    assert!(matches!(
+        client.capture_stream_output(escaped.clone(), limit),
+        Err(HostError::CaptureRefused {
+            code: Refuse::ResourceLimit,
+            ..
+        })
+    ));
+    assert_eq!(
+        client
+            .extension_request(XReq::CaptureOutput {
+                session: escaped.session.clone(),
+                max_bytes: limit,
+            })
+            .unwrap(),
+        XResp::Refused {
+            code: Refuse::ResourceLimit,
+        }
+    );
+
+    let exact = client
+        .capture_stream_output(printable.clone(), limit)
+        .unwrap();
+    assert_eq!(exact.len(), limit as usize);
+    assert!(exact.ends_with("!\n"));
+    assert!(exact[..exact.len() - 2].bytes().all(|byte| byte == b'x'));
+    assert!(
+        client
+            .capture_output(printable.session.clone(), limit)
+            .unwrap()
+            == exact
+    );
+}
+
+#[test]
 fn daemon_restart_never_reuses_session_epoch() {
     let mut daemon = Daemon::start(DaemonOpts { chunk: None });
     let endpoint = daemon.paths.endpoint.clone();
@@ -1493,7 +1636,10 @@ fn events_connection_is_stream_only() {
         .expect_err("stream connection accepted another rpc");
     assert!(matches!(
         err,
-        HostError::Protocol(_) | HostError::Io(_) | HostError::FrameTimeout
+        HostError::Protocol(_)
+            | HostError::Io(_)
+            | HostError::FrameTimeout
+            | HostError::RpcOutcomeUnknown { .. }
     ));
 }
 
@@ -3047,17 +3193,23 @@ fn partial_event_cannot_advance_emitted_ceiling() {
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let XResp::Sessions { records } = extended(&mut rpc, XReq::ListSessions) else {
-            panic!("list")
+        let XResp::CapturedOutput { text } = extended(
+            &mut rpc,
+            XReq::CaptureOutput {
+                session: stream.session.clone(),
+                max_bytes: 9,
+            },
+        ) else {
+            panic!("capture");
         };
-        // Seq 1 is Spawned, seq 2 is READY. The sentinel at seq 4 proves
-        // the newline ending the 60 KiB record at seq 3 has been consumed.
-        if records.iter().any(|r| r.stream == stream && r.latest >= 4) {
+        // Inventory publishes a replay position and would seal a short read.
+        // Once the raw tail contains the sentinel, seq 3 is large enough to fragment.
+        if text.ends_with("sentinel\n") {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "large record and sentinel not retained for {stream:?}: {records:?}"
+            "large record and sentinel not retained for {stream:?}: {text:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -3075,13 +3227,12 @@ fn partial_event_cannot_advance_emitted_ceiling() {
         matches!(
             &frame,
             fl_host_proto::ExtensionFrame::ReliablePart {
-                terminated: true,
                 seq: 3,
                 more: true,
                 ..
             }
         ),
-        "expected first nonfinal part of terminated seq 3; actual frame: {frame:?}"
+        "expected first nonfinal part of seq 3; actual frame: {frame:?}"
     );
     wait_at(&daemon.paths.subscriber, "reliable-after-part");
     assert_eq!(
@@ -3788,6 +3939,71 @@ fn legacy_lookup_replacement_cannot_select_reliable_writer() {
 
 #[cfg(unix)]
 #[test]
+fn closed_pipe_fences_input_without_revoking_process_cleanup() {
+    let daemon = Daemon::start(DaemonOpts { chunk: None });
+    let mut client = daemon.rpc().inner;
+    let owner = "closed-pipe-owner";
+    let name = "closed-pipe";
+    let mut child = spec(name, &["close-stdin-and-stall"]);
+    child.env.insert("FL_HOSTED_ID".into(), owner.into());
+    child.env_allow.insert("FL_HOSTED_ID".into());
+    let (stream, _) = client.spawn_reliable_session(child).expect("spawn");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let output = client.capture_output(sid(name), 64).expect("capture");
+        if output.contains("READY") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "child did not close stdin");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let grant = client.claim_controller(stream.clone()).expect("claim");
+    assert_eq!(
+        client
+            .write_raw(stream.clone(), grant.lease, b"input".to_vec())
+            .expect("write response"),
+        SendOutcome::NotWritten {
+            reason: SendBlock::Io
+        }
+    );
+    assert!(
+        !client
+            .check_writable_session_owner(stream.clone(), owner)
+            .expect("writable owner")
+    );
+    assert!(
+        client
+            .check_session_owner(stream.clone(), owner)
+            .expect("process owner")
+    );
+    assert!(
+        client.list_sessions().expect("list").iter().any(|record| {
+            record.stream == stream
+                && record.input == InputState::Fenced
+                && matches!(record.state, ChildState::Running(_))
+        }),
+        "the live session must report fenced input"
+    );
+    assert_eq!(
+        client
+            .write_raw(stream.clone(), grant.lease, b"again".to_vec())
+            .expect("second write response"),
+        SendOutcome::NotWritten {
+            reason: SendBlock::SessionFenced
+        }
+    );
+    drop(client);
+    let mut cleanup = daemon.rpc().inner;
+    let cleanup_grant = cleanup
+        .claim_controller(stream.clone())
+        .expect("cleanup claim");
+    cleanup
+        .kill_session(stream, cleanup_grant.lease)
+        .expect("process cleanup");
+}
+
+#[cfg(unix)]
+#[test]
 fn pty_reliable_session_supports_capture_output_and_write_raw() {
     let daemon = Daemon::start(DaemonOpts { chunk: None });
     let mut client = daemon.rpc().inner;
@@ -3922,6 +4138,7 @@ fn host_build_identity_is_opt_in() {
         | fl_host_proto::HOST_STATUS_FEATURE
         | fl_host_proto::SESSION_OWNER_FEATURE
         | fl_host_proto::WRITABLE_SESSION_OWNER_FEATURE
+        | fl_host_proto::EXACT_RAW_CAPTURE_FEATURE
         | fl_host_proto::PTY_RETENTION_FEATURE;
     #[cfg(unix)]
     let expected = expected
@@ -5204,7 +5421,7 @@ fn unattended_pty_retention_survives_more_than_sixty_four_epochs() {
                 assert!(records.iter().all(|r| r.acked == 0));
                 let tail = rpc
                     .inner
-                    .capture_output(stream.session.clone(), 65536)
+                    .capture_stream_output(stream.clone(), 65536)
                     .unwrap();
                 if n == 0 {
                     assert_eq!(tail.len(), 65536);

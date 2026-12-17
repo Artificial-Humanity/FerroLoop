@@ -18,7 +18,9 @@ import {
   transcriptPollIntervalMs,
 } from "../App";
 import { HubWsClient } from "../api/ws";
+import { parseVendorCatalogResponse } from "../api/vendors";
 import {
+  ALWAYS_SEND_NOW_STORAGE_KEY,
   ChatPane,
   coalesceTurnsWithToolOutputs,
   computeLastTurnKey,
@@ -29,8 +31,9 @@ import {
 } from "../components/ChatPane";
 import { ThinkingBlock } from "../components/ThinkingBlock";
 import { summarizeWireContent } from "../components/TurnCard";
-import type { PromptRequest, PromptResponse, SessionTranscriptResponse, TranscriptTurn } from "../types/api";
-import { TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
+import { promptReceiptMatchesTarget, type DiscoveredSessionSummary, type PromptRequest, type PromptResponse, type SessionTranscriptResponse, type TranscriptTurn } from "../types/api";
+import { TEST_PROJECTS, TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
+import { goldenCatalogJson, launchVendors } from "./fixtures/vendors";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -236,6 +239,36 @@ describe("estimateSessionContextUsage", () => {
   });
 });
 
+describe("queue authority", () => {
+  it("keeps a shared peer's queue visible without mutation controls, even when the label matches", () => {
+    const { rerender } = render(
+      <ChatPane
+        authority={{ tier: "owner", login: "owner" }}
+        agentName="queue-fixture"
+        adapter="claude"
+        sessionId="queue-authority-fixture"
+        queue={[{ id: "queue-auth", session_id: "queue-authority-fixture", by: "owner", prompt: "Visible queued work", created_at: "now" }]}
+        turns={[]}
+      />,
+    );
+    expect(screen.getByTestId("queued-edit-queue-auth")).toBeInTheDocument();
+    rerender(
+      <ChatPane
+        authority={{ tier: "peer", agent: "owner" }}
+        agentName="queue-fixture"
+        adapter="claude"
+        sessionId="queue-authority-fixture"
+        queue={[{ id: "queue-auth", session_id: "queue-authority-fixture", by: "owner", prompt: "Visible queued work", created_at: "now" }]}
+        turns={[]}
+      />,
+    );
+    expect(screen.getByText("Visible queued work")).toBeInTheDocument();
+    expect(screen.queryByTestId("queued-edit-queue-auth")).toBeNull();
+    expect(screen.queryByTestId("queued-send-now-queue-auth")).toBeNull();
+    expect(screen.queryByTestId("queued-cancel-queue-auth")).toBeNull();
+  });
+});
+
 describe("Compact Context button", () => {
   it("shows the meter and keeps compact disabled below 50%", () => {
     const { rerender } = render(
@@ -292,7 +325,7 @@ describe("Compact Context button", () => {
     const apiClient = new HubApiClient({
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
-    const onSendPrompt = vi.fn(async () => undefined);
+    const onSendPrompt = vi.fn(async () => ({ session_id: "sess-ferris-01", delivered: true }));
 
     render(
       <ChatPane
@@ -322,6 +355,36 @@ describe("Compact Context button", () => {
     });
     expect(checkpointCalls).toEqual(["/api/v1/state/checkpoint"]);
     expect(await screen.findByTestId("compact-feedback")).toHaveTextContent("Sent /compact");
+  });
+
+  it.each([
+    ["callback", "refused"], ["callback", "unconfirmed"], ["callback", undefined],
+    ["HTTP", "refused"], ["HTTP", "unconfirmed"], ["HTTP", undefined],
+  ] as const)("does not show compaction success for a %s receipt without acceptance (%s)", async (route, stage) => {
+    const receipt = {
+      session_id: "compact-receipt-fixture",
+      ...(stage ? { delivery_stage: stage, delivered: false } : {}),
+      ...(stage === "refused" ? { delivery_error: "Adapter refused compaction" } : {}),
+    };
+    const apiClient = new HubApiClient();
+    vi.spyOn(apiClient, "createStateCheckpoint").mockResolvedValue({} as never);
+    vi.spyOn(apiClient, "sendSessionPrompt").mockResolvedValue(receipt);
+    render(
+      <ChatPane
+        agentName="compact-fixture"
+        adapter="claude"
+        sessionId="compact-receipt-fixture"
+        contextUsage={{ used_tokens: 150_000, max_tokens: 200_000, source: "reported" }}
+        agentSettingsOpen
+        turns={[]}
+        apiClient={apiClient}
+        onSendPrompt={route === "callback" ? async () => receipt : undefined}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("compact-context-btn"));
+    await screen.findByText(stage === "refused" ? "Adapter refused compaction" : /Delivery unconfirmed/);
+    expect(screen.queryByText("Sent /compact")).toBeNull();
+    expect(screen.queryByTestId("turn-card-0")).toBeNull();
   });
 
   it("still dispatches /compact when the checkpoint call fails", async () => {
@@ -645,6 +708,14 @@ describe("optimistic prompt preservation", () => {
     expect(activeSessionStillCurrent(hexLetterUuid, resolved, hexLetterUuid)).toBe(false);
     expect(activeSessionStillCurrent(resolved, null, resolved)).toBe(false);
     expect(activeSessionStillCurrent(resolved, resolved, "other-target")).toBe(false);
+  });
+
+  it("allows a successful persona or synthetic target to resolve to a concrete session", () => {
+    const receipt = { session_id: "72e7cfb2-13cc-4e34-8b49-ee789472fdc6", delivered: true } as const;
+    expect(promptReceiptMatchesTarget("felix", null, receipt)).toBe(true);
+    expect(promptReceiptMatchesTarget("felix", "other-concrete-id", receipt)).toBe(true);
+    expect(promptReceiptMatchesTarget("claude-felix-2027881", "claude-felix-2027881", receipt)).toBe(true);
+    expect(promptReceiptMatchesTarget("other-concrete-id", "other-concrete-id", receipt)).toBe(false);
   });
 
   it("keeps an expired optimistic prompt while the session is busy, up to a hard cap", () => {
@@ -1506,7 +1577,8 @@ describe("Agent switch transcript isolation", () => {
       }
       if (url.includes("/prompt") && init?.method === "POST") {
         return json({
-          status: "delivered",
+          status: "sent",
+          delivered: true,
           queued: false,
           is_busy: true,
           effective_body: "Fast operator prompt",
@@ -1678,6 +1750,46 @@ describe("Agent switch transcript isolation", () => {
     unmount();
   });
 
+  it.each([false, true])("does not apply another session's prompt receipt in App (queued=%s)", async (queued) => {
+    const target = queued ? "app-queued-receipt-session" : "app-composer-receipt-session";
+    window.localStorage.setItem(ALWAYS_SEND_NOW_STORAGE_KEY, "true");
+    const item = { id: "app-receipt-row", session_id: target, prompt: "Original App queue", by: "owner", created_at: "now" };
+    const queue = queued ? [item] : [];
+    const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+    const apiClient = new HubApiClient({ fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.includes("/api/v1/auth/session")) return json({ authenticated: true, authority: { tier: "owner", login: "owner" } });
+      if (url.includes("/transcript")) return json({ session_id: target, turns: [turn({ index: 0, content: "App receipt fixture ready" })], queue });
+      if (url.includes("/queue")) return json({ session_id: target, queue, is_busy: false });
+      if (url.includes("/api/v1/sessions")) return json({ sessions: [
+        { id: target, source: "route", adapter: "codex", persona: "ferris", status: "active", updated_at: "t1" },
+      ] });
+      return json({});
+    } });
+    const receipt: PromptResponse = {
+      session_id: "other-app-session", delivered: true, delivery_stage: "transport_accepted",
+      effective_body: "App foreign receipt turn", is_busy: true,
+      queue: [{ ...item, id: "other-app-row", prompt: "App foreign receipt queue" }],
+    };
+    const submit = queued
+      ? vi.spyOn(apiClient, "sendQueuedPromptNow").mockResolvedValue(receipt)
+      : vi.spyOn(apiClient, "sendSessionPrompt").mockResolvedValue(receipt);
+    const wsStub = { setToken: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), onStatusChange: () => () => {}, subscribe: () => () => {} } as unknown as HubWsClient;
+    render(<App apiClient={apiClient} wsClient={wsStub} />);
+    await screen.findByText("App receipt fixture ready");
+    if (queued) {
+      fireEvent.click(await screen.findByTestId(`queued-send-now-${item.id}`));
+    } else {
+      fireEvent.change(screen.getByPlaceholderText(/Send a message/i), { target: { value: "App submitted text" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Send Message$/i }));
+    }
+    await waitFor(() => expect(screen.getAllByText(/Delivery unconfirmed/).length).toBeGreaterThan(0));
+    expect(submit).toHaveBeenCalledOnce();
+    expect(screen.queryByText("App foreign receipt turn")).toBeNull();
+    expect(screen.queryByText("App foreign receipt queue")).toBeNull();
+    window.localStorage.removeItem(ALWAYS_SEND_NOW_STORAGE_KEY);
+  });
+
   it("does not apply a late initial transcript after the implicit session changes", async () => {
     let sessionListener: ((frame: unknown) => void) | null = null;
     let current = "session-a";
@@ -1839,7 +1951,8 @@ describe("Agent switch transcript isolation", () => {
       }
       if (url.includes("/queue/q-1/send") && init?.method === "POST") {
         return json({
-          status: "delivered",
+          status: "sent",
+          delivered: true,
           prompt: "Force-sent queued prompt",
           effective_body: "Force-sent queued prompt",
           queue: [],
@@ -1943,6 +2056,7 @@ describe("Agent switch transcript isolation", () => {
           session_id: "sess-ferris",
           persona: "ferris",
           effective_body: "Auto-drained queue prompt via WS",
+          delivered: true,
         },
       });
     });
@@ -2201,10 +2315,10 @@ describe("App transcript observation ownership", () => {
   const observed = (content: string) => response({ session_id: "session-a", turns: content ? [turn({ index: 0, content })] : [], queue: [], is_busy: false });
   function harness(
     initialRead?: (target: string) => Promise<Response>,
-    { adapter = "claude", send, sessionDiscovered = true }:
-      { adapter?: string; send?: (request: PromptRequest) => Response; sessionDiscovered?: boolean } = {},
+    { adapter = "claude", send, sessionDiscovered = true, projects = [] }:
+      { adapter?: string; send?: (request: PromptRequest) => Response; sessionDiscovered?: boolean; projects?: typeof TEST_PROJECTS } = {},
   ) {
-    let sessions = sessionDiscovered
+    let sessions: DiscoveredSessionSummary[] = sessionDiscovered
       ? [{ id: "session-a", source: "route", adapter, persona: "ferris", status: "active", updated_at: "t1" }]
       : [];
     let rosterRoutes: typeof sessions = [];
@@ -2220,6 +2334,7 @@ describe("App transcript observation ownership", () => {
       }
       if (url.endsWith("/agents")) return response({ agents: TEST_WORKSPACE_AGENTS, routes: rosterRoutes });
       if (url.endsWith("/sessions")) return readSessions();
+      if (url.endsWith("/projects")) return response({ projects });
       return response({});
     });
     const api = new HubApiClient({ fetchImpl: fetchImpl as typeof fetch });
@@ -2227,6 +2342,123 @@ describe("App transcript observation ownership", () => {
     const view = render(<App apiClient={api} wsClient={ws} />);
     return { ...view, api, ws, fetchImpl, setRead: (next: typeof read) => { read = next; }, setSessionsRead: (next: typeof readSessions) => { readSessions = next; }, setSessions: (next: typeof sessions) => { sessions = next; }, setRosterRoutes: (next: typeof rosterRoutes) => { rosterRoutes = next; }, refresh: (data?: Record<string, unknown>) => act(() => listener?.({ type: "event", topic: "session", event: data ? "prompt_sent" : "updated", data: data ?? {} })) };
   }
+
+  it("holds prompt and queue receipts to the launched session when discovery lists only its sibling", async () => {
+    const launched = "codex:ferris";
+    const native = "new-native-thread";
+    const sibling = "older-same-persona-session";
+    const item = { id: "launched-queue", session_id: launched, prompt: "Prompt held in new launch", by: "owner", created_at: "now" };
+    const nativeItem = { ...item, id: "native-queue", session_id: native, prompt: "Native queue after discovery gap" };
+    let nativeOmitted = false;
+    const h = harness(async (url) => {
+      const session = url.includes(encodeURIComponent(launched)) ? launched : url.includes(native) ? native : sibling;
+      return response({
+        session_id: session, turns: [], is_busy: false,
+        queue: session === launched ? [item] : session === native && nativeOmitted ? [nativeItem] : [],
+        context_usage: { used_tokens: 150_000, max_tokens: 200_000 },
+      });
+    }, { sessionDiscovered: false, projects: TEST_PROJECTS });
+    const older = { id: sibling, source: "route", adapter: "codex", persona: "ferris", status: "active", updated_at: "t1",
+      hosted_launch: { session_id: launched, hydration_generation: "old-launch-generation" } };
+    h.setSessions([older]);
+    vi.spyOn(h.api, "getVendors").mockResolvedValue(launchVendors(["codex"]));
+    vi.spyOn(h.api, "getVendorCatalog").mockImplementation(async (vendor) => parseVendorCatalogResponse(goldenCatalogJson(vendor), vendor));
+    vi.spyOn(h.api, "spinUpSession").mockResolvedValue({
+      session_id: launched, persona: "ferris", project: "FerroLoop", role: "lead",
+      vendor: "codex", node_id: "local", hosted: true, status: "running", hydration_dispatched: true,
+      hydration_generation: "new-launch-generation",
+    });
+    const foreignReceipt: PromptResponse = {
+      session_id: sibling, delivery_stage: "app_server_accepted", delivered: true,
+      effective_body: "Foreign optimistic turn", is_busy: true,
+      queue: [{ ...item, id: "foreign-row", prompt: "Foreign queue entry" }],
+    };
+    const post = vi.spyOn(h.api, "sendSessionPrompt").mockResolvedValue(foreignReceipt);
+    const sendQueued = vi.spyOn(h.api, "sendQueuedPromptNow").mockResolvedValue(foreignReceipt);
+    const patchQueued = vi.spyOn(h.api, "updateQueuedPrompt").mockResolvedValue({
+      session_id: sibling, prompt_id: item.id, status: "updated", queued_prompt: item, queue: [],
+    });
+
+    fireEvent.click(await screen.findByTestId("spin-up-agent-btn"));
+    fireEvent.change(await screen.findByTestId("spin-up-persona-input"), { target: { value: "ferris" } });
+    fireEvent.change(screen.getByTestId("spin-up-project-select"), { target: { value: "ferroloop" } });
+    const launch = screen.getByTestId("spin-up-submit-btn");
+    await waitFor(() => expect(launch).toBeEnabled());
+    fireEvent.click(launch);
+    await waitFor(() => expect(screen.queryByTestId("spin-up-agent-modal")).toBeNull());
+    await screen.findByText(item.prompt);
+
+    const composer = screen.getByLabelText("Message", { exact: true });
+    fireEvent.change(composer, { target: { value: "Keep this unconfirmed draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    await screen.findByText(/Delivery unconfirmed/);
+    expect(post).toHaveBeenCalledExactlyOnceWith(launched, expect.objectContaining({ prompt: "Keep this unconfirmed draft" }));
+    expect(screen.queryByText("Keep this unconfirmed draft")).toBeNull();
+    expect(screen.queryByText("Foreign optimistic turn")).toBeNull();
+    expect(screen.queryByText("Foreign queue entry")).toBeNull();
+
+    fireEvent.click(screen.getByTestId(`queued-edit-${item.id}`));
+    fireEvent.change(screen.getByTestId(`queued-edit-input-${item.id}`), { target: { value: "Do not apply a sibling receipt" } });
+    fireEvent.click(screen.getByTestId(`queued-save-${item.id}`));
+    await waitFor(() => expect(patchQueued).toHaveBeenCalledExactlyOnceWith(launched, item.id, "Do not apply a sibling receipt"));
+    await waitFor(() => expect(screen.getByTestId(`queued-edit-input-${item.id}`)).toBeVisible());
+    fireEvent.click(screen.getByTestId(`queued-edit-cancel-${item.id}`));
+    fireEvent.click(screen.getByTestId(`queued-send-now-${item.id}`));
+    await waitFor(() => expect(sendQueued).toHaveBeenCalledExactlyOnceWith(launched, item.id));
+    await waitFor(() => expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled());
+    expect(screen.queryByText("Foreign optimistic turn")).toBeNull();
+    expect(screen.queryByText("Foreign queue entry")).toBeNull();
+
+    h.setSessions([older, { ...older, id: native,
+      hosted_launch: { session_id: launched, hydration_generation: "new-launch-generation" } }]);
+    h.refresh();
+    await waitFor(() => expect(screen.getByTestId("session-selector")).toHaveValue(native));
+    post.mockResolvedValueOnce({
+      session_id: native, delivery_stage: "app_server_accepted", delivered: true,
+      effective_body: "Confirmed by the launched native session",
+    });
+    fireEvent.change(screen.getByLabelText("Message", { exact: true }), { target: { value: "Send to the confirmed native session" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith(native, expect.objectContaining({ prompt: "Send to the confirmed native session" })));
+    expect(await screen.findByText(/Codex app server accepted the submission/)).toBeVisible();
+
+    nativeOmitted = true;
+    h.setSessions([older]);
+    h.refresh();
+    await screen.findByText(nativeItem.prompt);
+    expect(screen.getByTestId("session-selector")).toHaveValue(native);
+
+    post.mockResolvedValueOnce({ session_id: native, delivery_stage: "app_server_accepted", delivered: true });
+    fireEvent.change(screen.getByLabelText("Message", { exact: true }), { target: { value: "Send after discovery gap" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith(native, expect.objectContaining({ prompt: "Send after discovery gap" })));
+
+    const editedNativeItem = { ...nativeItem, prompt: "Edit native queue" };
+    patchQueued.mockResolvedValueOnce({
+      session_id: native, prompt_id: nativeItem.id, status: "updated", queued_prompt: editedNativeItem, queue: [editedNativeItem],
+    });
+    fireEvent.click(screen.getByTestId(`queued-edit-${nativeItem.id}`));
+    fireEvent.change(screen.getByTestId(`queued-edit-input-${nativeItem.id}`), { target: { value: "Edit native queue" } });
+    fireEvent.click(screen.getByTestId(`queued-save-${nativeItem.id}`));
+    await waitFor(() => expect(patchQueued).toHaveBeenLastCalledWith(native, nativeItem.id, "Edit native queue"));
+
+    sendQueued.mockResolvedValueOnce({ session_id: native, delivery_stage: "app_server_accepted", delivered: true });
+    fireEvent.click(screen.getByTestId(`queued-send-now-${nativeItem.id}`));
+    await waitFor(() => expect(sendQueued).toHaveBeenLastCalledWith(native, nativeItem.id));
+
+    const cancelQueued = vi.spyOn(h.api, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: native, prompt_id: nativeItem.id, status: "cancelled", queue: [],
+    });
+    fireEvent.click(screen.getByTestId(`queued-cancel-${nativeItem.id}`));
+    await waitFor(() => expect(cancelQueued).toHaveBeenCalledExactlyOnceWith(native, nativeItem.id));
+
+    post.mockResolvedValueOnce({ session_id: native, delivery_stage: "app_server_accepted", delivered: true });
+    fireEvent.click(screen.getByTestId("agent-settings-btn-ferris"));
+    const compact = await screen.findByTestId("compact-context-btn");
+    await waitFor(() => expect(compact).toBeEnabled());
+    fireEvent.click(compact);
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith(native, expect.objectContaining({ prompt: "/compact" })));
+  });
 
   it("keeps ordinary Send visible through uncertain completion and a Hub-observed queue drain", async () => {
     const sessionId = "session-a";
@@ -3436,10 +3668,14 @@ describe("App transcript observation ownership", () => {
   it.each(["session-a", "session-b"])("verifies the queue response from %s after an unresolved persona cancel", async (responseSession) => {
     const item = { id: "unresolved-cancel", session_id: "session-a", prompt: "Unresolved persona queue",
       by: "owner", created_at: "now" };
-    const h = harness(async () => response({ session_id: "ferris", resolved_session_id: "session-a",
-      turns: [turn({ index: 0, content: "Unresolved owner history" })], queue: [item], is_busy: true }),
-    { sessionDiscovered: false });
-    await screen.findByText(item.prompt);
+    // The selection read can show the queue while the startup transcript read is still pending.
+    let h!: ReturnType<typeof harness>;
+    await act(async () => {
+      h = harness(async () => response({ session_id: "ferris", resolved_session_id: "session-a",
+        turns: [turn({ index: 0, content: "Unresolved owner history" })], queue: [item], is_busy: true }),
+      { sessionDiscovered: false });
+    });
+    expect(screen.getByText(item.prompt)).toBeInTheDocument();
     vi.spyOn(h.api, "cancelQueuedPrompt")
       .mockResolvedValue({ session_id: "session-a", status: "cancelled", prompt_id: item.id, queue: [] });
     const replacement = { ...item, id: "new-row", session_id: responseSession, prompt: "Queue response row" };

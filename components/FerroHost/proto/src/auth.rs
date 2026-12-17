@@ -224,23 +224,68 @@ where
     write_frame_captured(writer, frame, deadline, None).await
 }
 
-pub async fn read_frame_idle<R>(reader: &mut R, frame_timeout: Duration) -> Result<Frame, HostError>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut first = [0u8; 1];
-    reader.read_exact(&mut first).await.map_err(io_closed)?;
-    let deadline = Instant::now() + frame_timeout;
-    let mut rest = [0u8; 3];
-    read_exact_deadline(reader, &mut rest, deadline, false).await?;
-    let mut len_buf = [0u8; 4];
-    len_buf[0] = first[0];
-    len_buf[1..].copy_from_slice(&rest);
-    let len = u32::from_be_bytes(len_buf);
-    let body_len = crate::checked_frame_len(len)?;
-    let mut body = vec![0u8; body_len];
-    read_exact_deadline(reader, &mut body, deadline, false).await?;
-    crate::frame::decode_body(body)
+/// The authenticated client owns this state across cancelled read futures.
+#[derive(Default)]
+pub(crate) struct IdleFrameReader {
+    header: [u8; 4],
+    header_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+    deadline: Option<Instant>,
+}
+
+impl IdleFrameReader {
+    pub(crate) async fn read(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        frame_timeout: Duration,
+    ) -> Result<Frame, HostError> {
+        if self.header_read == 0 {
+            read_progress(reader, &mut self.header[..1], &mut self.header_read).await?;
+            self.deadline = Some(Instant::now() + frame_timeout);
+        }
+        let deadline = self
+            .deadline
+            .expect("frame deadline starts at the first byte");
+        if self.body.is_empty() {
+            read_progress_before(reader, &mut self.header, &mut self.header_read, deadline).await?;
+            let len = crate::checked_frame_len(u32::from_be_bytes(self.header))?;
+            self.body = vec![0; len];
+        }
+        read_progress_before(reader, &mut self.body, &mut self.body_read, deadline).await?;
+        let body = std::mem::take(self).body;
+        crate::frame::decode_body(body)
+    }
+}
+
+async fn read_progress(
+    reader: &mut (impl AsyncRead + Unpin),
+    bytes: &mut [u8],
+    offset: &mut usize,
+) -> Result<(), HostError> {
+    while *offset < bytes.len() {
+        // A cancelled read consumes no bytes. Record completed reads before yielding.
+        let n = reader
+            .read(&mut bytes[*offset..])
+            .await
+            .map_err(io_closed)?;
+        if n == 0 {
+            return Err(io_closed(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        *offset += n;
+    }
+    Ok(())
+}
+
+async fn read_progress_before(
+    reader: &mut (impl AsyncRead + Unpin),
+    bytes: &mut [u8],
+    offset: &mut usize,
+    deadline: Instant,
+) -> Result<(), HostError> {
+    tokio::time::timeout(remaining(deadline)?, read_progress(reader, bytes, offset))
+        .await
+        .map_err(|_| HostError::FrameTimeout)?
 }
 
 async fn write_frame_captured<W>(

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::lifecycle;
+use crate::session_actions::ModelOverride;
 use crate::vendors_api::TestCatalogRegistry;
 use crate::{HttpRequest, HttpResponse, HubServerConfig, HubState, handle_http_request};
 
@@ -631,6 +632,942 @@ fn a_grok_window_is_validated_stored_sent_live_and_cleared_with_null() {
     );
     assert!(record(&state, "grok:ada").get("context_window").is_none());
     assert_eq!(tmux.pasted().len(), 2);
+}
+
+fn grok_sessions_with_colliding_names(tmp: &TempDir, zoe_model: &str) -> HubState {
+    write_grok_cache(tmp);
+    let state = hub(tmp);
+    for (persona, model) in [("ada", "grok-y"), ("zoe", zoe_model)] {
+        let spun = spin_up(
+            &state,
+            OWNER,
+            &spin_up_body(persona, "grok", Some(model), None),
+        );
+        assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    }
+    install_grok_route(tmp, "ada", "gk-ada");
+    install_grok_route(tmp, "zoe", "ada");
+    state
+}
+
+fn listed_model(state: &HubState, id: &str) -> Value {
+    let listed = send(state, "GET", "/api/v1/sessions", OWNER, None);
+    assert_eq!(listed.status, 200);
+    json_of(&listed)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap()["model"]
+        .clone()
+}
+
+fn remove_zoe_route(tmp: &TempDir) {
+    let path = tmp.path().join(".cache/agent-bus/routes.json");
+    let mut routes = fl_wire::identity::RouteTable::load(Some(&path));
+    routes.entries.remove("zoe").unwrap();
+    routes.save(Some(&path)).unwrap();
+}
+
+fn assert_large_window_refused(state: &HubState) {
+    let refused = set_window(
+        state,
+        OWNER,
+        "grok:zoe",
+        &json!({"context_window": 500_000}),
+    );
+    assert_eq!(refused.status, 400, "{}", json_of(&refused));
+    assert!(error_of(&refused).contains("grok-y"));
+    assert!(record(state, "grok:zoe").get("context_window").is_none());
+}
+
+#[test]
+fn record_only_model_write_survives_native_route_rediscovery() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    let choose = |model: &str| {
+        let response = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/grok:zoe/model",
+            OWNER,
+            Some(&json!({"model": model})),
+        );
+        assert_eq!(response.status, 200, "{}", error_of(&response));
+        assert_eq!(record(&state, "grok:zoe")["model"], model);
+    };
+    choose("grok-x");
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    remove_zoe_route(&tmp);
+    choose("grok-y");
+
+    install_grok_route(&tmp, "zoe", "ada");
+    assert_large_window_refused(&state);
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+}
+
+#[test]
+fn public_persona_model_decides_both_summary_and_window() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    state.set_session_model_override(
+        "zoe",
+        crate::session_actions::ModelOverride::new("grok-y".into(), None),
+    );
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+    assert_large_window_refused(&state);
+    assert_eq!(record(&state, "grok:zoe")["model"], "grok-x");
+    remove_zoe_route(&tmp);
+    assert_large_window_refused(&state);
+    assert_eq!(state.session_model_override("zoe").unwrap().model, "grok-y");
+}
+
+#[test]
+fn public_persona_model_survives_route_loss_after_hub_restart() {
+    let tmp = TempDir::new().unwrap();
+    drop(grok_sessions_with_colliding_names(&tmp, "grok-x"));
+    let state = hub(&tmp);
+    state.set_session_model_override(
+        "zoe",
+        crate::session_actions::ModelOverride::new("grok-y".into(), None),
+    );
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+    remove_zoe_route(&tmp);
+    assert_large_window_refused(&state);
+    assert_eq!(
+        state.session_model_override("grok:zoe").unwrap().model,
+        "grok-y"
+    );
+}
+
+#[test]
+fn public_persona_model_follows_grok_from_placeholder_to_native_id() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    install_grok_route(&tmp, "zoe", "");
+    state.set_session_model_override(
+        "zoe",
+        crate::session_actions::ModelOverride::new("grok-y".into(), None),
+    );
+    assert_eq!(listed_model(&state, "grok-zoe"), "grok-y");
+    install_grok_route(&tmp, "zoe", "ada");
+    assert_large_window_refused(&state);
+    assert_eq!(listed_model(&state, "ada"), "grok-y");
+    assert!(state.session_model_override("grok-zoe").is_none());
+}
+
+#[test]
+fn clearing_a_native_model_alias_removes_only_its_hosted_choice() {
+    for poll_first in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+        if poll_first {
+            assert_eq!(listed_model(&state, "ada"), "grok-x");
+            assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+            remove_zoe_route(&tmp);
+        }
+        state.clear_session_model_override("ada");
+        assert_eq!(
+            state.session_model_override("grok:ada").unwrap().model,
+            "grok-y"
+        );
+        assert!(state.session_model_override("grok:zoe").is_none());
+        state.clear_session_model_override("gk-ada");
+        assert!(state.session_model_override("grok:ada").is_none());
+        assert!(state.session_model_override("gk-ada").is_none());
+    }
+}
+
+#[test]
+fn model_cleanup_defers_an_unresolved_alias_while_the_store_is_busy() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    let store = state.open_store().unwrap();
+    state.clear_session_model_override("ada");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    assert_eq!(
+        state.session_model_override("grok:zoe").unwrap().model,
+        "grok-x"
+    );
+    drop(store);
+    assert!(state.session_model_override("grok:zoe").is_none());
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+}
+
+#[test]
+fn model_cleanup_defers_resolved_ids_only_through_the_clear_request() {
+    for republish in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+        let choose = |model: &str| {
+            state.set_session_model_override(
+                "ada",
+                crate::session_actions::ModelOverride::new(model.into(), None),
+            );
+        };
+        choose("grok-x");
+        assert_eq!(listed_model(&state, "ada"), "grok-x");
+        let store = state.open_store().unwrap();
+        state.clear_session_model_override("ada");
+        if republish {
+            choose("later");
+        }
+        drop(store);
+        if republish {
+            assert_eq!(listed_model(&state, "ada"), "later");
+        } else {
+            assert_ne!(listed_model(&state, "ada"), "grok-x");
+            assert!(state.session_model_override("grok:zoe").is_none());
+        }
+        assert_eq!(
+            state.session_model_override("grok:ada").unwrap().model,
+            "grok-y"
+        );
+    }
+}
+
+#[test]
+fn model_cleanup_clears_a_unique_remembered_persona_after_route_loss() {
+    for deferred in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        drop(grok_sessions_with_colliding_names(&tmp, "grok-y"));
+        let state = hub(&tmp);
+        state.set_session_model_override("ada", ModelOverride::new("grok-x".into(), None));
+        assert_eq!(listed_model(&state, "ada"), "grok-x");
+        remove_zoe_route(&tmp);
+        let store = deferred.then(|| state.open_store().unwrap());
+        state.clear_session_model_override("zoe");
+        if deferred {
+            assert!(state.session_model_override("ada").is_some());
+        }
+        drop(store);
+        assert!(state.session_model_override("ada").is_none());
+        assert!(state.session_model_override("grok:zoe").is_none());
+    }
+}
+
+#[test]
+fn model_cleanup_honors_a_clear_during_remodel_rollback() {
+    for (clear_key, replacement) in [
+        ("ada", None),
+        ("ada", Some("later")),
+        ("zoe", Some("grok-x")),
+        ("grok:zoe", None),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        drop(grok_sessions_with_colliding_names(&tmp, "grok-y"));
+        let state = hub(&tmp);
+        state.set_session_model_override("ada", ModelOverride::new("grok-x".into(), None));
+        assert_eq!(listed_model(&state, "ada"), "grok-x");
+        let writer = state.clone();
+        crate::api::BEFORE_REMODEL_MODEL_RESTORE.set(Some(Box::new(move || {
+            assert!(writer.session_model_override("ada").is_none());
+            writer.clear_session_model_override(clear_key);
+            if let Some(model) = replacement {
+                writer.set_session_model_override("ada", ModelOverride::new(model.into(), None));
+                // A poll can also finish before rollback returns the old choice.
+                writer.with_model_overrides(Vec::new());
+            }
+        })));
+        lifecycle::FAIL_SPIN_UP_VENDORS.set(vec!["claude".into()]);
+        let response = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/grok:zoe/remodel",
+            OWNER,
+            Some(&json!({"vendor":"claude", "model":"sonnet"})),
+        );
+        lifecycle::FAIL_SPIN_UP_VENDORS.take();
+        assert_eq!(response.status, 502, "{}", json_of(&response));
+        assert_eq!(json_of(&response)["outcome"], "restored");
+        for key in ["ada", "grok:zoe"] {
+            let model = state.session_model_override(key).map(|m| m.model);
+            assert_eq!(
+                model.as_deref(),
+                replacement,
+                "cleared {clear_key}, read {key}"
+            );
+        }
+        assert!(!state.model_overrides().has_pending_clears());
+    }
+}
+
+#[test]
+fn model_cleanup_remembers_exact_only_ownership_after_hub_restart() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (action, body) in [
+        ("decommission", json!({"mode": "teardown"})),
+        ("remodel", json!({"vendor": "claude", "model": "sonnet"})),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        drop(grok_sessions_with_colliding_names(&tmp, "grok-y"));
+        let state = hub(&tmp);
+        state.set_session_model_override(
+            "ada",
+            crate::session_actions::ModelOverride::new("grok-x".into(), None),
+        );
+        assert_eq!(listed_model(&state, "ada"), "grok-x");
+        remove_zoe_route(&tmp);
+        let response = send(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/grok:zoe/{action}"),
+            OWNER,
+            Some(&body),
+        );
+        assert_eq!(response.status, 200, "{}", json_of(&response));
+        assert!(state.session_model_override("ada").is_none(), "{action}");
+    }
+}
+
+#[test]
+fn model_cleanup_forgets_exact_only_ownership_on_rebind() {
+    let tmp = TempDir::new().unwrap();
+    drop(grok_sessions_with_colliding_names(&tmp, "grok-y"));
+    let state = hub(&tmp);
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    install_grok_route(&tmp, "ada", "ada");
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    // Force teardown to use remembered ownership, with no saved route
+    // left to warn it that the ID now belongs to another session.
+    std::fs::remove_file(tmp.path().join(".cache/agent-bus/routes.json")).unwrap();
+    assert!(state.session_model_override("grok:zoe").is_none());
+    let response = send(
+        &state,
+        "POST",
+        "/api/v1/sessions/grok:zoe/decommission",
+        OWNER,
+        Some(&json!({"mode": "teardown"})),
+    );
+    assert_eq!(response.status, 200, "{}", json_of(&response));
+    assert_eq!(state.session_model_override("ada").unwrap().model, "grok-x");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-x"
+    );
+}
+
+#[test]
+fn model_cleanup_takes_the_remembered_exact_choice_after_route_loss() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (action, body) in [
+        ("decommission", json!({"mode": "teardown"})),
+        ("remodel", json!({"vendor": "claude", "model": "sonnet"})),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+        state.set_session_model_override(
+            "ada",
+            crate::session_actions::ModelOverride::new("grok-x".into(), None),
+        );
+        assert_eq!(listed_model(&state, "ada"), "grok-x");
+        remove_zoe_route(&tmp);
+        let response = send(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/grok:zoe/{action}"),
+            OWNER,
+            Some(&body),
+        );
+        assert_eq!(response.status, 200, "{}", json_of(&response));
+        assert!(state.session_model_override("grok:zoe").is_none());
+        // With Zoe's exact ID gone, only Ada's persona matches this spelling.
+        assert_eq!(
+            state.session_model_override("ada").unwrap().model,
+            "grok-y",
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn hosted_cleanup_preserves_a_different_owners_exact_model_on_the_queue_alias() {
+    for (action, body) in [
+        ("decommission", json!({"mode": "teardown"})),
+        ("remodel", json!({"vendor": "claude", "model": "sonnet"})),
+    ] {
+        for poll_first in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+            state.set_session_model_override(
+                "ada",
+                crate::session_actions::ModelOverride::new("grok-x".into(), None),
+            );
+            if poll_first {
+                assert_eq!(listed_model(&state, "ada"), "grok-x");
+            }
+            let response = send(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/grok:ada/{action}"),
+                OWNER,
+                Some(&body),
+            );
+            assert_eq!(response.status, 200, "{}", json_of(&response));
+            assert!(state.session_model_override("grok:ada").is_none());
+            assert_eq!(listed_model(&state, "ada"), "grok-x", "{action}");
+            assert_eq!(
+                state.session_model_override("grok:zoe").unwrap().model,
+                "grok-x"
+            );
+        }
+    }
+}
+
+#[test]
+fn reassigned_native_model_does_not_follow_its_former_owner() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+    install_grok_route(&tmp, "zoe", "gk-ada");
+    state.set_session_model_override(
+        "gk-ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-x");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    state.clear_session_model_override("grok:ada");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-x");
+}
+
+fn duplicate_zoes_saved_route(tmp: &TempDir) {
+    // Normal upsert transfers the ID. Seed a legacy file where Ada sorts
+    // first, Eve is newest but unregistered, and Zoe is newest among residents.
+    install_grok_route(tmp, "eve", "gk-eve");
+    let path = tmp.path().join(".cache/agent-bus/routes.json");
+    let mut routes = fl_wire::identity::RouteTable::load(Some(&path));
+    routes.entries.get_mut("ada").unwrap().route = routes.entries["zoe"].route.clone();
+    routes.entries.get_mut("eve").unwrap().route = routes.entries["zoe"].route.clone();
+    routes.entries.get_mut("zoe").unwrap().updated_at = fl_core::at::At::from_unix_millis(2);
+    routes.entries.get_mut("eve").unwrap().updated_at = fl_core::at::At::from_unix_millis(3);
+    routes.save(Some(&path)).unwrap();
+}
+
+#[test]
+fn duplicate_saved_native_claims_clear_the_owner_selected_by_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    duplicate_zoes_saved_route(&tmp);
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    state.clear_session_model_override("ada");
+    assert!(state.session_model_override("grok:zoe").is_none());
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+}
+
+#[test]
+fn model_less_spin_up_clears_a_concurrent_webhook_persona_choice() {
+    use fl_wire::identity::{RouteTable, VendorRoute};
+
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let path = tmp.path().join(".cache/agent-bus/routes.json");
+    let mut routes = RouteTable::default();
+    routes.upsert(
+        "ada",
+        VendorRoute::Webhook {
+            socket_path: tmp.path().join("ada.sock"),
+        },
+        fl_core::at::At::from_unix_millis(1),
+    );
+    routes.save(Some(&path)).unwrap();
+    let writer = state.clone();
+    crate::api::BEFORE_SPIN_UP_MODEL_PUBLISH.set(Some(Box::new(move || {
+        std::thread::spawn(move || {
+            writer.set_session_model_override("ada", ModelOverride::new("old".into(), None));
+        })
+        .join()
+        .unwrap();
+    })));
+    let spun = spin_up(&state, OWNER, &spin_up_body("ada", "grok", None, None));
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert!(state.session_model_override("webhook-ada").is_none());
+    assert!(state.session_model_override("ada").is_none());
+}
+
+#[test]
+fn model_less_spin_up_supersedes_pending_persona_on_an_existing_route() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    install_grok_route(&tmp, "ada", "gk-ada");
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    let spun = spin_up(&state, OWNER, &spin_up_body("ada", "grok", None, None));
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert!(state.session_model_override("gk-ada").is_none());
+    assert_ne!(listed_model(&state, "gk-ada"), "grok-x");
+}
+
+#[test]
+fn spin_up_supersedes_a_pending_persona_model() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    install_grok_route(&tmp, "ada", "gk-ada");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+}
+
+fn install_passive_zoe_session(tmp: &TempDir) {
+    let sessions = tmp.path().join(".claude/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("4242.json"),
+        json!({"name":"zoe","sessionId":"ada","messagingSocketPath":tmp.path().join("zoe.sock")})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn spin_up_model_cleanup_preserves_a_concurrent_passive_native_choice() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    install_passive_zoe_session(&tmp);
+    let writer = state.clone();
+    crate::api::BEFORE_SPIN_UP_MODEL_PUBLISH.set(Some(Box::new(move || {
+        std::thread::spawn(move || {
+            writer.set_session_model_override(
+                "ada",
+                crate::session_actions::ModelOverride::new("sonnet".into(), None),
+            );
+        })
+        .join()
+        .unwrap();
+    })));
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert_eq!(listed_model(&state, "ada"), "sonnet");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+}
+
+#[test]
+fn spin_up_model_cleanup_preserves_a_pending_passive_native_id() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    install_passive_zoe_session(&tmp);
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("sonnet".into(), None),
+    );
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert_eq!(listed_model(&state, "ada"), "sonnet");
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+}
+
+fn projects_with_ada_and_zoe(tmp: &TempDir) -> HubState {
+    write_grok_cache(tmp);
+    let state = hub(tmp);
+    for (persona, project) in [("ada", "alpha"), ("zoe", "beta")] {
+        let created = send(
+            &state,
+            "POST",
+            "/api/v1/projects",
+            OWNER,
+            Some(&json!({"kind":"virtual", "name":project})),
+        );
+        assert_eq!(created.status, 201, "{}", json_of(&created));
+        let mut body = spin_up_body(persona, "grok", Some("grok-y"), None);
+        body["project"] = json!(project);
+        let spun = spin_up(&state, OWNER, &body);
+        assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    }
+    install_grok_route(tmp, "ada", "gk-ada");
+    state
+}
+
+fn delete_alpha(state: &HubState) -> HttpResponse {
+    send(
+        state,
+        "DELETE",
+        "/api/v1/projects/alpha",
+        OWNER,
+        Some(&json!({"decommission_agents":true})),
+    )
+}
+
+fn assert_zoe_survives_project_deletion(state: &HubState, zoe_model: &str) {
+    let deleted = delete_alpha(state);
+    assert_eq!(deleted.status, 200, "{}", json_of(&deleted));
+    assert_eq!(json_of(&deleted)["decommissioned_agents"], 1);
+    assert!(state.session_model_override("grok:ada").is_none());
+    assert_eq!(
+        state.session_model_override("ada").unwrap().model,
+        zoe_model
+    );
+    assert_zoe_listed(state, zoe_model);
+}
+
+fn assert_zoe_listed(state: &HubState, zoe_model: &str) {
+    let listed = send(state, "GET", "/api/v1/sessions", OWNER, None);
+    assert_eq!(listed.status, 200);
+    let body = json_of(&listed);
+    let sessions = body["sessions"].as_array().unwrap();
+    assert!(!sessions.iter().any(|s| s["id"] == "gk-ada"));
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["id"] == "ada" && s["persona"] == "zoe" && s["model"] == zoe_model),
+        "{body}"
+    );
+}
+
+#[test]
+fn project_model_cleanup_preserves_another_projects_native_id() {
+    for poll_first in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let state = projects_with_ada_and_zoe(&tmp);
+        install_grok_route(&tmp, "zoe", "ada");
+        state.set_session_model_override("ada", ModelOverride::new("grok-x".into(), None));
+        if poll_first {
+            assert_eq!(listed_model(&state, "ada"), "grok-x");
+        }
+        assert_zoe_survives_project_deletion(&state, "grok-x");
+        assert_eq!(
+            state.session_model_override("grok:zoe").unwrap().model,
+            "grok-x"
+        );
+    }
+}
+
+#[test]
+fn project_model_cleanup_preserves_a_passive_native_choice() {
+    let tmp = TempDir::new().unwrap();
+    let state = projects_with_ada_and_zoe(&tmp);
+    install_passive_zoe_session(&tmp);
+    state.set_session_model_override("ada", ModelOverride::new("sonnet".into(), None));
+    assert_zoe_survives_project_deletion(&state, "sonnet");
+}
+
+#[test]
+fn project_model_cleanup_preserves_a_passive_id_despite_a_stale_saved_route() {
+    let tmp = TempDir::new().unwrap();
+    let state = projects_with_ada_and_zoe(&tmp);
+    install_grok_route(&tmp, "zoe", "gk-old-zoe");
+    install_passive_zoe_session(&tmp);
+    // No list request has bound the public key before Ada's teardown.
+    state.set_session_model_override("ada", ModelOverride::new("sonnet".into(), None));
+    assert_zoe_survives_project_deletion(&state, "sonnet");
+}
+
+#[test]
+fn project_model_cleanup_refuses_a_losing_duplicate_before_any_teardown() {
+    let tmp = TempDir::new().unwrap();
+    let state = projects_with_ada_and_zoe(&tmp);
+    // An earlier member must survive even if the conflicting member is last.
+    let mut body = spin_up_body("aaron", "grok", Some("grok-y"), None);
+    body["project"] = json!("alpha");
+    let spun = spin_up(&state, OWNER, &body);
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    install_grok_route(&tmp, "zoe", "ada");
+    duplicate_zoes_saved_route(&tmp);
+    state.set_session_model_override("ada", ModelOverride::new("grok-x".into(), None));
+    let get = |path| {
+        let response = send(&state, "GET", path, OWNER, None);
+        assert_eq!(response.status, 200, "{}", json_of(&response));
+        json_of(&response)
+    };
+    let projects = get("/api/v1/projects");
+    let hosted = get("/api/v1/hosted-sessions");
+    let route_path = tmp.path().join(".cache/agent-bus/routes.json");
+    let routes = std::fs::read(&route_path).unwrap();
+    let deleted = delete_alpha(&state);
+    assert_eq!(deleted.status, 409, "{}", json_of(&deleted));
+    let error = error_of(&deleted);
+    assert!(error.contains("ada") && error.contains("zoe"), "{error}");
+    assert_eq!(get("/api/v1/projects"), projects);
+    assert_eq!(get("/api/v1/hosted-sessions"), hosted);
+    assert_eq!(std::fs::read(route_path).unwrap(), routes);
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    assert_zoe_listed(&state, "grok-x");
+
+    // Repair only Ada's claim. The duplicate between Zoe and Eve is unrelated.
+    install_grok_route(&tmp, "ada", "gk-ada");
+    let retry = delete_alpha(&state);
+    assert_eq!(retry.status, 200, "{}", json_of(&retry));
+    assert_eq!(json_of(&retry)["decommissioned_agents"], 2);
+    assert_zoe_listed(&state, "grok-x");
+}
+
+#[test]
+fn project_model_cleanup_refuses_a_scan_that_transfers_a_legacy_claim_after_preflight() {
+    use crate::discovery::{TEST_LEGACY_ROUTES, save_route_scan};
+    use fl_core::at::At;
+    use std::time::Instant;
+
+    let tmp = TempDir::new().unwrap();
+    let mut state = projects_with_ada_and_zoe(&tmp);
+    install_grok_route(&tmp, "ada", "ada");
+    let legacy = state.route_files().primary();
+    let original = std::fs::read(&legacy).unwrap();
+    state.wire_routes_path = Some(tmp.path().join("primary.json"));
+    std::fs::write(state.route_files().primary(), &original).unwrap();
+    TEST_LEGACY_ROUTES.set(Some(legacy.clone()));
+    let projects = || json_of(&send(&state, "GET", "/api/v1/projects", OWNER, None));
+    let before = projects();
+    let hosted = record(&state, "grok:ada");
+    let (queued, _) = state.enqueue_session_prompt(
+        "grok:ada",
+        Some("ada".into()),
+        "keep".into(),
+        "keep".into(),
+        "owner".into(),
+        vec![],
+    );
+
+    // Both files agree at preflight. The scan transfers only the primary
+    // registration while deletion still holds Ada's lifecycle fence.
+    let writer = state.clone();
+    lifecycle::TEST_BEFORE_EDIT_SAVED_ROUTES.set(Some(Box::new(move || {
+        std::thread::spawn(move || {
+            let files = writer.route_files();
+            let base = files.load();
+            let mut scan = base.clone();
+            scan.upsert(
+                "zoe",
+                base.entries["ada"].route.clone(),
+                At::from_unix_millis(2),
+            );
+            let saved = save_route_scan(files, &base, &scan, Instant::now());
+            assert!(saved.get("ada").is_none() && saved.get("zoe").is_some());
+            writer.set_session_model_override("ada", ModelOverride::new("grok-x".into(), None));
+        })
+        .join()
+        .unwrap();
+    })));
+    let deleted = delete_alpha(&state);
+    TEST_LEGACY_ROUTES.take();
+    assert_eq!(deleted.status, 409, "{}", json_of(&deleted));
+    let error = error_of(&deleted);
+    assert!(error.contains("ada") && error.contains("zoe"), "{error}");
+    assert_eq!(std::fs::read(legacy).unwrap(), original);
+    assert_eq!(projects(), before);
+    assert_eq!(record(&state, "grok:ada"), hosted);
+    assert_eq!(state.session_queue("grok:ada"), [queued]);
+    assert_eq!(
+        state.session_model_override("grok:ada").unwrap().model,
+        "grok-y"
+    );
+    assert_zoe_listed(&state, "grok-x");
+}
+
+#[test]
+fn project_model_cleanup_preserves_a_concurrent_native_choice_after_restart() {
+    for passive in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        drop(projects_with_ada_and_zoe(&tmp));
+        let state = hub(&tmp);
+        if passive {
+            install_passive_zoe_session(&tmp);
+        } else {
+            install_grok_route(&tmp, "zoe", "ada");
+        }
+        let writer = state.clone();
+        crate::project_delete::hooks::HOOKS.with_borrow_mut(|hooks| {
+            hooks.before_membership_effects = Some(Box::new(move |_| {
+                writer.set_session_model_override("ada", ModelOverride::new("later".into(), None));
+            }));
+        });
+        assert_zoe_survives_project_deletion(&state, "later");
+    }
+}
+
+#[test]
+fn spin_up_preserves_a_pending_exact_id_on_another_route() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    state.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("grok-x".into(), None),
+    );
+    // No intervening GET has bound the public key to Zoe's native ID.
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    assert_eq!(listed_model(&state, "ada"), "grok-x");
+    assert_eq!(listed_model(&state, "gk-ada"), "grok-y");
+}
+
+#[test]
+fn colliding_native_id_keeps_the_window_on_the_selected_personas_record() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let tmux = FakeTmux::install(tmp.path());
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+
+    let response = set_window(&state, OWNER, "ZOE", &json!({"context_window": 256_000}));
+    assert_eq!(response.status, 200, "{}", error_of(&response));
+    assert_eq!(json_of(&response)["session_id"], "ada");
+    assert_eq!(json_of(&response)["persisted"], true);
+    assert_eq!(tmux.pasted(), ["/context-window 256000"]);
+    assert_eq!(record(&state, "grok:zoe")["context_window"], 256_000);
+    assert!(record(&state, "grok:ada").get("context_window").is_none());
+
+    // Only Zoe's model offers this size. Her native ID also wins over Ada's persona.
+    let larger = set_window(&state, OWNER, "ada", &json!({"context_window": 500_000}));
+    assert_eq!(larger.status, 200, "{}", error_of(&larger));
+    assert_eq!(record(&state, "grok:zoe")["context_window"], 500_000);
+    assert!(record(&state, "grok:ada").get("context_window").is_none());
+}
+
+#[test]
+fn qualified_and_native_windows_use_the_same_latest_model() {
+    let _lock = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let tmux = FakeTmux::install(tmp.path());
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-x");
+    let choose = |target: &str, model: &str| {
+        let response = send(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{target}/model"),
+            OWNER,
+            Some(&json!({"model": model})),
+        );
+        assert_eq!(response.status, 200, "{}", error_of(&response));
+        assert_eq!(json_of(&response)["record_id"], "grok:zoe");
+        assert_eq!(record(&state, "grok:zoe")["model"], model);
+    };
+    let large = |target| set_window(&state, OWNER, target, &json!({"context_window": 500_000}));
+
+    // Zoe's native ID is Ada's persona. Neither alias may use Zoe's old spin-up model.
+    choose("ada", "grok-y");
+    for target in ["ada", "grok:zoe"] {
+        let refused = large(target);
+        assert_eq!(refused.status, 400, "{target}: {}", json_of(&refused));
+        assert!(error_of(&refused).contains("grok-y"));
+    }
+    assert!(tmux.pasted().is_empty());
+    assert!(record(&state, "grok:zoe").get("context_window").is_none());
+
+    // The saved choice still applies when discovery loses Zoe's route.
+    remove_zoe_route(&tmp);
+    let refused = large("grok:zoe");
+    assert_eq!(refused.status, 400);
+    assert!(error_of(&refused).contains("grok-y"));
+    install_grok_route(&tmp, "zoe", "ada");
+
+    // Resolving the current model does not add live delivery to a record-only request.
+    let stored = set_window(
+        &state,
+        OWNER,
+        "grok:zoe",
+        &json!({"context_window": 256_000}),
+    );
+    assert_eq!(stored.status, 200, "{}", error_of(&stored));
+    assert_eq!(json_of(&stored)["method"], "stored");
+    assert!(tmux.pasted().is_empty());
+
+    // A later choice through the qualified alias also reaches the native session.
+    choose("grok:zoe", "grok-x");
+    let accepted = large("ada");
+    assert_eq!(accepted.status, 200, "{}", error_of(&accepted));
+    assert_eq!(record(&state, "grok:zoe")["context_window"], 500_000);
+    assert!(record(&state, "grok:ada").get("context_window").is_none());
+
+    write_grok_session(&tmp, "ada", Some("grok-y"));
+    let refused = large("grok:zoe");
+    assert_eq!(refused.status, 400);
+    assert!(error_of(&refused).contains("grok-y"));
+}
+
+#[test]
+fn colliding_native_id_keeps_the_model_on_the_selected_summary() {
+    let tmp = TempDir::new().unwrap();
+    let state = grok_sessions_with_colliding_names(&tmp, "grok-y");
+    let response = send(
+        &state,
+        "POST",
+        "/api/v1/sessions/ZOE/model",
+        OWNER,
+        Some(&json!({"model": "grok-x", "thinking_level": "high"})),
+    );
+    assert_eq!(response.status, 200, "{}", error_of(&response));
+    assert_eq!(json_of(&response)["record_id"], "grok:zoe");
+    assert_eq!(record(&state, "grok:zoe")["model"], "grok-x");
+    assert_eq!(record(&state, "grok:ada")["model"], "grok-y");
+    assert_eq!(state.session_model_override("ada").unwrap().model, "grok-x");
+
+    let check_summaries = || {
+        let listed = send(&state, "GET", "/api/v1/sessions", OWNER, None);
+        assert_eq!(listed.status, 200);
+        let data = json_of(&listed);
+        let sessions = data["sessions"].as_array().unwrap();
+        let summary = |id: &str| sessions.iter().find(|s| s["id"] == id).unwrap();
+        assert_eq!(summary("ada")["model"], "grok-x");
+        assert_eq!(summary("ada")["thinking_level"], "high");
+        assert_eq!(summary("gk-ada")["model"], "grok-y");
+        assert!(summary("gk-ada")["thinking_level"].is_null());
+    };
+    check_summaries();
+    // Replacing Ada's persona override must leave Zoe's exact ID choice alone.
+    let spun = spin_up(
+        &state,
+        OWNER,
+        &spin_up_body("ada", "grok", Some("grok-y"), None),
+    );
+    assert_eq!(spun.status, 200, "{}", error_of(&spun));
+    check_summaries();
 }
 
 #[test]

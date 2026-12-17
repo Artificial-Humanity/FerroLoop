@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::str::FromStr;
 
+pub mod peer_sync;
+
 pub const MAX_SUBJECT_BYTES: usize = 512;
 pub const MAX_WIRE_BODY_BYTES: usize = 262_144;
 /// Maximum number of exact Inbox keys or scheduler heads in a queue guard read.
@@ -86,6 +88,15 @@ impl WireAddress {
 
     pub fn is_tree(&self) -> bool {
         matches!(self, Self::Tree { .. })
+    }
+
+    /// Group delivery using name-based routes. Tree addresses use explicit receipt keys.
+    pub fn is_group(&self) -> bool {
+        self.is_legacy_group()
+    }
+
+    pub fn is_legacy_group(&self) -> bool {
+        !self.is_direct() && !self.is_tree()
     }
 
     pub fn parse(raw: &str) -> Result<Self, StateError> {
@@ -342,10 +353,80 @@ pub struct DeliveryReceipt {
     pub acked_at: Option<At>,
 }
 
+/// Select exact, unambiguous live group offers from the current mailbox rows.
+/// Group routes normalize names, so two different Inbox keys with the same
+/// normalized name are ambiguous even if only one of them is still Pending.
+pub fn group_offer_receipts<'a>(
+    message: &WireMessage,
+    receipts: &[DeliveryReceipt],
+    offered: &'a [DeliveryReceipt],
+    at: &At,
+) -> Vec<&'a DeliveryReceipt> {
+    if !message.to.is_group() || message.deadline_at.as_ref().is_some_and(|end| end <= at) {
+        return Vec::new();
+    }
+
+    let mut ambiguous_names = BTreeSet::new();
+    let mut ambiguous_ids = BTreeSet::new();
+    for rows in [receipts, offered] {
+        let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for row in rows.iter().filter(|row| row.message_id == message.id) {
+            if let Ok(name) = validate_slug(row.recipient_name.trim())
+                && !names.insert(name.clone())
+            {
+                ambiguous_names.insert(name);
+            }
+            if !ids.insert(&row.recipient_id) {
+                ambiguous_ids.insert(&row.recipient_id);
+            }
+        }
+    }
+    let current: BTreeMap<_, _> = receipts
+        .iter()
+        .filter(|row| row.message_id == message.id)
+        .map(|row| (&row.recipient_id, row))
+        .collect();
+    offered
+        .iter()
+        .filter(|row| {
+            row.message_id == message.id
+                && row.is_unattempted()
+                && current.get(&row.recipient_id) == Some(row)
+                && !ambiguous_ids.contains(&row.recipient_id)
+                && validate_slug(row.recipient_name.trim())
+                    .is_ok_and(|name| !ambiguous_names.contains(&name))
+        })
+        .collect()
+}
+
+/// A v2 peer's current evidence for automatic delivery of a direct envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectDeliveryProof {
+    /// The sender still held a first-delivery admission for this exact receipt.
+    Unattempted(Box<DeliveryReceipt>),
+    /// The sender has no proof the message is safe to deliver automatically.
+    Ambiguous,
+}
+
 impl DeliveryReceipt {
     /// A receipt that can still be claimed before the first transport attempt.
     pub fn is_unattempted(&self) -> bool {
         self.status == DeliveryStatus::Pending && self.attempts == 0 && self.acked_at.is_none()
+    }
+
+    /// A different Inbox key for the same addressed persona and envelope.
+    pub fn competes_with_direct_proof(&self, proof: &Self) -> bool {
+        let name = proof.recipient_name.trim();
+        self.message_id == proof.message_id
+            && self.recipient_id != proof.recipient_id
+            && (self.recipient_name.trim().eq_ignore_ascii_case(name)
+                || self
+                    .recipient_id
+                    .as_str()
+                    .strip_prefix("urn:fl:agent:")
+                    .is_some_and(|fallback| fallback.eq_ignore_ascii_case(name)))
     }
 
     /// Fold a transport observation into this receipt without regressing status.
@@ -442,6 +523,27 @@ impl fmt::Display for WireImportRejectReason {
     }
 }
 
+/// Decide delivery ownership before a Hub envelope becomes visible to Wire.
+/// A group reserves only recipients with a local route in the admission snapshot.
+#[derive(Debug, Clone)]
+pub enum WireHubDelivery {
+    Inline,
+    Hosted,
+    Peer,
+    Group(BTreeSet<String>),
+}
+
+impl WireHubDelivery {
+    pub fn validate(&self, address: &WireAddress) -> Result<(), crate::store::StoreError> {
+        if address.is_direct() == matches!(self, Self::Group(_)) {
+            return Err(crate::store::StoreError::InvalidState(
+                "Wire delivery admission does not match the recipient address".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Durable proof of the recipient selected when direct mail was first accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -465,6 +567,139 @@ pub struct WireDeliveryAdmission {
     pub message_id: MessageId,
     pub queued_at: At,
     pub hosted: Option<HostedDeliveryAdmission>,
+    pub group: Option<WireGroupAdmission>,
+}
+
+/// Unambiguous owners observed by the daemon before a group send. Resolve
+/// names to exact Inbox keys in the same write that creates the receipts.
+pub struct WireGroupSelection {
+    pub queued_at: At,
+    pub local: BTreeSet<String>,
+    pub remote: BTreeMap<String, String>,
+}
+
+impl WireGroupSelection {
+    pub fn partition(
+        &self,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        original: Option<&WireGroupAdmission>,
+    ) -> WireGroupAdmission {
+        let mut group = WireGroupAdmission::pending(message, &[], WireGroupStage::Local);
+        group.queued_at = self.queued_at.clone();
+        for row in group_offer_receipts(message, receipts, receipts, &self.queued_at) {
+            let name = &row.recipient_name;
+            if original.is_some_and(|g| !g.matches(row))
+                || validate_slug(name.trim()).as_ref() != Ok(name)
+            {
+                continue;
+            }
+            match (self.local.contains(name), self.remote.get(name)) {
+                (true, None) if !original.is_some_and(|g| g.stage == WireGroupStage::Hub) => {
+                    group
+                        .recipients
+                        .insert(row.recipient_id.clone(), name.clone());
+                }
+                (false, Some(owner)) if !owner.is_empty() => {
+                    group
+                        .remote
+                        .insert(row.recipient_id.clone(), (name.clone(), owner.clone()));
+                }
+                _ => {}
+            }
+        }
+        group
+    }
+}
+
+/// Original group recipients that still have a first delivery available.
+/// A partition fixes one owner per original Inbox identity. A consumed local
+/// claim survives until prune so replaying an offer cannot create a new one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGroupAdmission {
+    pub queued_at: At,
+    pub recipients: BTreeMap<Iri, String>,
+    pub stage: WireGroupStage,
+    /// Exact recipient ID -> (persona, destination node) awaiting durable acceptance.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote: BTreeMap<Iri, (String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claimed: BTreeMap<Iri, String>,
+    /// Original Pending(0) evidence on a receiver. A proven zero-input
+    /// refusal can advance the Inbox timestamp without changing this proof.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub offered_at: BTreeMap<Iri, At>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireGroupStage {
+    /// Hub already reserved local transport. Only peer offers remain.
+    Hub,
+    /// A daemon send has yet to select local and peer recipients.
+    Daemon,
+    /// The one selection pass started. Recovery may publish history only.
+    Selecting,
+    /// Partitioned. Only the remaining local recipients can claim transport.
+    Local,
+}
+
+impl WireGroupAdmission {
+    pub fn pending(
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        stage: WireGroupStage,
+    ) -> Self {
+        Self {
+            queued_at: message.created_at.clone(),
+            recipients: receipts
+                .iter()
+                .filter(|r| r.is_unattempted() && r.message_id == message.id)
+                .map(|r| (r.recipient_id.clone(), r.recipient_name.clone()))
+                .collect(),
+            remote: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+            offered_at: BTreeMap::new(),
+            stage,
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.stage == WireGroupStage::Local && self.recipients.is_empty() && self.remote.is_empty()
+    }
+
+    pub fn matches(&self, receipt: &DeliveryReceipt) -> bool {
+        receipt.is_unattempted()
+            && self.recipients.get(&receipt.recipient_id) == Some(&receipt.recipient_name)
+    }
+}
+
+/// A single transaction either reserves the local subset before relay, or
+/// consumes one exact local recipient before transport.
+#[derive(Clone, Copy)]
+pub enum WireGroupChange<'a> {
+    /// Consume a deferred origin's right to consult live routes before taking its snapshot.
+    BeginSelection(&'a WireGroupAdmission),
+    Reserve {
+        expected: Option<&'a WireGroupAdmission>,
+        local: &'a WireGroupAdmission,
+    },
+    Claim(&'a DeliveryReceipt, Option<&'a WireDeliveryRuntime>),
+    /// The same worker proved zero submission. Check its consumed claim,
+    /// exact Inbox row and original runtime together without reopening it.
+    RecheckClaim(&'a DeliveryReceipt, &'a WireDeliveryRuntime),
+    /// A replay can acknowledge pending recipients already reserved or consumed.
+    Confirm {
+        pending: &'a BTreeMap<Iri, &'a DeliveryReceipt>,
+        require_original: bool,
+    },
+    /// The worker proved it sent no keys and committed this exact Pending(0) row.
+    RestoreZero(&'a DeliveryReceipt),
+    /// The destination has committed its entire subset, even if it already claimed it.
+    Accepted(&'a str),
+    /// Expire a stale snapshot without erasing claims or a newer partition.
+    Expire(&'a WireGroupAdmission),
 }
 
 /// The workspace runtime revision observed during a direct route check.
@@ -757,6 +992,8 @@ pub struct WireImportRejection {
     pub message_id: MessageId,
     /// `true` for a receipt, `false` for a message.
     pub is_receipt: bool,
+    /// Exact recipient key when a receipt was available at rejection time.
+    pub recipient_id: Option<Iri>,
     pub reason: WireImportRejectReason,
     pub detail: String,
 }
@@ -770,6 +1007,8 @@ pub struct WireImportReport {
     pub imported_messages: usize,
     /// New legacy messages, identified in the import transaction.
     pub new_legacy: BTreeSet<MessageId>,
+    /// The committed group envelope, even when another copy of its ID was rejected.
+    pub new_groups: BTreeMap<MessageId, WireMessage>,
     /// New direct messages durably admitted for hosted delivery in this import.
     pub hosted_delivery: BTreeSet<MessageId>,
     /// Receipts stored or advanced by this call.
@@ -779,6 +1018,10 @@ pub struct WireImportReport {
     pub tree: BTreeMap<MessageId, TreeWireImport>,
     /// Every appended tree receipt in journal order, including repeated changes to a key.
     pub tree_receipt_appends: Vec<DeliveryReceipt>,
+    /// Final committed values for changed legacy receipts, keyed by exact Inbox identity.
+    pub legacy_receipt_changes: BTreeMap<(MessageId, Iri), DeliveryReceipt>,
+    /// Group envelopes with committed changes, including receipt-only batches.
+    pub changed_groups: BTreeSet<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,6 +1111,22 @@ impl WireImportReport {
         self.rejected.push(WireImportRejection {
             message_id: message_id.clone(),
             is_receipt,
+            recipient_id: None,
+            reason,
+            detail: detail.into(),
+        });
+    }
+
+    fn reject_receipt(
+        &mut self,
+        receipt: &DeliveryReceipt,
+        reason: WireImportRejectReason,
+        detail: impl Into<String>,
+    ) {
+        self.rejected.push(WireImportRejection {
+            message_id: receipt.message_id.clone(),
+            is_receipt: true,
+            recipient_id: Some(receipt.recipient_id.clone()),
             reason,
             detail: detail.into(),
         });
@@ -878,6 +1137,7 @@ impl WireImportReport {
 enum ReceiptTarget {
     Missing,
     Legacy,
+    Group,
     Tree,
 }
 
@@ -922,8 +1182,19 @@ impl WireImportBatch {
             self.targets.insert(message.id.clone(), ReceiptTarget::Tree);
         } else {
             self.report.new_legacy.insert(message.id.clone());
-            self.targets
-                .insert(message.id.clone(), ReceiptTarget::Legacy);
+            if message.to.is_legacy_group() {
+                self.report
+                    .new_groups
+                    .insert(message.id.clone(), message.clone());
+            }
+            self.targets.insert(
+                message.id.clone(),
+                if message.to.is_group() {
+                    ReceiptTarget::Group
+                } else {
+                    ReceiptTarget::Legacy
+                },
+            );
         }
     }
 
@@ -947,14 +1218,14 @@ impl WireImportBatch {
                     );
                     ReceiptTarget::Tree
                 }
+                Some(message) if message.to.is_group() => ReceiptTarget::Group,
                 Some(_) => ReceiptTarget::Legacy,
                 None => ReceiptTarget::Missing,
             }),
         };
         if matches!(target, ReceiptTarget::Missing) {
-            self.report.reject(
-                id,
-                true,
+            self.report.reject_receipt(
+                receipt,
                 WireImportRejectReason::UnknownMessage,
                 "no such wire message",
             );
@@ -965,9 +1236,8 @@ impl WireImportBatch {
             .get(id)
             .is_some_and(|tree_copy| *tree_copy || matches!(target, ReceiptTarget::Tree))
         {
-            self.report.reject(
-                id,
-                true,
+            self.report.reject_receipt(
+                receipt,
                 WireImportRejectReason::ConflictingMessage,
                 "receipt accompanied by a rejected tree message copy",
             );
@@ -986,12 +1256,24 @@ impl WireImportBatch {
             && (prior.recipient_id != incoming.recipient_id
                 || prior.message_id != incoming.message_id)
         {
-            self.report.reject(
-                &incoming.message_id,
-                true,
+            self.report.reject_receipt(
+                incoming,
                 WireImportRejectReason::MismatchedReceipt,
                 "receipt does not match the exact stored Inbox identity",
             );
+            return None;
+        }
+        // A group offer must match the first pending snapshot exactly. A
+        // journal replay must not advance its timestamp or rewrite its name
+        // into apparent agreement. Attempts and status changes still merge.
+        if matches!(
+            self.targets.get(&incoming.message_id),
+            Some(ReceiptTarget::Group)
+        ) && incoming.is_unattempted()
+            && previous
+                .as_ref()
+                .is_some_and(DeliveryReceipt::is_unattempted)
+        {
             return None;
         }
         let merged = previous
@@ -1012,6 +1294,19 @@ impl WireImportBatch {
                     });
                 }
             }
+        } else {
+            if matches!(
+                self.targets.get(&incoming.message_id),
+                Some(ReceiptTarget::Group)
+            ) {
+                self.report
+                    .changed_groups
+                    .insert(incoming.message_id.clone());
+            }
+            self.report.legacy_receipt_changes.insert(
+                (incoming.message_id.clone(), incoming.recipient_id.clone()),
+                merged.clone(),
+            );
         }
         Some(merged)
     }

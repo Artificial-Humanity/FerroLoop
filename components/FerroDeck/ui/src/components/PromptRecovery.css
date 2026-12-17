@@ -1,0 +1,101 @@
+.fd-prompt-recovery-dialog {
+  box-sizing: border-box;
+  width: min(34rem, calc(100% - 2rem));
+  max-height: min(42rem, calc(100dvh - 2rem));
+  padding: clamp(0.875rem, 3vw, 1.25rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: calc(13px * var(--fd-font-scale, 1));
+  line-height: 1.5;
+}
+
+.fd-prompt-recovery-confirm {
+  width: min(29rem, calc(100% - 2rem));
+}
+
+.fd-prompt-recovery-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(0 0 0 / 58%);
+}
+
+.fd-prompt-recovery-dialog h1 {
+  margin: 0;
+  font-size: calc(18px * var(--fd-font-scale, 1));
+  line-height: 1.25;
+}
+
+.fd-prompt-recovery-dialog > p {
+  margin: 0.65rem 0;
+  color: var(--text-secondary);
+}
+
+.fd-prompt-recovery-header,
+.fd-prompt-recovery-actions,
+.fd-prompt-recovery-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+}
+
+.fd-prompt-recovery-header {
+  justify-content: space-between;
+}
+
+.fd-prompt-recovery-actions {
+  margin-block: 0.65rem;
+}
+
+.fd-prompt-recovery-dialog .fd-btn {
+  min-height: 30px;
+}
+
+.fd-prompt-recovery-dialog .fd-btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.fd-prompt-recovery-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fd-prompt-recovery-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.5rem;
+  padding-block: 0.6rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.fd-prompt-recovery-item-details p {
+  margin: 0 0 0.25rem;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.fd-prompt-recovery-item-details strong {
+  color: var(--text-primary);
+}
+
+.fd-prompt-recovery-item-details .fd-prompt-recovery-text {
+  margin: 0.35rem 0 0;
+  white-space: pre-wrap;
+}
+
+.fd-prompt-recovery-dialog .fd-prompt-recovery-error,
+.fd-prompt-recovery-dialog .fd-prompt-recovery-danger {
+  color: var(--diff-del-text);
+}
+
+.fd-prompt-recovery-dialog .fd-prompt-recovery-danger {
+  border-color: var(--diff-del-border);
+  background: var(--diff-del-bg);
+}

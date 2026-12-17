@@ -29,7 +29,7 @@ import {
 } from "../components/SpinUpAgentModal";
 import type { RulePreset } from "../types/api";
 import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
-import { chooseAdvanced, stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
+import { chooseAdvanced, launchVendors, stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
 import { parseVendorsResponse } from "../api/vendors";
 
 /** The compile input of a served rule set, as the dialogs build it. */
@@ -451,6 +451,7 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
 
   it("renders canonical policy controls in SpinUpAgentModal and AgentSettingsModal and live permission approval cards in ChatPane", async () => {
     stubGoldenRuleSets();
+    stubGoldenVendors().vendors.mockResolvedValue(launchVendors(["claude"]));
     render(<SpinUpAgentModal isOpen={true} onClose={() => {}} />);
     await waitForSpinUpCatalog();
     chooseAdvanced();

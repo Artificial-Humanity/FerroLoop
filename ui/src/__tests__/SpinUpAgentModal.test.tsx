@@ -2,7 +2,6 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { HubApiClient } from "../lib/api";
-import { formatModelOptionLabel, getVendorModelOptions } from "../components/ChatPane";
 import { parseVendorCatalogResponse } from "../api/vendors";
 import type { HubWsClient } from "../api/ws";
 import {
@@ -367,38 +366,7 @@ describe("SpinUpAgentModal", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  // The spin-up dialog reads its models from the Hub's catalog (#635); Agent Settings (P7) still
-  // offers FerroDeck's own model list, which these two tests keep checking.
-  const agentSettingsModelOptions = (vendor: string) =>
-    getVendorModelOptions(vendor).map((value) => ({
-      value,
-      label: formatModelOptionLabel(value),
-      text: formatModelOptionLabel(value),
-    }));
-
-  it("keeps the three real Muse 1.4.14 model IDs and labels in the Agent Settings model list", () => {
-    const options = agentSettingsModelOptions("muse");
-
-    expect(options).toEqual([
-      {
-        value: "muse-wonder-full-1.0",
-        label: "Muse Wonder Full (muse-wonder-full-1.0)",
-        text: "Muse Wonder Full (muse-wonder-full-1.0)",
-      },
-      {
-        value: "muse-wonder-1.0",
-        label: "Muse Wonder (muse-wonder-1.0)",
-        text: "Muse Wonder (muse-wonder-1.0)",
-      },
-      {
-        value: "muse-spark-1.3",
-        label: "Muse Spark (muse-spark-1.3)",
-        text: "Muse Spark (muse-spark-1.3)",
-      },
-    ]);
-  });
-
-  it("offers all 11 default SPIN_UP_ROLES, matching RECAST_ROLE_OPTIONS, and Codex 6.1 models at the top of Codex options", async () => {
+  it("offers all 11 default SPIN_UP_ROLES, matching RECAST_ROLE_OPTIONS", async () => {
     render(<SpinUpAgentModal isOpen onClose={() => {}} />);
 
     const roleSelect = screen.getByTestId("spin-up-role-select") as HTMLSelectElement;
@@ -440,20 +408,7 @@ describe("SpinUpAgentModal", () => {
       "strategist",
     );
 
-    const codexOptions = agentSettingsModelOptions("codex");
 
-    expect(codexOptions.slice(0, 2)).toEqual([
-      {
-        value: "gpt-6.1-terra",
-        label: "Codex Terra 6.1 (gpt-6.1-terra)",
-        text: "Codex Terra 6.1 (gpt-6.1-terra)",
-      },
-      {
-        value: "gpt-6.1-sol",
-        label: "Codex Sol 6.1 (gpt-6.1-sol)",
-        text: "Codex Sol 6.1 (gpt-6.1-sol)",
-      },
-    ]);
   });
 
   it.each([false, true])("clears transcript and avoids teardown refetches (stale response in flight: %s)", async (holdStaleResponse) => {
@@ -1092,6 +1047,7 @@ describe("SpinUpAgentModal", () => {
     expect(
       await screen.findByTestId("spin-up-agent-modal"),
     ).toBeInTheDocument();
+    await waitForSpinUpCatalog();
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
       target: { value: "felix" },
     });
@@ -1565,6 +1521,7 @@ describe("SpinUpAgentModal", () => {
     expect(
       await screen.findByTestId("spin-up-agent-modal"),
     ).toBeInTheDocument();
+    await waitForSpinUpCatalog();
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
       target: { value: "felix" },
     });
@@ -1593,6 +1550,7 @@ describe("SpinUpAgentModal", () => {
     // Spin up again with absent warnings -> banner clears
     appSpinUpWarnings = undefined;
     fireEvent.click(screen.getByTestId("spin-up-agent-btn"));
+    await waitForSpinUpCatalog();
     fireEvent.change(await screen.findByTestId("spin-up-persona-input"), {
       target: { value: "felix" },
     });

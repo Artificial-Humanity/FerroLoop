@@ -92,10 +92,28 @@ pub enum HostError {
     EndpointStateCollision,
     #[error("frame deadline exceeded")]
     FrameTimeout,
+    #[error(
+        "response for {request_id:?} is pending and the request may have been applied. Read the pending response before sending another request"
+    )]
+    ResponsePending { request_id: RequestId },
+    #[error(
+        "outcome unknown for {pending_count} pending host RPC request(s), starting with {first_request_id:?}. The connection is closed: {source}"
+    )]
+    RpcOutcomeUnknown {
+        first_request_id: RequestId,
+        pending_count: usize,
+        #[source]
+        source: Box<HostError>,
+    },
     #[error("PTY epoch evicted: {stream}")]
     PtyEpochEvicted { stream: crate::StreamId },
     #[error("stale epoch (possibly evicted; no recent eviction proof): {stream}")]
     StaleEpoch { stream: crate::StreamId },
+    #[error("capture refused for {stream}: {code}")]
+    CaptureRefused {
+        stream: crate::StreamId,
+        code: crate::ExtensionRefusal,
+    },
     #[error("host io: {0}")]
     Io(String),
 }

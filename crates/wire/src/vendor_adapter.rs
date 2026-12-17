@@ -462,6 +462,16 @@ pub struct ClaudeRegistrationBinding(crate::registration_evidence::RegistrationB
 pub use crate::registration_evidence::RegistrationError as ClaudeRegistrationError;
 
 impl ClaudeRegistrationBinding {
+    /// Compare source-backed registration evidence, ignoring discovery timestamp refreshes.
+    pub fn same_registration(&self, other: &Self) -> bool {
+        self.0.same_registration(&other.0)
+    }
+
+    /// Compare a peer's saved route with this binding without granting terminal access.
+    pub fn matches_entry(&self, entry: &crate::identity::RouteEntry) -> bool {
+        self.0.matches_entry(entry)
+    }
+
     pub fn validate_source(source: &Path) -> Result<(), ClaudeRegistrationError> {
         crate::registration_evidence::RegistrationBinding::validate_source(source)
     }
@@ -1206,6 +1216,7 @@ impl VendorCliAdapter for TerminalCliAdapter {
 #[derive(Debug)]
 pub struct HostVendorAdapterRegistry {
     adapters: BTreeMap<String, Arc<dyn VendorCliAdapter>>,
+    readiness_screens: BTreeMap<String, Arc<dyn Screen>>,
     terminal_prompt_routes: BTreeMap<String, Arc<dyn TerminalPromptRoute>>,
 }
 
@@ -1231,6 +1242,10 @@ impl Default for HostVendorAdapterRegistry {
             Arc::new(MuseTerminalPromptRoute),
         ];
         Self {
+            readiness_screens: map
+                .iter()
+                .map(|(id, adapter)| (id.clone(), adapter.clone() as Arc<dyn Screen>))
+                .collect(),
             adapters: map,
             terminal_prompt_routes: terminal_prompt_routes
                 .into_iter()
@@ -1264,6 +1279,9 @@ impl HostVendorAdapterRegistry {
         let mut registry = Self::default();
         for terminal in adapters {
             let key = terminal.vendor_id().trim().to_ascii_lowercase();
+            registry
+                .readiness_screens
+                .insert(key.clone(), terminal.clone());
             let adapter = TerminalCliAdapter {
                 terminal,
                 admit_implicit_path,
@@ -1271,6 +1289,20 @@ impl HostVendorAdapterRegistry {
             registry.adapters.insert(key, Arc::new(adapter));
         }
         registry
+    }
+
+    /// Select readiness independently of launch, startup prompts and session operations.
+    /// To inherit stock readiness for a replacement terminal, pass the stock Screen here.
+    /// A selected provider's unsupported observation is final.
+    pub fn with_readiness_screens(
+        mut self,
+        screens: impl IntoIterator<Item = Arc<dyn Screen>>,
+    ) -> Self {
+        for screen in screens {
+            let key = screen.vendor_id().trim().to_ascii_lowercase();
+            self.readiness_screens.insert(key, screen);
+        }
+        self
     }
 
     /// Add adapter-owned prompt plans alongside the existing CLI terminal composition.
@@ -1295,23 +1327,13 @@ impl HostVendorAdapterRegistry {
         vendor: &str,
         normalized_screen: &str,
     ) -> Option<ReadinessEvidence> {
-        // A composed terminal can inherit Screen's default. Keep the original
-        // classifiers for these exact built-in IDs in that case.
-        const STOCK_SCREENS: [&dyn Screen; 4] = [
-            &ClaudeTerminalAdapter,
-            &CodexTerminalAdapter,
-            &GrokTerminalAdapter,
-            &MuseTerminalAdapter,
-        ];
+        // A read before composition must not freeze the process-wide registry.
+        static STOCK: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
         registry
-            .and_then(|registry| registry.adapters.get(vendor))
-            .and_then(|adapter| adapter.readiness_evidence(normalized_screen))
-            .or_else(|| {
-                STOCK_SCREENS
-                    .into_iter()
-                    .find(|adapter| adapter.vendor_id() == vendor)?
-                    .readiness_evidence(normalized_screen)
-            })
+            .unwrap_or_else(|| STOCK.get_or_init(Self::default))
+            .readiness_screens
+            .get(vendor)?
+            .readiness_evidence(normalized_screen)
     }
 
     /// Use `registry` for global Wire and Hub CLI operations. Call before the first global

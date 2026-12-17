@@ -547,6 +547,7 @@ pub(super) async fn extended(
                 | fl_host_proto::HOST_STATUS_FEATURE
                 | fl_host_proto::SESSION_OWNER_FEATURE
                 | fl_host_proto::WRITABLE_SESSION_OWNER_FEATURE
+                | fl_host_proto::EXACT_RAW_CAPTURE_FEATURE
                 | fl_host_proto::PTY_RETENTION_FEATURE
                 | fl_host_proto::HOSTED_EXIT_EVIDENCE_FEATURE,
             #[cfg(not(unix))]
@@ -554,6 +555,7 @@ pub(super) async fn extended(
                 | fl_host_proto::HOST_STATUS_FEATURE
                 | fl_host_proto::SESSION_OWNER_FEATURE
                 | fl_host_proto::WRITABLE_SESSION_OWNER_FEATURE
+                | fl_host_proto::EXACT_RAW_CAPTURE_FEATURE
                 | fl_host_proto::PTY_RETENTION_FEATURE,
             limits: fl_host_proto::ExtensionLimits::default(),
         }),
@@ -603,7 +605,10 @@ pub(super) async fn extended(
             let mut records = Vec::with_capacity(fl_host_proto::DEFAULT_MAX_SESSIONS);
             for output in outputs.values() {
                 let session = output.session();
-                let (acked, latest) = session.reliable().map(|j| j.position()).unwrap_or((0, 0));
+                let (acked, latest) = session
+                    .reliable()
+                    .map(|journal| journal.publish_position())
+                    .unwrap_or((0, 0));
                 let state = session.state();
                 let input = match &state {
                     fl_host_proto::ChildState::Running(r)
@@ -839,6 +844,25 @@ pub(super) async fn extended(
                 cols,
                 rows,
                 projection_revision: revision,
+            })
+        }
+        XReq::CaptureStreamOutput { stream, max_bytes } => {
+            if !host.authority.connection_live(conn) {
+                return Err(Refusal::WrongConnection);
+            }
+            if &stream.host != host.authority.instance() {
+                return Err(Refusal::WrongInstance);
+            }
+            // The inventory's output map includes legacy pipes and completed epochs.
+            let output = host
+                .outputs
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&(stream.session.as_str().to_owned(), stream.epoch.0))
+                .cloned()
+                .ok_or(Refusal::StaleEpoch)?;
+            Ok(XResp::CapturedOutput {
+                text: output.session().stdout_tail(max_bytes as usize),
             })
         }
         XReq::CaptureOutput { session, max_bytes } => {
@@ -1359,8 +1383,17 @@ fn admit_extension(
             2 * fl_host_proto::MAX_FRAME_PAYLOAD + 5 + 4096
         }
         XReq::ListSessions => list_response_storage_bound().ok_or(Refusal::ResourceLimit)?,
-        XReq::CaptureOutput { max_bytes, .. } => {
-            (*max_bytes as usize).min(fl_host_proto::MAX_RAW_INPUT) + 4096
+        XReq::CaptureOutput { max_bytes, .. } | XReq::CaptureStreamOutput { max_bytes, .. } => {
+            let raw_bytes = (*max_bytes as usize).min(fl_host_proto::MAX_RAW_INPUT);
+            let decoded_storage = raw_bytes * char::REPLACEMENT_CHARACTER.len_utf8();
+            let payload = fl_host_proto::captured_output_payload_bound(
+                decoded_storage.min(fl_host_proto::MAX_RAW_INPUT),
+            );
+            decoded_storage
+                + 2 * payload
+                + 5
+                + std::mem::size_of::<fl_host_proto::Frame>()
+                + std::mem::size_of::<Vec<u8>>()
         }
         _ => 4096,
     };
@@ -1388,7 +1421,26 @@ fn admit_extension(
 
 // Own the reply and its reservation until the socket write completes or is cancelled.
 async fn write_extended_reply(conn: &mut HostConn, reply: ExtendedReply) -> Result<(), HostError> {
-    let result = conn.respond(&reply.response).await;
+    let result = match (conn.respond(&reply.response).await, &reply.response) {
+        (
+            Err(HostError::FrameLength),
+            HostResponse::Extended {
+                id,
+                response: XResp::CapturedOutput { .. },
+            },
+        ) => {
+            // The bounded serializer found the oversized envelope before any
+            // socket write. Return a refusal for this request on the same RPC.
+            conn.respond(&HostResponse::Extended {
+                id: *id,
+                response: XResp::Refused {
+                    code: Refusal::ResourceLimit,
+                },
+            })
+            .await
+        }
+        (result, _) => result,
+    };
     drop(reply);
     result
 }
@@ -1803,6 +1855,31 @@ mod list_response_tests {
         );
         assert_eq!(count.load(Ordering::SeqCst), 0);
         assert_eq!(budget.used(ChargeKind::Metadata), METADATA - 70_000);
+    }
+
+    #[test]
+    fn raw_capture_refuses_before_uncovered_allocation_near_metadata_limit() {
+        let (_dir, host, stream) = rendered_fixture();
+        let budget = &host.inner.reliable_budget;
+        let available = 128 * 1024;
+        let used = budget.used(ChargeKind::Metadata);
+        let _filler = reserve(budget, ChargeKind::Metadata, METADATA - used - available).unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_bytes = fl_host_proto::MAX_RAW_INPUT as u32;
+        for request in [
+            XReq::CaptureOutput {
+                session: stream.session.clone(),
+                max_bytes,
+            },
+            XReq::CaptureStreamOutput { stream, max_bytes },
+        ] {
+            assert!(matches!(
+                admit_extension(&host.inner, &count, &request),
+                Err(Refusal::ResourceLimit)
+            ));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.used(ChargeKind::Metadata), METADATA - available);
     }
 
     // Catches undercharging after real serialization, early permit retirement, and cancellation leaks.
