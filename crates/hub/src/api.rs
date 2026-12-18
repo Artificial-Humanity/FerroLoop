@@ -603,6 +603,9 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
         ("GET", "/api/v1/settings") => handle_get_settings(state),
         ("GET", "/api/v1/version") => crate::version_api::handle_get(state),
         ("GET", "/api/v1/doctor") => crate::doctor_api::handle_get(state, &authority),
+        ("GET", "/api/v1/doctor/prompt-queue") => {
+            crate::doctor_api::handle_prompt_queue(state, &authority)
+        }
         ("PUT", "/api/v1/settings") => handle_put_settings(state, &authority, req),
         ("POST", "/api/v1/settings/artifacts-dir") => {
             crate::artifact_dirs::handle_post_system_dir(state, &authority, req)
@@ -7643,7 +7646,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         state.mark_codex_dispatch_unconfirmed(&canonical_id);
                     }
                     Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                        state.mark_session_in_flight_from_observation(&canonical_id, None);
+                        state.mark_claude_delivery_unconfirmed(&canonical_id);
                     }
                     _ => {
                         let after = transcript_observation_from_sessions(
@@ -7901,7 +7904,7 @@ fn handle_post_queued_prompt_send_now(
                 state.mark_codex_dispatch_unconfirmed(&canonical_id);
             }
             Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                state.mark_session_in_flight_from_observation(&canonical_id, None);
+                state.mark_claude_delivery_unconfirmed(&canonical_id);
             }
             _ => state.mark_session_in_flight_released(&canonical_id),
         }
@@ -8706,7 +8709,7 @@ fn handle_post_session_prompt(
         }
         Err(OperatorPromptError::ClaudeUnconfirmed) => {
             // A post-dispatch transcript cannot establish completion of an uncertain write.
-            state.mark_session_in_flight_from_observation(&canonical_session_id, None);
+            state.mark_claude_delivery_unconfirmed(&canonical_session_id);
         }
         _ if !codex_tracked => {
             let after = transcript_observation_from_sessions(
@@ -16864,6 +16867,13 @@ mod claude_registration_binding_tests {
         let path = receipt["attachments"][0]["path"].as_str().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"hello");
         assert!(state.session_queue(&native).is_empty());
+        let evidence = crate::doctor_api::handle_prompt_queue(&state, &owner)
+            .json_value()
+            .unwrap();
+        let dispatches = evidence["unconfirmed_dispatches"].as_array().unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0]["session_id"], native);
+        assert!(dispatches[0]["age_ms"].is_u64());
 
         let later = owner_post(&state, "later").json_value().unwrap();
         assert_eq!(later["queued"], true);
@@ -16925,6 +16935,12 @@ mod claude_registration_binding_tests {
                 b"hello"
             );
             assert!(state.session_in_flight_unconfirmed(&native));
+            let evidence = crate::doctor_api::handle_prompt_queue(&state, &owner)
+                .json_value()
+                .unwrap();
+            assert_eq!(evidence["queue"][0]["id"], id);
+            assert!(evidence["queue"][0]["unconfirmed_age_ms"].is_u64());
+            assert_eq!(evidence["unconfirmed_dispatches"], json!([]));
             assert_eq!(
                 handle_post_queued_prompt_send_now(&state, &owner, &native, id).status,
                 409

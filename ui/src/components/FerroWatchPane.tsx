@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HubApiError, type HubApiClient } from "../api/client";
+import { PromptQueueObservatory } from "./PromptQueueObservatory";
 import { FerroWatchUsage } from "./FerroWatchUsage";
 import { formatCurrencyFromMicros, useActiveCurrency } from "../lib/currency";
 import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
@@ -283,6 +284,7 @@ function pushModelOnce(models: string[], model: string): void {
 }
 
 export interface FerroWatchPaneProps {
+  observatoryVisible?: boolean;
   authority?: HubAuthority | null;
   agents?: AgentRecord[];
   sessions?: DiscoveredSessionSummary[];
@@ -626,6 +628,7 @@ interface AggregatedVendorQuota {
 }
 
 export const FerroWatchPane: React.FC<FerroWatchPaneProps> = ({
+  observatoryVisible = true,
   authority = null,
   agents = [],
   sessions = [],
@@ -1763,6 +1766,10 @@ export const FerroWatchPane: React.FC<FerroWatchPaneProps> = ({
           >
             {error}
           </div>
+        )}
+
+        {isOwner && apiClient && showAlerts && observatoryVisible && (
+          <PromptQueueObservatory key={apiClient.getPrincipalKey?.()} apiClient={apiClient} />
         )}
 
         {/* 1. Live Alerts Banner / List */}

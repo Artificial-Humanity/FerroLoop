@@ -15,17 +15,23 @@
 //! worker thread that already runs blocking handlers; the path hashing is capped at
 //! [`PATH_BUDGET`].
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fl_core::VendorDoctorContext;
 use fl_core::doctor::{StoreFact, StoreFacts};
 use fl_core::install::resolve_layout;
 use fl_install::{Observe, UiDir, observe};
+use fl_wire::CodexThreadUnavailable;
+use fl_wire::dispatch_diagnostics::{
+    RegistrationConflictReason, RegistrationDiagnosticOutcome, RouteAdapter,
+};
+use fl_wire::identity::refusal_observation::{self, NativeClaimRefusal};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::auth::HubAuthority;
-use crate::{HttpResponse, HubState};
+use crate::{HttpResponse, HubState, QueuedDeliveryState};
 
 /// The most time the receipt's paths may take to hash.
 const PATH_BUDGET: Duration = Duration::from_secs(5);
@@ -101,6 +107,135 @@ pub(crate) fn handle_get(state: &HubState, authority: &HubAuthority) -> HttpResp
         Ok(v) => HttpResponse::json(200, v),
         Err(e) => HttpResponse::json(500, json!({ "error": format!("doctor failed: {e}") })),
     }
+}
+
+#[derive(Serialize)]
+struct QueueObservation<'a> {
+    id: &'a str,
+    session_id: &'a str,
+    state: QueuedDeliveryState,
+    codex_thread_unavailable: Option<CodexThreadUnavailable>,
+    unconfirmed_age_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct UnconfirmedDispatch<'a> {
+    session_id: &'a str,
+    id: uuid::Uuid,
+    age_ms: Option<u64>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct RegistrationRefusal {
+    challenger: String,
+    adapter: RouteAdapter,
+    reason: RegistrationConflictReason,
+    last_seen_at: fl_core::At,
+}
+
+#[derive(Serialize)]
+struct RecordedRefusals {
+    native_claim_refusals: Option<Vec<NativeClaimRefusal>>,
+    legacy_registration_refusals: Vec<RegistrationRefusal>,
+}
+
+fn observe_recorded_refusals(primary: &Path, fallback: Option<&Path>) -> RecordedRefusals {
+    let primary_snapshot = refusal_observation::read_snapshot(primary).ok().flatten();
+    let fallback_snapshot =
+        fallback.and_then(|path| refusal_observation::read_snapshot(path).ok().flatten());
+    let mut legacy = Vec::new();
+    for (table, _) in primary_snapshot.iter().chain(fallback_snapshot.iter()) {
+        for diagnostic in &table.registration_diagnostics {
+            if diagnostic.outcome != RegistrationDiagnosticOutcome::Refused
+                || diagnostic.reason == RegistrationConflictReason::Unsupported
+            {
+                continue;
+            }
+            let refusal = RegistrationRefusal {
+                challenger: diagnostic.persona.clone(),
+                adapter: diagnostic.challenger_adapter,
+                reason: diagnostic.reason,
+                last_seen_at: diagnostic
+                    .last_seen_at
+                    .as_ref()
+                    .unwrap_or(&diagnostic.at)
+                    .clone(),
+            };
+            if !legacy.contains(&refusal) {
+                legacy.push(refusal);
+            }
+        }
+    }
+
+    let mut typed = Vec::new();
+    for (_, refusals) in primary_snapshot.into_iter().chain(fallback_snapshot) {
+        for refusal in refusals {
+            if !typed.contains(&refusal) {
+                typed.push(refusal);
+            }
+        }
+    }
+    RecordedRefusals {
+        native_claim_refusals: (!typed.is_empty()).then_some(typed),
+        legacy_registration_refusals: legacy,
+    }
+}
+
+/// Snapshot queue evidence without discovery, transcript reads, or native status RPCs.
+/// Missing or unreadable route evidence and unavailable ages stay null.
+pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) -> HttpResponse {
+    if !authority.is_owner() {
+        return HttpResponse::json(403, json!({ "error": "owner authority required" }));
+    }
+
+    let files = state.route_files();
+    let primary = files.primary();
+    let fallback = files.durable_fallback(&primary);
+    let RecordedRefusals {
+        native_claim_refusals,
+        legacy_registration_refusals,
+    } = observe_recorded_refusals(&primary, fallback.as_deref());
+    let Ok(guard) = state.prompt_queues.lock() else {
+        return HttpResponse::json(503, json!({ "error": "prompt queue evidence unavailable" }));
+    };
+    let now = Instant::now();
+    let age_ms = |since| u64::try_from(now.checked_duration_since(since)?.as_millis()).ok();
+    let queue: Vec<_> = guard
+        .queues
+        .values()
+        .flatten()
+        .map(|item| QueueObservation {
+            id: &item.id,
+            session_id: &item.session_id,
+            state: item.delivery_state,
+            codex_thread_unavailable: item.codex_thread_unavailable,
+            unconfirmed_age_ms: item
+                .unconfirmed_since
+                .filter(|_| item.delivery_state == QueuedDeliveryState::Unconfirmed)
+                .and_then(age_ms),
+        })
+        .collect();
+    let unconfirmed_dispatches: Vec<_> = guard
+        .in_flight
+        .iter()
+        .filter(|(_, flight)| {
+            flight.has_unconfirmed_delivery() && flight.unwind_queue_keys.is_none()
+        })
+        .map(|(session_id, flight)| UnconfirmedDispatch {
+            session_id,
+            id: flight.observation_id,
+            age_ms: age_ms(flight.started_at),
+        })
+        .collect();
+    let snapshot = json!({
+        "queue_epoch": state.queue_epoch,
+        "queue": queue,
+        "unconfirmed_dispatches": unconfirmed_dispatches,
+        "native_claim_refusals": native_claim_refusals,
+        "legacy_registration_refusals": legacy_registration_refusals,
+    });
+    drop(guard);
+    HttpResponse::json(200, snapshot).with_header("Cache-Control", "no-store")
 }
 
 #[cfg(test)]

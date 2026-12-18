@@ -176,6 +176,8 @@ pub struct QueuedOperatorPrompt {
     pub admission_wait_reason: Option<PromptAdmissionWaitReason>,
     #[serde(default)]
     pub delivery_state: QueuedDeliveryState,
+    #[serde(skip)]
+    unconfirmed_since: Option<Instant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +230,11 @@ struct InFlightPrompt {
     /// Queue aliases associated with this specific unwound dispatch, if any.
     unwind_queue_keys: Option<(String, String)>,
     dispatched_at_ms: i64,
+    /// Diagnostic identity and age stay stable if transcript evidence rebaselines the flight.
+    observation_id: uuid::Uuid,
+    started_at: Instant,
+    /// Records a Claude delivery or an interrupted dispatch for Doctor.
+    delivery_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,7 +479,7 @@ impl Drop for SessionDispatchGuard<'_> {
                             item.id == *prompt_id
                                 && item.delivery_state == QueuedDeliveryState::Sending
                         }) {
-                            item.delivery_state = QueuedDeliveryState::Unconfirmed;
+                            item.mark_unconfirmed();
                             has_queue_evidence = true;
                             item.delivery_error = Some("Delivery is unconfirmed after dispatch was interrupted; inspect the session before taking action".into());
                         }
@@ -491,6 +498,9 @@ impl Drop for SessionDispatchGuard<'_> {
                     unwind_queue_keys: has_queue_evidence
                         .then(|| (self.canonical.clone(), self.raw.clone())),
                     dispatched_at_ms: stamp::now().unix_millis() as i64,
+                    observation_id: uuid::Uuid::now_v7(),
+                    started_at: Instant::now(),
+                    delivery_unconfirmed: true,
                 },
             );
         }
@@ -544,7 +554,18 @@ pub(crate) enum DirectQueueRefusal {
     PromptTooLarge,
 }
 
+impl InFlightPrompt {
+    fn has_unconfirmed_delivery(&self) -> bool {
+        self.delivery_unconfirmed || self.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+    }
+}
+
 impl QueuedOperatorPrompt {
+    fn mark_unconfirmed(&mut self) {
+        self.delivery_state = QueuedDeliveryState::Unconfirmed;
+        self.unconfirmed_since = Some(Instant::now());
+    }
+
     fn hold(&mut self, reason: String) {
         self.delivery_state = QueuedDeliveryState::Pending;
         self.hold_reason = Some(composer_hold_reason(&reason).into());
@@ -751,6 +772,7 @@ impl PromptQueueState {
             created_at: now.to_string(),
             admission_wait_reason: None,
             delivery_state: QueuedDeliveryState::Pending,
+            unconfirmed_since: None,
             delivery_error: None,
             hold_reason: None,
             refusal_reason: None,
@@ -1783,7 +1805,7 @@ impl HubState {
                     queue[pos].hold(error);
                 }
                 QueuedPromptCompletion::Unconfirmed(error) => {
-                    queue[pos].delivery_state = QueuedDeliveryState::Unconfirmed;
+                    queue[pos].mark_unconfirmed();
                     queue[pos].delivery_error = Some(error);
                     queue[pos].hold_reason = None;
                 }
@@ -2498,6 +2520,16 @@ impl HubState {
             session_key,
             observation,
             ObservedPromptDispatch::Generic,
+            false,
+        );
+    }
+
+    pub(crate) fn mark_claude_delivery_unconfirmed(&self, session_key: &str) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            None,
+            ObservedPromptDispatch::Generic,
+            true,
         );
     }
 
@@ -2507,6 +2539,7 @@ impl HubState {
             session_key,
             None,
             ObservedPromptDispatch::CodexAccepted,
+            false,
         );
     }
 
@@ -2515,6 +2548,7 @@ impl HubState {
             session_key,
             None,
             ObservedPromptDispatch::CodexUnconfirmed,
+            false,
         );
     }
 
@@ -2523,6 +2557,7 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
         dispatch: ObservedPromptDispatch,
+        delivery_unconfirmed: bool,
     ) {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -2558,6 +2593,9 @@ impl HubState {
                 unknown_overridden,
                 unwind_queue_keys: None,
                 dispatched_at_ms: now_ms,
+                observation_id: uuid::Uuid::now_v7(),
+                started_at: Instant::now(),
+                delivery_unconfirmed,
             },
         );
     }
@@ -2598,6 +2636,9 @@ impl HubState {
                 unknown_overridden: false,
                 unwind_queue_keys: None,
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
+                observation_id: uuid::Uuid::now_v7(),
+                started_at: Instant::now(),
+                delivery_unconfirmed: false,
             },
         );
     }
@@ -12955,6 +12996,27 @@ mod tests {
                 assert_eq!(log.exists(), queues);
                 if delivery_unconfirmed {
                     assert!(state.session_in_flight_unconfirmed("codex-thread-fixture"));
+                }
+                let before_probe = fs::read(&log).ok();
+                let probe = call(
+                    &state,
+                    "GET",
+                    "/api/v1/doctor/prompt-queue",
+                    OWNER,
+                    &json!({}),
+                );
+                assert_eq!(probe.status, 200);
+                let observed = probe.json_value().unwrap();
+                assert!(!observed.to_string().contains(r#""fixture""#));
+                assert_eq!(fs::read(&log).ok(), before_probe);
+                assert_eq!(
+                    observed["unconfirmed_dispatches"].as_array().unwrap().len(),
+                    usize::from(!queued && delivery_unconfirmed),
+                    "{observed}",
+                );
+                if queued && delivery_unconfirmed {
+                    assert_eq!(observed["queue"][0]["state"], "unconfirmed");
+                    assert!(observed["queue"][0]["unconfirmed_age_ms"].is_u64());
                 }
                 if outcome == "accepted" {
                     assert_eq!(body["turn_id"], "turn-fixture");
