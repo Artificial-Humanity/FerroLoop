@@ -237,8 +237,8 @@ fn empty_filtered_pages_advance_past_unrelated_oversized_rows() {
 
     let client = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
     assert_eq!(
-        client.state_revisions(&target.entry_id).unwrap(),
-        [target.clone()]
+        client.state_revisions(&target.entry_id).unwrap().as_slice(),
+        std::slice::from_ref(&target)
     );
     assert_eq!(
         client.state_revisions_after(8999).unwrap(),
