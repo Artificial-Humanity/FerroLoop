@@ -244,11 +244,13 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
     let unconfirmed_dispatches: Vec<_> = guard
         .in_flight
         .iter()
-        .filter(|(_, flight)| flight.unconfirmed_origin == Some(crate::UnconfirmedOrigin::Direct))
-        .map(|(session_id, flight)| UnconfirmedDispatch {
-            session_id,
-            id: flight.observation_id,
-            age_ms: age_ms(flight.started_at),
+        .filter_map(|(session_id, flight)| {
+            let observation = flight.direct_unconfirmed?;
+            Some(UnconfirmedDispatch {
+                session_id,
+                id: observation.id,
+                age_ms: age_ms(observation.started_at),
+            })
         })
         .collect();
     let snapshot = json!({
