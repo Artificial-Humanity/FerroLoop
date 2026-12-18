@@ -1416,13 +1416,13 @@ impl StateStore for FerroStore {
                     found: kind,
                 });
             }
-            let resolved = StateId(primary);
-            Ok(
-                doc::read_state_revisions(txn, |(_, revision)| revision.entry_id == resolved)?
-                    .into_iter()
-                    .map(|(_, revision)| revision)
-                    .collect(),
-            )
+            let filter = doc::RevisionFilter::EntryIds {
+                ids: [primary.as_str().to_owned()].into(),
+            };
+            Ok(doc::read_state_revisions(txn, filter)?
+                .into_iter()
+                .map(|(_, revision)| revision)
+                .collect())
         })
     }
 
@@ -1509,7 +1509,7 @@ impl StateStore for FerroStore {
     }
 
     fn state_revisions_after(&self, seq: u64) -> Result<Vec<(u64, StateRevision)>, StoreError> {
-        self.with_read(|txn| doc::read_state_revisions(txn, |(row, _)| *row > seq))
+        self.with_read(|txn| doc::read_state_revisions(txn, doc::RevisionFilter::After { seq }))
     }
 
     fn import_state_revisions(

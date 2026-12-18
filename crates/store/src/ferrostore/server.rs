@@ -1380,7 +1380,9 @@ fn dispatch(
                 Some(_) => return Err(backend("param `after` is not a string")),
             };
             let pinned = state.sessions.state(conn, id)?;
-            session::state_revisions_page(&pinned, after, frame_id)
+            let filter = serde::Deserialize::deserialize(&params["filter"])
+                .map_err(|err| backend(format!("param `filter`: {err}")))?;
+            session::state_revisions_page(&pinned, &filter, after, frame_id)
         }
         "txn_read" => {
             let key = session::parse_key(params.get("read"))?;

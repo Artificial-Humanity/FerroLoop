@@ -13,10 +13,10 @@
 //! later read answers the same without asking: the transaction then returns
 //! that error, whatever the body returned.
 
-use super::doc::{self, STATE_REVISIONS};
+use super::doc::{self, RevisionFilter, STATE_REVISIONS};
 use super::layout::backend;
 use super::server::RemoteShared;
-use super::session::{Pinned, ReadKey, ReadSet, STATE_REVISIONS_PAGE_ROWS};
+use super::session::{Pinned, ReadKey, ReadSet, STATE_REVISIONS_PAGE_KEYS};
 use super::vector::VectorParams;
 use fl_core::{StoreError, state::StateRevision};
 use serde::Deserialize;
@@ -31,7 +31,8 @@ const REVISION_PAGE_UNSUPPORTED: &str = "no such method `state_revisions_page`";
 #[derive(Deserialize)]
 struct RevisionPage {
     rows: Vec<(String, Value)>,
-    more: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    next_after: Option<String>,
 }
 
 /// Older peers can relay the Backend display message instead of its detail.
@@ -141,18 +142,19 @@ impl RemoteBase {
     /// earlier reads (such as State ID resolution), or open it before paging.
     pub(super) fn state_revisions(
         &self,
-        include: impl Fn(&(u64, StateRevision)) -> bool,
+        filter: &RevisionFilter,
     ) -> Result<Vec<(u64, StateRevision)>, StoreError> {
         if let Some(err) = self.take_error() {
             return Err(err);
         }
         let session = self.pin_for_pages()?;
+        let filter_param = serde_json::to_value(filter).map_err(backend)?;
         let mut rows = Vec::new();
         let mut after: Option<String> = None;
         loop {
             let reply = self.shared.call(
                 REVISION_PAGE_METHOD,
-                json!({ "session": session, "after": after }),
+                json!({ "session": session, "filter": filter_param, "after": after }),
             );
             let reply = match reply {
                 Err(err)
@@ -160,35 +162,53 @@ impl RemoteBase {
                         && backend_detail(&err) == Some(REVISION_PAGE_UNSUPPORTED) =>
                 {
                     rows = self.legacy_state_revisions()?;
-                    rows.retain(include);
+                    rows.retain(|(seq, revision)| {
+                        filter.includes(*seq, Some(revision.entry_id.iri()))
+                    });
                     break;
                 }
                 other => other?,
             };
             let page: RevisionPage = serde_json::from_value(reply)
                 .map_err(|err| backend(format!("{REVISION_PAGE_METHOD} reply: {err}")))?;
-            if page.rows.len() > STATE_REVISIONS_PAGE_ROWS
-                || (page.rows.is_empty() && (page.more || after.is_some()))
-            {
+            if page.rows.len() > STATE_REVISIONS_PAGE_KEYS {
                 return Err(backend(format!(
                     "{REVISION_PAGE_METHOD} reply has invalid row count"
                 )));
             }
-            for (key, revision) in page.rows {
-                if after.as_ref().is_some_and(|previous| previous >= &key) {
+            if let Some(cursor) = &page.next_after {
+                doc::revision_sequence(cursor)?;
+                if after.as_ref().is_some_and(|previous| cursor <= previous) {
                     return Err(backend(format!(
                         "{REVISION_PAGE_METHOD} reply did not advance the cursor"
                     )));
                 }
-                let row = doc::decode_u64_row(&key, revision)?;
-                if include(&row) {
-                    rows.push(row);
+            }
+
+            let mut previous = after;
+            for (key, document) in page.rows {
+                if previous.as_ref().is_some_and(|previous| previous >= &key)
+                    || page.next_after.as_ref().is_some_and(|cursor| &key > cursor)
+                {
+                    return Err(backend(format!(
+                        "{REVISION_PAGE_METHOD} reply has a row outside the cursor bounds or out of order"
+                    )));
                 }
-                after = Some(key);
+                let seq = doc::revision_sequence(&key)?;
+                let revision: StateRevision =
+                    serde_json::from_value(document).map_err(crate::decode)?;
+                if !filter.includes(seq, Some(revision.entry_id.iri())) {
+                    return Err(backend(format!(
+                        "{REVISION_PAGE_METHOD} reply has a row outside the requested filter"
+                    )));
+                }
+                rows.push((seq, revision));
+                previous = Some(key);
             }
-            if !page.more {
+            let Some(next_after) = page.next_after else {
                 break;
-            }
+            };
+            after = Some(next_after);
         }
         rows.sort_by_key(|(seq, _)| *seq);
         Ok(rows)

@@ -1,6 +1,6 @@
 //! Agent registry and state store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::FerroStore;
 use super::doc::{
@@ -96,17 +96,14 @@ fn put_state_key(
 }
 
 // Include revisions logged before the live ID was relocated.
-fn state_history_filter<'a>(
-    txn: &super::Txn,
-    entry_id: &'a StateId,
-) -> impl Fn(&StateRevision) -> bool + use<'a> {
-    let mut aliases = std::collections::BTreeSet::new();
+fn state_history_ids(txn: &super::Txn, entry_id: &StateId) -> BTreeSet<String> {
+    let mut ids = BTreeSet::from([entry_id.as_str().to_owned()]);
     txn.visit(doc::ALIASES, |id, target| {
         if target.as_str() == Some(entry_id.as_str()) {
-            aliases.insert(id.to_owned());
+            ids.insert(id.to_owned());
         }
     });
-    move |rev| &rev.entry_id == entry_id || aliases.contains(rev.entry_id.as_str())
+    ids
 }
 
 fn state_history(
@@ -114,12 +111,12 @@ fn state_history(
     entry_id: &StateId,
     through: u64,
 ) -> Result<Vec<StateRevision>, StoreError> {
-    let belongs = state_history_filter(txn, entry_id);
+    let ids = state_history_ids(txn, entry_id);
     Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
         .into_iter()
         .take_while(|(seq, _)| *seq <= through)
         .map(|(_, rev)| rev)
-        .filter(belongs)
+        .filter(|rev| ids.contains(rev.entry_id.as_str()))
         .collect())
 }
 
@@ -1127,14 +1124,13 @@ impl StateStore for FerroStore {
                     found: kind,
                 });
             }
-            let resolved = StateId(primary);
-            let belongs = state_history_filter(txn, &resolved);
-            Ok(
-                doc::read_state_revisions(txn, |(_, revision)| belongs(revision))?
-                    .into_iter()
-                    .map(|(_, revision)| revision)
-                    .collect(),
-            )
+            let filter = doc::RevisionFilter::EntryIds {
+                ids: state_history_ids(txn, &StateId(primary)),
+            };
+            Ok(doc::read_state_revisions(txn, filter)?
+                .into_iter()
+                .map(|(_, revision)| revision)
+                .collect())
         })
     }
 
@@ -1240,7 +1236,7 @@ impl StateStore for FerroStore {
     }
 
     fn state_revisions_after(&self, seq: u64) -> Result<Vec<(u64, StateRevision)>, StoreError> {
-        self.with_read(|txn| doc::read_state_revisions(txn, |(row, _)| *row > seq))
+        self.with_read(|txn| doc::read_state_revisions(txn, doc::RevisionFilter::After { seq }))
     }
 
     fn import_state_revisions(
