@@ -255,7 +255,11 @@ pub(super) fn state_revisions_page(
     // An empty cursor string accounts for the quotes. Charge the digits of
     // the actual cursor (or two additional bytes for null) for each candidate.
     let envelope = json!({"id": frame_id, "ok": true, "result": {"rows": [], "next_after": ""}});
-    let mut budget = PageBudget(super::server::MAX_FRAME_BYTES as usize - 1);
+    // Keep the full frame below 16 MiB on both transports. Unix uses a
+    // four-byte prefix, and an unmasked server WebSocket frame uses up to ten.
+    const MAX_REPLY_HEADER_BYTES: usize = 10;
+    let mut budget =
+        PageBudget(super::server::MAX_FRAME_BYTES as usize - 1 - MAX_REPLY_HEADER_BYTES);
     serde_json::to_writer(&mut budget, &envelope).map_err(backend)?;
     let mut entries = state
         .docs

@@ -13,6 +13,8 @@ use std::os::unix::fs::OpenOptionsExt;
 
 const METHOD: &str = "state_revisions_page";
 const UNSUPPORTED: &str = "no such method `state_revisions_page`";
+const BOUNDARY_JSON_BYTES: usize = MAX_FRAME_BYTES as usize - 1 - 10;
+const LAST_REVISION_KEY: u64 = 2_000_000;
 
 fn seed(store: &FerroStore, slug: &str) -> StateRevision {
     let entry = store
@@ -186,10 +188,10 @@ fn sparse_keys_page_in_physical_order_and_keep_the_session_snapshot() {
     assert_eq!(latest.last().unwrap().1, other);
 }
 
-fn request(stream: &mut UnixStream, method: &str, params: Value) -> (Value, usize) {
+fn request(stream: &mut UnixStream, id: u64, method: &str, params: Value) -> (Value, usize) {
     write_frame(
         stream,
-        &json!({"id": u64::MAX, "method": method, "params": params}),
+        &json!({"id": id, "method": method, "params": params}),
     )
     .unwrap();
     read_frame(stream, MAX_FRAME_BYTES as usize).unwrap()
@@ -253,10 +255,55 @@ fn boundary_revision(store: &FerroStore) -> (Value, String) {
     let sample = json!({
         "id": u64::MAX, "ok": true, "result": {"rows": [["1", revision]], "next_after": "1"}
     });
-    let fill = MAX_FRAME_BYTES as usize - 1 - serde_json::to_vec(&sample).unwrap().len();
+    let fill = BOUNDARY_JSON_BYTES - serde_json::to_vec(&sample).unwrap().len();
     payload.push_str(&"x".repeat(fill));
     revision["by"] = json!(payload);
     (revision, payload)
+}
+
+fn assert_boundary_pages(
+    revision: &Value,
+    header_bytes: usize,
+    mut call: impl FnMut(u64, &str, Value) -> (Value, usize),
+) -> Value {
+    let session = call(u64::MAX, "open_session", json!({})).0["result"]["session"].clone();
+    let (first, bytes) = call(
+        u64::MAX,
+        METHOD,
+        json!({"session": session, "filter": after_seq(0)}),
+    );
+    assert_eq!(first["id"], u64::MAX);
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["result"]["next_after"], "1");
+    assert!(first["result"]["rows"] == json!([["1", revision]]));
+    assert_eq!(bytes, BOUNDARY_JSON_BYTES + header_bytes);
+    assert!(bytes < MAX_FRAME_BYTES as usize, "read {bytes} bytes");
+
+    let params =
+        json!({"session": session, "filter": after_seq(0), "after": first["result"]["next_after"]});
+    // The final row's key adds six bytes and its null cursor adds one. With
+    // the same ID, the old JSON-only budget sent a frame of at least 16 MiB.
+    let (oversized, bytes) = call(u64::MAX, METHOD, params.clone());
+    assert!(bytes < MAX_FRAME_BYTES as usize, "read {bytes} bytes");
+    assert_eq!(oversized["id"], u64::MAX);
+    assert_eq!(oversized["ok"], false);
+    assert!(
+        oversized["error"]
+            .as_str()
+            .unwrap()
+            .contains("16 MiB frame budget")
+    );
+
+    // Recover all seven bytes with a shorter ID on the same pin and cursor.
+    let short_id = 1_000_000_000_000;
+    let (last, bytes) = call(short_id, METHOD, params);
+    assert_eq!(last["id"], short_id);
+    assert_eq!(last["ok"], true);
+    assert_eq!(last["result"]["next_after"], Value::Null);
+    assert!(last["result"]["rows"] == json!([[LAST_REVISION_KEY.to_string(), revision]]));
+    assert_eq!(bytes, BOUNDARY_JSON_BYTES + header_bytes);
+    assert!(bytes < MAX_FRAME_BYTES as usize, "read {bytes} bytes");
+    session
 }
 
 #[test]
@@ -266,32 +313,29 @@ fn frame_budget_counts_escaped_bytes_and_returns_an_error_for_a_single_oversized
     let store = FerroStore::in_memory();
     let (mut revision, mut payload) = boundary_revision(&store);
     put_row(&store, 1, &revision);
-    put_row(&store, 2, &revision);
+    put_row(&store, LAST_REVISION_KEY, &revision);
     let server = FerroStoreServer::bind_unix(&socket, store).unwrap();
     let mut stream = UnixStream::connect(&socket).unwrap();
     stream.set_read_timeout(Some(CALL_TIMEOUT)).unwrap();
     assert_eq!(read_frame(&mut stream, 1024).unwrap().0["auth"], "ok");
-    let session = request(&mut stream, "open_session", json!({})).0["result"]["session"].clone();
-    let (first, bytes) = request(
-        &mut stream,
-        METHOD,
-        json!({"session": session, "filter": after_seq(0)}),
-    );
-    assert_eq!(first["ok"], true);
-    assert_eq!(first["result"]["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(first["result"]["next_after"], "1");
-    assert_eq!(bytes - 4, MAX_FRAME_BYTES as usize - 1);
+    let session = assert_boundary_pages(&revision, 4, |id, method, params| {
+        request(&mut stream, id, method, params)
+    });
 
     let client = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
     // The normal client has a shorter frame id and can read both rows separately.
     let rows = client.state_revisions_after(0).unwrap();
-    assert_eq!(rows.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(
+        rows.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        [1, LAST_REVISION_KEY]
+    );
     assert!(rows.iter().all(|(_, row)| row.by == payload));
 
     // Exercise the old scan on the actual server, then relay its overflow
     // through an old-server fixture missing the paging method.
     let legacy = request(
         &mut stream,
+        u64::MAX,
         "txn_read",
         json!({"session": session, "read": {"p": "scan", "collection": "state_revisions"}}),
     )
@@ -348,41 +392,26 @@ fn authenticated_websocket_page_counts_escaped_bytes_and_continues() {
 
     let store = FerroStore::in_memory();
     let (large, _) = boundary_revision(&store);
-    let small = seed(&store, "small");
     put_row(&store, 1, &large);
+    put_row(&store, LAST_REVISION_KEY, &large);
     let auth = ServerAuth::new().with_token_file(&tokens).unwrap();
     let server = FerroStoreServer::bind_tcp("127.0.0.1:0", store, auth).unwrap();
     let mut wire = RawWs::over(Net::Ws, server.local_addr(), Some(token));
     let auth = wire.recv().unwrap();
     assert_eq!(auth["auth"], "ok");
     assert_eq!(auth["scope"], "read");
-    wire.send(&json!({"id": u64::MAX, "method": "open_session", "params": {}}));
-    let session = wire.recv().unwrap()["result"]["session"].clone();
-    wire.send(&json!({
-        "id": u64::MAX, "method": METHOD, "params": {"session": session, "filter": after_seq(0)}
-    }));
-    let ws::WsEvent::Data(bytes) = ws::read_event(&mut wire.stream, true, ws::MAX_PAYLOAD).unwrap()
-    else {
-        panic!("expected a WebSocket reply");
-    };
-    assert_eq!(bytes.len(), MAX_FRAME_BYTES as usize - 1);
-    let first: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(first["id"], u64::MAX);
-    assert_eq!(first["ok"], true);
-    assert_eq!(first["result"]["next_after"], "1");
-    assert_eq!(first["result"]["rows"], json!([["1", large]]));
-
-    wire.send(&json!({
-        "id": u64::MAX, "method": METHOD,
-        "params": {"session": session, "filter": after_seq(0), "after": first["result"]["next_after"]}
-    }));
-    let last = wire.recv().unwrap();
-    assert_eq!(last["id"], u64::MAX);
-    assert_eq!(last["ok"], true);
-    assert_eq!(
-        last["result"],
-        json!({"rows": [["2", small]], "next_after": null})
-    );
+    assert_boundary_pages(&large, 10, |id, method, params| {
+        wire.send(&json!({"id": id, "method": method, "params": params}));
+        // The reader consumes the actual frame header and payload from the socket.
+        let mut reader = (&mut wire.stream).take(u64::MAX);
+        let ws::WsEvent::Data(payload) =
+            ws::read_event(&mut reader, true, ws::MAX_PAYLOAD).unwrap()
+        else {
+            panic!("expected a WebSocket reply");
+        };
+        let bytes = (u64::MAX - reader.limit()) as usize;
+        (serde_json::from_slice(&payload).unwrap(), bytes)
+    });
 }
 
 fn with_peer<T>(
