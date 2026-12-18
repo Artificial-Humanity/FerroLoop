@@ -1417,13 +1417,12 @@ impl StateStore for FerroStore {
                 });
             }
             let resolved = StateId(primary);
-            let mut out = Vec::new();
-            for (_seq, rev) in doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)? {
-                if rev.entry_id == resolved {
-                    out.push(rev);
-                }
-            }
-            Ok(out)
+            Ok(
+                doc::read_state_revisions(txn, |(_, revision)| revision.entry_id == resolved)?
+                    .into_iter()
+                    .map(|(_, revision)| revision)
+                    .collect(),
+            )
         })
     }
 
@@ -1510,12 +1509,7 @@ impl StateStore for FerroStore {
     }
 
     fn state_revisions_after(&self, seq: u64) -> Result<Vec<(u64, StateRevision)>, StoreError> {
-        self.with_read(|txn| {
-            Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
-                .into_iter()
-                .filter(|(row, _)| *row > seq)
-                .collect())
-        })
+        self.with_read(|txn| doc::read_state_revisions(txn, |(row, _)| *row > seq))
     }
 
     fn import_state_revisions(

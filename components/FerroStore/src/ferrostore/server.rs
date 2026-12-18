@@ -834,7 +834,7 @@ fn serve_connection(
                             .map(|()| Value::Null),
                         )
                     }
-                    Ok(rule) => exactly_once(&state, conn_id, &principal, rule, &params),
+                    Ok(rule) => exactly_once(&state, conn_id, &principal, rule, &params, id),
                 };
                 // An error response leaves the connection up.
                 if send_reply(&write, id, reply).is_err() {
@@ -973,17 +973,18 @@ fn exactly_once(
     principal: &Principal,
     rule: &MethodRule,
     params: &Value,
+    frame_id: u64,
 ) -> Value {
     let method = rule.name;
     if !rule.writes {
-        return reply_body(dispatch(state, conn, principal, method, params));
+        return reply_body(dispatch(state, conn, principal, method, params, frame_id));
     }
     let req = match session::request_id(params) {
         Ok(req) => req,
         Err(err) => return reply_body(Err(err)),
     };
     let Some(req) = req else {
-        return reply_body(dispatch(state, conn, principal, method, params));
+        return reply_body(dispatch(state, conn, principal, method, params, frame_id));
     };
     match state.dedup.claim(principal, method, req) {
         Err(full) => {
@@ -993,7 +994,7 @@ fn exactly_once(
         }
         Ok(Claim::Replay(reply)) => reply,
         Ok(Claim::Run(running)) => {
-            let reply = reply_body(dispatch(state, conn, principal, method, params));
+            let reply = reply_body(dispatch(state, conn, principal, method, params, frame_id));
             running.finish(&reply);
             reply
         }
@@ -1006,6 +1007,7 @@ fn dispatch(
     principal: &Principal,
     method: &str,
     params: &Value,
+    frame_id: u64,
 ) -> Result<Value, StoreError> {
     #[cfg(test)]
     state.dispatched.fetch_add(1, Ordering::SeqCst);
@@ -1020,6 +1022,16 @@ fn dispatch(
         "close_session" => {
             state.sessions.close(conn, param_u64(params, "session")?);
             Ok(Value::Null)
+        }
+        "state_revisions_page" => {
+            let id = param_u64(params, "session")?;
+            let after = match params.get("after") {
+                Some(Value::String(key)) => Some(key.as_str()),
+                None | Some(Value::Null) => None,
+                Some(_) => return Err(backend("param `after` is not a string")),
+            };
+            let pinned = state.sessions.state(conn, id)?;
+            session::state_revisions_page(&pinned, after, frame_id)
         }
         "txn_read" => {
             let key = session::parse_key(params.get("read"))?;
@@ -2561,3 +2573,7 @@ mod tests {
         assert!(present_meta.get("metadata").unwrap().is_null());
     }
 }
+
+#[cfg(test)]
+#[path = "tests_revision_page.rs"]
+mod tests_revision_page;

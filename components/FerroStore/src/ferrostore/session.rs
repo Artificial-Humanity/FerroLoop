@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -225,6 +226,79 @@ pub(super) fn answer(state: &DocState, key: &ReadKey) -> Result<(Value, String),
         )));
     }
     Ok((result, hex_digest(&bytes)))
+}
+
+pub(super) const STATE_REVISIONS_PAGE_ROWS: usize = 256;
+
+/// A read-only page of stored revision rows. The last key is the exclusive
+/// cursor for the next page. Physical key order is distinct from sequence order.
+pub(super) fn state_revisions_page(
+    state: &DocState,
+    after: Option<&str>,
+    frame_id: u64,
+) -> Result<Value, StoreError> {
+    let mut rows = Vec::new();
+    let mut more = false;
+    // Count the compact JSON envelope and each row as sent on the wire.
+    let envelope = json!({"id": frame_id, "ok": true, "result": {"rows": [], "more": true}});
+    let mut budget = PageBudget(super::server::MAX_FRAME_BYTES as usize - 1);
+    serde_json::to_writer(&mut budget, &envelope).map_err(backend)?;
+    let mut entries = state
+        .docs
+        .in_collection_after(doc::STATE_REVISIONS, after)
+        .peekable();
+    while let Some((key, revision)) = entries.next() {
+        if rows.len() == STATE_REVISIONS_PAGE_ROWS {
+            more = true;
+            break;
+        }
+        // Count a comma between rows and the extra byte in the terminal "false".
+        let overhead = usize::from(!rows.is_empty()) + usize::from(entries.peek().is_none());
+        let size = budget
+            .charge(overhead)
+            .map_err(serde_json::Error::io)
+            .and_then(|()| serde_json::to_writer(&mut budget, &(key, revision)));
+        match size {
+            Ok(()) => rows.push(Value::Array(vec![json!(key), revision.clone()])),
+            Err(err) if err.is_io() && !rows.is_empty() => {
+                more = true;
+                break;
+            }
+            Err(err) => {
+                return Err(backend(format!(
+                    "state_revisions_page could not encode a revision: {err}"
+                )));
+            }
+        }
+    }
+    let mut page = json!({"more": more, "rows": []});
+    page["rows"] = Value::Array(rows);
+    Ok(page)
+}
+
+/// Count JSON bytes without allocating an encoded copy of the row, and
+/// stop serializing as soon as it cannot fit.
+struct PageBudget(usize);
+
+impl PageBudget {
+    fn charge(&mut self, len: usize) -> io::Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(len)
+            .ok_or_else(|| io::Error::other("state revision exceeds the 16 MiB frame budget"))?;
+        Ok(())
+    }
+}
+
+impl Write for PageBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.charge(bytes.len())?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The hash of `key`'s answer at `state`, as a commit recomputes it.

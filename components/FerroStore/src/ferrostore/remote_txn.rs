@@ -13,15 +13,45 @@
 //! later read answers the same without asking: the transaction then returns
 //! that error, whatever the body returned.
 
+use super::doc::{self, STATE_REVISIONS};
 use super::layout::backend;
 use super::server::RemoteShared;
-use super::session::{Pinned, ReadKey, ReadSet};
+use super::session::{Pinned, ReadKey, ReadSet, STATE_REVISIONS_PAGE_ROWS};
 use super::vector::VectorParams;
-use fl_core::StoreError;
+use fl_core::{StoreError, state::StateRevision};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+
+const REVISION_PAGE_METHOD: &str = "state_revisions_page";
+const REVISION_PAGE_UNSUPPORTED: &str = "no such method `state_revisions_page`";
+
+#[derive(Deserialize)]
+struct RevisionPage {
+    rows: Vec<(String, Value)>,
+    more: bool,
+}
+
+/// Older peers can relay the Backend display message instead of its detail.
+fn backend_detail(error: &StoreError) -> Option<&str> {
+    let StoreError::Backend(detail) = error else {
+        return None;
+    };
+    Some(detail.strip_prefix("backend failure: ").unwrap_or(detail))
+}
+
+fn legacy_revision_scan_overflow(error: &StoreError) -> bool {
+    backend_detail(error)
+        .and_then(|detail| detail.strip_prefix("scan of `state_revisions`: the result is "))
+        .and_then(|detail| {
+            detail.strip_suffix(
+                " bytes, more than one 16 MiB frame holds (a paginated read is a known limit)",
+            )
+        })
+        .is_some_and(|bytes| bytes.parse::<u64>().is_ok())
+}
 
 /// A remote transaction's base: its session, its cache and its read set.
 pub(super) struct RemoteBase {
@@ -105,6 +135,96 @@ impl RemoteBase {
             .ok_or_else(|| backend("txn_read reply has no result"))?;
         check_shape(key, &result)?;
         Ok((result, hash))
+    }
+
+    /// Scan revision history for a read-only API call. Use the same pin as
+    /// earlier reads (such as State ID resolution), or open it before paging.
+    pub(super) fn state_revisions(
+        &self,
+        include: impl Fn(&(u64, StateRevision)) -> bool,
+    ) -> Result<Vec<(u64, StateRevision)>, StoreError> {
+        if let Some(err) = self.take_error() {
+            return Err(err);
+        }
+        let session = self.pin_for_pages()?;
+        let mut rows = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let reply = self.shared.call(
+                REVISION_PAGE_METHOD,
+                json!({ "session": session, "after": after }),
+            );
+            let reply = match reply {
+                Err(err)
+                    if after.is_none()
+                        && backend_detail(&err) == Some(REVISION_PAGE_UNSUPPORTED) =>
+                {
+                    rows = self.legacy_state_revisions()?;
+                    rows.retain(include);
+                    break;
+                }
+                other => other?,
+            };
+            let page: RevisionPage = serde_json::from_value(reply)
+                .map_err(|err| backend(format!("{REVISION_PAGE_METHOD} reply: {err}")))?;
+            if page.rows.len() > STATE_REVISIONS_PAGE_ROWS
+                || (page.rows.is_empty() && (page.more || after.is_some()))
+            {
+                return Err(backend(format!(
+                    "{REVISION_PAGE_METHOD} reply has invalid row count"
+                )));
+            }
+            for (key, revision) in page.rows {
+                if after.as_ref().is_some_and(|previous| previous >= &key) {
+                    return Err(backend(format!(
+                        "{REVISION_PAGE_METHOD} reply did not advance the cursor"
+                    )));
+                }
+                let row = doc::decode_u64_row(&key, revision)?;
+                if include(&row) {
+                    rows.push(row);
+                }
+                after = Some(key);
+            }
+            if !page.more {
+                break;
+            }
+        }
+        rows.sort_by_key(|(seq, _)| *seq);
+        Ok(rows)
+    }
+
+    fn pin_for_pages(&self) -> Result<u64, StoreError> {
+        if let Some((session, _)) = self.session.get() {
+            return Ok(session);
+        }
+        let reply = self.shared.call("open_session", json!({}))?;
+        let Some(session) = reply["session"].as_u64() else {
+            return Err(backend("open_session result is missing session"));
+        };
+        let Some(base_seq) = reply["base_seq"].as_u64() else {
+            return Err(backend("open_session result is missing base_seq"));
+        };
+        self.session.set(Some((session, base_seq)));
+        Ok(session)
+    }
+
+    fn legacy_state_revisions(&self) -> Result<Vec<(u64, StateRevision)>, StoreError> {
+        let key = ReadKey::Scan {
+            collection: STATE_REVISIONS.into(),
+        };
+        let (result, _) = self.fetch(&key).map_err(|err| {
+            if legacy_revision_scan_overflow(&err) {
+                backend("State revision history exceeds the legacy server's 16 MiB frame limit; upgrade the FerroStore server to a version that supports state_revisions_page")
+            } else {
+                err
+            }
+        })?;
+        let pairs: Vec<(String, Value)> = serde_json::from_value(result).map_err(backend)?;
+        pairs
+            .into_iter()
+            .map(|(id, doc)| doc::decode_u64_row(&id, doc))
+            .collect()
     }
 
     /// Record `err` as the transaction's, unless one is already recorded.

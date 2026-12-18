@@ -7,6 +7,7 @@ use crate::{backend, decode, mint};
 use fl_core::escalation::{Mark, Tombstone, escalate_command};
 use fl_core::ids::Kind;
 use fl_core::iri::Iri;
+use fl_core::state::StateRevision;
 use fl_core::store::StoreError;
 use fl_core::wire_queue_retention::WireQueueRetentionState;
 use serde::Serialize;
@@ -170,13 +171,34 @@ pub(super) fn scan_u64<T: DeserializeOwned>(
 ) -> Result<Vec<(u64, T)>, StoreError> {
     let mut out = Vec::new();
     for (id, doc) in txn.scan(collection) {
-        let seq = id
-            .parse::<u64>()
-            .map_err(|_| decode(format!("sequence key `{id}` is not a u64")))?;
-        out.push((seq, serde_json::from_value(doc).map_err(decode)?));
+        out.push(decode_u64_row(&id, doc)?);
     }
     out.sort_by_key(|(seq, _)| *seq);
     Ok(out)
+}
+
+pub(super) fn decode_u64_row<T: DeserializeOwned>(
+    id: &str,
+    doc: Value,
+) -> Result<(u64, T), StoreError> {
+    let seq = id
+        .parse::<u64>()
+        .map_err(|_| decode(format!("sequence key `{id}` is not a u64")))?;
+    Ok((seq, serde_json::from_value(doc).map_err(decode)?))
+}
+
+/// Read matching revisions from a read-only transaction's pinned snapshot.
+/// Write transactions use the ordinary scan, which records a read set.
+pub(super) fn read_state_revisions(
+    txn: &Txn,
+    include: impl Fn(&(u64, StateRevision)) -> bool,
+) -> Result<Vec<(u64, StateRevision)>, StoreError> {
+    if let Some(remote) = txn.remote_base() {
+        return remote.state_revisions(include);
+    }
+    let mut rows = scan_u64(txn, STATE_REVISIONS)?;
+    rows.retain(include);
+    Ok(rows)
 }
 
 pub(super) fn bump_meta(txn: &mut Txn, key: &str) -> Result<u64, StoreError> {

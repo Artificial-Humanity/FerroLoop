@@ -96,22 +96,30 @@ fn put_state_key(
 }
 
 // Include revisions logged before the live ID was relocated.
-fn state_history(
+fn state_history_filter<'a>(
     txn: &super::Txn,
-    entry_id: &StateId,
-    through: u64,
-) -> Result<Vec<StateRevision>, StoreError> {
+    entry_id: &'a StateId,
+) -> impl Fn(&StateRevision) -> bool + use<'a> {
     let mut aliases = std::collections::BTreeSet::new();
     txn.visit(doc::ALIASES, |id, target| {
         if target.as_str() == Some(entry_id.as_str()) {
             aliases.insert(id.to_owned());
         }
     });
+    move |rev| &rev.entry_id == entry_id || aliases.contains(rev.entry_id.as_str())
+}
+
+fn state_history(
+    txn: &super::Txn,
+    entry_id: &StateId,
+    through: u64,
+) -> Result<Vec<StateRevision>, StoreError> {
+    let belongs = state_history_filter(txn, entry_id);
     Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
         .into_iter()
         .take_while(|(seq, _)| *seq <= through)
         .map(|(_, rev)| rev)
-        .filter(|rev| &rev.entry_id == entry_id || aliases.contains(rev.entry_id.as_str()))
+        .filter(belongs)
         .collect())
 }
 
@@ -1119,7 +1127,14 @@ impl StateStore for FerroStore {
                     found: kind,
                 });
             }
-            state_history(txn, &StateId(primary), u64::MAX)
+            let resolved = StateId(primary);
+            let belongs = state_history_filter(txn, &resolved);
+            Ok(
+                doc::read_state_revisions(txn, |(_, revision)| belongs(revision))?
+                    .into_iter()
+                    .map(|(_, revision)| revision)
+                    .collect(),
+            )
         })
     }
 
@@ -1225,12 +1240,7 @@ impl StateStore for FerroStore {
     }
 
     fn state_revisions_after(&self, seq: u64) -> Result<Vec<(u64, StateRevision)>, StoreError> {
-        self.with_read(|txn| {
-            Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
-                .into_iter()
-                .filter(|(row, _)| *row > seq)
-                .collect())
-        })
+        self.with_read(|txn| doc::read_state_revisions(txn, |(row, _)| *row > seq))
     }
 
     fn import_state_revisions(
