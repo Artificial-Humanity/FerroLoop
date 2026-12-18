@@ -95,8 +95,9 @@ describe("Tablet master-detail (768 - 1023)", () => {
   }) => {
     const sample = () => Response.json({
       queue_epoch: "hub",
+      refusal_history: "complete",
       queue: [{ id: "archived", session_id: "thread", state: "refused",
-        codex_thread_unavailable: "archived", unconfirmed_age_ms: null }],
+        intended_codex_thread_id: "10000000-0000-4000-8000-000000000001", codex_thread_unavailable: "archived", unconfirmed_age_ms: null }],
       unconfirmed_dispatches: [],
       native_claim_refusals: null,
       legacy_registration_refusals: [],
@@ -127,7 +128,7 @@ describe("Tablet master-detail (768 - 1023)", () => {
         watch();
       }
       await step();
-      expect(within(region()).queryByText("Archived target · thread")).toBeNull();
+      expect(within(region()).queryByText("Queue archive refusal from earlier dispatch · Codex thread 10000000-0000-4000-8000-000000000001")).toBeNull();
       await step(60_000);
       expect(fetchDoctor).toHaveBeenCalledTimes(2);
       const signal = fetchDoctor.mock.calls[1][0];
@@ -143,9 +144,9 @@ describe("Tablet master-detail (768 - 1023)", () => {
       toggleSidebar();
       await step();
       expect(fetchDoctor).toHaveBeenCalledTimes(3);
-      expect(within(region()).queryByText("Archived target · thread")).toBeNull();
+      expect(within(region()).queryByText("Queue archive refusal from earlier dispatch · Codex thread 10000000-0000-4000-8000-000000000001")).toBeNull();
       await step(60_000);
-      expect(within(region()).getByText("Archived target · thread")).toBeVisible();
+      expect(within(region()).getByText("Queue archive refusal from earlier dispatch · Codex thread 10000000-0000-4000-8000-000000000001")).toBeVisible();
     } finally {
       view.unmount();
       vi.useRealTimers();

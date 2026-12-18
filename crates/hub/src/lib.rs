@@ -233,8 +233,14 @@ struct InFlightPrompt {
     /// Diagnostic identity and age stay stable if transcript evidence rebaselines the flight.
     observation_id: uuid::Uuid,
     started_at: Instant,
-    /// Records a Claude delivery or an interrupted dispatch for Doctor.
-    delivery_unconfirmed: bool,
+    /// Doctor evidence only. Queue unwind eligibility can change independently.
+    unconfirmed_origin: Option<UnconfirmedOrigin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnconfirmedOrigin {
+    Direct,
+    Queued,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,7 +506,11 @@ impl Drop for SessionDispatchGuard<'_> {
                     dispatched_at_ms: stamp::now().unix_millis() as i64,
                     observation_id: uuid::Uuid::now_v7(),
                     started_at: Instant::now(),
-                    delivery_unconfirmed: true,
+                    unconfirmed_origin: Some(if self.prompt_id.is_some() {
+                        UnconfirmedOrigin::Queued
+                    } else {
+                        UnconfirmedOrigin::Direct
+                    }),
                 },
             );
         }
@@ -552,12 +562,6 @@ pub(crate) enum DirectPromptDecision<'a> {
 pub(crate) enum DirectQueueRefusal {
     Full { refused_drafts_hold_room: bool },
     PromptTooLarge,
-}
-
-impl InFlightPrompt {
-    fn has_unconfirmed_delivery(&self) -> bool {
-        self.delivery_unconfirmed || self.dispatch == ObservedPromptDispatch::CodexUnconfirmed
-    }
 }
 
 impl QueuedOperatorPrompt {
@@ -2520,16 +2524,20 @@ impl HubState {
             session_key,
             observation,
             ObservedPromptDispatch::Generic,
-            false,
+            None,
         );
     }
 
-    pub(crate) fn mark_claude_delivery_unconfirmed(&self, session_key: &str) {
+    pub(crate) fn mark_claude_delivery_unconfirmed(
+        &self,
+        session_key: &str,
+        origin: UnconfirmedOrigin,
+    ) {
         self.mark_observed_prompt_dispatch(
             session_key,
             None,
             ObservedPromptDispatch::Generic,
-            true,
+            Some(origin),
         );
     }
 
@@ -2539,16 +2547,20 @@ impl HubState {
             session_key,
             None,
             ObservedPromptDispatch::CodexAccepted,
-            false,
+            None,
         );
     }
 
-    pub(crate) fn mark_codex_dispatch_unconfirmed(&self, session_key: &str) {
+    pub(crate) fn mark_codex_dispatch_unconfirmed(
+        &self,
+        session_key: &str,
+        origin: UnconfirmedOrigin,
+    ) {
         self.mark_observed_prompt_dispatch(
             session_key,
             None,
             ObservedPromptDispatch::CodexUnconfirmed,
-            false,
+            Some(origin),
         );
     }
 
@@ -2557,7 +2569,7 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
         dispatch: ObservedPromptDispatch,
-        delivery_unconfirmed: bool,
+        unconfirmed_origin: Option<UnconfirmedOrigin>,
     ) {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -2595,7 +2607,7 @@ impl HubState {
                 dispatched_at_ms: now_ms,
                 observation_id: uuid::Uuid::now_v7(),
                 started_at: Instant::now(),
-                delivery_unconfirmed,
+                unconfirmed_origin,
             },
         );
     }
@@ -2638,7 +2650,7 @@ impl HubState {
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
                 observation_id: uuid::Uuid::now_v7(),
                 started_at: Instant::now(),
-                delivery_unconfirmed: false,
+                unconfirmed_origin: None,
             },
         );
     }
@@ -5231,7 +5243,9 @@ mod tests {
                 PreviousSend::LegacyAccepted => {
                     state.mark_codex_accepted_without_submission(&alias)
                 }
-                PreviousSend::Unconfirmed => state.mark_codex_dispatch_unconfirmed(thread),
+                PreviousSend::Unconfirmed => {
+                    state.mark_codex_dispatch_unconfirmed(thread, crate::UnconfirmedOrigin::Direct)
+                }
             }
             let body = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"next"}));
             assert_eq!(body["queued"], true, "{body}");
@@ -11508,7 +11522,7 @@ mod tests {
         assert_eq!(crate::api::queued_delivery_calls(), 2);
         assert!(state.session_queue(&alias).is_empty());
 
-        state.mark_codex_dispatch_unconfirmed(&alias);
+        state.mark_codex_dispatch_unconfirmed(&alias, crate::UnconfirmedOrigin::Direct);
         let (unrelated, _) = state.enqueue_session_prompt(
             &alias,
             None,
@@ -11534,7 +11548,7 @@ mod tests {
         let state = test_hub_state(&tmp);
         let thread = "73000000-0000-4000-8000-000000000003";
         let alias = format!("codex-{thread}");
-        state.mark_codex_dispatch_unconfirmed(&alias);
+        state.mark_codex_dispatch_unconfirmed(&alias, crate::UnconfirmedOrigin::Direct);
         install_route(
             tmp.path(),
             "seat",
@@ -11588,7 +11602,7 @@ mod tests {
         for (request, other) in [(thread, legacy.as_str()), (legacy.as_str(), thread)] {
             let tmp = TempDir::new().unwrap();
             let state = test_hub_state(&tmp);
-            state.mark_codex_dispatch_unconfirmed(other);
+            state.mark_codex_dispatch_unconfirmed(other, crate::UnconfirmedOrigin::Direct);
             reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
 
             let accepted = post_prompt(&state, request, OWNER, None, &json!({"prompt":"next"}));
@@ -11674,7 +11688,7 @@ mod tests {
         let state = test_hub_state(&tmp);
         let thread = "73000000-0000-4000-8000-000000000008";
         let legacy = format!("codex-{thread}");
-        state.mark_codex_dispatch_unconfirmed(thread);
+        state.mark_codex_dispatch_unconfirmed(thread, crate::UnconfirmedOrigin::Direct);
         let (queued, _) = state.enqueue_session_prompt(
             &legacy,
             None,
@@ -12951,6 +12965,12 @@ mod tests {
                         "ferris".into(),
                         vec![],
                     );
+                    if outcome == "unconfirmed" {
+                        state.mark_codex_prompt_in_flight(
+                            "codex-thread-fixture",
+                            prompt_completion::Completion::steered(None, "unfinished".into()),
+                        );
+                    }
                     let body = call(
                         &state,
                         "POST",
@@ -13014,6 +13034,12 @@ mod tests {
                     usize::from(!queued && delivery_unconfirmed),
                     "{observed}",
                 );
+                if queued && outcome == "unconfirmed" {
+                    let guard = state.prompt_queues.lock().unwrap();
+                    let flight = &guard.in_flight["codex-thread-fixture"];
+                    assert!(flight.unknown_overridden);
+                    assert!(flight.unwind_queue_keys.is_none());
+                }
                 if queued && delivery_unconfirmed {
                     assert_eq!(observed["queue"][0]["state"], "unconfirmed");
                     assert!(observed["queue"][0]["unconfirmed_age_ms"].is_u64());

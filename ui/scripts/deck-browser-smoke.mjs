@@ -66,7 +66,11 @@ try {
     new URL(response.url()).pathname === "/api/v1/doctor/prompt-queue" && response.ok());
   await page.getByTestId("left-panel-tab-watch").click();
   await page.getByRole("heading", { name: "Prompt Queue Observatory" }).waitFor();
-  assert.deepEqual((await (await doctor).json()).queue, []);
+  const snapshot = await (await doctor).json();
+  assert.deepEqual(snapshot.queue, []);
+  assert.equal(snapshot.refusal_history, "complete");
+  await page.getByText("Route refusal history complete").waitFor();
+  await page.getByText("0 recorded archive refusals").waitFor();
   await page.getByText(/0 waiting · 0 sending · 0 refused · 0 unconfirmed/).waitFor();
   assert.deepEqual(writes, []);
   assert.deepEqual(pageErrors, []);
@@ -76,10 +80,26 @@ try {
   await phone.addInitScript((token) => {
     window.localStorage.setItem("fl_hub_session_token", token);
   }, ownerToken);
+  await phone.clock.install();
   await phone.goto(base);
   await phone.getByTestId("phone-tab-watch").click();
   const observatory = phone.getByRole("region", { name: "Prompt Queue Observatory" });
   await observatory.getByText(/0 waiting · 0 sending · 0 refused · 0 unconfirmed/).waitFor();
+  // Reuse the seat label with an earlier, pinned thread in the retained queue record.
+  const earlier = "10000000-0000-4000-8000-000000000099";
+  await phone.route("**/api/v1/doctor/prompt-queue", (route) => route.fulfill({ json: {
+    ...snapshot,
+    refusal_history: "partial",
+    queue: [{ id: "archive", session_id: hosted[0], intended_codex_thread_id: earlier,
+      state: "refused", codex_thread_unavailable: "archived", unconfirmed_age_ms: null }],
+  } }));
+  await phone.clock.fastForward(61_000);
+  await observatory.getByText("1 recorded archive refusal").waitFor();
+  await observatory.getByText("Route refusal history partial").waitFor();
+  const alert = observatory.getByText("Queue archive refusal from earlier dispatch · Codex thread " + earlier);
+  assert.equal(await alert.count(), 0);
+  await phone.clock.fastForward(61_000);
+  await alert.waitFor();
   assert.ok(await observatory.evaluate((el) => el.scrollWidth <= el.clientWidth));
   assert.deepEqual(pageErrors, []);
 } finally {

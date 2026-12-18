@@ -7643,10 +7643,16 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             {
                 match delivery_res {
                     Err(OperatorPromptError::CodexQueueUnconfirmed(_)) => {
-                        state.mark_codex_dispatch_unconfirmed(&canonical_id);
+                        state.mark_codex_dispatch_unconfirmed(
+                            &canonical_id,
+                            crate::UnconfirmedOrigin::Queued,
+                        );
                     }
                     Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                        state.mark_claude_delivery_unconfirmed(&canonical_id);
+                        state.mark_claude_delivery_unconfirmed(
+                            &canonical_id,
+                            crate::UnconfirmedOrigin::Queued,
+                        );
                     }
                     _ => {
                         let after = transcript_observation_from_sessions(
@@ -7901,10 +7907,16 @@ fn handle_post_queued_prompt_send_now(
                 OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
                 | OperatorPromptError::CodexQueueUnconfirmed(_),
             ) => {
-                state.mark_codex_dispatch_unconfirmed(&canonical_id);
+                state.mark_codex_dispatch_unconfirmed(
+                    &canonical_id,
+                    crate::UnconfirmedOrigin::Queued,
+                );
             }
             Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                state.mark_claude_delivery_unconfirmed(&canonical_id);
+                state.mark_claude_delivery_unconfirmed(
+                    &canonical_id,
+                    crate::UnconfirmedOrigin::Queued,
+                );
             }
             _ => state.mark_session_in_flight_released(&canonical_id),
         }
@@ -8705,11 +8717,17 @@ fn handle_post_session_prompt(
             OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
             | OperatorPromptError::CodexQueueUnconfirmed(_),
         ) => {
-            state.mark_codex_dispatch_unconfirmed(&canonical_session_id);
+            state.mark_codex_dispatch_unconfirmed(
+                &canonical_session_id,
+                crate::UnconfirmedOrigin::Direct,
+            );
         }
         Err(OperatorPromptError::ClaudeUnconfirmed) => {
             // A post-dispatch transcript cannot establish completion of an uncertain write.
-            state.mark_claude_delivery_unconfirmed(&canonical_session_id);
+            state.mark_claude_delivery_unconfirmed(
+                &canonical_session_id,
+                crate::UnconfirmedOrigin::Direct,
+            );
         }
         _ if !codex_tracked => {
             let after = transcript_observation_from_sessions(
@@ -12043,7 +12061,7 @@ mod tests {
         fs::write(&legacy, &rebind_bytes).unwrap();
 
         // Exercise ordinary Deck admission without calling a vendor transport.
-        state.mark_codex_dispatch_unconfirmed(NEW);
+        state.mark_codex_dispatch_unconfirmed(NEW, crate::UnconfirmedOrigin::Direct);
         let response = post(&state, NEW, json!({"prompt": "hello"}));
         assert_eq!(response.status, 200, "{:?}", response.json_value());
         let body = response.json_value().unwrap();

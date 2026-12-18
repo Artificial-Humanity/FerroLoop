@@ -113,6 +113,7 @@ pub(crate) fn handle_get(state: &HubState, authority: &HubAuthority) -> HttpResp
 struct QueueObservation<'a> {
     id: &'a str,
     session_id: &'a str,
+    intended_codex_thread_id: Option<&'a str>,
     state: QueuedDeliveryState,
     codex_thread_unavailable: Option<CodexThreadUnavailable>,
     unconfirmed_age_ms: Option<u64>,
@@ -134,17 +135,35 @@ struct RegistrationRefusal {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefusalHistory {
+    Complete,
+    Partial,
+    Unavailable,
+}
+
+#[derive(Serialize)]
 struct RecordedRefusals {
+    refusal_history: RefusalHistory,
     native_claim_refusals: Option<Vec<NativeClaimRefusal>>,
     legacy_registration_refusals: Vec<RegistrationRefusal>,
 }
 
 fn observe_recorded_refusals(primary: &Path, fallback: Option<&Path>) -> RecordedRefusals {
-    let primary_snapshot = refusal_observation::read_snapshot(primary).ok().flatten();
-    let fallback_snapshot =
-        fallback.and_then(|path| refusal_observation::read_snapshot(path).ok().flatten());
+    let mut failed = false;
+    let mut readable = false;
+    let mut typed = Vec::new();
     let mut legacy = Vec::new();
-    for (table, _) in primary_snapshot.iter().chain(fallback_snapshot.iter()) {
+    for path in std::iter::once(primary).chain(fallback) {
+        let (table, refusals) = match refusal_observation::read_snapshot(path) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => continue, // Sidecars are optional.
+            Err(_) => {
+                failed = true;
+                continue;
+            }
+        };
+        readable = true;
         for diagnostic in &table.registration_diagnostics {
             if diagnostic.outcome != RegistrationDiagnosticOutcome::Refused
                 || diagnostic.reason == RegistrationConflictReason::Unsupported
@@ -165,10 +184,6 @@ fn observe_recorded_refusals(primary: &Path, fallback: Option<&Path>) -> Recorde
                 legacy.push(refusal);
             }
         }
-    }
-
-    let mut typed = Vec::new();
-    for (_, refusals) in primary_snapshot.into_iter().chain(fallback_snapshot) {
         for refusal in refusals {
             if !typed.contains(&refusal) {
                 typed.push(refusal);
@@ -176,13 +191,18 @@ fn observe_recorded_refusals(primary: &Path, fallback: Option<&Path>) -> Recorde
         }
     }
     RecordedRefusals {
+        refusal_history: match (failed, readable) {
+            (false, _) => RefusalHistory::Complete,
+            (true, true) => RefusalHistory::Partial,
+            (true, false) => RefusalHistory::Unavailable,
+        },
         native_claim_refusals: (!typed.is_empty()).then_some(typed),
         legacy_registration_refusals: legacy,
     }
 }
 
 /// Snapshot queue evidence without discovery, transcript reads, or native status RPCs.
-/// Missing or unreadable route evidence and unavailable ages stay null.
+/// Route history failures do not invalidate queue evidence.
 pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) -> HttpResponse {
     if !authority.is_owner() {
         return HttpResponse::json(403, json!({ "error": "owner authority required" }));
@@ -192,6 +212,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
     let primary = files.primary();
     let fallback = files.durable_fallback(&primary);
     let RecordedRefusals {
+        refusal_history,
         native_claim_refusals,
         legacy_registration_refusals,
     } = observe_recorded_refusals(&primary, fallback.as_deref());
@@ -207,6 +228,11 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
         .map(|item| QueueObservation {
             id: &item.id,
             session_id: &item.session_id,
+            // Legacy queue keys may contain arbitrary suffixes. Only expose pinned native IDs.
+            intended_codex_thread_id: item
+                .intended_codex_thread_id
+                .as_deref()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok()),
             state: item.delivery_state,
             codex_thread_unavailable: item.codex_thread_unavailable,
             unconfirmed_age_ms: item
@@ -218,9 +244,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
     let unconfirmed_dispatches: Vec<_> = guard
         .in_flight
         .iter()
-        .filter(|(_, flight)| {
-            flight.has_unconfirmed_delivery() && flight.unwind_queue_keys.is_none()
-        })
+        .filter(|(_, flight)| flight.unconfirmed_origin == Some(crate::UnconfirmedOrigin::Direct))
         .map(|(session_id, flight)| UnconfirmedDispatch {
             session_id,
             id: flight.observation_id,
@@ -231,6 +255,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
         "queue_epoch": state.queue_epoch,
         "queue": queue,
         "unconfirmed_dispatches": unconfirmed_dispatches,
+        "refusal_history": refusal_history,
         "native_claim_refusals": native_claim_refusals,
         "legacy_registration_refusals": legacy_registration_refusals,
     });

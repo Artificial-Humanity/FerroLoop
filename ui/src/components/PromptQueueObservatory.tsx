@@ -6,9 +6,11 @@ const STUCK_MS = 5 * 60_000;
 
 interface Snapshot {
   queue_epoch: string;
+  refusal_history?: "complete" | "partial" | "unavailable";
   queue: {
     id: string;
     session_id: string;
+    intended_codex_thread_id?: string | null;
     state: "pending" | "sending" | "refused" | "unconfirmed";
     codex_thread_unavailable: "archived" | "unloaded" | null;
     unconfirmed_age_ms: number | null;
@@ -42,9 +44,11 @@ function qualifyingFindings(snapshot: Snapshot): Finding[] {
   const result: Finding[] = [];
   for (const item of snapshot.queue) {
     if (item.codex_thread_unavailable === "archived") {
+      const thread = item.intended_codex_thread_id;
       result.push({
-        key: JSON.stringify(["archived", item.id, item.session_id]),
-        message: "Archived target · " + item.session_id,
+        key: JSON.stringify(["archived", item.id, thread]),
+        message: "Queue archive refusal from earlier dispatch · "
+          + (thread ? "Codex thread " + thread : "queue record " + item.id),
       });
     }
     if (item.state === "unconfirmed" && item.unconfirmed_age_ms !== null
@@ -115,6 +119,7 @@ export function PromptQueueObservatory({ apiClient }: { apiClient: HubApiClient 
   }, [apiClient]);
 
   const snapshot = observation?.snapshot;
+  const archiveCount = snapshot?.queue.filter(({ codex_thread_unavailable }) => codex_thread_unavailable === "archived").length ?? 0;
   const historicalCount = snapshot?.native_claim_refusals?.length ?? 0;
   const legacyCount = snapshot?.legacy_registration_refusals.length ?? 0;
   const queuedUnconfirmed = snapshot?.queue.filter(({ state }) => state === "unconfirmed") ?? [];
@@ -133,10 +138,10 @@ export function PromptQueueObservatory({ apiClient }: { apiClient: HubApiClient 
             {queuedUnconfirmed.length + snapshot.unconfirmed_dispatches.length} unconfirmed
           </p>
           <p>
-            {snapshot.queue.filter(({ codex_thread_unavailable }) => codex_thread_unavailable === "archived").length}
-            {" archived targets observed"}
+            {archiveCount} recorded archive refusal{archiveCount === 1 ? "" : "s"}
             {ageUnknown > 0 && " · unconfirmed age unknown for " + ageUnknown}
           </p>
+          <p>Route refusal history {snapshot.refusal_history ?? "unknown"}</p>
           {historicalCount > 0 && (
             <p>{historicalCount} historical native claim refusal{historicalCount === 1 ? "" : "s"}</p>
           )}
