@@ -1,13 +1,21 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { HubApiClient } from "../api/client";
 import type { HubWsClient } from "../api/ws";
 import { TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
 
-function makeStubApiClient(): HubApiClient {
-  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+function makeStubApiClient(
+  fetchDoctor?: (signal: AbortSignal | null | undefined) => Promise<Response>,
+): HubApiClient {
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (fetchDoctor && url.endsWith("/api/v1/auth/session")) {
+      return Response.json({ authenticated: true, authority: { tier: "owner", login: "fixture" } });
+    }
+    if (fetchDoctor && url.endsWith("/api/v1/doctor/prompt-queue")) {
+      return fetchDoctor(init?.signal);
+    }
     if (url.endsWith("/api/v1/agents")) {
       return new Response(
         JSON.stringify({ agents: TEST_WORKSPACE_AGENTS, routes: [] }),
@@ -46,9 +54,9 @@ function resizeTo(width: number, height: number) {
   });
 }
 
-function renderAt(width: number, height: number) {
+function renderAt(width: number, height: number, apiClient = makeStubApiClient()) {
   setViewport(width, height);
-  return render(<App apiClient={makeStubApiClient()} wsClient={makeStubWsClient()} />);
+  return render(<App apiClient={apiClient} wsClient={makeStubWsClient()} />);
 }
 
 const cockpit = () => screen.getByTestId("ferrodeck-cockpit");
@@ -77,6 +85,72 @@ describe("Tablet master-detail (768 - 1023)", () => {
 
   afterEach(() => {
     setViewport(originalWidth, originalHeight);
+  });
+
+  it.each([
+    { layout: "desktop sidebar", width: 1440, height: 900, drawer: false },
+    { layout: "portrait tablet drawer", width: 800, height: 1100, drawer: true },
+  ])("stops and resets the Observatory when closing the $layout during a poll", async ({
+    width, height, drawer,
+  }) => {
+    const sample = () => Response.json({
+      queue_epoch: "hub",
+      refusal_history: "complete",
+      queue: [{ id: "archived", session_id: "thread", state: "refused",
+        intended_codex_thread_id: "10000000-0000-4000-8000-000000000001", codex_thread_unavailable: "archived", unconfirmed_age_ms: null }],
+      unconfirmed_dispatches: [],
+      native_claim_refusals: null,
+      legacy_registration_refusals: [],
+    });
+    let respondToClosedPoll!: (response: Response) => void;
+    const closedPoll = new Promise<Response>((resolve) => { respondToClosedPoll = resolve; });
+    const fetchDoctor = vi.fn(async (_signal: AbortSignal | null | undefined) => sample())
+      .mockImplementationOnce(async () => sample())
+      .mockImplementationOnce(() => closedPoll);
+    const apiClient = makeStubApiClient(fetchDoctor);
+    apiClient.setToken("fixture-owner-token");
+    vi.useFakeTimers();
+    const view = renderAt(width, height, apiClient);
+    const step = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+    const heading = () => screen.queryByRole("heading", { name: "Prompt Queue Observatory" });
+    const region = () => screen.getByRole("region", { name: "Prompt Queue Observatory" });
+    const watch = () => fireEvent.click(screen.getByTestId("left-panel-tab-watch"));
+    const toggleSidebar = () => fireEvent.click(toggle());
+
+    try {
+      await step();
+      if (drawer) {
+        watch();
+        await step(60_000);
+        expect(fetchDoctor).not.toHaveBeenCalled();
+        toggleSidebar();
+      } else {
+        watch();
+      }
+      await step();
+      expect(within(region()).queryByText("Queue archive refusal from earlier dispatch · Codex thread 10000000-0000-4000-8000-000000000001")).toBeNull();
+      await step(60_000);
+      expect(fetchDoctor).toHaveBeenCalledTimes(2);
+      const signal = fetchDoctor.mock.calls[1][0];
+      expect(signal?.aborted).toBe(false);
+
+      toggleSidebar();
+      expect(heading()).toBeNull();
+      expect(signal?.aborted).toBe(true);
+      respondToClosedPoll(sample());
+      await step(120_000);
+      expect(fetchDoctor).toHaveBeenCalledTimes(2);
+
+      toggleSidebar();
+      await step();
+      expect(fetchDoctor).toHaveBeenCalledTimes(3);
+      expect(within(region()).queryByText("Queue archive refusal from earlier dispatch · Codex thread 10000000-0000-4000-8000-000000000001")).toBeNull();
+      await step(60_000);
+      expect(within(region()).getByText("Queue archive refusal from earlier dispatch · Codex thread 10000000-0000-4000-8000-000000000001")).toBeVisible();
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
   });
 
   it("treats 1024x768 as desktop with no tablet master mode", () => {

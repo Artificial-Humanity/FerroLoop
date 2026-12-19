@@ -1080,6 +1080,28 @@ impl TestEnv {
         fs::write(self.cfg_dir.join("fl/config.toml"), cfg_toml).unwrap();
     }
 
+    /// A Hub command that can only see this fixture's routes, Store and runtime.
+    fn isolated_prompt_hub(&self, route_path: &Path) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fl"));
+        cmd.current_dir(&self.work_dir)
+            .env_clear()
+            .env("PATH", &self.work_dir)
+            .env("TMUX_TMPDIR", &self.root)
+            .env("HOME", &self.root)
+            .env("XDG_RUNTIME_DIR", &self.root)
+            .env("XDG_CACHE_HOME", &self.root)
+            .env("XDG_CONFIG_HOME", &self.cfg_dir)
+            .env("XDG_DATA_HOME", &self.data_dir)
+            .env("FL_WIRE_DISABLE_HOST_DISCOVERY", "1")
+            .env("FL_WIRE_ROUTES", route_path)
+            .env("FL_WIRE_SOCKET", self.root.join("absent-wire.sock"))
+            .env(
+                "FL_WIRE_CODEX_CONTROL_SOCK",
+                self.root.join("absent-control.sock"),
+            );
+        cmd
+    }
+
     /// Start `fl hub serve` in `cwd` on an ephemeral port; returns the guard and the base URL.
     fn serve_in(&self, cwd: &Path, extra_args: &[&str]) -> (RunningHubGuard, String) {
         serve_test_hub(self.fl_in(cwd), extra_args)
@@ -1125,6 +1147,149 @@ fn hub_get(base: &str, path: &str) -> Value {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200, "GET {path}");
     resp.body_mut().read_json().unwrap()
+}
+
+/// Run after building root ui/dist. PLAYWRIGHT_MODULE can point at a locally installed
+/// Playwright package; Playwright's usual browser cache configuration is supported.
+#[test]
+#[ignore = "requires the built root UI and a local Playwright Chromium"]
+fn deck_bundle_switches_native_transcripts_after_hub_restart() {
+    use fl_core::AgentRegistry;
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_hub::lifecycle::{HostedSessionRecord, persist_hosted_session};
+    use fl_wire::identity::{RouteTable, VendorRoute};
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let ui = repo.join("ui/dist");
+    let head_output = Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head_output.status.success());
+    let head = String::from_utf8(head_output.stdout).unwrap();
+    let bundle: Value =
+        serde_json::from_slice(&fs::read(ui.join("build-info.json")).unwrap()).unwrap();
+    assert!(head.trim().starts_with(bundle["commit"].as_str().unwrap()));
+    assert_eq!(
+        bundle["dirty"], false,
+        "rebuild root ui/dist from the committed checkout"
+    );
+
+    let env = TestEnv::new();
+    env.write_repo_root_config("");
+    let store = fl_store::FerroStore::open(env.store_path.with_extension("fls")).unwrap();
+    let now = fl_exec::stamp::now();
+    let a = (
+        "smoke-hosted",
+        "10000000-0000-4000-8000-000000000001",
+        "Hosted fixture transcript",
+    );
+    let b = (
+        "smoke-external",
+        "10000000-0000-4000-8000-000000000002",
+        "External fixture transcript",
+    );
+    let hosted_id = format!("codex:{}", a.0);
+    let mut routes = RouteTable::default();
+    let rollouts = env.root.join(".codex/sessions/2026/12/18");
+    fs::create_dir_all(&rollouts).unwrap();
+    for (persona, thread, reply) in [a, b] {
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: persona.into(),
+                email: None,
+                project: "ferroloop".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: now.clone(),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let route = VendorRoute::codex(thread.into(), Some(env.work_dir.clone()));
+        if persona == a.0 {
+            routes.upsert_explicit_with_meta(
+                persona,
+                route,
+                now.clone(),
+                Some(hosted_id.clone()),
+                Some("smoke-generation".into()),
+                false,
+            );
+        } else {
+            routes.upsert_explicit(persona, route, now.clone());
+        }
+        let header = json!({"type":"session_meta","payload":{"id":thread,"cwd":env.work_dir}});
+        let turn = json!({"type":"response_item","payload":{
+            "type":"message","role":"assistant","content":[{"type":"output_text","text":reply}]
+        }});
+        fs::write(
+            rollouts.join(format!("rollout-2026-12-18T00-00-00-{thread}.jsonl")),
+            format!("{header}\n{turn}\n"),
+        )
+        .unwrap();
+    }
+    let hosted: HostedSessionRecord = serde_json::from_value(json!({
+        "session_id": hosted_id, "persona": a.0, "project": "ferroloop", "role": "assistant",
+        "vendor": "codex", "node_id": "smoke-node", "hosted": true, "status": "stopped",
+        "restart_policy": "never", "restart_count": 0, "hydration_dispatched": false,
+        "hydration_generation": "smoke-generation", "runtime_spawned": false,
+        "vendor_session_id": a.1, "created_at_ms": now.unix_millis(), "updated_at_ms": now.unix_millis(),
+    })).unwrap();
+    persist_hosted_session(&store, &hosted, "owner").unwrap();
+    drop(store);
+    let route_path = env.root.join("routes.json");
+    routes.save(Some(&route_path)).unwrap();
+
+    let run_hub = || {
+        serve_test_hub(
+            env.isolated_prompt_hub(&route_path),
+            &["--no-terminal", "--ui-dir", ui.to_str().unwrap()],
+        )
+    };
+    let assert_classification = |base: &str| {
+        let route_list = hub_get(base, "/api/v1/sessions");
+        let sessions = route_list["sessions"].as_array().unwrap();
+        let session = |id| sessions.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(session(a.1)["persona"], a.0);
+        assert_eq!(session(a.1)["hosted_launch"]["session_id"], hosted_id);
+        assert_eq!(session(b.1)["persona"], b.0);
+        assert!(session(b.1)["hosted_launch"].is_null());
+    };
+    let exercise_bundle = |base: &str| {
+        assert_classification(base);
+        let version = hub_get(base, "/api/v1/version");
+        assert_eq!(version["ui"], bundle, "{base}");
+        assert_eq!(version["commit"], head.trim(), "{base}");
+        assert_eq!(version["code_ui_agree"], true, "{base}");
+
+        let doctor = hub_get(base, "/api/v1/doctor/prompt-queue");
+        let epoch: uuid::Uuid = serde_json::from_value(doctor["queue_epoch"].clone()).unwrap();
+        let result = Command::new("node")
+            .arg(repo.join("ui/scripts/deck-browser-smoke.mjs"))
+            .args([base, REPO_ROOT_OWNER_TOKEN, ui.to_str().unwrap()])
+            .arg(json!([a, b]).to_string())
+            .status()
+            .unwrap();
+        assert!(
+            result.success(),
+            "root FerroDeck browser smoke failed at {base}: {result}"
+        );
+        epoch
+    };
+
+    let (original, base) = run_hub();
+    let before = exercise_bundle(&base);
+    drop(original);
+
+    let (_restarted, base) = run_hub();
+    let after = exercise_bundle(&base);
+    assert_ne!(before, after);
 }
 
 #[test]
