@@ -397,3 +397,240 @@ fn everything_is_resolved_under_the_test_home() {
         assert!(!text.contains(&real), "{real} leaked into {text}");
     }
 }
+
+#[test]
+fn prompt_queue_doctor_observes_only_owner_safe_metadata() {
+    use std::time::Duration;
+
+    let _env = clean_env();
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp, false);
+    let probe = |token: Option<&str>| {
+        let mut req = HttpRequest::new("GET", "/api/v1/doctor/prompt-queue");
+        if let Some(token) = token {
+            req = req.with_header("Authorization", format!("Bearer {token}"));
+        }
+        handle_http_request(&state, &req)
+    };
+    assert_eq!(probe(None).status, 401);
+    assert_eq!(probe(Some(PEER)).status, 403);
+    let read = || {
+        let response = probe(Some(OWNER));
+        assert_eq!(response.status, 200);
+        assert!(response.headers.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("cache-control") && value == "no-store"
+        }));
+        response.json_value().unwrap()
+    };
+
+    let native = "10000000-0000-4000-8000-000000000001";
+    let enqueue = |key| {
+        state
+            .enqueue_session_prompt(
+                key,
+                None,
+                "PROMPT-SENTINEL".into(),
+                "BODY-SENTINEL".into(),
+                OWNER.into(),
+                vec![],
+            )
+            .0
+    };
+    let alias = format!("codex-{native}");
+    let archive = enqueue(&alias);
+    let (_, claim) = state
+        .claim_queued_for_dispatch(&alias, &alias, &archive.id, false)
+        .unwrap();
+    state.hold_refused_queued_prompt(
+        &alias,
+        &archive.id,
+        "REFUSAL-SENTINEL".into(),
+        None,
+        None,
+        Some(fl_wire::CodexThreadUnavailable::Archived),
+    );
+    claim.finish();
+
+    let unloaded = enqueue("unloaded-target");
+    let (_, claim) = state
+        .claim_queued_for_dispatch("unloaded-target", "unloaded-target", &unloaded.id, false)
+        .unwrap();
+    state.hold_refused_queued_prompt(
+        "unloaded-target",
+        &unloaded.id,
+        "REFUSAL-SENTINEL".into(),
+        None,
+        None,
+        Some(fl_wire::CodexThreadUnavailable::Unloaded),
+    );
+    claim.finish();
+
+    let uncertain = enqueue("queued-uncertain");
+    let (_, claim) = state
+        .claim_queued_for_dispatch("queued-uncertain", "queued-uncertain", &uncertain.id, false)
+        .unwrap();
+    state.finish_unconfirmed_queued_prompt(
+        "queued-uncertain",
+        &uncertain.id,
+        "TRANSPORT-SENTINEL".into(),
+    );
+    claim.finish();
+    state
+        .prompt_queues
+        .lock()
+        .unwrap()
+        .queues
+        .get_mut("queued-uncertain")
+        .unwrap()[0]
+        .unconfirmed_since = std::time::Instant::now().checked_sub(Duration::from_secs(300));
+    // The queued flight already has its origin before any alias association.
+    state.mark_claude_delivery_unconfirmed("queued-uncertain", crate::UnconfirmedOrigin::Queued);
+    let pending = enqueue("waiting");
+    state.mark_codex_dispatch_unconfirmed("direct-uncertain", crate::UnconfirmedOrigin::Direct);
+    state.mark_claude_delivery_unconfirmed("claude-uncertain", crate::UnconfirmedOrigin::Direct);
+    state.mark_session_in_flight_from_observation("completion-unknown", None);
+    assert!(state.session_in_flight_unconfirmed("completion-unknown"));
+
+    let files_before = snapshot(tmp.path());
+    let before = state.session_queue("waiting");
+    let _delivery = crate::api::stub_queued_delivery_success();
+    crate::api::reset_queued_delivery_calls();
+    let ((body, second), costs) = crate::discovery::cost_counters::measure(|| (read(), read()));
+    assert_eq!(costs, crate::discovery::cost_counters::Costs::default());
+    assert_eq!(crate::api::queued_delivery_calls(), 0);
+    assert_eq!(state.session_queue("waiting"), before);
+    assert_eq!(snapshot(tmp.path()), files_before);
+    assert_eq!(body["queue_epoch"], second["queue_epoch"]);
+    let queue = body["queue"].as_array().unwrap();
+    let item = |id: &str| queue.iter().find(|item| item["id"] == id).unwrap();
+    assert!(body["native_claim_refusals"].is_null());
+    assert_eq!(body["legacy_registration_refusals"], json!([]));
+    assert_eq!(body["refusal_history"], "complete");
+    assert_eq!(item(&archive.id)["intended_codex_thread_id"], native);
+    assert!(item(&unloaded.id)["intended_codex_thread_id"].is_null());
+    assert_eq!(item(&archive.id)["codex_thread_unavailable"], "archived");
+    assert_eq!(item(&unloaded.id)["codex_thread_unavailable"], "unloaded");
+    assert_eq!(item(&uncertain.id)["state"], "unconfirmed");
+    assert!(item(&uncertain.id)["unconfirmed_age_ms"].as_u64().unwrap() >= 300_000);
+    assert_eq!(item(&pending.id)["state"], "pending");
+    assert!(item(&pending.id)["codex_thread_unavailable"].is_null());
+    assert!(item(&pending.id)["unconfirmed_age_ms"].is_null());
+    let mut direct: Vec<_> = body["unconfirmed_dispatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|dispatch| dispatch["session_id"].as_str().unwrap())
+        .collect();
+    direct.sort_unstable();
+    assert_eq!(direct, ["claude-uncertain", "direct-uncertain"]);
+    let answer = body.to_string();
+    for value in ["SENTINEL", OWNER, tmp.path().to_str().unwrap()] {
+        assert!(!answer.contains(value), "{answer}");
+    }
+
+    // Interrupting the guard after queue finish must not manufacture a direct flight.
+    let interrupted = enqueue("interrupted");
+    let (_, guard) = state
+        .claim_queued_for_dispatch("interrupted", "interrupted", &interrupted.id, false)
+        .unwrap();
+    state.finish_unconfirmed_queued_prompt("interrupted", &interrupted.id, "unknown".into());
+    drop(guard);
+    assert_eq!(
+        read()["unconfirmed_dispatches"].as_array().unwrap().len(),
+        2
+    );
+
+    // A queued mark can retain an earlier direct flight, even after alias association.
+    state.mark_codex_dispatch_unconfirmed("retained", crate::UnconfirmedOrigin::Direct);
+    state.mark_claude_delivery_unconfirmed("retained", crate::UnconfirmedOrigin::Queued);
+    state.associate_unconfirmed_queue("retained", "queued-uncertain", &uncertain.id);
+    let primary = state.route_files().primary();
+    fs::create_dir_all(primary.parent().unwrap()).unwrap();
+    fs::write(primary, "{truncated").unwrap();
+    let degraded = read();
+    assert_eq!(degraded["refusal_history"], "unavailable");
+    assert_eq!(degraded["queue"].as_array().unwrap().len(), queue.len() + 1);
+    assert!(
+        degraded["unconfirmed_dispatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|flight| flight["session_id"] == "retained")
+    );
+}
+
+#[test]
+fn prompt_queue_reads_bounded_recorded_refusals_from_each_checked_sidecar() {
+    let tmp = TempDir::new().unwrap();
+    let primary = tmp.path().join("primary.json");
+    let fallback = tmp.path().join("fallback.json");
+    let now = fl_exec::stamp::now();
+    let digest = "a".repeat(64);
+    let legacy = json!({
+        "at": now, "persona": "legacy", "reason": "hosted_identity_mismatch",
+        "outcome": "refused", "challenger_adapter": "codex", "replace": false,
+    });
+    let typed = json!({
+        "at": now, "persona": "historical", "reason": "thread_claim_conflict",
+        "outcome": "refused", "challenger_adapter": "codex", "replace": false,
+        "thread_claim": {"owner": "alpha", "adapter": "codex", "identity_digest": digest,
+            "source": "route_sidecar"},
+    });
+    let mut invalid = typed.clone();
+    invalid["thread_claim"]["identity_digest"] = json!("DIGEST-SENTINEL");
+    let mut unverified = typed.clone();
+    unverified.as_object_mut().unwrap().remove("thread_claim");
+    let save = |path: &Path, diagnostics: Value| {
+        let table = json!({"entries": {}, "registration_diagnostics": diagnostics});
+        fs::write(path, serde_json::to_vec(&table).unwrap()).unwrap();
+    };
+    let observe = || {
+        serde_json::to_value(super::observe_recorded_refusals(&primary, Some(&fallback))).unwrap()
+    };
+
+    assert_eq!(observe()["refusal_history"], "complete");
+    fs::write(&fallback, r#"{"entries":{}}"#).unwrap();
+    assert_eq!(observe()["refusal_history"], "complete");
+    save(&fallback, json!([legacy, invalid, unverified]));
+    let legacy_only = observe();
+    assert!(legacy_only["native_claim_refusals"].is_null());
+    let legacy_history = json!([{
+        "challenger": "legacy", "adapter": "codex", "reason": "hosted_identity_mismatch",
+        "last_seen_at": now,
+    }]);
+    assert_eq!(legacy_only["legacy_registration_refusals"], legacy_history);
+
+    save(&fallback, json!([legacy, typed]));
+    save(&primary, json!([legacy, typed]));
+    let expected_history = json!([{
+        "challenger": "historical", "owner": "alpha", "adapter": "codex",
+        "identity_digest": digest, "last_seen_at": now,
+    }]);
+    let expect_history = |status: &str| {
+        let result = observe();
+        assert_eq!(result["refusal_history"], status);
+        assert_eq!(result["native_claim_refusals"], expected_history);
+        assert_eq!(result["legacy_registration_refusals"], legacy_history);
+    };
+    expect_history("complete");
+
+    // A valid record in one source survives a malformed or oversized second source.
+    fs::write(&primary, "{truncated").unwrap();
+    expect_history("partial");
+    fs::File::create(&primary)
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+    expect_history("partial");
+
+    // Valid-looking refusal data in a malformed route snapshot is ignored.
+    let invalid_source = json!({"entries": false, "registration_diagnostics": [typed]});
+    fs::write(&primary, serde_json::to_vec(&invalid_source).unwrap()).unwrap();
+    fs::remove_file(&fallback).unwrap();
+    assert_eq!(observe()["refusal_history"], "unavailable");
+    fs::create_dir(&fallback).unwrap();
+    let neither = observe();
+    assert_eq!(neither["refusal_history"], "unavailable");
+    assert!(neither["native_claim_refusals"].is_null());
+    assert_eq!(neither["legacy_registration_refusals"], json!([]));
+}

@@ -3415,7 +3415,10 @@ export const App: React.FC<AppProps> = ({
 
   // Chat and the roster have their own elements (chatPaneElement, renderRosterSidebar); every
   // caller passes one of the remaining tool panes.
-  const renderSecondaryPane = (paneTab: Exclude<CockpitTab | LeftPanelTab, "chat" | "roster">) => {
+  const renderSecondaryPane = (
+    paneTab: Exclude<CockpitTab | LeftPanelTab, "chat" | "roster">,
+    visible = true,
+  ) => {
     switch (paneTab) {
       case "triage":
         return (
@@ -3469,6 +3472,7 @@ export const App: React.FC<AppProps> = ({
       case "watch":
         return (
           <FerroWatchPane
+            observatoryVisible={visible}
             authority={authority}
             agents={agents}
             sessions={mergedRoutes}
@@ -4156,7 +4160,9 @@ export const App: React.FC<AppProps> = ({
       leftPanelTab={leftPanelTab}
       onSelectLeftPanelTab={handleSelectLeftPanelTab}
       consoleContent={
-        leftPanelTab !== "roster" ? renderSecondaryPane(leftPanelTab) : undefined
+        leftPanelTab !== "roster"
+          ? renderSecondaryPane(leftPanelTab, embedded || leftSidebarOpen)
+          : undefined
       }
       width={
         isMobileViewport || isTabletOverlay
@@ -4272,6 +4278,7 @@ export const App: React.FC<AppProps> = ({
               <main
                 className={`fd-workspace${splitView ? " is-split" : ""}`}
                 data-testid="cockpit-workspace"
+                data-active-session-id={activeSession?.id}
                 data-active-hosted-node-id={activeHostedSession?.node_id}
                 data-active-hosted-role={activeHostedSession?.role}
               >

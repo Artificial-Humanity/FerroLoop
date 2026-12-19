@@ -44,6 +44,7 @@ use crate::dispatch_diagnostics::{
 };
 
 pub(crate) mod persisted;
+pub mod refusal_observation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2778,6 +2779,15 @@ impl RouteTable {
 
     /// Read exactly this snapshot. Missing files never select a fallback here.
     pub fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
+        Self::read_checked_file(path, None, |_| ())
+            .map(|snapshot| snapshot.map(|(table, ())| table))
+    }
+
+    fn read_checked_file<T>(
+        path: &Path,
+        max_bytes: Option<u64>,
+        observe: impl FnOnce(&Value) -> T,
+    ) -> io::Result<Option<(Self, T)>> {
         let read_error = |error: io::Error| {
             io::Error::new(
                 error.kind(),
@@ -2803,15 +2813,46 @@ impl RouteTable {
                 "expected a regular file",
             )));
         }
-        let raw = fs::read(path).map_err(read_error)?;
-        let table = crate::unique_json::from_slice(&raw)
+        let raw = if let Some(limit) = max_bytes {
+            use std::io::Read as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .map_err(read_error)?;
+            let current = file.metadata().map_err(read_error)?;
+            let over_budget = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "route snapshot exceeds the observation byte budget",
+                )
+            };
+            if !current.is_file() || current.len() > limit {
+                return Err(read_error(over_budget()));
+            }
+            let mut bytes = Vec::new();
+            file.take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(read_error)?;
+            if bytes.len() as u64 > limit {
+                return Err(read_error(over_budget()));
+            }
+            bytes
+        } else {
+            fs::read(path).map_err(read_error)?
+        };
+        let snapshot = crate::unique_json::from_slice(&raw)
             .ok()
             .and_then(|value| {
-                if persisted::is_versioned_route_snapshot(&value) {
+                let evidence = observe(&value);
+                let table = if persisted::is_versioned_route_snapshot(&value) {
                     persisted::decode_versioned_route_snapshot(value)
                 } else {
                     Self::decode_writer_table(&value)
-                }
+                }?;
+                Some((table, evidence))
             })
             .ok_or_else(|| {
                 io::Error::new(
@@ -2822,7 +2863,7 @@ impl RouteTable {
                     ),
                 )
             })?;
-        Ok(Some(table))
+        Ok(Some(snapshot))
     }
 
     fn decode_writer_table(value: &Value) -> Option<Self> {
