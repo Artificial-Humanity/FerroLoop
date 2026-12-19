@@ -7,10 +7,11 @@ use crate::{backend, decode, mint};
 use fl_core::escalation::{Mark, Tombstone, escalate_command};
 use fl_core::ids::Kind;
 use fl_core::iri::Iri;
+use fl_core::state::StateRevision;
 use fl_core::store::StoreError;
 use fl_core::wire_queue_retention::WireQueueRetentionState;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -170,13 +171,59 @@ pub(super) fn scan_u64<T: DeserializeOwned>(
 ) -> Result<Vec<(u64, T)>, StoreError> {
     let mut out = Vec::new();
     for (id, doc) in txn.scan(collection) {
-        let seq = id
-            .parse::<u64>()
-            .map_err(|_| decode(format!("sequence key `{id}` is not a u64")))?;
-        out.push((seq, serde_json::from_value(doc).map_err(decode)?));
+        out.push(decode_u64_row(&id, doc)?);
     }
     out.sort_by_key(|(seq, _)| *seq);
     Ok(out)
+}
+
+pub(super) fn decode_u64_row<T: DeserializeOwned>(
+    id: &str,
+    doc: Value,
+) -> Result<(u64, T), StoreError> {
+    let seq = id
+        .parse::<u64>()
+        .map_err(|_| decode(format!("sequence key `{id}` is not a u64")))?;
+    Ok((seq, serde_json::from_value(doc).map_err(decode)?))
+}
+
+/// A numeric suffix or the exact IDs that belong to a resolved State history.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum RevisionFilter {
+    After { seq: u64 },
+    EntryIds { ids: BTreeSet<String> },
+}
+
+impl RevisionFilter {
+    pub(super) fn includes(&self, seq: u64, entry_id: Option<&Iri>) -> bool {
+        match self {
+            Self::After { seq: cutoff } => seq > *cutoff,
+            Self::EntryIds { ids } => entry_id.is_some_and(|id| ids.contains(id.as_str())),
+        }
+    }
+}
+
+/// Page cursors and rows use the canonical decimal spelling of a sequence.
+pub(super) fn revision_sequence(key: &str) -> Result<u64, StoreError> {
+    key.parse::<u64>()
+        .ok()
+        .filter(|_| !key.starts_with('+') && (key.len() == 1 || !key.starts_with('0')))
+        .ok_or_else(|| decode(format!("invalid State revision sequence key `{key}`")))
+}
+
+/// Read matching revisions from a read-only transaction's pinned snapshot.
+/// Write transactions use the ordinary scan, which records a read set.
+pub(super) fn read_state_revisions(
+    txn: &Txn,
+    filter: RevisionFilter,
+) -> Result<Vec<(u64, StateRevision)>, StoreError> {
+    if let Some(remote) = txn.remote_base() {
+        return remote.state_revisions(&filter);
+    }
+    let mut rows = scan_u64::<StateRevision>(txn, STATE_REVISIONS)?;
+    rows.retain(|(seq, revision)| filter.includes(*seq, Some(revision.entry_id.iri())));
+    Ok(rows)
 }
 
 pub(super) fn bump_meta(txn: &mut Txn, key: &str) -> Result<u64, StoreError> {

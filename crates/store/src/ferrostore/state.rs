@@ -245,6 +245,20 @@ impl Docs {
             .flat_map(|docs| docs.iter().map(|(id, doc)| (id, &**doc)))
     }
 
+    /// Seek to the first physical key strictly after `after` in this collection.
+    pub(super) fn in_collection_after<'a>(
+        &'a self,
+        collection: &str,
+        after: Option<&'a str>,
+    ) -> impl Iterator<Item = (&'a String, &'a Value)> + 'a {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let lower = after.map_or(Unbounded, Excluded);
+        self.0.get(collection).into_iter().flat_map(move |docs| {
+            docs.range::<str, _>((lower, Unbounded))
+                .map(|(id, doc)| (id, &**doc))
+        })
+    }
+
     /// Every `(collection, id, document)`, in `(collection, id)` order.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &String, &Value)> {
         self.0.iter().flat_map(|(collection, docs)| {

@@ -160,6 +160,7 @@ pub(super) const METHODS: &[MethodRule] = &[
     method("open_session", Scope::Read, false),
     method("close_session", Scope::Read, false),
     method("txn_read", Scope::Read, false),
+    method("state_revisions_page", Scope::Read, false),
     method("get_doc", Scope::Read, false),
     method("query_by_field", Scope::Read, false),
     method("search_bm25", Scope::Read, false),

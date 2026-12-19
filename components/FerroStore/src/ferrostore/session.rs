@@ -15,11 +15,12 @@ use super::layout::{Op, backend};
 use super::state::{self, DocState};
 use super::vector::{self, VectorParams};
 use super::{FerroStore, lock_mutex, wait_mutex};
-use fl_core::StoreError;
+use fl_core::{StoreError, iri::Iri};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -225,6 +226,109 @@ pub(super) fn answer(state: &DocState, key: &ReadKey) -> Result<(Value, String),
         )));
     }
     Ok((result, hex_digest(&bytes)))
+}
+
+/// The maximum physical keys evaluated per page, including nonmatches.
+pub(super) const STATE_REVISIONS_PAGE_KEYS: usize = 256;
+
+/// Apply the filter on the pinned snapshot in physical key order. A continuation
+/// points to the last consumed key, even if no revision on the page matched.
+pub(super) fn state_revisions_page(
+    state: &DocState,
+    filter: &doc::RevisionFilter,
+    after: Option<&str>,
+    frame_id: u64,
+) -> Result<Value, StoreError> {
+    if let Some(key) = after {
+        doc::revision_sequence(key)?;
+    }
+    let mut rows = Vec::new();
+    let mut next_after = None;
+    // An empty cursor string accounts for the quotes. Charge the digits of
+    // the actual cursor (or two additional bytes for null) for each candidate.
+    let envelope = json!({"id": frame_id, "ok": true, "result": {"rows": [], "next_after": ""}});
+    // Keep the full frame below 16 MiB on both transports. Unix uses a
+    // four-byte prefix, and an unmasked server WebSocket frame uses up to ten.
+    const MAX_REPLY_HEADER_BYTES: usize = 10;
+    let mut budget =
+        PageBudget(super::server::MAX_FRAME_BYTES as usize - 1 - MAX_REPLY_HEADER_BYTES);
+    serde_json::to_writer(&mut budget, &envelope).map_err(backend)?;
+    let mut entries = state
+        .docs
+        .in_collection_after(doc::STATE_REVISIONS, after)
+        .peekable();
+    for _ in 0..STATE_REVISIONS_PAGE_KEYS {
+        let Some((key, revision)) = entries.next() else {
+            break;
+        };
+        let seq = doc::revision_sequence(key)?;
+        let entry_id = if matches!(filter, doc::RevisionFilter::EntryIds { .. }) {
+            let raw = revision
+                .get("entry_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| backend(format!("State revision `{key}` has no entry_id")))?;
+            // Older documents can hold an IRI spelling that normalizes on read.
+            Some(Iri::parse(raw).map_err(crate::decode)?)
+        } else {
+            None
+        };
+        let matched = filter.includes(seq, entry_id.as_ref());
+        let cursor = entries.peek().is_some().then_some(key.as_str());
+        let cursor_bytes = cursor.map_or(2, str::len);
+        let mut candidate = PageBudget(budget.0);
+        let size = candidate.charge(cursor_bytes).and_then(|()| {
+            if matched {
+                candidate.charge(usize::from(!rows.is_empty()))?;
+                serde_json::to_writer(&mut candidate, &(key, revision))
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        });
+        match size {
+            Ok(()) => {
+                budget.0 = candidate.0 + cursor_bytes;
+                next_after = cursor;
+                if matched {
+                    rows.push(Value::Array(vec![json!(key), revision.clone()]));
+                }
+            }
+            // Retry this key on the next page. The preceding cursor still fits.
+            Err(_) if !rows.is_empty() => break,
+            Err(err) => {
+                return Err(backend(format!(
+                    "state_revisions_page could not encode a revision: {err}"
+                )));
+            }
+        }
+    }
+    let mut page = json!({"next_after": next_after});
+    page["rows"] = Value::Array(rows);
+    Ok(page)
+}
+
+/// Count JSON bytes without allocating an encoded copy of the row, and
+/// stop serializing as soon as it cannot fit.
+struct PageBudget(usize);
+
+impl PageBudget {
+    fn charge(&mut self, len: usize) -> io::Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(len)
+            .ok_or_else(|| io::Error::other("state revision exceeds the 16 MiB frame budget"))?;
+        Ok(())
+    }
+}
+
+impl Write for PageBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.charge(bytes.len())?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The hash of `key`'s answer at `state`, as a commit recomputes it.
